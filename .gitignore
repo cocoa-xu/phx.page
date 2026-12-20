@@ -1,0 +1,27 @@
+node_modules/
+dist/
+distros/
+.build/
+.DS_Store
+
+# Cloudflare Workers build outputs and Wrangler local state
+infra/site/.dist-staging/
+infra/site/.dist-live-staging/
+infra/site/.dist-prod/
+infra/site/.dist-live-prod/
+infra/**/.wrangler/
+.wrangler/
+
+# Elixir build artifacts and local databases
+app/_build/
+app/deps/
+app/.elixir_ls/
+app/*.db
+app/*.db-shm
+app/*.db-wal
+*.erofs
+*.kwsnap
+*.kwsnap.zst
+*.wasm
+*.wasm.zst
+*.tar.gz

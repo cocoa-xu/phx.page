@@ -1,0 +1,37 @@
+{
+  "name": "phx.page",
+  "version": "0.1.0",
+  "description": "Zero-backend Elixir, Phoenix LiveView, LiveDebugger, SQLite, PostgreSQL 17, and Expert LSP sandbox running in a browser tab on WebAssembly Linux.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cocoa-xu/phx.page.git"
+  },
+  "homepage": "https://phx.page",
+  "bugs": {
+    "url": "https://github.com/cocoa-xu/phx.page/issues"
+  },
+  "scripts": {
+    "dev": "node scripts/dev_server.mjs",
+    "test": "node scripts/test_workstation_modules.mjs && node scripts/test_db_viewer.mjs && node --test infra/signal-worker/test/signal_worker.test.mjs infra/images-worker/test/images_worker.test.mjs infra/site/test/share_worker.test.mjs",
+    "build:editor": "node scripts/build_editor_vendor.mjs",
+    "build:staging": "node infra/site/build_staging_dist.mjs",
+    "build:prod": "node infra/site/build_prod_dist.mjs"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/search": "^6.7.3",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
+    "@shikijs/core": "^4.6.1",
+    "@shikijs/engine-javascript": "^4.6.1",
+    "@shikijs/langs": "^4.6.1",
+    "@shikijs/themes": "^4.6.1",
+    "codemirror-lang-elixir": "^4.0.1",
+    "esbuild": "^0.28.2"
+  }
+}
