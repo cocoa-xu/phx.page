@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { resolvePkgMirrorTarget } from "../src/index.js";
+import worker, { resolvePkgMirrorTarget, resolveGitMirrorTarget } from "../src/index.js";
 import { validatePkgPath, attachPkgProxy } from "../../../public/pkg_proxy.js";
 
 function createMockBucket(entries) {
@@ -1183,4 +1183,290 @@ test("ASSET_PREFIX=v1 strictly serves v1/ objects, blocks staging/, and rejects 
     badPrefixEnv
   );
   assert.equal(blockedEvil.status, 404);
+});
+
+// ============================================================================
+// /__git/ Strictly-Allowlisted Read-Only Git Archive Proxy Tests
+// ============================================================================
+
+test("/__git/ proxies GitHub (default, tag, slash branch, SHA) and GitLab (subgroup, default, sha, path ref) with sanitized headers & edge TTLs", async () => {
+  const env = createEnv();
+  const seen = [];
+  const fakeSha = "b962e71f36a160fc6312781a15db541bbaf43e83";
+
+  await withMockFetch(
+    async (url, init) => {
+      seen.push({ url: String(url), init });
+      if (String(url).includes("missing-ref")) {
+        return new Response("Not Found", { status: 404, headers: { "Content-Type": "text/plain" } });
+      }
+      const headers = new Headers({
+        "Content-Type": "application/x-gzip",
+        ETag: '"git-etag-1"',
+        "Set-Cookie": "gh_sess=secret; HttpOnly",
+        "X-Internal-Secret": "do-not-leak",
+      });
+      const payload = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 1, 2, 3, 4]);
+      headers.set("Content-Length", String(payload.byteLength));
+      if (init.method === "HEAD") {
+        return new Response(null, { status: 200, headers });
+      }
+      return new Response(payload, { status: 200, headers });
+    },
+    async () => {
+      // 1. GitHub default branch -> HEAD, 120s TTL, stripped cookies/auth
+      const ghDefault = await worker.fetch(
+        req("/__git/github/phoenixframework/phoenix/tar.gz", {
+          headers: {
+            Origin: "https://staging.phx.page",
+            Cookie: "session=secret",
+            Authorization: "Bearer super-secret",
+            Referer: "https://staging.phx.page/?repo=phoenixframework/phoenix",
+            "X-Forwarded-For": "10.1.2.3",
+            "If-None-Match": '"prev"',
+          },
+        }),
+        env
+      );
+      assert.equal(ghDefault.status, 200);
+      assert.equal(ghDefault.headers.get("Set-Cookie"), null);
+      assert.equal(ghDefault.headers.get("X-Internal-Secret"), null);
+      assert.equal(ghDefault.headers.get("X-Content-Type-Options"), "nosniff");
+      assert.equal(ghDefault.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+      assert.equal(ghDefault.headers.get("X-Phx-Git-Host"), "codeload.github.com");
+      assert.equal(ghDefault.headers.get("Cache-Control"), "public, max-age=120, no-transform");
+      assert.match(ghDefault.headers.get("Access-Control-Expose-Headers") || "", /X-Phx-Git-Host/);
+      assert.equal(seen.at(-1).url, "https://codeload.github.com/phoenixframework/phoenix/tar.gz/HEAD");
+      assert.equal(seen.at(-1).init.cf?.cacheTtlByStatus?.["200-299"], 120);
+      assert.equal(seen.at(-1).init.cf?.cacheTtlByStatus?.["404"], 60);
+      assert.equal(seen.at(-1).init.headers.get("cookie"), null);
+      assert.equal(seen.at(-1).init.headers.get("authorization"), null);
+      assert.equal(seen.at(-1).init.headers.get("origin"), null);
+      assert.equal(seen.at(-1).init.headers.get("referer"), null);
+      assert.equal(seen.at(-1).init.headers.get("x-forwarded-for"), null);
+      assert.equal(seen.at(-1).init.headers.get("if-none-match"), '"prev"');
+      assert.equal(seen.at(-1).init.headers.get("accept"), "*/*");
+      assert.equal(seen.at(-1).init.headers.get("accept-language"), "en");
+
+      // 2. GitHub tag
+      const ghTag = await worker.fetch(req("/__git/github/owner/phx.page/tar.gz/v1.0.0"), env);
+      assert.equal(ghTag.status, 200);
+      assert.equal(seen.at(-1).url, "https://codeload.github.com/owner/phx.page/tar.gz/v1.0.0");
+      assert.equal(seen.at(-1).init.cf?.cacheTtlByStatus?.["200-299"], 120);
+
+      // 3. GitHub slash branch
+      const ghSlash = await worker.fetch(req("/__git/github/owner/repo/tar.gz/feat/foo/bar"), env);
+      assert.equal(ghSlash.status, 200);
+      assert.equal(seen.at(-1).url, "https://codeload.github.com/owner/repo/tar.gz/feat/foo/bar");
+
+      // 4. GitHub 40-char commit SHA -> 86400s immutable TTL
+      const ghSha = await worker.fetch(req(`/__git/github/owner/repo/tar.gz/${fakeSha}`), env);
+      assert.equal(ghSha.status, 200);
+      assert.equal(ghSha.headers.get("Cache-Control"), "public, max-age=86400, immutable, no-transform");
+      assert.equal(seen.at(-1).init.cf?.cacheTtlByStatus?.["200-299"], 86400);
+
+      // 5. GitHub HEAD request returns empty body
+      const ghHead = await worker.fetch(req("/__git/github/owner/repo/tar.gz", { method: "HEAD" }), env);
+      assert.equal(ghHead.status, 200);
+      assert.equal((await ghHead.arrayBuffer()).byteLength, 0);
+
+      // 6. GitLab nested subgroup default branch
+      const glDefault = await worker.fetch(req("/__git/gitlab/group/sub/repo/archive.tar.gz"), env);
+      assert.equal(glDefault.status, 200);
+      assert.equal(glDefault.headers.get("X-Phx-Git-Host"), "gitlab.com");
+      assert.equal(
+        seen.at(-1).url,
+        "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz"
+      );
+      assert.equal(seen.at(-1).init.cf?.cacheTtlByStatus?.["200-299"], 120);
+
+      // 7. GitLab query ?sha= with slash branch (percent-encoded %2F)
+      const glQuery = await worker.fetch(
+        req("/__git/gitlab/group/sub/repo/archive.tar.gz?sha=feat%2Ffoo"),
+        env
+      );
+      assert.equal(glQuery.status, 200);
+      assert.equal(
+        seen.at(-1).url,
+        "https://gitlab.com/api/v4/projects/group%2Fsub%2Frepo/repository/archive.tar.gz?sha=feat%2Ffoo"
+      );
+
+      // 8. GitLab path ref with 40-char commit SHA -> 86400s immutable TTL
+      const glSha = await worker.fetch(
+        req(`/__git/gitlab/group/repo/archive.tar.gz/${fakeSha}`),
+        env
+      );
+      assert.equal(glSha.status, 200);
+      assert.equal(glSha.headers.get("Cache-Control"), "public, max-age=86400, immutable, no-transform");
+      assert.equal(
+        seen.at(-1).url,
+        `https://gitlab.com/api/v4/projects/group%2Frepo/repository/archive.tar.gz?sha=${fakeSha}`
+      );
+      assert.equal(seen.at(-1).init.cf?.cacheTtlByStatus?.["200-299"], 86400);
+
+      // 9. 404 response gets 60s cache TTL
+      const notFound = await worker.fetch(req("/__git/github/owner/repo/tar.gz/missing-ref"), env);
+      assert.equal(notFound.status, 404);
+      assert.equal(notFound.headers.get("Cache-Control"), "public, max-age=60, no-transform");
+    }
+  );
+});
+
+test("/__git/ blocks traversal, double-encoding, @ SSRF, query injection, non-GET/HEAD 405, disallowed redirects, and >32 MiB cap", async () => {
+  const env = createEnv();
+  let fetchCalls = 0;
+
+  // 1. Non-GET/HEAD -> 405 with zero upstream calls
+  await withMockFetch(
+    async () => {
+      fetchCalls++;
+      return new Response("unexpected", { status: 200 });
+    },
+    async () => {
+      for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+        const res = await worker.fetch(req("/__git/github/owner/repo/tar.gz", { method }), env);
+        assert.equal(res.status, 405, `Expected 405 for ${method}`);
+        assert.equal(res.headers.get("Allow"), "GET, HEAD, OPTIONS");
+      }
+
+      const blockedPaths = [
+        "/__git",
+        "/__git/",
+        "/__git/bitbucket/owner/repo/tar.gz",
+        "/__git/github/owner/repo",
+        "/__git/github/owner/repo/zipball",
+        "/__git/github/owner/repo/tar.gz/",
+        "/__git/github/owner@evil.com/repo/tar.gz",
+        "/__git/github/owner/repo/tar.gz?sha=main",
+        "/__git/github/owner/repo/tar.gz/%2e%2e/secret",
+        "/__git/github/owner/repo/tar.gz/%252e%252e/secret",
+        "/__git/github/owner/repo/tar.gz/foo%5cbar",
+        "/__git/github/owner/repo/tar.gz/foo%00bar",
+        "/__git/github/owner/repo/tar.gz/-evil-flag",
+        "/__git/gitlab/onlyone/archive.tar.gz",
+        "/__git/gitlab/group/repo/archive.tar.gz?sha=main&private_token=x",
+        "/__git/gitlab/group/repo/archive.tar.gz?sha=%2e%2e",
+        "/__git/gitlab/group/repo/archive.tar.gz?sha=%252e%252e",
+        "/__git/gitlab/group/repo/archive.tar.gz?sha=%252f..%252f",
+        "/__git/gitlab/group/repo/archive.tar.gz/main?sha=main",
+        "/__git/gitlab/group%2F..%2Fevil/repo/archive.tar.gz",
+        "/__git/gitlab/group/@evil/archive.tar.gz",
+        `/__git/github/owner/repo/tar.gz/${"a".repeat(512)}`,
+      ];
+
+      for (const p of blockedPaths) {
+        const res = await worker.fetch(req(p), env);
+        assert.ok(
+          res.status === 400 || res.status === 403 || res.status === 404,
+          `Expected 400/403/404 for ${p}, got ${res.status}`
+        );
+        assert.equal(res.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+        assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+      }
+    }
+  );
+  assert.equal(fetchCalls, 0);
+
+  // Raw unnormalized target checks (before WHATWG Request URL normalization)
+  for (const raw of [
+    "/__git/github/owner/repo/tar.gz/../../secret",
+    "/__git/github/owner/repo/tar.gz/feat/../main",
+    "/__git/github/owner/repo/tar.gz/foo\\bar",
+    "/__git/github/owner/repo/tar.gz/main#frag",
+    "/__git/github/owner/repo/tar.gz/main\x00",
+    "/__git/github/owner/repo/tar.gz/main branch",
+    "/__git/gitlab/group/../other/archive.tar.gz",
+  ]) {
+    const out = resolveGitMirrorTarget(raw);
+    assert.equal(out.ok, false, `Expected resolveGitMirrorTarget to reject ${JSON.stringify(raw)}`);
+    const rawReq = {
+      method: "GET",
+      url: `https://images-staging.phx.page${raw}`,
+      headers: new Headers(),
+    };
+    const res = await worker.fetch(rawReq, env);
+    assert.ok(
+      res.status === 400 || res.status === 403 || res.status === 404,
+      `Expected worker.fetch to reject raw URL ${JSON.stringify(raw)}, got ${res.status}`
+    );
+  }
+
+  // 2. Disallowed redirect host & HTTP downgrade -> 502 with 1 fetch only
+  for (const evilLoc of [
+    "https://evil.example/owner/repo/tar.gz/HEAD",
+    "http://codeload.github.com/owner/repo/tar.gz/HEAD",
+    "https://api.github.com/repos/owner/repo/tarball/HEAD",
+    "https://codeload.github.com/owner/repo/tar.gz/%2e%2e/secret",
+    "https://169.254.169.254/latest/meta-data/",
+  ]) {
+    let calls = 0;
+    await withMockFetch(
+      async () => {
+        calls++;
+        return new Response(null, { status: 302, headers: { Location: evilLoc } });
+      },
+      async () => {
+        const res = await worker.fetch(req("/__git/github/owner/repo/tar.gz"), env);
+        assert.equal(res.status, 502, `Expected 502 for disallowed redirect ${evilLoc}`);
+        assert.equal(calls, 1, `Must not follow disallowed redirect ${evilLoc}`);
+      }
+    );
+  }
+
+  // 3. Max 2 redirects enforced (3rd redirect -> 502)
+  let hopCalls = 0;
+  await withMockFetch(
+    async () => {
+      hopCalls++;
+      return new Response(null, {
+        status: 302,
+        headers: { Location: `https://codeload.github.com/owner/repo/tar.gz/hop${hopCalls}` },
+      });
+    },
+    async () => {
+      const res = await worker.fetch(req("/__git/github/owner/repo/tar.gz"), env);
+      assert.equal(res.status, 502);
+      assert.equal(hopCalls, 3); // initial + 2 redirects -> 3rd redirect rejected
+    }
+  );
+
+  // 4. Oversized archive via Content-Length (>32 MiB) -> 502
+  await withMockFetch(
+    async () =>
+      new Response("x", {
+        status: 200,
+        headers: { "Content-Length": String(32 * 1024 * 1024 + 1) },
+      }),
+    async () => {
+      const res = await worker.fetch(req("/__git/github/owner/repo/tar.gz"), env);
+      assert.equal(res.status, 502);
+    }
+  );
+
+  // 5. Oversized archive via chunked stream without Content-Length (>32 MiB) -> stream errors!
+  await withMockFetch(
+    async () => {
+      let sent = 0;
+      const chunk = new Uint8Array(4 * 1024 * 1024);
+      const stream = new ReadableStream({
+        pull(controller) {
+          if (sent >= 36 * 1024 * 1024) {
+            controller.close();
+            return;
+          }
+          sent += chunk.byteLength;
+          controller.enqueue(chunk);
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/x-gzip" },
+      });
+    },
+    async () => {
+      const res = await worker.fetch(req("/__git/github/owner/repo/tar.gz"), env);
+      assert.equal(res.status, 200);
+      await assert.rejects(() => res.arrayBuffer(), /exceeds maximum size limit/i);
+    }
+  );
 });

@@ -67,6 +67,12 @@ const PKG_MIRROR_BASE =
   typeof RUNTIME_CFG.pkgMirrorBase === "string" && RUNTIME_CFG.pkgMirrorBase.trim()
     ? RUNTIME_CFG.pkgMirrorBase.trim().replace(/\/+$/, "")
     : "/__pkg";
+const GIT_MIRROR_BASE =
+  typeof RUNTIME_CFG.gitMirrorBase === "string" && RUNTIME_CFG.gitMirrorBase.trim()
+    ? RUNTIME_CFG.gitMirrorBase.trim().replace(/\/+$/, "")
+    : /\/__pkg$/.test(PKG_MIRROR_BASE)
+      ? PKG_MIRROR_BASE.replace(/\/__pkg$/, "/__git")
+      : "/__git";
 
 function resolveManifestAssetUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return rawUrl;
@@ -5992,7 +5998,16 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
 
       if (myGen !== bootGen || vm !== nextVm) return;
 
-      if (initRes?.needsRecompile || initRes?.needsRestart) {
+      if (initRes?.isNonPhoenixRepo) {
+        hideMixDepsBanner();
+        resetPreviewBusyOverlay();
+        const repoLabel = initRes.project?.name || initRes.project?.slug || "repository";
+        const nonPhxMsg = `Restored ${repoLabel}. Not a Phoenix project, so Live Preview is unavailable. Opened Terminal so you can inspect or run it directly.`;
+        setSaveMetric(`Restored ${repoLabel} (opened Terminal)`, "ok");
+        logVm(`[repo] ${nonPhxMsg}`);
+        addAgentLog("status", nonPhxMsg);
+        await openOrFocusTerminal().catch(() => {});
+      } else if (initRes?.needsRecompile || initRes?.needsRestart) {
         const fetchDeps = Boolean(initRes.mixExsChanged && initRes.needsRecompile);
         const needCompile = initRes.appBuildCached
           ? Boolean(initRes.needsRecompile)
@@ -6063,10 +6078,12 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         );
       });
 
+    const bootSearchParams = new URLSearchParams(location.search);
     const hasExternalImport =
       !externalImportHandled &&
       ((location.hash || "").startsWith("#repro=") ||
-        Boolean(new URLSearchParams(location.search).get("url")));
+        Boolean(bootSearchParams.get("repo")) ||
+        Boolean(bootSearchParams.get("url")));
     const importTask = hasExternalImport
       ? maybeImportFromUrlOrHash(myGen).catch(() => {})
       : Promise.resolve();
@@ -6227,6 +6244,7 @@ btnRefreshFiles.addEventListener("click", () => {
 });
 
 let templateSwitchInFlightGen = 0;
+let repoImportInFlightGen = 0;
 
 async function applyProjectTemplate(templateId) {
   if (!vm || templateSwitchInFlightGen === bootGen) return;
@@ -9970,6 +9988,155 @@ async function confirmUntrustedImport() {
 btnUntrustedImportCancel?.addEventListener("click", cancelUntrustedImport);
 btnUntrustedImportConfirm?.addEventListener("click", confirmUntrustedImport);
 
+function buildRepoImportSummaryLines(spec) {
+  const lines = [
+    `Provider ${spec.provider === "gitlab" ? "GitLab" : "GitHub"}`,
+    `Repository ${spec.projectPath}`,
+    `Ref ${spec.ref || "default branch (HEAD)"}`,
+  ];
+  if (spec.subdir) {
+    lines.push(`Subdirectory ${spec.subdir}`);
+  }
+  lines.push(`Project ${spec.projectSlug}`);
+  lines.push(`Source ${spec.canonicalUrl}`);
+  return lines;
+}
+
+function requestRepoImportConfirmation(spec, { title, desc, myGen }) {
+  showUntrustedImportConfirmation({
+    title,
+    desc,
+    summaryLines: buildRepoImportSummaryLines(spec),
+    myGen,
+    onConfirm: async () => {
+      await waitForOpfsWorkspaceReady(myGen);
+      if (currentOpfsWorkspaceGen === myGen && currentOpfsWorkspaceTask) {
+        await currentOpfsWorkspaceTask.catch(() => {});
+      }
+      if (myGen !== bootGen || !vm) return;
+      await importGitRepository(spec, myGen);
+    },
+  });
+}
+
+async function importGitRepository(spec, expectedGen = bootGen) {
+  if (!vm || expectedGen !== bootGen) return;
+  if (repoImportInFlightGen === expectedGen || templateSwitchInFlightGen === expectedGen) {
+    addAgentLog("status", "Another workspace import or template switch is already in progress.");
+    return;
+  }
+  const myGen = expectedGen;
+  repoImportInFlightGen = myGen;
+  setSaveMetric(`Downloading ${spec.displayLabel}...`, "pending");
+  addAgentLog("status", `Downloading repository archive for ${spec.displayLabel}...`);
+  try {
+    await waitForOpfsWorkspaceReady(myGen);
+    if (myGen !== bootGen || !vm) return;
+
+    const exp = await getExportImport();
+    if (myGen !== bootGen || !vm) return;
+
+    const archiveUrl = exp.buildGitArchiveUrl(spec, GIT_MIRROR_BASE);
+    const gzipBytes = await exp.fetchGitArchive(archiveUrl, {
+      maxBytes: exp.MAX_GIT_ARCHIVE_BYTES,
+    });
+    if (myGen !== bootGen || !vm) return;
+
+    setSaveMetric(`Extracting ${spec.displayLabel}...`, "pending");
+    const extracted = await exp.extractTarGzArchive(gzipBytes, {
+      subdir: spec.subdir || undefined,
+    });
+    if (myGen !== bootGen || !vm) return;
+
+    setSaveMetric(`Writing ${extracted.files.length} files to project ${spec.projectSlug}...`, "pending");
+    const wdb = await getWorkspaceDb(myGen, vm);
+    if (myGen !== bootGen || !vm) return;
+
+    const importRes = await wdb.importExternalProject({
+      slug: spec.projectSlug,
+      name: spec.displayLabel,
+      template: extracted.isPhoenix ? "git-phoenix" : "git-repo",
+      files: extracted.files,
+      isPhoenix: extracted.isPhoenix,
+    });
+    if (myGen !== bootGen || !vm) return;
+
+    workbenchInstance?.clearCache();
+    clearCachedDbConfigSnippet();
+    if (importRes.db) {
+      renderMachineDbStatus(importRes.db);
+    }
+    dbViewerInstance?.resetSession();
+    rebindAllTerminals();
+
+    await refreshFileTree({ defaultOpen: extracted.suggestedOpenFile || null });
+    if (myGen !== bootGen || !vm) return;
+
+    if (extracted.suggestedOpenFile) {
+      const wb = await getWorkbench();
+      if (myGen === bootGen) {
+        await wb.openFile(extracted.suggestedOpenFile, { focus: extracted.isPhoenix }).catch(() => {});
+      }
+    }
+    if (myGen !== bootGen || !vm) return;
+
+    const skipNote = extracted.skipped > 0 ? `, ${extracted.skipped} skipped` : "";
+    if (extracted.isPhoenix) {
+      showMixDepsBanner("Repository imported, fetch deps and restart");
+      logVm(
+        `[repo] Imported Phoenix repository ${spec.displayLabel} into project ${importRes.project.slug} (${extracted.files.length} files${skipNote})`
+      );
+      if (importRes.pgWarning) {
+        logVm(`[repo] PostgreSQL setup note (${importRes.pgWarning})`);
+        addAgentLog(
+          "status",
+          `Detected PostgreSQL in ${spec.displayLabel}. Start PostgreSQL 17 from the Workspace menu if needed.`
+        );
+      }
+      addAgentLog(
+        "status",
+        `Imported Phoenix repository ${spec.displayLabel} (${extracted.files.length} files). Fetching dependencies and starting Phoenix...`
+      );
+      const restartRes = await restartPhoenixServer({
+        fetchDeps: true,
+        needCompile: true,
+        skipStop: true,
+        openLogs: true,
+        reason: `Starting imported repository ${spec.displayLabel}`,
+      });
+      if (myGen !== bootGen || !vm) return;
+      if (restartRes?.ok) {
+        setSaveMetric(`Imported and started ${spec.displayLabel}`, "ok");
+      } else {
+        showMixDepsBanner(
+          restartRes?.nifHint || "Repository imported, install deps and restart Phoenix",
+          { isError: Boolean(restartRes?.nifHint) }
+        );
+        setSaveMetric(`Imported ${spec.displayLabel}, check Logs to finish setup`, "pending");
+      }
+    } else {
+      hideMixDepsBanner();
+      resetPreviewBusyOverlay();
+      const nonPhxMsg = `Imported ${spec.displayLabel}. Not a Phoenix project, so Live Preview is unavailable. Opened Terminal so you can inspect or run it directly.`;
+      setSaveMetric(`Imported ${spec.displayLabel} (opened Terminal)`, "ok");
+      logVm(`[repo] ${nonPhxMsg}`);
+      addAgentLog("status", nonPhxMsg);
+      await openOrFocusTerminal().catch(() => {});
+    }
+  } catch (err) {
+    if (myGen !== bootGen || err?.code === "WORKSPACE_DISPOSED") return;
+    resetPreviewBusyOverlay();
+    const msg = err?.message || String(err);
+    logVm(`[repo] Repository import failed (${msg})`);
+    setSaveMetric(`Import failed (${msg})`, "err");
+    addAgentLog("error", `Repository import failed (${msg})`);
+  } finally {
+    if (repoImportInFlightGen === myGen) {
+      repoImportInFlightGen = 0;
+    }
+  }
+}
+
 async function maybeImportFromUrlOrHash(myGen) {
   const hash = location.hash || "";
   if (hash.startsWith("#repro=")) {
@@ -10012,7 +10179,29 @@ async function maybeImportFromUrlOrHash(myGen) {
     return;
   }
 
-  const urlParam = new URLSearchParams(location.search).get("url");
+  const searchParams = new URLSearchParams(location.search);
+  const repoParam = searchParams.get("repo");
+  if (repoParam) {
+    try {
+      const exp = await getExportImport();
+      const refParam = searchParams.get("ref") || undefined;
+      const subdirParam = searchParams.get("subdir") || undefined;
+      const spec = exp.parseRepoImportSpec(repoParam, { ref: refParam, subdir: subdirParam });
+      if (myGen !== bootGen) return;
+      requestRepoImportConfirmation(spec, {
+        title: "Confirm Repository Import (?repo=)",
+        desc: "This link wants to download a public repository archive into an isolated workspace project.",
+        myGen,
+      });
+    } catch (err) {
+      externalImportHandled = true;
+      addAgentLog("error", `Repository import rejected (${err.message})`);
+      setSaveMetric(`Repository import rejected (${err.message})`, "err");
+    }
+    return;
+  }
+
+  const urlParam = searchParams.get("url");
   if (urlParam) {
     try {
       const safeUrl = validateExternalHttpsUrl(urlParam);
@@ -11108,7 +11297,7 @@ const exportDropdown = createDropdown($("export-dropdown"), {
     { divider: true },
     { value: "repro", label: "Share Bug Repro Link", sub: "Compressed URL hash, zero server" },
     { value: "exs", label: "Export Single-File .exs", sub: "PhoenixPlayground runnable script" },
-    { value: "import", label: "Import .exs or URL", sub: "Load remote LiveView file" },
+    { value: "import", label: "Import Repo or .exs URL", sub: "GitHub, GitLab, or raw .exs Gist" },
     { divider: true },
     { value: "zip", label: "Download Mix Project (.zip)", sub: "Local dev (Tidewave + LiveDebugger)" },
     { value: "fly", label: "Deploy to Fly.io...", sub: "Graduate out of browser via fly launch" },
@@ -11127,25 +11316,45 @@ const exportDropdown = createDropdown($("export-dropdown"), {
 });
 
 btnImportCancel.addEventListener("click", () => importModal.classList.add("hidden"));
-btnImportConfirm.addEventListener("click", () => {
+btnImportConfirm.addEventListener("click", async () => {
   const u = inpImportUrl.value.trim();
   importModal.classList.add("hidden");
   if (!u) return;
+  const myGen = bootGen;
   try {
-    const safeUrl = validateExternalHttpsUrl(u);
-    const myGen = bootGen;
-    showUntrustedImportConfirmation({
-      title: "Confirm External .exs URL Import",
-      desc: "This will fetch remote code and overwrite lib/demo_web/live/home_live.ex",
-      summaryLines: [`URL ${safeUrl}`, "Target lib/demo_web/live/home_live.ex"],
+    const exp = await getExportImport();
+    if (myGen !== bootGen) return;
+    if (!exp.isLikelyRepoImportInput(u)) {
+      const safeUrl = validateExternalHttpsUrl(u);
+      showUntrustedImportConfirmation({
+        onConfirm: async () => {
+          await waitForOpfsWorkspaceReady(myGen);
+          await importExsUrl(safeUrl, myGen);
+        },
+        title: "Confirm External .exs URL Import",
+        desc: "This will fetch remote code and overwrite lib/demo_web/live/home_live.ex",
+        summaryLines: [`URL ${safeUrl}`, "Target lib/demo_web/live/home_live.ex"],
+        myGen,
+      });
+      return;
+    }
+    const spec = exp.parseRepoImportSpec(u);
+    requestRepoImportConfirmation(spec, {
+      title: "Confirm Repository Import",
+      desc: "This will download a public repository archive into an isolated workspace project.",
       myGen,
-      onConfirm: async () => {
-        await waitForOpfsWorkspaceReady(myGen);
-        await importExsUrl(safeUrl, myGen);
-      },
     });
   } catch (err) {
-    addAgentLog("error", `URL import rejected (${err.message})`);
+    if (myGen !== bootGen) return;
+    addAgentLog("error", `Import rejected (${err.message})`);
+    setSaveMetric(`Import rejected (${err.message})`, "err");
+  }
+});
+
+inpImportUrl?.addEventListener("keydown", (ev) => {
+  if (ev.key === "Enter") {
+    ev.preventDefault();
+    btnImportConfirm.click();
   }
 });
 
@@ -11157,7 +11366,8 @@ window.addEventListener("beforeunload", (ev) => {
     bootGen > 0 &&
     (pgActionInFlightGen === bootGen ||
       dbActionInFlightGen === bootGen ||
-      templateSwitchInFlightGen === bootGen);
+      templateSwitchInFlightGen === bootGen ||
+      repoImportInFlightGen === bootGen);
   if (hasPendingOpfsSync || hasDirtyEditor || hasInFlightDbOrTemplate) {
     ev.preventDefault();
     ev.returnValue = "";

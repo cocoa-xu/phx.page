@@ -25,6 +25,7 @@ const STAGING_MANIFEST_URL = "https://images-staging.phx.page/staging/manifest.j
 const STAGING_SIGNAL_URL = "wss://signal-staging.phx.page/__signal";
 const STAGING_SHARE_ORIGIN = "https://live-staging.phx.page";
 const STAGING_PKG_MIRROR_BASE = "https://images-staging.phx.page/__pkg";
+const STAGING_GIT_MIRROR_BASE = "https://images-staging.phx.page/__git";
 
 const ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
 
@@ -105,6 +106,7 @@ const STAGING_RUNTIME_CONFIG = `window.__PHX_CONFIG__ = {
   signalUrl: ${JSON.stringify(STAGING_SIGNAL_URL)},
   shareOrigin: ${JSON.stringify(STAGING_SHARE_ORIGIN)},
   pkgMirrorBase: ${JSON.stringify(STAGING_PKG_MIRROR_BASE)},
+  gitMirrorBase: ${JSON.stringify(STAGING_GIT_MIRROR_BASE)},
 };
 `;
 

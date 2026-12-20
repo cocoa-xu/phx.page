@@ -2701,14 +2701,18 @@ compute_app_src_sha() {
 }
 `;
 
-function encodeUtf8Base64(text) {
-  const bytes = new TextEncoder().encode(String(text));
+function encodeBytesBase64(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
   let bin = "";
   const CHUNK = 0x8000;
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  for (let i = 0; i < arr.length; i += CHUNK) {
+    bin += String.fromCharCode(...arr.subarray(i, i + CHUNK));
   }
   return btoa(bin);
+}
+
+function encodeUtf8Base64(text) {
+  return encodeBytesBase64(new TextEncoder().encode(String(text)));
 }
 
 function decodeBase64ToBytes(b64) {
@@ -3380,6 +3384,53 @@ export function createWorkspaceDbController({
       if is_safe_contained_path "$WORKSPACE_APP" ${shellQuote(buildRel)} && [ ! -L ${shellQuote(buildAbs)} ]; then
         rm -rf ${otpApp === "demo" ? `${WORKSPACE_APP_DIR}/_build/dev/lib/demo` : shellQuote(buildAbs)}
       fi${touchCmd}
+    `;
+  }
+
+  function buildSafeClearConsolidatedSh() {
+    return `
+      WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}
+      ${WORKSPACE_SYNC_HELPERS_SH}
+      if is_safe_contained_path "$WORKSPACE_APP" "_build/dev/consolidated" && [ ! -L "$WORKSPACE_APP/_build/dev/consolidated" ]; then
+        rm -rf -- "$WORKSPACE_APP/_build/dev/consolidated"
+      fi
+    `;
+  }
+
+  function buildResetDriftedBaseDepsSh() {
+    return `
+      WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}
+      if [ -d "$WORKSPACE_APP/deps" ] && [ ! -L "$WORKSPACE_APP/deps" ] && [ -d /opt/phx/app/deps ] && [ ! -L /opt/phx/app/deps ]; then
+        _deps_reset=0
+        for _cur_dep in "$WORKSPACE_APP"/deps/*; do
+          [ -d "$_cur_dep" ] && [ ! -L "$_cur_dep" ] || continue
+          _dname="$(basename -- "$_cur_dep")"
+          _base_dep="/opt/phx/app/deps/$_dname"
+          [ -d "$_base_dep" ] && [ ! -L "$_base_dep" ] || continue
+          _drifted=0
+          if [ -f "$_base_dep/.hex" ] && [ ! -L "$_base_dep/.hex" ]; then
+            if [ ! -f "$_cur_dep/.hex" ] || [ -L "$_cur_dep/.hex" ] || ! cmp -s "$_cur_dep/.hex" "$_base_dep/.hex"; then
+              _drifted=1
+            fi
+          elif [ -f "$_cur_dep/.hex" ]; then
+            _drifted=1
+          fi
+          if [ "$_drifted" = "1" ]; then
+            rm -rf -- "$_cur_dep"
+            cp -a -- "$_base_dep" "$_cur_dep"
+            if [ -d "$WORKSPACE_APP/_build/dev/lib" ] && [ ! -L "$WORKSPACE_APP/_build" ] && [ ! -L "$WORKSPACE_APP/_build/dev" ] && [ ! -L "$WORKSPACE_APP/_build/dev/lib" ] && [ ! -L "$WORKSPACE_APP/_build/dev/lib/$_dname" ]; then
+              rm -rf -- "$WORKSPACE_APP/_build/dev/lib/$_dname"
+              if [ -d "/opt/phx/app/_build/dev/lib/$_dname" ] && [ ! -L "/opt/phx/app/_build/dev/lib/$_dname" ]; then
+                cp -a -- "/opt/phx/app/_build/dev/lib/$_dname" "$WORKSPACE_APP/_build/dev/lib/$_dname"
+              fi
+            fi
+            _deps_reset=1
+          fi
+        done
+        if [ "$_deps_reset" = "1" ] && [ ! -L "$WORKSPACE_APP/_build" ] && [ ! -L "$WORKSPACE_APP/_build/dev" ] && [ ! -L "$WORKSPACE_APP/_build/dev/consolidated" ]; then
+          rm -rf -- "$WORKSPACE_APP/_build/dev/consolidated"
+        fi
+      fi
     `;
   }
 
@@ -4360,6 +4411,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     const projDir = getProjectDir(activeProject);
     const sqlitePath = getSqlitePath(activeProject);
     const dbDeletedFlag = activeProject.dbDeleted ? "1" : "0";
+    const isNonPhoenixRepo = activeProject.template === "git-repo";
     const isNonDefaultTemplate = activeProject.template !== DEFAULT_PROJECT.template;
     const shouldStopBeforeRestore =
       activeProject.dbEngine !== bootedEngine || isNonDefaultTemplate;
@@ -4397,7 +4449,13 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         log(
           `Stopping Phoenix before workspace restore (engine=${activeProject.dbEngine}, template=${activeProject.template})...`
         );
-        if (activeProject.dbEngine === "postgres") {
+        if (isNonPhoenixRepo) {
+          emitServerState("restarting", "Stopping snapshot server", {
+            title: "Restoring repository workspace",
+            steps: ["Stop snapshot server", "Restore repository files"],
+            activeIndex: 0,
+          });
+        } else if (activeProject.dbEngine === "postgres") {
           emitServerState("restarting", "Stopping snapshot server", {
             title: "Restoring PostgreSQL 17 workspace",
             steps: ["Stop snapshot server", "Start PostgreSQL 17", "Start Phoenix server"],
@@ -4491,6 +4549,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         STOPPED_BEFORE=${stoppedPhoenixBeforeRestore ? "1" : "0"}
         DB_DELETED=${dbDeletedFlag}
         NON_DEFAULT_TPL=${isNonDefaultTemplate ? "1" : "0"}
+        IS_NON_PHOENIX_REPO=${isNonPhoenixRepo ? "1" : "0"}
         ${WORKSPACE_SYNC_HELPERS_SH}
 
         resolve_root_realpath "$WORKSPACE_APP" || true
@@ -4556,7 +4615,12 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
           rm -f -- "$_list_file"
           trap - EXIT
 
-          if [ "$ENGINE" = "sqlite" ]; then
+          if [ "$IS_NON_PHOENIX_REPO" = "1" ]; then
+            if [ ! -d "$WORKSPACE_APP/demo_dev.db" ] || [ -L "$WORKSPACE_APP/demo_dev.db" ]; then
+              rm -f "$WORKSPACE_APP/demo_dev.db"
+            fi
+            rm -f "$WORKSPACE_APP/demo_dev.db-wal" "$WORKSPACE_APP/demo_dev.db-shm" "$WORKSPACE_APP/demo_dev.db-journal"
+          elif [ "$ENGINE" = "sqlite" ]; then
             if [ "$DB_DELETED" = "1" ]; then
               rm -f "$SQLITE_DB" "$SQLITE_DB-wal" "$SQLITE_DB-shm" "$SQLITE_DB-journal"
               rm -f "$WORKSPACE_APP/demo_dev.db" "$WORKSPACE_APP/demo_dev.db-wal" "$WORKSPACE_APP/demo_dev.db-shm" "$WORKSPACE_APP/demo_dev.db-journal"
@@ -4817,7 +4881,12 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
             find -P "$WORKSPACE_APP/lib" "$WORKSPACE_APP/config" -type f \\( -name "*.ex" -o -name "*.exs" -o -name "*.heex" \\) -exec touch {} + 2>/dev/null || true
           fi
 
-          if [ "$ENGINE" = "sqlite" ]; then
+          if [ "$IS_NON_PHOENIX_REPO" = "1" ]; then
+            if [ ! -d "$WORKSPACE_APP/demo_dev.db" ] || [ -L "$WORKSPACE_APP/demo_dev.db" ]; then
+              rm -f "$WORKSPACE_APP/demo_dev.db"
+            fi
+            rm -f "$WORKSPACE_APP/demo_dev.db-wal" "$WORKSPACE_APP/demo_dev.db-shm" "$WORKSPACE_APP/demo_dev.db-journal"
+          elif [ "$ENGINE" = "sqlite" ]; then
             if [ "$DB_DELETED" = "1" ]; then
               rm -f "$SQLITE_DB" "$SQLITE_DB-wal" "$SQLITE_DB-shm" "$SQLITE_DB-journal"
               if [ ! -d "$WORKSPACE_APP/demo_dev.db" ] || [ -L "$WORKSPACE_APP/demo_dev.db" ]; then
@@ -5066,6 +5135,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     }
 
     const canHotRebindPg =
+      !isNonPhoenixRepo &&
       bootedEngine === "postgres" &&
       activeProject.dbEngine === "postgres" &&
       !stoppedPhoenixBeforeRestore &&
@@ -5076,6 +5146,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       !reconciledToSqlite;
 
     if (
+      !isNonPhoenixRepo &&
       (restoredExisting || detectedPostgresRepo || !opfsMounted) &&
       activeProject.dbEngine === "postgres"
     ) {
@@ -5128,8 +5199,9 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     }
 
     const pgPrebootHotReady = canHotRebindPg && dbRebound;
-    const needsRecompile =
-      pgPrebootHotReady || appBuildCached
+    const needsRecompile = isNonPhoenixRepo
+      ? false
+      : pgPrebootHotReady || appBuildCached
         ? false
         : mixExsChanged ||
           mixFilesChanged ||
@@ -5137,29 +5209,36 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
           reconciledToSqlite ||
           supervisionChanged ||
           stoppedPhoenixBeforeRestore;
-    const needsRestart = pgPrebootHotReady
+    const needsRestart = isNonPhoenixRepo
       ? false
-      : needsRecompile ||
-        activeProject.dbEngine !== bootedEngine ||
-        reconciledToSqlite ||
-        mixFilesChanged ||
-        configChanged ||
-        stoppedPhoenixForSqlite ||
-        stoppedPhoenixBeforeRestore ||
-        supervisionChanged ||
-        (activeProject.dbEngine === "sqlite" && !activeProject.dbDeleted && !dbRebound) ||
-        (activeProject.dbEngine === "postgres" && !activeProject.dbDeleted && !dbRebound);
+      : pgPrebootHotReady
+        ? false
+        : needsRecompile ||
+          activeProject.dbEngine !== bootedEngine ||
+          reconciledToSqlite ||
+          mixFilesChanged ||
+          configChanged ||
+          stoppedPhoenixForSqlite ||
+          stoppedPhoenixBeforeRestore ||
+          supervisionChanged ||
+          (activeProject.dbEngine === "sqlite" && !activeProject.dbDeleted && !dbRebound) ||
+          (activeProject.dbEngine === "postgres" && !activeProject.dbDeleted && !dbRebound);
+
+    if (isNonPhoenixRepo && !callerManagesRollback) {
+      emitServerState("ready", "Non-Phoenix repository restored");
+    }
 
     const dbInfo = await _inspectDatabaseInternal().catch(() => null);
     workspaceInitOk = true;
     log(
-      `Workspace ready project=${activeProject.slug} booted=${bootedEngine} opfs=${opfsMounted} restored=${restoredExisting} mixChanged=${mixExsChanged} mixFilesChanged=${mixFilesChanged} configChanged=${configChanged} codeChanged=${codeChanged} supervisionChanged=${supervisionChanged} appBuildCached=${appBuildCached} dbRebound=${dbRebound} needsRestart=${needsRestart}`
+      `Workspace ready project=${activeProject.slug} booted=${bootedEngine} opfs=${opfsMounted} restored=${restoredExisting} mixChanged=${mixExsChanged} mixFilesChanged=${mixFilesChanged} configChanged=${configChanged} codeChanged=${codeChanged} supervisionChanged=${supervisionChanged} appBuildCached=${appBuildCached} dbRebound=${dbRebound} isNonPhoenixRepo=${isNonPhoenixRepo} needsRestart=${needsRestart}`
     );
 
     return {
       restoredExisting,
       opfsMounted,
       detectedPostgresRepo,
+      isNonPhoenixRepo,
       needsRecompile,
       needsRestart,
       appBuildCached,
@@ -7718,7 +7797,11 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       }
 
       // Clear only the app's own compiled BEAMs (preserving all precompiled deps!)
+      // and reset any base deps whose .hex drifted from /opt/phx/app/deps.
       await runExec(buildSafeClearAppBuildSh("demo"), "applyTemplate").catch((err) => {
+        if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      });
+      await runExec(buildResetDriftedBaseDepsSh(), "applyTemplateResetDriftedDeps").catch((err) => {
         if (err?.code === "WORKSPACE_DISPOSED") throw err;
       });
 
@@ -8297,11 +8380,14 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       await runExec(buildSafeClearAppBuildSh("demo"), "switchProject").catch((err) => {
         if (err?.code === "WORKSPACE_DISPOSED") throw err;
       });
+      await runExec(buildResetDriftedBaseDepsSh(), "switchProjectResetDriftedDeps").catch((err) => {
+        if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      });
       const initRes = await _initOpfsWorkspaceInternal({
         callerManagesRollback: true,
         targetProjectOverride: targetMeta,
       });
-      if (restart) {
+      if (restart && !initRes.isNonPhoenixRepo) {
         const restartRes = await _restartPhoenixInternal({
           fetchDeps: initRes.mixExsChanged,
           needCompile: true,
@@ -8318,10 +8404,23 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         }
         await persistActiveProjectMeta(activeProject);
         if (initRes.mixExsChanged) {
-          await persistExtraDepsToOpfs().catch(() => {});
+          const swRepo = await _inspectProjectRepoInternal().catch(() => null);
+          const swAppName =
+            swRepo?.mixOtpApp && OTP_APP_RE.test(swRepo.mixOtpApp)
+              ? swRepo.mixOtpApp
+              : swRepo?.otpApp && OTP_APP_RE.test(swRepo.otpApp)
+                ? swRepo.otpApp
+                : "demo";
+          await persistExtraDepsToOpfs({ appName: swAppName }).catch(() => {});
         }
         switched = true;
         return { ...initRes, project: { ...activeProject }, restart: restartRes };
+      }
+      if (initRes.isNonPhoenixRepo) {
+        await persistActiveProjectMeta(activeProject);
+        switched = true;
+        emitServerState("ready", "Non-Phoenix repository restored");
+        return { ...initRes, project: { ...activeProject } };
       }
       await startPhoenixSupervisor({ needCompile: true });
       if (activeProject.dbEngine === "sqlite" && activeProject.dbDeleted && !isControllerDisposed()) {
@@ -8412,6 +8511,570 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     }
   }
 
+  async function writeImportedFileBytes(relPath, bytes) {
+    const absPath = `${WORKSPACE_APP_DIR}/${relPath}`;
+    if (typeof spawnInVm === "function") {
+      const sh = `
+        set -e
+        WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}
+        REL=${shellQuote(relPath)}
+        ${WORKSPACE_SYNC_HELPERS_SH}
+        resolve_root_realpath "$WORKSPACE_APP"
+        if is_excluded_rel "$REL" || ! is_safe_contained_path "$WORKSPACE_APP" "$REL"; then
+          echo "Unsafe workspace target path ($REL)" >&2
+          exit 1
+        fi
+        case "$REL" in
+          */*) ensure_dir_replacing_files "$WORKSPACE_APP" "\${REL%/*}" ;;
+        esac
+        _dst="$WORKSPACE_APP/$REL"
+        if [ -L "$_dst" ] || [ -d "$_dst" ]; then
+          echo "Refusing to overwrite symlink or directory ($_dst)" >&2
+          exit 1
+        fi
+        _tmp="\${_dst}.phx_tmp.$$"
+        rm -f -- "$_tmp"
+        cat > "$_tmp" && mv -f -- "$_tmp" "$_dst" || { _rc=$?; rm -f -- "$_tmp"; exit "$_rc"; }
+      `;
+      const proc = await spawnInVm("sh", ["-c", sh], { pty: false, user: "root" });
+      assertNotDisposed("importExternalProject");
+      const feedStdin = async () => {
+        if (!proc.stdin || typeof proc.stdin.getWriter !== "function") return;
+        const writer = proc.stdin.getWriter();
+        try {
+          if (bytes.byteLength > 0) {
+            await writer.write(bytes);
+          }
+          await writer.close();
+        } finally {
+          try {
+            writer.releaseLock();
+          } catch {}
+        }
+      };
+      const [, errText] = await Promise.all([
+        drainReadableText(proc.stdout),
+        drainReadableText(proc.stderr),
+        feedStdin(),
+      ]);
+      const end = await proc.ended;
+      const code = end?.type === "exit" ? end.code : proc.exitCode ?? 1;
+      if (code !== 0) {
+        throw new Error(errText.trim() || `Failed to write ${absPath}`);
+      }
+      return;
+    }
+
+    const b64 = encodeBytesBase64(bytes);
+    const res = await runExec(
+      `
+        set -e
+        WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}
+        REL=${shellQuote(relPath)}
+        ${WORKSPACE_SYNC_HELPERS_SH}
+        resolve_root_realpath "$WORKSPACE_APP"
+        if is_excluded_rel "$REL" || ! is_safe_contained_path "$WORKSPACE_APP" "$REL"; then
+          echo "Unsafe workspace target path ($REL)" >&2
+          exit 1
+        fi
+        case "$REL" in
+          */*) ensure_dir_replacing_files "$WORKSPACE_APP" "\${REL%/*}" ;;
+        esac
+        _dst="$WORKSPACE_APP/$REL"
+        if [ -L "$_dst" ] || [ -d "$_dst" ]; then
+          echo "Refusing to overwrite symlink or directory ($_dst)" >&2
+          exit 1
+        fi
+        _tmp="\${_dst}.phx_tmp.$$"
+        rm -f -- "$_tmp"
+        (set -C; printf '%s' ${shellQuote(b64)} | base64 -d > "$_tmp") && mv -f -- "$_tmp" "$_dst" || { _rc=$?; rm -f -- "$_tmp"; exit "$_rc"; }
+      `,
+      "importExternalProjectWrite"
+    );
+    if (res.code !== 0) {
+      throw new Error(res.stderr || `Failed to write ${absPath}`);
+    }
+  }
+
+  async function writeImportedFilesBatch(batch) {
+    if (!batch || batch.length === 0) return;
+    const lines = [
+      "set -e",
+      `WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}`,
+      WORKSPACE_SYNC_HELPERS_SH,
+      `resolve_root_realpath "$WORKSPACE_APP"`,
+    ];
+    for (const item of batch) {
+      const b64 = encodeBytesBase64(item.bytes);
+      lines.push(`
+        _rel=${shellQuote(item.relPath)}
+        if is_excluded_rel "$_rel" || ! is_safe_contained_path "$WORKSPACE_APP" "$_rel"; then
+          echo "Unsafe workspace target path ($_rel)" >&2
+          exit 1
+        fi
+        case "$_rel" in
+          */*) ensure_dir_replacing_files "$WORKSPACE_APP" "\${_rel%/*}" ;;
+        esac
+        _dst="$WORKSPACE_APP/$_rel"
+        if [ -L "$_dst" ] || [ -d "$_dst" ]; then
+          echo "Refusing to overwrite symlink or directory ($_dst)" >&2
+          exit 1
+        fi
+        _tmp="\${_dst}.phx_tmp.$$"
+        rm -f -- "$_tmp"
+        (set -C; printf '%s' ${shellQuote(b64)} | base64 -d > "$_tmp") && mv -f -- "$_tmp" "$_dst" || { _rc=$?; rm -f -- "$_tmp"; exit "$_rc"; }
+      `);
+    }
+    const res = await runExec(lines.join("\n"), "importExternalProjectWriteBatch");
+    if (res.code !== 0) {
+      throw new Error(res.stderr || "Failed to write imported repository files");
+    }
+  }
+
+  async function _importExternalProjectInternal({
+    slug,
+    name = null,
+    template = "git-repo",
+    files = [],
+    isPhoenix = false,
+    rollbackTimeoutMs = 30000,
+  } = {}) {
+    assertNotDisposed("importExternalProject");
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new Error("No files to import");
+    }
+
+    const validatedFiles = [];
+    let importedMixExsText = null;
+    for (const f of files) {
+      const check = validateRelativeUploadPath(f?.relPath);
+      if (!check.ok) {
+        throw new Error(`Invalid imported file path (${check.reason})`);
+      }
+      if (isSyncExcludedRelPath(check.path)) {
+        throw new Error(`Excluded workspace file path is not allowed (${check.path})`);
+      }
+      const bytes = f.bytes instanceof Uint8Array ? f.bytes : new Uint8Array(f.bytes || 0);
+      if (check.path === "mix.exs" && bytes.byteLength <= MAX_INSPECT_FILE_BYTES) {
+        try {
+          importedMixExsText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        } catch {}
+      }
+      validatedFiles.push({ relPath: check.path, bytes });
+    }
+
+    const prevProject = { ...activeProject };
+    const prevWorkspaceInitOk = workspaceInitOk;
+    const targetSlug = sanitizeSlug(slug || "git_repo");
+    const targetName = String(name || targetSlug).slice(0, 80);
+    const isSameSlugReimport = prevProject.slug === targetSlug;
+    const backupNonce = `${Date.now()}_${Math.floor(Math.random() * 1e6)}`;
+    const tempBackupDir = `/tmp/phx_import_backup_${backupNonce}`;
+    const prevProjDir = getProjectDir(prevProject);
+    const sameSlugOpfsBackupDir = `${prevProjDir}.import_bak_${backupNonce}`;
+
+    let prevOtpApp = "demo";
+    try {
+      const prevInfo = await _inspectProjectRepoInternal();
+      if (prevInfo?.otpApp && OTP_APP_RE.test(prevInfo.otpApp)) {
+        prevOtpApp = prevInfo.otpApp;
+      }
+    } catch {}
+
+    let committed = false;
+    let stoppedPhoenix = false;
+    let hasTempBackup = false;
+    let hasSameSlugOpfsBackup = false;
+    try {
+      if (opfsMounted && workspaceInitOk) {
+        const snapRes = await _syncWorkspaceToOpfsInternal(null, { throwOnNotReady: true });
+        if (snapRes?.skipped) {
+          throw new Error(
+            snapRes.reason || "Failed to snapshot current project before importing repository"
+          );
+        }
+      }
+      cancelPendingSync();
+
+      if (prevProject.dbEngine === "sqlite" && !prevProject.dbDeleted) {
+        await checkpointSqliteViaRepo().catch(() => {});
+      }
+
+      emitServerState("restarting", `Importing ${targetName}...`);
+      stoppedPhoenix = true;
+      await stopPhoenixProcess();
+
+      if (!opfsMounted) {
+        const tmpBakRes = await runExec(
+          `
+          set -e
+          WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}
+          BACKUP_DIR=${shellQuote(tempBackupDir)}
+          if [ -L "$WORKSPACE_APP" ] || [ ! -d "$WORKSPACE_APP" ]; then
+            echo "Invalid workspace directory ($WORKSPACE_APP)" >&2
+            exit 1
+          fi
+          rm -rf -- "$BACKUP_DIR"
+          mkdir -p -- "$BACKUP_DIR"
+          for _entry in "$WORKSPACE_APP"/* "$WORKSPACE_APP"/.[!.]* "$WORKSPACE_APP"/..?*; do
+            [ -e "$_entry" ] || [ -L "$_entry" ] || continue
+            _base="$(basename -- "$_entry")"
+            case "$_base" in
+              _build|deps|mnt|.opfs_deps|.opfs_build) continue ;;
+            esac
+            cp -a -- "$_entry" "$BACKUP_DIR/$_base"
+          done
+        `,
+          "importExternalProjectTempBackup"
+        );
+        if (tmpBakRes.code !== 0) {
+          throw new Error(tmpBakRes.stderr || "Failed to back up workspace before repository import");
+        }
+        hasTempBackup = true;
+      }
+
+      await runExec(buildSafeClearAppBuildSh("demo"), "importExternalProjectClearBuild").catch((err) => {
+        if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      });
+      if (prevOtpApp !== "demo") {
+        await runExec(buildSafeClearAppBuildSh(prevOtpApp), "importExternalProjectClearBuild").catch((err) => {
+          if (err?.code === "WORKSPACE_DISPOSED") throw err;
+        });
+      }
+
+      // Safely clear source files in /workspace/app while preserving _build, deps, mnt, and leaving
+      // previous project SQLite files under /data/databases/sqlite/ completely untouched.
+      const clearRes = await runExec(
+        `
+        set -e
+        WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}
+        if [ -L "$WORKSPACE_APP" ] || [ ! -d "$WORKSPACE_APP" ]; then
+          echo "Invalid workspace directory ($WORKSPACE_APP)" >&2
+          exit 1
+        fi
+        for _entry in "$WORKSPACE_APP"/* "$WORKSPACE_APP"/.[!.]* "$WORKSPACE_APP"/..?*; do
+          [ -e "$_entry" ] || [ -L "$_entry" ] || continue
+          _base="$(basename -- "$_entry")"
+          case "$_base" in
+            _build|deps|mnt|.opfs_deps|.opfs_build) continue ;;
+          esac
+          rm -rf -- "$_entry"
+        done
+      `,
+        "importExternalProjectClearWorkspace"
+      );
+      if (clearRes.code !== 0) {
+        throw new Error(clearRes.stderr || "Failed to clear workspace before repository import");
+      }
+
+      // Write all imported files in fast small-file batches plus streaming large-file writes
+      const BATCH_MAX_FILES = 20;
+      const BATCH_MAX_RAW_BYTES = 32 * 1024;
+      let batch = [];
+      let batchBytes = 0;
+
+      for (const item of validatedFiles) {
+        assertNotDisposed("importExternalProject");
+        if (item.bytes.byteLength > BATCH_MAX_RAW_BYTES) {
+          if (batch.length > 0) {
+            await writeImportedFilesBatch(batch);
+            batch = [];
+            batchBytes = 0;
+          }
+          await writeImportedFileBytes(item.relPath, item.bytes);
+        } else {
+          if (
+            batch.length >= BATCH_MAX_FILES ||
+            batchBytes + item.bytes.byteLength > BATCH_MAX_RAW_BYTES
+          ) {
+            await writeImportedFilesBatch(batch);
+            batch = [];
+            batchBytes = 0;
+          }
+          batch.push(item);
+          batchBytes += item.bytes.byteLength;
+        }
+      }
+      if (batch.length > 0) {
+        await writeImportedFilesBatch(batch);
+      }
+
+      const nextProject = {
+        slug: targetSlug,
+        name: targetName,
+        template: String(template || (isPhoenix ? "git-phoenix" : "git-repo")).slice(0, 60),
+        dbEngine: "sqlite",
+        dbDeleted: false,
+        customDbName: null,
+        savedPgDbName: null,
+      };
+
+      let detectedRepo = null;
+      if (isPhoenix) {
+        detectedRepo = await _inspectProjectRepoInternal().catch(() => null);
+        if (detectedRepo?.adapter === "postgres") {
+          nextProject.dbEngine = "postgres";
+          if (isAllowedPostgresDbName(detectedRepo.devConfigDbName)) {
+            const otherClaimed = opfsMounted
+              ? await getOtherProjectClaimedDbNames(targetSlug).catch(() => null)
+              : new Set();
+            if (isCustomPgDbNamePermitted(detectedRepo.devConfigDbName, otherClaimed)) {
+              nextProject.customDbName = detectedRepo.devConfigDbName;
+              nextProject.savedPgDbName = detectedRepo.devConfigDbName;
+            }
+          }
+        } else if (detectedRepo?.adapter === "sqlite" || detectedRepo?.otpApp === "demo") {
+          const nextSqlitePath = getSqlitePath(nextProject);
+          await runExec(
+            `
+            set -e
+            mkdir -p ${shellQuote(SQLITE_DIR)}
+            rm -f ${WORKSPACE_APP_DIR}/demo_dev.db ${WORKSPACE_APP_DIR}/demo_dev.db-wal ${WORKSPACE_APP_DIR}/demo_dev.db-shm ${WORKSPACE_APP_DIR}/demo_dev.db-journal
+            ln -sfn ${shellQuote(nextSqlitePath)} ${WORKSPACE_APP_DIR}/demo_dev.db
+          `,
+            "importExternalProjectSqliteLink"
+          ).catch(() => {});
+        }
+      }
+
+      // Clear any stale compiled BEAMs for the target app name + consolidated protocol beams
+      const parsedMixApp = importedMixExsText ? parseMixAppName(importedMixExsText) : null;
+      const nextOtpApp = detectedRepo?.mixOtpApp || detectedRepo?.otpApp || parsedMixApp;
+      if (
+        nextOtpApp &&
+        OTP_APP_RE.test(nextOtpApp) &&
+        nextOtpApp !== "demo" &&
+        nextOtpApp !== prevOtpApp
+      ) {
+        await runExec(
+          buildSafeClearAppBuildSh(nextOtpApp),
+          "importExternalProjectClearNextAppBuild"
+        ).catch((err) => {
+          if (err?.code === "WORKSPACE_DISPOSED") throw err;
+        });
+      }
+      await runExec(
+        buildSafeClearConsolidatedSh(),
+        "importExternalProjectClearConsolidated"
+      ).catch((err) => {
+        if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      });
+
+      activeProject = nextProject;
+      manualPostgresMode = false;
+      await writePhxEnvFile(nextProject);
+
+      if (opfsMounted) {
+        const nextProjDir = getProjectDir(nextProject);
+        if (isSameSlugReimport) {
+          // Move existing PROJ_DIR aside atomically so a mid-sync failure can still restore it verbatim
+          const moveBakRes = await runExec(
+            `
+            set -e
+            PROJ_DIR=${shellQuote(nextProjDir)}
+            PROJ_BAK=${shellQuote(sameSlugOpfsBackupDir)}
+            if [ -L "$PROJ_DIR" ] || [ -L "$PROJ_BAK" ]; then
+              echo "Refusing symlinked project backup path" >&2
+              exit 1
+            fi
+            rm -rf -- "$PROJ_BAK"
+            if [ -d "$PROJ_DIR" ]; then
+              mv -- "$PROJ_DIR" "$PROJ_BAK"
+            fi
+          `,
+            "importExternalProjectSameSlugOpfsBackup"
+          );
+          if (moveBakRes.code !== 0) {
+            throw new Error(
+              moveBakRes.stderr || "Failed to preserve existing OPFS project before re-import"
+            );
+          }
+          hasSameSlugOpfsBackup = true;
+        } else {
+          await runExec(
+            `
+            PROJ_DIR=${shellQuote(nextProjDir)}
+            if [ -d "$PROJ_DIR" ] && [ ! -L "$PROJ_DIR" ]; then
+              if [ ! -L "$PROJ_DIR/.opfs_deps" ]; then rm -rf -- "$PROJ_DIR/.opfs_deps"; fi
+              if [ ! -L "$PROJ_DIR/.opfs_build" ]; then rm -rf -- "$PROJ_DIR/.opfs_build"; fi
+            fi
+          `,
+            "importExternalProjectResetCache"
+          ).catch(() => {});
+        }
+
+        await _syncWorkspaceToOpfsInternal(null, { forceFullSync: true });
+        await persistActiveProjectMeta(nextProject);
+      }
+
+      let pgWarning = null;
+      if (nextProject.dbEngine === "postgres") {
+        try {
+          await _startPostgresInternal({
+            dbName: getDbName(nextProject),
+            ensureDb: true,
+          });
+        } catch (pgErr) {
+          if (pgErr?.code === "WORKSPACE_DISPOSED") throw pgErr;
+          pgWarning = pgErr?.message || String(pgErr);
+          log(`PostgreSQL auto-start after repository import skipped (${pgWarning})`);
+        }
+      }
+
+      committed = true;
+      workspaceInitOk = true;
+      const db = await _inspectDatabaseInternal().catch(() => null);
+      if (!isPhoenix) {
+        emitServerState("ready", "Non-Phoenix repository imported");
+      }
+      return {
+        ok: true,
+        project: { ...activeProject },
+        fileCount: validatedFiles.length,
+        detectedRepo,
+        db,
+        pgWarning,
+      };
+    } catch (err) {
+      if (!committed && !isControllerDisposed()) {
+        if (stoppedPhoenix) {
+          await stopPhoenixProcess().catch(() => {});
+        }
+        activeProject = prevProject;
+        let rollbackFailed = false;
+        let rollbackErrorMsg = "";
+        if (opfsMounted) {
+          try {
+            if (hasSameSlugOpfsBackup) {
+              const restoreBakRes = await runExec(
+                `
+                set -e
+                PROJ_DIR=${shellQuote(prevProjDir)}
+                PROJ_BAK=${shellQuote(sameSlugOpfsBackupDir)}
+                if [ -d "$PROJ_BAK" ] && [ ! -L "$PROJ_BAK" ]; then
+                  if [ -L "$PROJ_DIR" ]; then
+                    echo "Refusing symlinked project directory during rollback" >&2
+                    exit 1
+                  fi
+                  rm -rf -- "$PROJ_DIR"
+                  mv -- "$PROJ_BAK" "$PROJ_DIR"
+                fi
+              `,
+                "importExternalProjectRestoreSameSlugBackup"
+              );
+              if (restoreBakRes.code !== 0) {
+                throw new Error(
+                  restoreBakRes.stderr || "Failed to restore previous OPFS project directory"
+                );
+              }
+              hasSameSlugOpfsBackup = false;
+            }
+            await restoreWorkspaceFromProjectOpfs(prevProject);
+            workspaceInitOk = prevWorkspaceInitOk;
+          } catch (rbErr) {
+            if (rbErr?.code === "WORKSPACE_DISPOSED") throw rbErr;
+            workspaceInitOk = false;
+            rollbackFailed = true;
+            rollbackErrorMsg = rbErr?.message || String(rbErr);
+            log(`Repository import rollback restore failed (${rollbackErrorMsg})`);
+          }
+        } else if (hasTempBackup) {
+          try {
+            const tmpRestoreRes = await runExec(
+              `
+              set -e
+              WORKSPACE_APP=${shellQuote(WORKSPACE_APP_DIR)}
+              BACKUP_DIR=${shellQuote(tempBackupDir)}
+              if [ -L "$WORKSPACE_APP" ] || [ ! -d "$WORKSPACE_APP" ] || [ ! -d "$BACKUP_DIR" ] || [ -L "$BACKUP_DIR" ]; then
+                echo "Invalid rollback backup directory" >&2
+                exit 1
+              fi
+              for _entry in "$WORKSPACE_APP"/* "$WORKSPACE_APP"/.[!.]* "$WORKSPACE_APP"/..?*; do
+                [ -e "$_entry" ] || [ -L "$_entry" ] || continue
+                _base="$(basename -- "$_entry")"
+                case "$_base" in
+                  _build|deps|mnt|.opfs_deps|.opfs_build) continue ;;
+                esac
+                rm -rf -- "$_entry"
+              done
+              for _bak in "$BACKUP_DIR"/* "$BACKUP_DIR"/.[!.]* "$BACKUP_DIR"/..?*; do
+                [ -e "$_bak" ] || [ -L "$_bak" ] || continue
+                _base="$(basename -- "$_bak")"
+                cp -a -- "$_bak" "$WORKSPACE_APP/$_base"
+              done
+            `,
+              "importExternalProjectTempRollbackRestore"
+            );
+            if (tmpRestoreRes.code !== 0) {
+              throw new Error(
+                tmpRestoreRes.stderr || "Failed to restore temporary workspace backup"
+              );
+            }
+            workspaceInitOk = prevWorkspaceInitOk;
+          } catch (rbErr) {
+            if (rbErr?.code === "WORKSPACE_DISPOSED") throw rbErr;
+            workspaceInitOk = false;
+            rollbackFailed = true;
+            rollbackErrorMsg = rbErr?.message || String(rbErr);
+            log(`Repository import temporary rollback restore failed (${rollbackErrorMsg})`);
+          }
+        } else {
+          workspaceInitOk = prevWorkspaceInitOk;
+        }
+        await persistActiveProjectMeta(prevProject).catch(() => {});
+        await writePhxEnvFile(prevProject).catch(() => {});
+        let startedRollbackSup = false;
+        if (prevProject.template !== "git-repo") {
+          try {
+            await startPhoenixSupervisor({ needCompile: true });
+            startedRollbackSup = true;
+          } catch {
+            await runExec(`rm -f ${shellQuote(PHX_RESTART_FLAG)}`, "importExternalProjectRollbackCleanup").catch(
+              () => {}
+            );
+          }
+        }
+        if (rollbackFailed) {
+          emitServerState(
+            "error",
+            rollbackErrorMsg || err?.message || "Failed to roll back repository import"
+          );
+        } else if (startedRollbackSup && !isControllerDisposed()) {
+          const rbReady = await pollPhoenixReady(rollbackTimeoutMs).catch(() => ({ ok: false }));
+          if (
+            rbReady?.ok &&
+            prevProject.dbEngine === "sqlite" &&
+            prevProject.dbDeleted &&
+            !isControllerDisposed()
+          ) {
+            await pauseAndUnlinkDeletedSqlite(prevProject, "importExternalProjectRollbackSqliteCleanup");
+          }
+          emitServerState(
+            rbReady?.ok ? "ready" : "error",
+            rbReady?.ok ? "Phoenix recovered" : err?.message || "Repository import failed"
+          );
+        } else if (prevProject.template === "git-repo") {
+          emitServerState("ready", "Non-Phoenix repository recovered");
+        } else {
+          emitServerState("error", err?.message || "Repository import failed");
+        }
+      }
+      throw err;
+    } finally {
+      if (hasTempBackup && !isControllerDisposed()) {
+        await runExec(`rm -rf -- ${shellQuote(tempBackupDir)}`, "importExternalProjectCleanupTempBackup").catch(
+          () => {}
+        );
+      }
+      if (committed && hasSameSlugOpfsBackup && !isControllerDisposed()) {
+        await runExec(
+          `rm -rf -- ${shellQuote(sameSlugOpfsBackupDir)}`,
+          "importExternalProjectCleanupSameSlugBackup"
+        ).catch(() => {});
+      }
+    }
+  }
+
   // --------------------------------------------------------------------------
   // 6. Phoenix Server Restart & mix deps.get Orchestration
   // --------------------------------------------------------------------------
@@ -8436,13 +9099,19 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     const activeEngine = activeProject.dbEngine === "postgres" ? "postgres" : "sqlite";
     const copyDepsBlock = copyDeps
       ? `
-      # Persist any newly fetched deps / compiled libs not present in /opt/phx/app
+      # Persist any newly fetched or version-drifted deps / compiled libs relative to /opt/phx/app
       if [ -d "$WORKSPACE_APP/deps" ] && [ ! -L "$WORKSPACE_APP/deps" ] && [ ! -L "$PROJ_DIR/.opfs_deps" ]; then
         mkdir -p "$PROJ_DIR/.opfs_deps"
         for d in "$WORKSPACE_APP"/deps/*; do
           [ -d "$d" ] && [ ! -L "$d" ] || continue
           name="$(basename "$d")"
-          if [ ! -d "/opt/phx/app/deps/$name" ] && [ ! -L "$PROJ_DIR/.opfs_deps/$name" ]; then
+          _needs_dep_persist=0
+          if [ ! -d "/opt/phx/app/deps/$name" ]; then
+            _needs_dep_persist=1
+          elif [ ! -f "$d/.hex" ] || [ ! -f "/opt/phx/app/deps/$name/.hex" ] || ! cmp -s "$d/.hex" "/opt/phx/app/deps/$name/.hex"; then
+            _needs_dep_persist=1
+          fi
+          if [ "$_needs_dep_persist" = "1" ] && [ ! -L "$PROJ_DIR/.opfs_deps/$name" ]; then
             rm -rf -- "$PROJ_DIR/.opfs_deps/$name"
             cp -a -- "$d" "$PROJ_DIR/.opfs_deps/$name"
           fi
@@ -8454,7 +9123,13 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
           [ -d "$d" ] && [ ! -L "$d" ] || continue
           name="$(basename "$d")"
           if [ "$name" = "demo" ] || [ "$name" = ${shellQuote(safeAppName)} ]; then continue; fi
-          if [ ! -d "/opt/phx/app/_build/dev/lib/$name" ] && [ ! -L "$PROJ_DIR/.opfs_build/$name" ] && [ -d "$d/ebin" ] && [ ! -L "$d/ebin" ]; then
+          _needs_build_persist=0
+          if [ ! -d "/opt/phx/app/_build/dev/lib/$name" ]; then
+            _needs_build_persist=1
+          elif [ -d "$PROJ_DIR/.opfs_deps/$name" ] && [ ! -L "$PROJ_DIR/.opfs_deps/$name" ]; then
+            _needs_build_persist=1
+          fi
+          if [ "$_needs_build_persist" = "1" ] && [ ! -L "$PROJ_DIR/.opfs_build/$name" ] && [ -d "$d/ebin" ] && [ ! -L "$d/ebin" ]; then
             if [ -n "$(find -P "$d/ebin" -type l 2>/dev/null | head -n 1)" ]; then continue; fi
             _dep_stage="$PROJ_DIR/.opfs_build/.stage_dep_\${name}.$$"
             rm -rf -- "$_dep_stage"
@@ -8616,6 +9291,19 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       }
       await writePhxEnvFile(activeProject);
 
+      let restartAppName = null;
+      const resolveRestartAppName = async () => {
+        if (restartAppName) return restartAppName;
+        const info = await _inspectProjectRepoInternal().catch(() => null);
+        restartAppName =
+          info?.mixOtpApp && OTP_APP_RE.test(info.mixOtpApp)
+            ? info.mixOtpApp
+            : info?.otpApp && OTP_APP_RE.test(info.otpApp)
+              ? info.otpApp
+              : "demo";
+        return restartAppName;
+      };
+
       if (fetchDeps) {
         emitServerState("fetching_deps", "Running mix deps.get and mix compile...");
         log("Running mix deps.get && mix compile...");
@@ -8644,7 +9332,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         }
 
         if (!callerManagesRollback) {
-          await persistExtraDepsToOpfs();
+          await persistExtraDepsToOpfs({ appName: await resolveRestartAppName() });
         }
       }
 
@@ -8712,6 +9400,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         await persistExtraDepsToOpfs({
           copyDeps: Boolean(fetchDeps),
           includeAppBuild: true,
+          appName: await resolveRestartAppName(),
         }).catch((depErr) => {
           if (depErr?.code === "WORKSPACE_DISPOSED") throw depErr;
         });
@@ -8819,6 +9508,10 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     return runExclusive("switchProject", () => _switchProjectInternal(slug, opts));
   }
 
+  function importExternalProject(opts = {}) {
+    return runExclusive("importExternalProject", () => _importExternalProjectInternal(opts));
+  }
+
   function restartPhoenix(opts = {}) {
     return runExclusive("restartPhoenix", () => _restartPhoenixInternal(opts));
   }
@@ -8860,6 +9553,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     reseedSessionEntropy,
     listProjects,
     switchProject,
+    importExternalProject,
     applyTemplate,
     inspectDatabase,
     inspectProjectRepo,

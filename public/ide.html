@@ -729,17 +729,17 @@
     </div>
   </div>
 
-  <!-- Import Single-File .exs / Gist Modal -->
+  <!-- Import Repository or Single-File .exs Modal -->
   <div id="import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
     <div class="modal-card">
-      <h3 id="import-modal-title">Import Single-File LiveView (.exs or GitHub Gist URL)</h3>
+      <h3 id="import-modal-title">Import Repository or Single-File LiveView</h3>
       <p class="modal-desc">
-        Paste a raw <code>https://</code> <code>.exs</code> URL (such as a <code>phoenix_playground</code> Gist) to load it into <code>lib/demo_web/live/home_live.ex</code>.
+        Paste a public GitHub or GitLab repository (<code>owner/repo</code>, <code>owner/repo@v1.0.0</code>, <code>https://github.com/owner/repo</code>, <code>https://gitlab.com/group/repo</code>) or a raw <code>https://</code> <code>.exs</code> Gist URL.
       </p>
       <p class="modal-desc">
-        Imported Elixir code executes inside this VM. Active RAM API keys are cleared and any mounted local folder is unmounted before applying the import. Reload this tab before re-entering API keys.
+        Imported code executes inside this VM. Active RAM API keys are cleared and any mounted local folder is unmounted before applying the import. Reload this tab before re-entering API keys.
       </p>
-      <input id="inp-import-url" type="url" class="modal-input" placeholder="https://gist.githubusercontent.com/..." />
+      <input id="inp-import-url" type="text" class="modal-input" placeholder="owner/repo, https://github.com/owner/repo, or https://gist.githubusercontent.com/..." autocomplete="off" spellcheck="false" />
       <div class="modal-actions">
         <button id="btn-import-cancel" class="btn" type="button">Cancel</button>
         <button id="btn-import-confirm" class="btn primary" type="button">Import &amp; Run</button>

@@ -16,6 +16,15 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
+import zlib from "node:zlib";
+
+import {
+  parseRepoImportSpec,
+  buildGitArchiveUrl,
+  fetchGitArchive,
+  isLikelyRepoImportInput,
+  extractTarGzArchive,
+} from "../public/export_import.js";
 
 import {
   computeRequirement,
@@ -10528,6 +10537,1007 @@ await test("AI Agent: default maxSteps is unlimited (runs >8 tool steps cleanly)
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+console.log("\n=== 22. ?repo= GitHub/GitLab Import, Safe tar.gz Extractor, and Isolated Project Import ===");
+
+function makeTarHeader(name, size, typeflag = "0", { prefix = "", linkname = "" } = {}) {
+  const hdr = new Uint8Array(512);
+  const enc = new TextEncoder();
+  const putStr = (str, off, maxLen) => {
+    const b = enc.encode(str);
+    hdr.set(b.subarray(0, maxLen), off);
+  };
+  const putOctal = (val, off, len) => {
+    const s = val.toString(8).padStart(len - 1, "0") + "\0";
+    putStr(s, off, len);
+  };
+  putStr(name, 0, 100);
+  putOctal(typeflag === "5" ? 0o755 : 0o644, 100, 8);
+  putOctal(0, 108, 8);
+  putOctal(0, 116, 8);
+  putOctal(size, 124, 12);
+  putOctal(Math.floor(Date.now() / 1000), 136, 12);
+  // Checksum placeholder = 8 ASCII spaces
+  for (let i = 148; i < 156; i++) hdr[i] = 0x20;
+  hdr[156] = typeflag === "\0" ? 0 : typeflag.charCodeAt(0);
+  if (linkname) putStr(linkname, 157, 100);
+  putStr("ustar\0", 257, 6);
+  putStr("00", 263, 2);
+  if (prefix) putStr(prefix, 345, 155);
+
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i];
+  const chk = sum.toString(8).padStart(6, "0") + "\0 ";
+  putStr(chk, 148, 8);
+  return hdr;
+}
+
+function makePaxRecord(key, value) {
+  const enc = new TextEncoder();
+  const tail = enc.encode(` ${key}=${value}\n`);
+  let len = tail.byteLength + 1;
+  while (true) {
+    const prefix = enc.encode(String(len));
+    const total = prefix.byteLength + tail.byteLength;
+    if (total === len) {
+      const out = new Uint8Array(total);
+      out.set(prefix, 0);
+      out.set(tail, prefix.byteLength);
+      return out;
+    }
+    len = total;
+  }
+}
+
+function buildTarGz(entries) {
+  const enc = new TextEncoder();
+  const chunks = [];
+  const pushData = (bytes) => {
+    chunks.push(bytes);
+    const rem = bytes.byteLength % 512;
+    if (rem !== 0) chunks.push(new Uint8Array(512 - rem));
+  };
+  for (const e of entries) {
+    if (e.paxGlobal) {
+      const recs = Object.entries(e.paxGlobal).map(([k, v]) => makePaxRecord(k, v));
+      const payload = Buffer.concat(recs.map((r) => Buffer.from(r)));
+      chunks.push(makeTarHeader("pax_global_header", payload.byteLength, "g"));
+      pushData(new Uint8Array(payload));
+      continue;
+    }
+    if (e.paxPath) {
+      const paxBuf = makePaxRecord("path", e.paxPath);
+      chunks.push(makeTarHeader("PaxHeader/long", paxBuf.byteLength, "x"));
+      pushData(paxBuf);
+    }
+    if (e.gnuLongName) {
+      const longBytes = enc.encode(e.gnuLongName + "\0");
+      chunks.push(makeTarHeader("././@LongLink", longBytes.byteLength, "L"));
+      pushData(longBytes);
+    }
+    const data =
+      e.content instanceof Uint8Array
+        ? e.content
+        : typeof e.content === "string"
+          ? enc.encode(e.content)
+          : new Uint8Array(0);
+    chunks.push(
+      makeTarHeader(e.name || "truncated", data.byteLength, e.typeflag ?? "0", {
+        prefix: e.prefix || "",
+        linkname: e.linkname || "",
+      })
+    );
+    if (data.byteLength > 0) pushData(data);
+  }
+  // End-of-archive: two 512-byte zero blocks
+  chunks.push(new Uint8Array(1024));
+  const tarBuf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  return new Uint8Array(zlib.gzipSync(tarBuf));
+}
+
+await test("22.1 parseRepoImportSpec & buildGitArchiveUrl cover all GitHub/GitLab formats, overrides, and reject SSRF/traversal", () => {
+  const gh1 = parseRepoImportSpec("phoenixframework/phoenix");
+  assert.equal(gh1.provider, "github");
+  assert.equal(gh1.owner, "phoenixframework");
+  assert.equal(gh1.repo, "phoenix");
+  assert.equal(gh1.projectPath, "phoenixframework/phoenix");
+  assert.equal(gh1.ref, null);
+  assert.equal(gh1.subdir, null);
+  assert.equal(gh1.canonicalUrl, "https://github.com/phoenixframework/phoenix");
+  assert.match(gh1.projectSlug, /^[a-z][a-z0-9_-]{0,40}$/);
+  assert.notEqual(gh1.projectSlug, DEFAULT_PROJECT.slug);
+  assert.equal(
+    buildGitArchiveUrl(gh1, "https://images.phx.page/__git"),
+    "https://images.phx.page/__git/github/phoenixframework/phoenix/tar.gz"
+  );
+
+  const ghTag = parseRepoImportSpec("owner/repo@v1.0.0");
+  assert.equal(ghTag.ref, "v1.0.0");
+  assert.equal(ghTag.subdir, null);
+  assert.equal(
+    buildGitArchiveUrl(ghTag, "/__git"),
+    "/__git/github/owner/repo/tar.gz/v1.0.0"
+  );
+
+  const ghSlashRef = parseRepoImportSpec("owner/repo@feat/foo");
+  assert.equal(ghSlashRef.ref, "feat/foo");
+  assert.equal(
+    buildGitArchiveUrl(ghSlashRef, "/__git"),
+    "/__git/github/owner/repo/tar.gz/feat/foo"
+  );
+
+  const ghTreeSubdir = parseRepoImportSpec("owner/repo/tree/main/apps/my_web");
+  assert.equal(ghTreeSubdir.ref, "main");
+  assert.equal(ghTreeSubdir.subdir, "apps/my_web");
+  assert.equal(ghTreeSubdir.canonicalUrl, "https://github.com/owner/repo/tree/main/apps/my_web");
+
+  const ghTreeNoSubdir = parseRepoImportSpec("owner/repo/tree/main");
+  assert.equal(ghTreeNoSubdir.ref, "main");
+  assert.equal(ghTreeNoSubdir.subdir, null);
+
+  const ghFullUrl = parseRepoImportSpec("https://github.com/cocoa-xu/phx.page.git/");
+  assert.equal(ghFullUrl.owner, "cocoa-xu");
+  assert.equal(ghFullUrl.repo, "phx.page");
+  assert.equal(ghFullUrl.ref, null);
+
+  const ghFullTree = parseRepoImportSpec("https://github.com/owner/repo/tree/v2.0/apps/web/");
+  assert.equal(ghFullTree.ref, "v2.0");
+  assert.equal(ghFullTree.subdir, "apps/web");
+
+  const glShort = parseRepoImportSpec("gitlab:group/sub/repo@v1.2.3");
+  assert.equal(glShort.provider, "gitlab");
+  assert.equal(glShort.owner, "group");
+  assert.equal(glShort.repo, "repo");
+  assert.equal(glShort.projectPath, "group/sub/repo");
+  assert.equal(glShort.ref, "v1.2.3");
+  assert.equal(glShort.subdir, null);
+  assert.equal(
+    buildGitArchiveUrl(glShort, "/__git"),
+    "/__git/gitlab/group/sub/repo/archive.tar.gz?sha=v1.2.3"
+  );
+
+  const glUrl = parseRepoImportSpec("https://gitlab.com/group/sub/repo/-/tree/main/apps/my_web");
+  assert.equal(glUrl.provider, "gitlab");
+  assert.equal(glUrl.projectPath, "group/sub/repo");
+  assert.equal(glUrl.ref, "main");
+  assert.equal(glUrl.subdir, "apps/my_web");
+  assert.equal(
+    glUrl.canonicalUrl,
+    "https://gitlab.com/group/sub/repo/-/tree/main/apps/my_web"
+  );
+
+  const glSlashRef = parseRepoImportSpec("gitlab:group/repo", {
+    ref: "feat/foo",
+    subdir: "apps/api",
+  });
+  assert.equal(glSlashRef.ref, "feat/foo");
+  assert.equal(glSlashRef.subdir, "apps/api");
+  assert.equal(
+    buildGitArchiveUrl(glSlashRef, "/__git"),
+    "/__git/gitlab/group/repo/archive.tar.gz?sha=feat%2Ffoo"
+  );
+
+  // Very long repo + subdir produces deterministic, <= 41-char valid slug
+  const longSpec = parseRepoImportSpec(
+    "very-long-organization-name/extremely-long-repository-name/tree/main/apps/deeply_nested_web"
+  );
+  assert.match(longSpec.projectSlug, /^[a-z][a-z0-9_-]{0,40}$/);
+
+  // isLikelyRepoImportInput distinguishes repo specs vs raw .exs / Gist URLs
+  assert.equal(isLikelyRepoImportInput("owner/repo"), true);
+  assert.equal(isLikelyRepoImportInput("owner/repo@v1.0.0"), true);
+  assert.equal(isLikelyRepoImportInput("https://github.com/owner/repo"), true);
+  assert.equal(isLikelyRepoImportInput("https://gitlab.com/group/repo"), true);
+  assert.equal(isLikelyRepoImportInput("gitlab:group/repo"), true);
+  assert.equal(isLikelyRepoImportInput("https://gist.githubusercontent.com/user/123/raw/app.exs"), false);
+  assert.equal(isLikelyRepoImportInput("https://raw.githubusercontent.com/u/r/main/demo.exs"), false);
+  assert.equal(isLikelyRepoImportInput("https://example.com/live.exs"), false);
+
+  // Reject invalid, non-GitHub/GitLab, http://, credentials, traversal, control chars
+  const badInputs = [
+    "",
+    "   ",
+    "onlyone",
+    "http://github.com/owner/repo",
+    "http://gitlab.com/group/repo",
+    "https://user:pass@github.com/owner/repo",
+    "https://user@github.com/owner/repo",
+    "https://bitbucket.org/owner/repo",
+    "https://evil.example/owner/repo",
+    "https://github.com:8443/owner/repo",
+    "https://github.com/owner/repo?foo=bar",
+    "https://github.com/owner/repo#frag",
+    "https://github.com/owner/repo/blob/main/mix.exs",
+    "javascript:alert(1)",
+    "ssh://git@github.com/owner/repo.git",
+    "owner/../evil",
+    "owner/repo@../evil",
+    "owner/repo@",
+    "owner/repo@a@b",
+    "owner/repo@-flag",
+    "owner/repo/tree/main/../../etc",
+    "owner/repo/tree/main/.git/config",
+    "owner/repo%2e%2e",
+    "owner/repo\x00",
+    "owner/repo\\evil",
+    "gitlab:onlyone",
+    "https://gitlab.com/onlyone",
+  ];
+  for (const bad of badInputs) {
+    assert.throws(() => parseRepoImportSpec(bad), `Expected rejection for ${JSON.stringify(bad)}`);
+  }
+  assert.throws(() => parseRepoImportSpec("owner/repo", { ref: "../evil" }));
+  assert.throws(() => parseRepoImportSpec("owner/repo", { subdir: "../../etc" }));
+  assert.throws(() => parseRepoImportSpec("owner/repo", { subdir: "/abs/path" }));
+});
+
+await test("22.2 extractTarGzArchive extracts PAX long paths, GNU LongName, sparse subdirs, detects Phoenix vs non-Phoenix, and blocks attacks & gzip bombs", async () => {
+  const longPath =
+    "phoenix-main/lib/my_app_web/components/very_long_directory_name_for_pax_testing_over_one_hundred_characters/deep_component_view.ex";
+  assert.ok(longPath.length > 100);
+
+  const phxTarGz = buildTarGz([
+    { paxGlobal: { comment: "b962e71f36a160fc6312781a15db541bbaf43e83" } },
+    { name: "phoenix-main/", typeflag: "5" },
+    {
+      name: "phoenix-main/mix.exs",
+      content: 'defmodule MyApp.MixProject do\n  defp deps, do: [{:phoenix, "~> 1.8"}]\nend\n',
+    },
+    {
+      name: "phoenix-main/lib/my_app_web/live/home_live.ex",
+      content: "defmodule MyAppWeb.HomeLive do\n  use Phoenix.LiveView\nend\n",
+    },
+    {
+      name: "phoenix-main/lib/my_app_web/router.ex",
+      content: "defmodule MyAppWeb.Router do\n  use Phoenix.Router\nend\n",
+    },
+    {
+      name: "phoenix-main/truncated_placeholder",
+      paxPath: longPath,
+      content: "defmodule DeepComponent do end\n",
+    },
+    {
+      name: "phoenix-main/ignored_gnu_name",
+      gnuLongName: "phoenix-main/lib/my_app/gnu_long_named_module_file_over_normal_path_length_test_case.ex",
+      content: "defmodule GnuLong do end\n",
+    },
+    // Non-regular entries and junk dirs that must be skipped cleanly
+    { name: "phoenix-main/evil_symlink", typeflag: "2", linkname: "/etc/passwd" },
+    { name: "phoenix-main/evil_hardlink", typeflag: "1", linkname: "phoenix-main/mix.exs" },
+    { name: "phoenix-main/.git/config", content: "[core]\n" },
+    { name: "phoenix-main/_build/dev/lib/foo.beam", content: "beam" },
+    { name: "phoenix-main/deps/jason/mix.exs", content: "dep" },
+    { name: "phoenix-main/node_modules/x/index.js", content: "js" },
+    { name: "phoenix-main/.DS_Store", content: "mac" },
+  ]);
+
+  const res = await extractTarGzArchive(phxTarGz);
+  assert.equal(res.isElixir, true);
+  assert.equal(res.isPhoenix, true);
+  assert.equal(res.suggestedOpenFile, "lib/my_app_web/live/home_live.ex");
+  assert.equal(res.files.length, 5);
+  assert.equal(res.skipped, 8); // 1 dir + 1 symlink + 1 hardlink + 5 junk files
+  const rels = res.files.map((f) => f.relPath);
+  assert.ok(rels.includes("mix.exs"));
+  assert.ok(rels.includes(longPath.slice("phoenix-main/".length)));
+  assert.ok(
+    rels.includes("lib/my_app/gnu_long_named_module_file_over_normal_path_length_test_case.ex")
+  );
+  assert.equal(rels.some((p) => p.includes("evil_symlink") || p.includes(".git")), false);
+
+  // Sparse subdir extraction (umbrella repo)
+  const umbrellaGz = buildTarGz([
+    { name: "umb-main/README.md", content: "# Umbrella" },
+    {
+      name: "umb-main/apps/my_web/mix.exs",
+      content: 'defmodule MyWeb.MixProject do\n  defp deps, do: [{:phoenix, "~> 1.8"}]\nend\n',
+    },
+    {
+      name: "umb-main/apps/my_web/lib/my_web/router.ex",
+      content: "defmodule MyWeb.Router do\n  use Phoenix.Router\nend\n",
+    },
+    { name: "umb-main/apps/other/mix.exs", content: "other" },
+  ]);
+  const subRes = await extractTarGzArchive(umbrellaGz, { subdir: "apps/my_web" });
+  assert.equal(subRes.isElixir, true);
+  assert.equal(subRes.isPhoenix, true);
+  assert.equal(subRes.suggestedOpenFile, "lib/my_web/router.ex");
+  assert.deepEqual(
+    subRes.files.map((f) => f.relPath).sort(),
+    ["lib/my_web/router.ex", "mix.exs"]
+  );
+  await assert.rejects(
+    () => extractTarGzArchive(umbrellaGz, { subdir: "apps/does_not_exist" }),
+    /not found/i
+  );
+
+  // Pure Elixir library (non-Phoenix) & non-Elixir repo detection
+  const libGz = buildTarGz([
+    { name: "jason-main/mix.exs", content: "defmodule Jason.MixProject do end\n" },
+    { name: "jason-main/lib/jason.ex", content: "defmodule Jason do end\n" },
+  ]);
+  const libRes = await extractTarGzArchive(libGz);
+  assert.equal(libRes.isElixir, true);
+  assert.equal(libRes.isPhoenix, false);
+  assert.equal(libRes.suggestedOpenFile, "mix.exs");
+
+  const nonElixirGz = buildTarGz([
+    { name: "docs-main/README.md", content: "# Hello\n" },
+    { name: "docs-main/index.js", content: "console.log(1);\n" },
+  ]);
+  const nonElixirRes = await extractTarGzArchive(nonElixirGz);
+  assert.equal(nonElixirRes.isElixir, false);
+  assert.equal(nonElixirRes.isPhoenix, false);
+  assert.equal(nonElixirRes.suggestedOpenFile, "README.md");
+
+  // Traversal, absolute path, backslash, and managed SQLite DB paths must be rejected
+  for (const evilPath of [
+    "repo-main/../../etc/passwd",
+    "/etc/passwd",
+    "repo-main\\evil.ex",
+    "repo-main/demo_dev.db",
+    "repo-main/sub/app.db-wal",
+  ]) {
+    const evilGz = buildTarGz([{ name: evilPath, content: "evil" }]);
+    await assert.rejects(
+      () => extractTarGzArchive(evilGz),
+      `Expected extractTarGzArchive to reject ${evilPath}`
+    );
+  }
+
+  // Gzip bomb byte cap aborts immediately without OOM
+  const bombPlain = Buffer.alloc(2 * 1024 * 1024, 0x41); // 2 MiB of 'A' -> compresses to ~2 KiB
+  const bombGz = new Uint8Array(zlib.gzipSync(bombPlain));
+  assert.ok(bombGz.byteLength < 10000);
+  await assert.rejects(
+    () => extractTarGzArchive(bombGz, { maxTotalBytes: 256 * 1024 }),
+    /decompressed size limit/i
+  );
+
+  // Single file size cap & maxFiles cap
+  const bigFileGz = buildTarGz([{ name: "r/big.bin", content: new Uint8Array(2048) }]);
+  await assert.rejects(
+    () => extractTarGzArchive(bigFileGz, { maxFileBytes: 1024 }),
+    /per-file limit/i
+  );
+  const manyGz = buildTarGz([
+    { name: "r/a.txt", content: "a" },
+    { name: "r/b.txt", content: "b" },
+    { name: "r/c.txt", content: "c" },
+  ]);
+  await assert.rejects(() => extractTarGzArchive(manyGz, { maxFiles: 2 }), /maximum of 2 files/i);
+
+  // fetchGitArchive enforces maxBytes cap & redirect: "error"
+  const tooBigBody = new Uint8Array(4096);
+  await assert.rejects(
+    () =>
+      fetchGitArchive("/__git/github/a/b/tar.gz", {
+        maxBytes: 1024,
+        fetchImpl: async (url, init) => {
+          assert.equal(init.credentials, "omit");
+          assert.equal(init.redirect, "error");
+          return new Response(tooBigBody, { status: 200 });
+        },
+      }),
+    /limit/i
+  );
+});
+
+await test("22.3 workspace_db.js importExternalProject isolates imported repo from default project, persists OPFS, and rolls back on failure", async () => {
+  const events = [];
+  let persistedActive = null;
+
+  const ctrl = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("phx_fullsync_list")) {
+        const m = /PROJ_DIR='([^']+)'/.exec(cmd);
+        events.push(`sync:${m ? m[1] : ""}`);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("rm -rf -- \"$_entry\"")) {
+        events.push("clearWorkspace");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("importExternalProjectWrite") || cmd.includes("base64 -d > \"$_tmp\"")) {
+        events.push("writeFiles");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) persistedActive = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=0\nPG_RUN=0\nEXISTS=0\nSIZE=0\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await ctrl.initOpfsWorkspace();
+  assert.equal(ctrl.getActiveProject().slug, "example_task_board");
+
+  const enc = new TextEncoder();
+  const res = await ctrl.importExternalProject({
+    slug: "gh_owner_my_app",
+    name: "owner/my_app",
+    template: "git-phoenix",
+    isPhoenix: true,
+    files: [
+      { relPath: "mix.exs", bytes: enc.encode("defmodule MyApp.MixProject do end\n") },
+      { relPath: "lib/my_app_web/live/home_live.ex", bytes: enc.encode("defmodule MyAppWeb.HomeLive do end\n") },
+    ],
+  });
+
+  assert.equal(res.ok, true);
+  assert.equal(res.project.slug, "gh_owner_my_app");
+  assert.equal(res.fileCount, 2);
+  assert.equal(ctrl.getActiveProject().slug, "gh_owner_my_app");
+  assert.equal(persistedActive?.slug, "gh_owner_my_app");
+  // Must snapshot previous default project BEFORE clearing workspace, then sync new isolated project AFTER writing
+  const iSnapPrev = events.indexOf("sync:/data/projects/example_task_board");
+  const iClear = events.indexOf("clearWorkspace");
+  const iWrite = events.indexOf("writeFiles");
+  const iSnapNext = events.indexOf("sync:/data/projects/gh_owner_my_app");
+  assert.ok(
+    iSnapPrev >= 0 && iSnapPrev < iClear && iClear < iWrite && iWrite < iSnapNext,
+    `Unexpected lifecycle order: ${JSON.stringify(events)}`
+  );
+  ctrl.dispose();
+});
+
+await test("22.4 ?repo= Static Security, Zero Banned UI Punctuation, and Unmodified sw.js Guard", () => {
+  const domSinkRe = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const rel of [
+    "public/export_import.js",
+    "public/workspace_db.js",
+    "public/app.js",
+    "public/ide.html",
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.equal(domSinkRe.test(src), false, `Forbidden DOM sink in ${rel}`);
+  }
+  for (const rel of [
+    "public/export_import.js",
+    "public/workspace_db.js",
+    "public/ide.html",
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.equal(/[—–·：]/.test(src), false, `Forbidden banned punctuation in ${rel}`);
+  }
+
+  const ideHtml = fs.readFileSync(path.join(ROOT, "public/ide.html"), "utf8");
+  assert.ok(ideHtml.includes('id="inp-import-url"'));
+  assert.ok(ideHtml.includes('id="import-modal-title"'));
+  const importModalMatch = /<div id="import-modal"[\s\S]*?<\/div>\s*<\/div>/.exec(ideHtml);
+  assert.ok(importModalMatch, "Missing #import-modal in ide.html");
+  // Verify zero prose colons in modal heading and paragraph text (excluding https:// URLs)
+  const modalNoUrls = importModalMatch[0].replace(/https?:\/\/[^\s<"']*/g, "");
+  assert.equal(modalNoUrls.includes(":"), false, "Found prose colon inside #import-modal");
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
+  assert.ok(appSrc.includes("GIT_MIRROR_BASE"));
+  assert.ok(appSrc.includes('bootSearchParams.get("repo")'));
+  assert.ok(appSrc.includes("Confirm Repository Import (?repo=)"));
+  assert.ok(appSrc.includes("Not a Phoenix project, so Live Preview is unavailable. Opened Terminal so you can inspect or run it directly."));
+  const repoBlock = appSrc.slice(
+    appSrc.indexOf("function buildRepoImportSummaryLines"),
+    appSrc.indexOf("async function importExsUrl")
+  );
+  assert.ok(repoBlock.length > 100);
+  assert.equal(/[—–·：]/.test(repoBlock), false, "Forbidden banned punctuation in app.js repo import block");
+
+  // Verify public/sw.js has zero modifications in git working tree
+  const swDiff = spawnSync("git", ["diff", "--", "public/sw.js"], { cwd: ROOT, encoding: "utf8" });
+  if (swDiff.status === 0) {
+    assert.equal(swDiff.stdout.trim(), "", "public/sw.js MUST NOT be modified!");
+  }
+});
+
+await test("22.5 HIGH-1: drifted deps/build persistence, non-demo otpApp .app_name, consolidated wipe, and base-dep reset on switch/template (real POSIX sh)", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  const customMixExs = 'defmodule BlogApp.MixProject do\n  use Mix.Project\n  def project, do: [app: :blog_app, deps: []]\nend\n';
+  const captured = {
+    persistScripts: [],
+    resetDepsScripts: [],
+    clearNextAppScripts: [],
+    clearConsolidatedScripts: [],
+  };
+
+  const makeStream = (text) =>
+    new ReadableStream({
+      start(c) {
+        if (text) c.enqueue(new TextEncoder().encode(text));
+        c.close();
+      },
+    });
+
+  const ctrl = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    spawnInVm: async () => ({
+      stdout: makeStream("Compiled\n"),
+      stderr: makeStream(""),
+      ended: Promise.resolve({ type: "exit", code: 0 }),
+      exitCode: 0,
+    }),
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64")) {
+        return { code: 0, stdout: `MIX_EXS_B64=${b64(customMixExs)}\n`, stderr: "" };
+      }
+      if (cmd.includes("_needs_dep_persist")) {
+        captured.persistScripts.push(cmd);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("_deps_reset=0")) {
+        captured.resetDepsScripts.push(cmd);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("_build/dev/lib/blog_app")) {
+        captured.clearNextAppScripts.push(cmd);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("_build/dev/consolidated")) {
+        captured.clearConsolidatedScripts.push(cmd);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=0\nPG_RUN=0\nEXISTS=0\nSIZE=0\n", stderr: "" };
+      }
+      if (cmd.includes("[ -f '/data/databases/sqlite/")) {
+        return { code: 0, stdout: "YES\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await ctrl.initOpfsWorkspace();
+  const enc = new TextEncoder();
+  await ctrl.importExternalProject({
+    slug: "gh_acme_blog_app",
+    name: "acme/blog_app",
+    template: "git-phoenix",
+    isPhoenix: true,
+    files: [
+      { relPath: "mix.exs", bytes: enc.encode(customMixExs) },
+      { relPath: "lib/blog_app.ex", bytes: enc.encode("defmodule BlogApp do end\n") },
+    ],
+  });
+  assert.ok(captured.clearNextAppScripts.length >= 1, "importExternalProject must clear _build/dev/lib/blog_app");
+  assert.ok(captured.clearConsolidatedScripts.length >= 1, "importExternalProject must clear _build/dev/consolidated");
+
+  // restartPhoenix must pass detected otpApp ("blog_app") as appName to persistExtraDepsToOpfs
+  const rRes = await ctrl.restartPhoenix({ fetchDeps: true, needCompile: true });
+  assert.equal(rRes.ok, true);
+  assert.ok(captured.persistScripts.length >= 2);
+  const appBuildPersist = captured.persistScripts.find((s) => s.includes("_APP_NAME='blog_app'"));
+  assert.ok(appBuildPersist, "restartPhoenix must persist _APP_NAME='blog_app' rather than 'demo'");
+  assert.ok(
+    appBuildPersist.includes('if [ "$name" = "demo" ] || [ "$name" = \'blog_app\' ]; then continue; fi'),
+    "persistExtraDepsToOpfs must exclude blog_app from extra dep loop"
+  );
+
+  // switchProject & applyTemplate must invoke drifted-dep reset script
+  await ctrl.switchProject("example_task_board", { restart: false });
+  assert.ok(captured.resetDepsScripts.length >= 1, "switchProject must reset drifted base deps");
+  const prevResetCount = captured.resetDepsScripts.length;
+  await ctrl.applyTemplate("example-sqlite");
+  assert.ok(captured.resetDepsScripts.length > prevResetCount, "applyTemplate must reset drifted base deps");
+  ctrl.dispose();
+
+  // Execute the real POSIX shell scripts (persistExtraDepsToOpfs + buildResetDriftedBaseDepsSh) in a temp sandbox
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-high1-drift-"));
+  try {
+    const realTmp = fs.realpathSync(tmpDir);
+    const posixEnv = makePosixShEnv(realTmp);
+    const wsApp = path.join(realTmp, "ws_app");
+    const optApp = path.join(realTmp, "opt_app");
+    const projDir = path.join(realTmp, "proj_opfs");
+    fs.mkdirSync(path.join(wsApp, "deps/phoenix"), { recursive: true });
+    fs.mkdirSync(path.join(wsApp, "deps/jason"), { recursive: true });
+    fs.mkdirSync(path.join(wsApp, "_build/dev/lib/phoenix/ebin"), { recursive: true });
+    fs.mkdirSync(path.join(wsApp, "_build/dev/lib/jason/ebin"), { recursive: true });
+    fs.mkdirSync(path.join(wsApp, "_build/dev/lib/blog_app/ebin"), { recursive: true });
+    fs.mkdirSync(path.join(wsApp, "_build/dev/consolidated"), { recursive: true });
+    fs.mkdirSync(path.join(optApp, "deps/phoenix"), { recursive: true });
+    fs.mkdirSync(path.join(optApp, "deps/jason"), { recursive: true });
+    fs.mkdirSync(path.join(optApp, "_build/dev/lib/phoenix/ebin"), { recursive: true });
+    fs.mkdirSync(path.join(optApp, "_build/dev/lib/jason/ebin"), { recursive: true });
+    fs.mkdirSync(projDir, { recursive: true });
+
+    // Base image has phoenix 1.8.0 & jason 1.4.4; workspace drifted phoenix -> 1.7.14 while jason matches
+    fs.writeFileSync(path.join(wsApp, "mix.exs"), customMixExs);
+    fs.writeFileSync(path.join(wsApp, "deps/phoenix/.hex"), "phoenix-1.7.14");
+    fs.writeFileSync(path.join(optApp, "deps/phoenix/.hex"), "phoenix-1.8.0");
+    fs.writeFileSync(path.join(wsApp, "_build/dev/lib/phoenix/ebin/phx.beam"), "v17");
+    fs.writeFileSync(path.join(optApp, "_build/dev/lib/phoenix/ebin/phx.beam"), "v18");
+    fs.writeFileSync(path.join(wsApp, "deps/jason/.hex"), "jason-1.4.4");
+    fs.writeFileSync(path.join(optApp, "deps/jason/.hex"), "jason-1.4.4");
+    fs.writeFileSync(path.join(wsApp, "_build/dev/lib/jason/ebin/jason.beam"), "j14");
+    fs.writeFileSync(path.join(optApp, "_build/dev/lib/jason/ebin/jason.beam"), "j14");
+    fs.writeFileSync(path.join(wsApp, "_build/dev/lib/blog_app/ebin/blog.beam"), "blog");
+    fs.writeFileSync(path.join(wsApp, "_build/dev/consolidated/Elixir.String.Chars.beam"), "stale");
+
+    // 1. Run real persistExtraDepsToOpfs script -> must persist drifted phoenix (dep + build) and blog_app (.app_name), NOT unchanged jason
+    const rewrittenPersist = appBuildPersist
+      .replaceAll("/workspace/app", wsApp)
+      .replaceAll("/opt/phx/app", optApp)
+      .replaceAll("/data/projects/gh_acme_blog_app", projDir);
+    const pRes = spawnSync("sh", ["-e", "-c", rewrittenPersist], { encoding: "utf8", env: posixEnv });
+    assert.equal(pRes.status, 0, `persistExtraDepsToOpfs shell failed: ${pRes.stderr}`);
+    assert.equal(
+      fs.readFileSync(path.join(projDir, ".opfs_deps/phoenix/.hex"), "utf8"),
+      "phoenix-1.7.14",
+      "Drifted dep phoenix must be persisted to .opfs_deps"
+    );
+    assert.equal(
+      fs.readFileSync(path.join(projDir, ".opfs_build/phoenix/ebin/phx.beam"), "utf8"),
+      "v17",
+      "Drifted dep phoenix build must be persisted to .opfs_build"
+    );
+    assert.equal(
+      fs.existsSync(path.join(projDir, ".opfs_deps/jason")),
+      false,
+      "Unchanged base dep jason must not be duplicated in .opfs_deps"
+    );
+    assert.equal(
+      fs.readFileSync(path.join(projDir, ".opfs_build/.app_name"), "utf8").trim(),
+      "blog_app",
+      "Non-demo app must persist .app_name = blog_app"
+    );
+
+    // 2. Run real buildResetDriftedBaseDepsSh -> must reset drifted phoenix back to 1.8.0 and wipe consolidated
+    const rewrittenReset = captured.resetDepsScripts[0]
+      .replaceAll("/workspace/app", wsApp)
+      .replaceAll("/opt/phx/app", optApp);
+    const rSh = spawnSync("sh", ["-e", "-c", rewrittenReset], { encoding: "utf8", env: posixEnv });
+    assert.equal(rSh.status, 0, `resetDriftedBaseDeps shell failed: ${rSh.stderr}`);
+    assert.equal(
+      fs.readFileSync(path.join(wsApp, "deps/phoenix/.hex"), "utf8"),
+      "phoenix-1.8.0",
+      "Drifted phoenix dep must reset to base /opt/phx/app version"
+    );
+    assert.equal(
+      fs.readFileSync(path.join(wsApp, "_build/dev/lib/phoenix/ebin/phx.beam"), "utf8"),
+      "v18",
+      "Drifted phoenix _build must reset to base /opt/phx/app build"
+    );
+    assert.equal(
+      fs.existsSync(path.join(wsApp, "_build/dev/consolidated")),
+      false,
+      "_build/dev/consolidated must be cleared when a dep was reset"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("22.6 MEDIUM-2: archive path-exclusion parity (mnt, metadata, non-managed *.db skipped; demo_dev.db* rejected) & upfront workspace_db validation", async () => {
+  const parityGz = buildTarGz([
+    { name: "repo-main/mix.exs", content: "defmodule App.MixProject do end\n" },
+    { name: "repo-main/mnt/external.txt", content: "skip mnt" },
+    { name: "repo-main/.phx_project.json", content: "{}" },
+    { name: "repo-main/.seed_complete", content: "" },
+    { name: "repo-main/lib/foo.ex.phx_tmp.123", content: "tmp" },
+    { name: "repo-main/priv/fixtures/sample.db", content: "fixture sqlite" },
+  ]);
+  const ext = await extractTarGzArchive(parityGz);
+  assert.deepEqual(ext.files.map((f) => f.relPath), ["mix.exs"]);
+  assert.equal(ext.skipped, 5);
+
+  // Managed SQLite paths still MUST throw (not merely skip)
+  for (const forbidden of [
+    "repo-main/demo_dev.db",
+    "repo-main/demo_dev.db-wal",
+    "repo-main/priv/foo.db-shm",
+    "repo-main/priv/foo.db-journal",
+  ]) {
+    const badGz = buildTarGz([
+      { name: "repo-main/mix.exs", content: "defmodule A do end" },
+      { name: forbidden, content: "bad" },
+    ]);
+    await assert.rejects(() => extractTarGzArchive(badGz), /managed SQLite/i);
+  }
+
+  // workspace_db.js importExternalProject rejects isSyncExcludedRelPath UP FRONT before stopping Phoenix or clearing workspace
+  let stoppedOrCleared = false;
+  const ctrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("phx_restarting") || cmd.includes("rm -rf -- \"$_entry\"")) {
+        stoppedOrCleared = true;
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const enc = new TextEncoder();
+  for (const excludedPath of [
+    "mnt/foo.txt",
+    ".phx_project.json",
+    ".seed_complete",
+    "lib/a.ex.phx_tmp.9",
+    "priv/sample.db",
+  ]) {
+    await assert.rejects(
+      () =>
+        ctrl.importExternalProject({
+          slug: "gh_a_b",
+          files: [{ relPath: excludedPath, bytes: enc.encode("x") }],
+        }),
+      /Excluded workspace file path/i,
+      `Expected upfront rejection for ${excludedPath}`
+    );
+  }
+  assert.equal(stoppedOrCleared, false, "Upfront exclusion check must fail BEFORE stopping Phoenix or clearing workspace");
+  ctrl.dispose();
+});
+
+await test("22.7 MEDIUM-3: temporary-mode backup/restore rollback, same-slug OPFS atomic rollback, and non-swallowed rollback failure", async () => {
+  const enc = new TextEncoder();
+
+  // A. Temporary memory mode (!opfsMounted): backs up workspace before clear, restores on write failure, cleans up backup in finally
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-med3-tmp-"));
+  try {
+    const realTmp = fs.realpathSync(tmpDir);
+    const posixEnv = makePosixShEnv(realTmp);
+    const wsApp = path.join(realTmp, "ws_app");
+    fs.mkdirSync(path.join(wsApp, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(wsApp, "mix.exs"), "ORIGINAL_MIX");
+    fs.writeFileSync(path.join(wsApp, "lib/orig.ex"), "ORIGINAL_CODE");
+
+    let backupCmd = "";
+    let clearCmd = "";
+    let restoreCmd = "";
+    let cleanupCmd = "";
+    const ctrlTmp = createWorkspaceDbController({
+      isDataDiskPersistent: () => false,
+      fetchImpl: async () => {
+        throw new Error("offline");
+      },
+      execInVm: async (cmd) => {
+        if (cmd.includes("OPFS_MOUNTED=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=0\n", stderr: "" };
+        }
+        if (cmd.includes("BACKUP_DIR='/tmp/phx_import_backup_") && cmd.includes("mkdir -p -- \"$BACKUP_DIR\"")) {
+          backupCmd = cmd;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("rm -rf -- \"$_entry\"") && !cmd.includes("BACKUP_DIR")) {
+          clearCmd = cmd;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("base64 -d > \"$_tmp\"")) {
+          return { code: 1, stdout: "", stderr: "simulated disk write failure" };
+        }
+        if (cmd.includes("for _bak in \"$BACKUP_DIR\"")) {
+          restoreCmd = cmd;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("rm -rf -- '/tmp/phx_import_backup_")) {
+          cleanupCmd = cmd;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+          return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await ctrlTmp.initOpfsWorkspace();
+    await assert.rejects(
+      () =>
+        ctrlTmp.importExternalProject({
+          slug: "gh_tmp_fail",
+          files: [{ relPath: "mix.exs", bytes: enc.encode("NEW") }],
+        }),
+      /simulated disk write failure/
+    );
+    assert.ok(backupCmd && clearCmd && restoreCmd && cleanupCmd, "Temp-mode failure must backup, clear, restore, and clean up");
+    ctrlTmp.dispose();
+
+    // Verify the actual shell commands restore original files in real POSIX sh
+    const bakDir = path.join(realTmp, "bak_tmp");
+    const rewrite = (c) =>
+      c.replaceAll("/workspace/app", wsApp).replace(/\/tmp\/phx_import_backup_[0-9_]+/g, bakDir);
+    assert.equal(spawnSync("sh", ["-e", "-c", rewrite(backupCmd)], { env: posixEnv }).status, 0);
+    assert.equal(spawnSync("sh", ["-e", "-c", rewrite(clearCmd)], { env: posixEnv }).status, 0);
+    assert.equal(fs.existsSync(path.join(wsApp, "mix.exs")), false);
+    assert.equal(spawnSync("sh", ["-e", "-c", rewrite(restoreCmd)], { env: posixEnv }).status, 0);
+    assert.equal(fs.readFileSync(path.join(wsApp, "mix.exs"), "utf8"), "ORIGINAL_MIX");
+    assert.equal(fs.readFileSync(path.join(wsApp, "lib/orig.ex"), "utf8"), "ORIGINAL_CODE");
+    assert.equal(spawnSync("sh", ["-e", "-c", rewrite(cleanupCmd)], { env: posixEnv }).status, 0);
+    assert.equal(fs.existsSync(bakDir), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // B. Same-slug OPFS re-import failure during sync restores PROJ_DIR from .import_bak_, and rollback restore failure sets workspaceInitOk=false
+  const sameSlugEvents = [];
+  let failOpfsSync = false;
+  let failRollbackRestore = false;
+  let syncCalls = 0;
+  const states = [];
+  const ctrlSame2 = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    onServerState: (s) => states.push(s),
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("PROJ_BAK=") && cmd.includes('mv -- "$PROJ_DIR" "$PROJ_BAK"')) {
+        sameSlugEvents.push("moveAside");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PROJ_BAK=") && cmd.includes('mv -- "$PROJ_BAK" "$PROJ_DIR"')) {
+        sameSlugEvents.push("restoreAside");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("phx_fullsync_list")) {
+        syncCalls += 1;
+        if (failOpfsSync && syncCalls === 2) {
+          return { code: 1, stdout: "", stderr: "simulated OPFS sync failure" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("phx_rollback_list")) {
+        sameSlugEvents.push("restoreWorkspaceFromOpfs");
+        if (failRollbackRestore) {
+          return { code: 1, stdout: "", stderr: "simulated rollback restore failure" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlSame2.initOpfsWorkspace();
+  await ctrlSame2.importExternalProject({
+    slug: "gh_owner_repo",
+    files: [{ relPath: "mix.exs", bytes: enc.encode("v1") }],
+  });
+  syncCalls = 0;
+  failOpfsSync = true;
+  await assert.rejects(
+    () =>
+      ctrlSame2.importExternalProject({
+        slug: "gh_owner_repo",
+        files: [{ relPath: "mix.exs", bytes: enc.encode("v2") }],
+      }),
+    /simulated OPFS sync failure/
+  );
+  assert.deepEqual(sameSlugEvents, ["moveAside", "restoreAside", "restoreWorkspaceFromOpfs"]);
+  assert.equal(ctrlSame2.isWorkspaceInitOk(), true);
+
+  // Now simulate rollback restore failure -> MUST NOT swallow; sets workspaceInitOk=false and emits "error"
+  syncCalls = 0;
+  failRollbackRestore = true;
+  states.length = 0;
+  await assert.rejects(
+    () =>
+      ctrlSame2.importExternalProject({
+        slug: "gh_owner_repo",
+        files: [{ relPath: "mix.exs", bytes: enc.encode("v3") }],
+      }),
+    /simulated OPFS sync failure/
+  );
+  assert.equal(ctrlSame2.isWorkspaceInitOk(), false, "Rollback restore failure must mark workspaceInitOk=false");
+  assert.equal(states.at(-1), "error", "Rollback restore failure must emit error server state");
+  ctrlSame2.dispose();
+});
+
+await test("22.8 MEDIUM-4: reloading tab after importing non-Phoenix repo (template: git-repo) skips Phoenix restart and opens Terminal", async () => {
+  const nonPhxMeta = JSON.stringify({
+    slug: "gh_elixir_jason",
+    name: "michalmuskala/jason",
+    template: "git-repo",
+    dbEngine: "sqlite",
+    dbDeleted: false,
+  });
+  let stoppedPhoenix = false;
+  let startedSupervisor = false;
+  const ctrl = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("OPFS_MOUNTED=")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${nonPhxMeta}\n`, stderr: "" };
+      }
+      if (cmd.includes("touch '/tmp/phx_restarting'")) {
+        stoppedPhoenix = true;
+      }
+      if (cmd.includes("phx-server-loop") && cmd.includes("nohup")) {
+        startedSupervisor = true;
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        assert.ok(cmd.includes("IS_NON_PHOENIX_REPO=1"), "initOpfsWorkspace shell must pass IS_NON_PHOENIX_REPO=1");
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=1\nMIX_FILES_CHANGED=1\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=1\nAPP_BUILD_HIT=0\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const initRes = await ctrl.initOpfsWorkspace();
+  assert.equal(initRes.isNonPhoenixRepo, true);
+  assert.equal(initRes.needsRecompile, false);
+  assert.equal(initRes.needsRestart, false);
+  assert.equal(stoppedPhoenix, true, "Snapshot Phoenix process must be stopped when restoring git-repo");
+  assert.equal(startedSupervisor, false, "Must NOT launch Phoenix supervisor for template=git-repo");
+  ctrl.dispose();
+
+  // Verify app.js bootPreset handles initRes?.isNonPhoenixRepo by dismissing overlay & opening Terminal
+  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
+  assert.match(
+    appSrc,
+    /if \(initRes\?\.isNonPhoenixRepo\)[\s\S]{0,600}resetPreviewBusyOverlay\(\);[\s\S]{0,600}openOrFocusTerminal\(\)/
+  );
+});
+
+await test("22.9 MEDIUM-5: Phoenix umbrella root detection via apps/*/mix.exs and apps/*/lib/**/*.ex + suggestedOpenFile", async () => {
+  const umbrellaRootGz = buildTarGz([
+    {
+      name: "umbrella-main/mix.exs",
+      content: 'defmodule MyUmbrella.MixProject do\n  def project, do: [apps_path: "apps"]\nend\n',
+    },
+    {
+      name: "umbrella-main/apps/my_core/mix.exs",
+      content: 'defmodule MyCore.MixProject do\n  defp deps, do: [{:ecto, "~> 3.12"}]\nend\n',
+    },
+    {
+      name: "umbrella-main/apps/my_web/mix.exs",
+      content: 'defmodule MyWeb.MixProject do\n  defp deps, do: [{:phoenix, "~> 1.8"}]\nend\n',
+    },
+    {
+      name: "umbrella-main/apps/my_web/lib/my_web/live/dashboard_live.ex",
+      content: "defmodule MyWeb.DashboardLive do\n  use Phoenix.LiveView\nend\n",
+    },
+    {
+      name: "umbrella-main/apps/my_web/lib/my_web/router.ex",
+      content: "defmodule MyWeb.Router do\n  use Phoenix.Router\nend\n",
+    },
+  ]);
+
+  const res = await extractTarGzArchive(umbrellaRootGz);
+  assert.equal(res.isElixir, true);
+  assert.equal(res.isPhoenix, true);
+  assert.equal(res.suggestedOpenFile, "apps/my_web/lib/my_web/live/dashboard_live.ex");
+
+  // Also detects Phoenix umbrella purely via apps/*/lib/**/*.ex Phoenix.Endpoint & suggests apps/*/lib/*_web/router.ex
+  const umbrellaRouterOnlyGz = buildTarGz([
+    {
+      name: "umb2-main/mix.exs",
+      content: 'defmodule Umb2.MixProject do\n  def project, do: [apps_path: "apps"]\nend\n',
+    },
+    {
+      name: "umb2-main/apps/web/lib/web_web/endpoint.ex",
+      content: "defmodule WebWeb.Endpoint do\n  use Phoenix.Endpoint, otp_app: :web\nend\n",
+    },
+    {
+      name: "umb2-main/apps/web/lib/web_web/router.ex",
+      content: "defmodule WebWeb.Router do\n  use Phoenix.Router\nend\n",
+    },
+  ]);
+  const res2 = await extractTarGzArchive(umbrellaRouterOnlyGz);
+  assert.equal(res2.isElixir, true);
+  assert.equal(res2.isPhoenix, true);
+  assert.equal(res2.suggestedOpenFile, "apps/web/lib/web_web/router.ex");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
