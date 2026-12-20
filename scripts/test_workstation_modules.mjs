@@ -1,0 +1,10429 @@
+#!/usr/bin/env node
+// ============================================================================
+// Unit Tests for phx.page Workstation Modules:
+//   - public/hex_picker.js
+//   - public/workspace_db.js
+//   - public/terminal_panel.js
+//   - public/sw.js (isStaticShellPath)
+//   - public/vendor/{xterm.min.js,addon-fit.min.js,xterm.min.css}
+// ============================================================================
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import vm from "node:vm";
+
+import {
+  computeRequirement,
+  isLikelyNifPackage,
+  searchHexPackages,
+  parseMixDeps,
+  addDepToMixExs,
+} from "../public/hex_picker.js";
+
+import {
+  DEFAULT_PROJECT,
+  WORKSPACE_SYNC_HELPERS_SH,
+  sanitizeSlug,
+  slugToDbName,
+  validatePostgresDbName,
+  validateRelativeUploadPath,
+  collectDroppedEntries,
+  detectNifCompilerError,
+  buildBlankRootHeex,
+  buildBlankDevExs,
+  buildBlankHomeLiveEx,
+  parseMixAppName,
+  parseRepoModule,
+  findConfigRepoStanza,
+  extractPostgresDbNameFromConfig,
+  buildPostgresDevExsSnippet,
+  buildSqliteDevExsSnippet,
+  patchRepoExAdapter,
+  patchDevExsRepoConfig,
+  patchTestExsRepoConfig,
+  ensureMixDep,
+  createWorkspaceDbController,
+} from "../public/workspace_db.js";
+
+import {
+  OBSIDIAN_TERMINAL_THEME,
+  DEFAULT_TERMINAL_ENV,
+  DEFAULT_TERMINAL_BOOTSTRAP_CMD,
+  DEFAULT_TERMINAL_ARGS,
+  createTerminalSession,
+} from "../public/terminal_panel.js";
+
+import {
+  API_FORMATS,
+  DEFAULT_ENDPOINTS,
+  formatProfileEndpointSub,
+  getReasoningEffortOptions,
+  sanitizeAiProfilesState,
+  serializeAiProfilesState,
+  shouldOpenAdvancedProtocol,
+  validateEndpointUrl,
+} from "../public/llm_bridge.js";
+
+import {
+  getCachedSnapPath,
+} from "../public/opfs_snap_cache.js";
+
+import {
+  TidewaveMcpClient,
+  isBlockedTidewaveTool,
+  filterTidewaveTools,
+  formatToolSummaryHint,
+  runAgentTurn,
+} from "../public/agent.js";
+
+import {
+  createMultiPortBridge,
+  guestHttpRequest,
+} from "../public/bridge.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  try {
+    await fn();
+    passed += 1;
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    failed += 1;
+    console.error(`  FAIL  ${name}`);
+    console.error(`        ${err?.stack || err}`);
+  }
+}
+
+console.log("\n=== 1. hex_picker.js ===");
+
+await test("computeRequirement converts SemVer versions accurately", () => {
+  assert.equal(computeRequirement("1.4.4"), "~> 1.4");
+  assert.equal(computeRequirement("0.12.3"), "~> 0.12");
+  assert.equal(computeRequirement("0.0.5"), "~> 0.0.5");
+  assert.equal(computeRequirement("2.0.0-rc.1"), "~> 2.0.0-rc.1");
+  assert.equal(computeRequirement("v3.2.1+build.9"), "~> 3.2");
+  assert.equal(computeRequirement("1.4"), "~> 1.4");
+  assert.throws(() => computeRequirement('1.0.0", System.cmd("id", [])'));
+  assert.throws(() => computeRequirement("#{evil}"));
+  assert.throws(() => computeRequirement(""));
+});
+
+await test("isLikelyNifPackage flags known NIFs & descriptions without misflagging pure Elixir", () => {
+  assert.equal(isLikelyNifPackage("bcrypt_elixir", "Bcrypt password hashing"), true);
+  assert.equal(isLikelyNifPackage("argon2_elixir", ""), true);
+  assert.equal(isLikelyNifPackage("explorer", "Dataframes"), true);
+  assert.equal(isLikelyNifPackage("nx", ""), true);
+  assert.equal(isLikelyNifPackage("exla", ""), true);
+  assert.equal(isLikelyNifPackage("evision", ""), true);
+  assert.equal(isLikelyNifPackage("rustler", ""), true);
+  assert.equal(isLikelyNifPackage("vix", ""), true);
+  assert.equal(isLikelyNifPackage("membrane_core", "Multimedia framework"), true);
+  assert.equal(isLikelyNifPackage("esqlite", ""), true);
+  assert.equal(isLikelyNifPackage("rambo", ""), true);
+  assert.equal(isLikelyNifPackage("custom_lib", "Fast NIF wrapper for zlib"), true);
+  assert.equal(isLikelyNifPackage("custom_lib", "Built with Rustler"), true);
+  assert.equal(isLikelyNifPackage("custom_lib", "Thin C binding to libfoo"), true);
+  assert.equal(isLikelyNifPackage("custom_lib", "Uses native library bindings"), true);
+
+  // Pure Elixir packages must NOT trigger NIF warning
+  assert.equal(isLikelyNifPackage("jason", "A blazing fast JSON parser in pure Elixir"), false);
+  assert.equal(isLikelyNifPackage("req", "Batteries-included HTTP client for Elixir"), false);
+  assert.equal(isLikelyNifPackage("timex", "Native Elixir date/time library"), false);
+  assert.equal(isLikelyNifPackage("oban", "Robust job processing in Elixir"), false);
+});
+
+await test("searchHexPackages normalizes and caps results at 20", async () => {
+  const raw = Array.from({ length: 25 }, (_, idx) => ({
+    name: idx === 0 ? "bcrypt_elixir" : `pkg_${idx}`,
+    latest_stable_version: `1.${idx}.0`,
+    meta: { description: idx === 0 ? "Bcrypt password hashing NIF" : `Package ${idx}` },
+    downloads: { all: 10000 - idx },
+    html_url: `https://hex.pm/packages/${idx === 0 ? "bcrypt_elixir" : `pkg_${idx}`}`,
+    docs_html_url: `https://hexdocs.pm/${idx === 0 ? "bcrypt_elixir" : `pkg_${idx}`}`,
+  }));
+
+  let seenUrl = "";
+  const mockFetch = async (url) => {
+    seenUrl = url;
+    return { ok: true, status: 200, json: async () => raw };
+  };
+
+  const results = await searchHexPackages("bcrypt", { fetchImpl: mockFetch });
+  assert.equal(
+    seenUrl,
+    "https://hex.pm/api/packages?search=bcrypt&sort=downloads&page=1"
+  );
+  assert.equal(results.length, 20);
+  assert.deepEqual(results[0], {
+    name: "bcrypt_elixir",
+    version: "1.0.0",
+    description: "Bcrypt password hashing NIF",
+    downloads: 10000,
+    htmlUrl: "https://hex.pm/packages/bcrypt_elixir",
+    docsUrl: "https://hexdocs.pm/bcrypt_elixir",
+    isLikelyNif: true,
+  });
+  assert.equal(results[1].isLikelyNif, false);
+
+  assert.deepEqual(await searchHexPackages("   ", { fetchImpl: mockFetch }), []);
+});
+
+await test("parseMixDeps parses real app/mix.exs accurately", () => {
+  const realMixExs = fs.readFileSync(path.join(ROOT, "app", "mix.exs"), "utf8");
+  const deps = parseMixDeps(realMixExs);
+  assert.equal(deps.get("phoenix"), "~> 1.8.0");
+  assert.equal(deps.get("ecto_sqlite3"), "~> 0.27.0");
+  assert.equal(deps.get("postgrex"), ">= 0.0.0");
+  assert.equal(deps.get("phoenix_live_reload"), "~> 1.5");
+  assert.equal(deps.get("live_debugger"), "~> 1.0");
+  assert.equal(deps.get("req_llm"), "~> 1.33");
+  assert.equal(deps.size, 13);
+});
+
+await test("addDepToMixExs inserts cleanly into real app/mix.exs and rejects duplicates", () => {
+  const realMixExs = fs.readFileSync(path.join(ROOT, "app", "mix.exs"), "utf8");
+  const beforeCount = parseMixDeps(realMixExs).size;
+
+  const dup = addDepToMixExs(realMixExs, "jason", "~> 1.4");
+  assert.equal(dup.changed, false);
+  assert.equal(dup.alreadyPresent, true);
+  assert.equal(dup.content, realMixExs);
+
+  const added = addDepToMixExs(realMixExs, "timex", "~> 3.7");
+  assert.equal(added.changed, true);
+  assert.equal(added.alreadyPresent, false);
+  assert.ok(added.content.includes('      {:timex, "~> 3.7"}\n    ]'));
+
+  const reparsed = parseMixDeps(added.content);
+  assert.equal(reparsed.get("timex"), "~> 3.7");
+  assert.equal(reparsed.size, beforeCount + 1);
+});
+
+await test("addDepToMixExs handles nested only: [:dev, :test], comments, trailing commas, and CRLF", () => {
+  const tricky = [
+    "defmodule Tricky.MixProject do",
+    "  # Fake commented out block:",
+    '  # defp deps do [{:fake_dep, "~> 0.1"}] end',
+    '  @note "defp deps do [{:str_dep, \\"~> 0.1\\"}] end"',
+    "  defp deps do",
+    "    [",
+    '      {:phoenix, "~> 1.8.0"},',
+    '      {:credo, "~> 1.7", only: [:dev, :test], runtime: false},',
+    '      {:my_local, path: "../my_local"},',
+    '      {:decimal, "~> 2.1"} # keep this inline comment!',
+    "      # {:commented_out, \"~> 0.9\"},",
+    "    ]",
+    "  end",
+    "end",
+    "",
+  ].join("\n");
+
+  const parsed = parseMixDeps(tricky);
+  assert.equal(parsed.has("fake_dep"), false);
+  assert.equal(parsed.has("str_dep"), false);
+  assert.equal(parsed.has("commented_out"), false);
+  assert.equal(parsed.get("credo"), "~> 1.7");
+  assert.equal(parsed.get("decimal"), "~> 2.1");
+  assert.equal(parsed.has("my_local"), true);
+
+  const res = addDepToMixExs(tricky, "oban", "~> 2.19");
+  assert.equal(res.changed, true);
+  // Comma MUST be placed BEFORE the inline comment!
+  assert.ok(res.content.includes('{:decimal, "~> 2.1"}, # keep this inline comment!'));
+  assert.ok(res.content.includes('      {:oban, "~> 2.19"}\n    ]'));
+  assert.equal(parseMixDeps(res.content).get("oban"), "~> 2.19");
+
+  // Already has trailing comma -> must NOT produce `,,`
+  const withComma = [
+    "defmodule A do",
+    "  defp deps do",
+    "    [",
+    '      {:jason, "~> 1.4"},',
+    "    ]",
+    "  end",
+    "end",
+  ].join("\r\n");
+  const resComma = addDepToMixExs(withComma, "req", "~> 0.5");
+  assert.equal(resComma.content.includes(",,"), false);
+  assert.ok(resComma.content.includes('{:jason, "~> 1.4"},\r\n      {:req, "~> 0.5"}\r\n    ]'));
+
+  // Empty & single-line lists
+  const emptyList = "defmodule E do\n  defp deps do\n    []\n  end\nend\n";
+  const resEmpty = addDepToMixExs(emptyList, "jason", "~> 1.4");
+  assert.equal(parseMixDeps(resEmpty.content).get("jason"), "~> 1.4");
+
+  const inlineList = 'defmodule I do\n  defp deps, do: [{:phoenix, "~> 1.8"}]\nend\n';
+  const resInline = addDepToMixExs(inlineList, "jason", "~> 1.4");
+  assert.ok(resInline.content.includes('[{:phoenix, "~> 1.8"}, {:jason, "~> 1.4"}]'));
+});
+
+await test("addDepToMixExs blocks package name and version injection payloads", () => {
+  const base = fs.readFileSync(path.join(ROOT, "app", "mix.exs"), "utf8");
+
+  const badNames = [
+    "",
+    "Jason",
+    "123abc",
+    "foo-bar",
+    'foo", System.cmd("id", [])',
+    "foo\nbar",
+    "foo;bar",
+    "a".repeat(65),
+  ];
+  for (const name of badNames) {
+    assert.throws(() => addDepToMixExs(base, name, "~> 1.0"), `Should reject pkgName: ${name}`);
+  }
+
+  const badSpecs = [
+    "",
+    '~> 1.4", System.cmd("id", [])',
+    '~> 1.4\n{:evil, "~> 0.1"}',
+    '~> 1.4#{System.cmd("id", [])}',
+    "~> 1.4\\",
+    "~> 1.4'",
+    "~> 1.4\x00",
+    "not a semver",
+    "~> " + "1".repeat(65),
+  ];
+  for (const spec of badSpecs) {
+    assert.throws(() => addDepToMixExs(base, "safe_pkg", spec), `Should reject spec: ${spec}`);
+  }
+});
+
+console.log("\n=== 2. workspace_db.js ===");
+
+await test("sanitizeSlug and slugToDbName enforce strict safe identifiers", () => {
+  const slugRe = /^[a-z][a-z0-9_-]{0,40}$/;
+  const dbRe = /^[a-z][a-z0-9_]{0,40}$/;
+
+  assert.equal(sanitizeSlug("example_task_board"), "example_task_board");
+  assert.equal(sanitizeSlug("my-app-2"), "my-app-2");
+  assert.equal(sanitizeSlug("My Cool App!"), "my_cool_app");
+  assert.equal(sanitizeSlug("123app"), "app");
+  assert.equal(sanitizeSlug("12345"), "p_12345");
+  assert.equal(sanitizeSlug(""), "project");
+  assert.equal(sanitizeSlug("!!!"), "project");
+
+  const hostile = [
+    "../etc/passwd",
+    "foo; DROP TABLE users;--",
+    "A".repeat(100),
+    "---___---",
+    "\x00evil\nname",
+  ];
+  for (const h of hostile) {
+    const s = sanitizeSlug(h);
+    assert.match(s, slugRe, `sanitizeSlug(${JSON.stringify(h)}) = ${s}`);
+    const db = slugToDbName(s);
+    assert.match(db, dbRe, `slugToDbName(${s}) = ${db}`);
+  }
+  assert.equal(slugToDbName("my-app-2"), "my_app_2");
+  assert.equal(DEFAULT_PROJECT.slug, "example_task_board");
+});
+
+await test("validateRelativeUploadPath blocks traversal, junk dirs, control chars, and allows valid files", () => {
+  const allowed = [
+    "lib/foo/bar.ex",
+    "priv/static/logo.png",
+    "mix.exs",
+    "config/dev.exs",
+    "lib/demo_web/live/home_live.ex",
+    "README.md",
+  ];
+  for (const p of allowed) {
+    const res = validateRelativeUploadPath(p);
+    assert.equal(res.ok, true, `Expected allowed: ${p} (${res.reason || ""})`);
+    assert.equal(res.path, p);
+  }
+
+  const blocked = [
+    "",
+    ".",
+    "..",
+    "../secret.ex",
+    "lib/../secret.ex",
+    "lib/./foo.ex",
+    "/etc/passwd",
+    "lib/foo/",
+    "lib//foo.ex",
+    "lib\\foo\\bar.ex",
+    "C:foo.ex",
+    ".git/config",
+    "sub/.git/HEAD",
+    "_build/dev/lib/demo.beam",
+    "deps/jason/mix.exs",
+    "node_modules/pkg/index.js",
+    ".elixir_ls/build",
+    ".DS_Store",
+    "lib/.DS_Store",
+    "demo_dev.db-wal",
+    "sub/app.db-shm",
+    "lib/foo\x00bar.ex",
+    "lib/foo\nbar.ex",
+    "lib/foo\rbar.ex",
+  ];
+  for (const p of blocked) {
+    const res = validateRelativeUploadPath(p);
+    assert.equal(res.ok, false, `Expected blocked: ${JSON.stringify(p)}`);
+  }
+});
+
+await test("collectDroppedEntries traverses nested folders, skips junk, and enforces limits", async () => {
+  const makeFileEntry = (name, text) => {
+    const bytes = new TextEncoder().encode(text);
+    return {
+      isFile: true,
+      isDirectory: false,
+      name,
+      file(cb) {
+        cb({
+          name,
+          size: bytes.byteLength,
+          async arrayBuffer() {
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          },
+        });
+      },
+    };
+  };
+
+  const makeDirEntry = (name, children) => ({
+    isFile: false,
+    isDirectory: true,
+    name,
+    createReader() {
+      // Simulate Chromium returning entries in small batches (1 at a time)
+      let idx = 0;
+      return {
+        readEntries(cb) {
+          if (idx >= children.length) {
+            cb([]);
+          } else {
+            cb([children[idx++]]);
+          }
+        },
+      };
+    },
+  });
+
+  const tree = makeDirEntry("lib", [
+    makeFileEntry("app.ex", "defmodule App do end"),
+    makeFileEntry(".DS_Store", "junk"),
+    makeFileEntry("test.db-wal", "wal"),
+    makeDirEntry(".git", [makeFileEntry("config", "secret")]),
+    makeDirEntry("_build", [makeFileEntry("x.beam", "beam")]),
+    makeDirEntry("sub", [makeFileEntry("mod.ex", "defmodule Sub.Mod do end")]),
+  ]);
+
+  const dt = {
+    items: [{ kind: "file", webkitGetAsEntry: () => tree }],
+  };
+
+  const collected = await collectDroppedEntries(dt);
+  assert.deepEqual(
+    collected.files.map((f) => f.relPath),
+    ["lib/app.ex", "lib/sub/mod.ex"]
+  );
+  assert.equal(collected.skipped, 4); // .DS_Store, test.db-wal, .git dir, _build dir
+  assert.equal(collected.totalBytes, "defmodule App do end".length + "defmodule Sub.Mod do end".length);
+
+  // Enforce maxFiles cap
+  await assert.rejects(
+    () => collectDroppedEntries(dt, { maxFiles: 1 }),
+    /maximum 1 files/i
+  );
+
+  // Enforce maxTotalBytes cap
+  await assert.rejects(
+    () => collectDroppedEntries(dt, { maxTotalBytes: 10 }),
+    /size limit exceeded/i
+  );
+
+  // Pre-captured snapshot { rootEntries, fallbackFiles } extracted synchronously on drop
+  const fallbackBytes = new TextEncoder().encode("fallback file");
+  const snapshot = {
+    rootEntries: [tree],
+    fallbackFiles: [
+      {
+        name: "notes.md",
+        webkitRelativePath: "",
+        size: fallbackBytes.byteLength,
+        async arrayBuffer() {
+          return fallbackBytes.buffer.slice(
+            fallbackBytes.byteOffset,
+            fallbackBytes.byteOffset + fallbackBytes.byteLength
+          );
+        },
+      },
+    ],
+  };
+  const fromSnap = await collectDroppedEntries(snapshot);
+  assert.deepEqual(
+    fromSnap.files.map((f) => f.relPath),
+    ["lib/app.ex", "lib/sub/mod.ex", "notes.md"]
+  );
+  assert.equal(fromSnap.skipped, 4);
+});
+
+await test("buildBlankRootHeex strips <, >, &, quotes, and HEEx braces {}", () => {
+  const heex = buildBlankRootHeex('My {System.cmd("id", [])} <App> & "Test"');
+  assert.ok(heex.includes("<title>My System.cmd(id, []) App  Test</title>"));
+  const titleMatch = /<title>([\s\S]*?)<\/title>/.exec(heex);
+  assert.ok(titleMatch);
+  assert.equal(/[<>&"{}]/.test(titleMatch[1]), false);
+});
+
+await test("detectNifCompilerError recognizes C/Rust/Mix NIF failures", () => {
+  assert.ok(detectNifCompilerError("sh: 1: gcc: not found"));
+  assert.ok(detectNifCompilerError("error: cargo: not found while compiling rustler"));
+  assert.ok(detectNifCompilerError("** (Mix) Could not compile dependency :bcrypt_elixir"));
+  assert.equal(detectNifCompilerError("Compiled lib/demo_web/live/home_live.ex"), null);
+});
+
+await test("createWorkspaceDbController orchestrates OPFS init, DB ops, and Phoenix restart", async () => {
+  const cmds = [];
+  const serverStates = [];
+  const dbChanges = [];
+  let pgRunning = false;
+
+  const execInVm = async (cmd) => {
+    cmds.push(cmd);
+    if (cmd.includes("PG_AVAIL=")) {
+      return {
+        code: 0,
+        stdout: `PG_AVAIL=1\nPG_RUN=${pgRunning ? 1 : 0}\nEXISTS=1\nSIZE=16384\n`,
+        stderr: "",
+      };
+    }
+    if (cmd.includes("MODE=SEEDED")) {
+      return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nCODE_CHANGED=0\n", stderr: "" };
+    }
+    if (cmd.includes("PG_OK")) {
+      pgRunning = true;
+      return { code: 0, stdout: "PG_OK\n", stderr: "" };
+    }
+    if (cmd.includes("DB_NOT_FOUND")) {
+      return { code: 0, stdout: "OK\n", stderr: "" };
+    }
+    if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+      return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  const makeStream = (chunks) =>
+    new ReadableStream({
+      start(controller) {
+        for (const c of chunks) {
+          controller.enqueue(typeof c === "string" ? new TextEncoder().encode(c) : c);
+        }
+        controller.close();
+      },
+    });
+
+  let nextSpawnExit = 0;
+  let nextSpawnStderr = "";
+  const spawnInVm = async (file, args) => {
+    if (file === "cat") {
+      return {
+        stdout: makeStream([new Uint8Array([83, 81, 76, 105, 116, 101])]),
+        stderr: makeStream([]),
+        ended: Promise.resolve({ type: "exit", code: 0 }),
+        exitCode: 0,
+      };
+    }
+    return {
+      stdout: makeStream(["Resolving Hex dependencies...\n"]),
+      stderr: makeStream(nextSpawnStderr ? [nextSpawnStderr] : []),
+      ended: Promise.resolve({ type: "exit", code: nextSpawnExit }),
+      exitCode: nextSpawnExit,
+    };
+  };
+
+  const ctrl = createWorkspaceDbController({
+    execInVm,
+    spawnInVm,
+    onDbChange: (info) => dbChanges.push(info),
+    onServerState: (s) => serverStates.push(s),
+  });
+
+  const initRes = await ctrl.initOpfsWorkspace();
+  assert.equal(initRes.restoredExisting, false);
+  assert.equal(initRes.project.slug, "example_task_board");
+
+  const dl = await ctrl.downloadDatabase();
+  assert.equal(dl.filename, "example_task_board_dev.db");
+  assert.equal(dl.mime, "application/x-sqlite3");
+  assert.deepEqual(Array.from(dl.bytes), [83, 81, 76, 105, 116, 101]);
+
+  // Test restartPhoenix with fetchDeps failure returning friendly NIF hint
+  nextSpawnExit = 1;
+  nextSpawnStderr = "sh: 1: gcc: not found\nCould not compile dependency :bcrypt_elixir";
+  const failRes = await ctrl.restartPhoenix({ fetchDeps: true });
+  assert.equal(failRes.ok, false);
+  assert.ok(failRes.nifHint && failRes.nifHint.includes("compiler"));
+
+  // Test successful restartPhoenix with streaming output
+  nextSpawnExit = 0;
+  nextSpawnStderr = "";
+  let streamed = "";
+  const okRes = await ctrl.restartPhoenix({
+    fetchDeps: true,
+    onOutput: (chunk) => {
+      streamed += chunk;
+    },
+  });
+  assert.equal(okRes.ok, true);
+  assert.ok(streamed.includes("Resolving Hex dependencies"));
+  assert.ok(serverStates.includes("ready"));
+  assert.ok(dbChanges.length >= 1);
+
+  ctrl.destroy();
+});
+
+await test("workspace_db.js: SQLite Demo.Repo pause/resume during OPFS swap, WAL checkpoint download & ghost DB delete", async () => {
+  const timeline = [];
+  let activeProjectJson = "";
+
+  const mockFetch = async (url, init) => {
+    assert.equal(url, "/__vm/4000/tidewave/mcp");
+    const body = JSON.parse(init.body);
+    if (body.method === "initialize") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "mcp-session-id": "tw-ws-1" }),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+      };
+    }
+    const code = body.params.arguments.code;
+    if (code.includes("Supervisor.restart_child(Demo.Supervisor, Demo.Repo)")) {
+      timeline.push("mcp:resumeDemoRepo");
+      assert.ok(code.includes('"/data/databases/sqlite/example_task_board_dev.db"'));
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ success: true, result: JSON.stringify({ ok: true, status: "restarted" }) }) }],
+            },
+          }),
+      };
+    }
+    if (code.includes("Supervisor.terminate_child(Demo.Supervisor, Demo.Repo)")) {
+      timeline.push("mcp:pauseDemoRepo");
+      assert.ok(code.includes("PRAGMA wal_checkpoint(TRUNCATE)"));
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ success: true, result: JSON.stringify({ ok: true, status: "terminated" }) }) }],
+            },
+          }),
+      };
+    }
+    if (code.includes("PRAGMA wal_checkpoint(TRUNCATE)")) {
+      timeline.push("mcp:walCheckpoint");
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [{ type: "text", text: JSON.stringify({ success: true, result: JSON.stringify({ ok: true }) }) }],
+            },
+          }),
+      };
+    }
+    throw new Error(`Unexpected project_eval: ${code}`);
+  };
+
+  const execInVm = async (cmd) => {
+    if (cmd.includes("/tmp/phx_env.sh")) {
+      timeline.push("shell:writePhxEnv");
+    }
+    if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+      const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+      if (m) activeProjectJson = Buffer.from(m[1], "base64").toString("utf8");
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("MODE=SEEDED")) {
+      timeline.push("shell:opfsSwap");
+      return {
+        code: 0,
+        stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=1\n",
+        stderr: "",
+      };
+    }
+    if (cmd.includes("DB_NOT_FOUND")) {
+      timeline.push("shell:sqliteExport");
+      return { code: 0, stdout: "OK\n", stderr: "" };
+    }
+    if (cmd.includes("demo_dev.db-shm") && cmd.includes("sync")) {
+      timeline.push("shell:sqliteDelete");
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("PG_AVAIL=")) {
+      return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+    }
+    if (cmd.includes("base64 '/tmp/phx_sqlite_export_")) {
+      return { code: 0, stdout: Buffer.from("SQLite").toString("base64"), stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  const ctrl = createWorkspaceDbController({ execInVm, fetchImpl: mockFetch });
+  const initRes = await ctrl.initOpfsWorkspace();
+  assert.equal(initRes.restoredExisting, true);
+  assert.equal(initRes.dbRebound, true);
+  assert.equal(initRes.needsRestart, false);
+  assert.equal(initRes.configChanged, false);
+  assert.equal(initRes.codeChanged, true);
+
+  // Order MUST be: writePhxEnv -> pauseDemoRepo -> opfsSwap -> resumeDemoRepo
+  const iEnv = timeline.indexOf("shell:writePhxEnv");
+  const iPause = timeline.indexOf("mcp:pauseDemoRepo");
+  const iSwap = timeline.indexOf("shell:opfsSwap");
+  const iResume = timeline.indexOf("mcp:resumeDemoRepo");
+  assert.ok(iEnv >= 0 && iEnv < iPause && iPause < iSwap && iSwap < iResume, `Wrong order: ${timeline}`);
+
+  // downloadDatabase must checkpoint WAL via Demo.Repo BEFORE reading bytes
+  timeline.length = 0;
+  const dl = await ctrl.downloadDatabase();
+  assert.equal(dl.filename, "example_task_board_dev.db");
+  assert.ok(timeline.indexOf("mcp:walCheckpoint") < timeline.indexOf("shell:sqliteExport"));
+
+  // deleteDatabase must pause Demo.Repo BEFORE unlinking demo_dev.db* and persist dbDeleted: true
+  timeline.length = 0;
+  await ctrl.deleteDatabase();
+  assert.ok(timeline.indexOf("mcp:pauseDemoRepo") < timeline.indexOf("shell:sqliteDelete"));
+  assert.equal(JSON.parse(activeProjectJson).dbDeleted, true);
+  assert.equal(ctrl.getActiveProject().dbDeleted, true);
+
+  ctrl.destroy();
+});
+
+await test("workspace_db.js: offline Tidewave sets needsRestart=true, configChanged sets needsRestart=true, and flushSync/cancelPendingSync work", async () => {
+  const syncCalls = [];
+  const execInVm = async (cmd) => {
+    if (cmd.includes("MODE=SEEDED")) {
+      return {
+        code: 0,
+        stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=1\nCODE_CHANGED=1\n",
+        stderr: "",
+      };
+    }
+    if (cmd.includes("PG_AVAIL=")) {
+      return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+    }
+    if (cmd.includes("phx_fullsync_list") || cmd.includes("copy_file_atomic_safe")) {
+      syncCalls.push(cmd);
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // Offline fetchImpl (rejects) -> dbRebound: false, needsRestart: true, configChanged: true
+  const ctrl = createWorkspaceDbController({
+    execInVm,
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+  });
+
+  const initRes = await ctrl.initOpfsWorkspace();
+  assert.equal(initRes.dbRebound, false);
+  assert.equal(initRes.configChanged, true);
+  assert.equal(initRes.needsRestart, true);
+
+  // scheduleSyncToOpfs + cancelPendingSync prevents timer from executing
+  syncCalls.length = 0;
+  ctrl.scheduleSyncToOpfs(["lib/demo/cancelled.ex"], 40);
+  ctrl.cancelPendingSync();
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(syncCalls.length, 0);
+
+  // scheduleSyncToOpfs + flushSync immediately runs sync and cancels timer
+  ctrl.scheduleSyncToOpfs(["lib/demo/flushed.ex"], 5000);
+  const flushed = await ctrl.flushSync();
+  assert.equal(flushed.flushed, true);
+  assert.equal(flushed.synced, 1);
+  assert.equal(syncCalls.length, 1);
+  assert.ok(syncCalls[0].includes("lib/demo/flushed.ex"));
+
+  // Second flushSync with nothing queued is a no-op
+  const noop = await ctrl.flushSync();
+  assert.equal(noop.flushed, false);
+  assert.equal(noop.synced, 0);
+
+  ctrl.destroy();
+});
+
+await test("workspace_db.js: Postgres dbDeleted skips pg-ensure-db on reload and applyTemplate rolls back on PG_MISSING", async () => {
+  let storedMeta = JSON.stringify({
+    slug: "pg_app",
+    name: "PG App",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: true,
+  });
+  let pgEnsureCalled = false;
+  let pgStartCalled = false;
+  let stopPhxCalled = false;
+  let buildWiped = false;
+  let restartFlagRemoved = false;
+  const states = [];
+
+  const execInVm = async (cmd) => {
+    if (cmd.includes("cat '/data/active_project.json'")) {
+      return { code: 0, stdout: storedMeta, stderr: "" };
+    }
+    if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+      const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+      if (m) storedMeta = Buffer.from(m[1], "base64").toString("utf8");
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("MODE=SEEDED")) {
+      return {
+        code: 0,
+        stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\n",
+        stderr: "",
+      };
+    }
+    if (cmd.includes("PG_OK")) {
+      pgStartCalled = true;
+      if (cmd.includes("pg-ensure-db")) pgEnsureCalled = true;
+      return { code: 0, stdout: "PG_OK\n", stderr: "" };
+    }
+    if (cmd.includes("PG_AVAIL=")) {
+      return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=1\nEXISTS=0\nSIZE=0\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // 1. Reload with Postgres dbDeleted=true must NOT run pg-ensure-db
+  const ctrlPg = createWorkspaceDbController({ execInVm });
+  const pgInit = await ctrlPg.initOpfsWorkspace();
+  assert.equal(pgInit.project.dbEngine, "postgres");
+  assert.equal(pgInit.project.dbDeleted, true);
+  assert.equal(pgStartCalled, true);
+  assert.equal(pgEnsureCalled, false, "Deleted Postgres DB must NOT be recreated on reload!");
+
+  // 2. deleteDatabase() on Postgres persists dbDeleted: true
+  storedMeta = JSON.stringify({
+    slug: "pg_app",
+    name: "PG App",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: false,
+  });
+  await ctrlPg.deleteDatabase();
+  assert.equal(JSON.parse(storedMeta).dbDeleted, true);
+  ctrlPg.destroy();
+
+  // 3. applyTemplate("blank-postgres") when PG_MISSING must roll back BEFORE stopping Phoenix or wiping _build
+  const ctrlRollback = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_MISSING\n", stderr: "" };
+      if (cmd.includes("pkill -TERM")) stopPhxCalled = true;
+      if (cmd.includes("_build/dev/lib/demo")) buildWiped = true;
+      if (cmd.includes("rm -f '/tmp/phx_restarting'")) restartFlagRemoved = true;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    onServerState: (s) => states.push(s),
+  });
+
+  const before = ctrlRollback.getActiveProject();
+  await assert.rejects(
+    () => ctrlRollback.applyTemplate("blank-postgres"),
+    /PostgreSQL 17 disk/i
+  );
+  assert.equal(stopPhxCalled, false, "Phoenix must NOT be stopped when startPostgres fails!");
+  assert.equal(buildWiped, false, "_build/dev/lib/demo must NOT be wiped when startPostgres fails!");
+  assert.equal(restartFlagRemoved, true, "/tmp/phx_restarting must be cleaned up in finally!");
+  assert.deepEqual(ctrlRollback.getActiveProject(), before, "activeProject must roll back!");
+  assert.equal(
+    states.at(-1),
+    "ready",
+    "Server state must remain ready (never stuck on restarting or red error) when preflight fails before stopping Phoenix!"
+  );
+  ctrlRollback.destroy();
+});
+
+console.log("\n=== 3. terminal_panel.js ===");
+
+await test("createTerminalSession manages PTY streaming, resize, exit/restart, rebindVm, and destroy", async () => {
+  assert.equal(OBSIDIAN_TERMINAL_THEME.background, "#08080b");
+  assert.equal(DEFAULT_TERMINAL_ENV.TERM, "xterm-256color");
+  assert.equal(DEFAULT_TERMINAL_ENV.HEX_MIRROR, "http://127.0.0.1:4098/hex");
+  assert.equal(DEFAULT_TERMINAL_ENV.HEX_HOME, "/data/hex");
+  assert.equal(DEFAULT_TERMINAL_ENV.MIX_HOME, "/data/mix");
+  assert.equal(DEFAULT_TERMINAL_ENV.ELIXIR_ERL_OPTIONS, "+fnu");
+
+  const termOutput = [];
+  let dataHandler = null;
+  let termDisposed = false;
+  let observerDisconnected = false;
+
+  class MockTerminal {
+    constructor(opts) {
+      this.opts = opts;
+      this.cols = 100;
+      this.rows = 30;
+    }
+    loadAddon() {}
+    open() {}
+    onData(fn) {
+      dataHandler = fn;
+    }
+    write(text) {
+      termOutput.push(text);
+    }
+    clear() {}
+    focus() {}
+    dispose() {
+      termDisposed = true;
+    }
+  }
+
+  class MockFitAddon {
+    fit() {}
+  }
+
+  class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+    }
+    observe() {}
+    disconnect() {
+      observerDisconnected = true;
+    }
+  }
+
+  const makeEl = () => {
+    const el = {
+      style: {},
+      className: "",
+      clientWidth: 800,
+      clientHeight: 400,
+      children: [],
+      replaceChildren(...nodes) {
+        this.children = nodes;
+      },
+      appendChild(node) {
+        this.children.push(node);
+      },
+      setAttribute() {},
+      getAttribute() {
+        return null;
+      },
+      addEventListener() {},
+      remove() {},
+    };
+    return el;
+  };
+
+  const mockWin = {
+    Terminal: MockTerminal,
+    FitAddon: { FitAddon: MockFitAddon },
+    ResizeObserver: MockResizeObserver,
+    requestAnimationFrame: (cb) => {
+      cb();
+      return 1;
+    },
+    cancelAnimationFrame: () => {},
+  };
+
+  const mockDoc = {
+    defaultView: mockWin,
+    head: makeEl(),
+    documentElement: makeEl(),
+    createElement: () => makeEl(),
+    querySelector: () => ({ getAttribute: () => "/vendor/xterm.min.css" }),
+    querySelectorAll: () => [],
+  };
+
+  const mountEl = makeEl();
+  mountEl.ownerDocument = mockDoc;
+
+  const spawnCalls = [];
+  const writtenInputs = [];
+  const resizes = [];
+  let closedCount = 0;
+
+  let streamCtrl = null;
+  let resolveEnded = null;
+
+  const makeMockVm = () => ({
+    async spawn(cmd, args, opts) {
+      spawnCalls.push({ cmd, args, opts });
+      const output = new ReadableStream({
+        start(c) {
+          streamCtrl = c;
+        },
+      });
+      const ended = new Promise((r) => {
+        resolveEnded = r;
+      });
+      return {
+        pid: 42,
+        output,
+        ended,
+        exitCode: null,
+        async write(data) {
+          writtenInputs.push(data);
+        },
+        resize(cols, rows) {
+          resizes.push({ cols, rows });
+        },
+        kill() {},
+        async close() {
+          closedCount += 1;
+        },
+      };
+    },
+  });
+
+  let activeVm = makeMockVm();
+  const statuses = [];
+  const exits = [];
+
+  const session = createTerminalSession(mountEl, {
+    id: "term-1",
+    getVm: () => activeVm,
+    onStatus: (s) => statuses.push(s),
+    onExit: (e) => exits.push(e),
+    cwd: "/workspace/app",
+  });
+
+  const ok = await session.ready;
+  assert.equal(ok, true);
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(spawnCalls[0].cmd, "/bin/bash");
+  assert.deepEqual(spawnCalls[0].args, [...DEFAULT_TERMINAL_ARGS]);
+  assert.equal(spawnCalls[0].args[0], "-c");
+  assert.ok(spawnCalls[0].args[1].includes("/tmp/phx_env.sh"));
+  assert.ok(spawnCalls[0].args[1].includes("/opt/phx/hex_home"));
+  assert.ok(spawnCalls[0].args[1].includes("exec /bin/bash --norc -i"));
+  assert.equal(spawnCalls[0].opts.pty, true);
+  assert.equal(spawnCalls[0].opts.user, "root");
+  assert.equal(spawnCalls[0].opts.cwd, "/workspace/app");
+  assert.equal(spawnCalls[0].opts.env.HEX_MIRROR, "http://127.0.0.1:4098/hex");
+  assert.equal(spawnCalls[0].opts.env.PHX_PS1, DEFAULT_TERMINAL_ENV.PS1);
+
+  // Stream split multi-byte UTF-8 character ("🚀" = F0 9F 9A 80) across two chunks
+  streamCtrl.enqueue(new Uint8Array([0xf0, 0x9f]));
+  streamCtrl.enqueue(new Uint8Array([0x9a, 0x80]));
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(termOutput.join(""), "🚀");
+
+  // User input flows to PTY
+  dataHandler("ls\r");
+  assert.deepEqual(writtenInputs, ["ls\r"]);
+
+  // Rebind with SAME VM should be a no-op (no duplicate spawn)
+  await session.rebindVm();
+  assert.equal(spawnCalls.length, 1);
+
+  // Shell exits cleanly -> prints restart prompt
+  streamCtrl.close();
+  resolveEnded({ type: "exit", code: 0 });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(exits.length, 1);
+  assert.ok(termOutput.join("").includes("Press Enter to restart shell"));
+
+  // Pressing Enter restarts shell
+  dataHandler("\r");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(spawnCalls.length, 2);
+
+  // Rebind with NEW VM instance reconnects cleanly
+  activeVm = makeMockVm();
+  await session.rebindVm();
+  assert.equal(spawnCalls.length, 3);
+
+  // Destroy cleans up all resources
+  session.destroy();
+  assert.equal(termDisposed, true);
+  assert.equal(observerDisconnected, true);
+  assert.ok(closedCount >= 1);
+  assert.equal(session.getStatus(), "destroyed");
+});
+
+console.log("\n=== 4. Static Security & Asset Verification ===");
+
+await test("Zero forbidden DOM sinks across all workstation modules and app.js", () => {
+  const files = [
+    path.join(ROOT, "public", "terminal_panel.js"),
+    path.join(ROOT, "public", "hex_picker.js"),
+    path.join(ROOT, "public", "workspace_db.js"),
+    path.join(ROOT, "public", "app.js"),
+  ];
+  const forbidden = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const f of files) {
+    const content = fs.readFileSync(f, "utf8");
+    const match = forbidden.exec(content);
+    assert.equal(match, null, `Forbidden sink "${match?.[0]}" found in ${path.basename(f)}`);
+  }
+});
+
+console.log("\n=== 5. Cold Red Team Audit Regression Tests (BLOCKER 1-3 & MEDIUM 1-5) ===");
+
+// Build a portable realpath -m shim on macOS (GNU Linux already ships realpath -m natively)
+function makePosixShEnv(tmpRoot) {
+  const probe = spawnSync("realpath", ["-m", "/"], { encoding: "utf8" });
+  if (probe.status === 0) {
+    return { ...process.env };
+  }
+  const binDir = path.join(tmpRoot, "_shim_bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const shimScript = path.join(binDir, "realpath");
+  const nodeBin = process.execPath;
+  const code = `#!${nodeBin}
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const targets = [];
+let endOpts = false;
+for (const a of args) {
+  if (!endOpts && a === "--") { endOpts = true; continue; }
+  if (!endOpts && a.startsWith("-")) continue;
+  targets.push(a);
+}
+function realpathMissing(raw, depth = 0) {
+  if (depth > 40) throw new Error("ELOOP");
+  let cur = path.resolve(raw);
+  const tail = [];
+  while (true) {
+    let st = null;
+    try { st = fs.lstatSync(cur); } catch { st = null; }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        const linkTarget = fs.readlinkSync(cur);
+        const nextBase = path.resolve(path.dirname(cur), linkTarget);
+        const combined = tail.length ? path.join(nextBase, ...tail) : nextBase;
+        return realpathMissing(combined, depth + 1);
+      }
+      const resolvedBase = fs.realpathSync(cur);
+      return tail.length ? path.join(resolvedBase, ...tail) : resolvedBase;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      return tail.length ? path.join(cur, ...tail) : cur;
+    }
+    tail.unshift(path.basename(cur));
+    cur = parent;
+  }
+}
+for (const t of targets) {
+  process.stdout.write(realpathMissing(t) + "\\n");
+}
+`;
+  fs.writeFileSync(shimScript, code, { mode: 0o755 });
+  return {
+    ...process.env,
+    PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`,
+  };
+}
+
+await test("BLOCKER-1: buildGuestPathGuardSh has no allowManagedSqliteLink bypass and blocks symlinked demo_dev.db in real sh -e", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.equal(
+    appSrc.includes("allowManagedSqliteLink"),
+    false,
+    "allowManagedSqliteLink bypass MUST be completely removed from app.js"
+  );
+
+  // Verify managed SQLite paths are rejected in validateRelativeUploadPath and collectDroppedEntries
+  for (const blockedPath of [
+    "demo_dev.db",
+    "DEMO_DEV.DB",
+    "sub/demo_dev.db",
+    "demo_dev.db/nested.ex",
+    "demo_dev.db-wal",
+    "demo_dev.db-shm",
+    "demo_dev.db-journal",
+    "priv/custom.db-wal",
+    "priv/custom.db-shm",
+    "priv/custom.db-journal",
+  ]) {
+    const check = validateRelativeUploadPath(blockedPath);
+    assert.equal(check.ok, false, `validateRelativeUploadPath MUST reject ${blockedPath}`);
+  }
+
+  // Verify vmFileOps mutating methods enforce assertNotManagedSqlitePath
+  const mutatorChecks = [
+    /async writeFileBytes\([\s\S]{0,400}assertNotManagedSqlitePath\(abs\)/,
+    /async writeFile\([\s\S]{0,400}assertNotManagedSqlitePath\(abs\)/,
+    /async createFile\([\s\S]{0,400}assertNotManagedSqlitePath\(abs\)/,
+    /async createFolder\([\s\S]{0,400}assertNotManagedSqlitePath\(abs\)/,
+    /async renamePath\([\s\S]{0,600}assertNotManagedSqlitePath\(srcAbs\)[\s\S]{0,120}assertNotManagedSqlitePath\(dstAbs\)/,
+    /async deletePath\([\s\S]{0,400}assertNotManagedSqlitePath\(abs\)/,
+    /async duplicateFile\([\s\S]{0,400}assertNotManagedSqlitePath\(/,
+    /async applyUploadedFiles\([\s\S]{0,500}assertNotManagedSqlitePath\(/,
+  ];
+  for (const re of mutatorChecks) {
+    assert.match(appSrc, re, `Missing assertNotManagedSqlitePath guard matching ${re}`);
+  }
+
+  // Extract the exact guard statements from app.js buildGuestPathGuardSh and execute under real sh -e
+  const fnMatch = /function buildGuestPathGuardSh\(targetExpr, absPath\)\s*\{([\s\S]*?)\n\}/.exec(appSrc);
+  assert.ok(fnMatch, "Could not locate buildGuestPathGuardSh in public/app.js");
+  const fnBody = fnMatch[1];
+  assert.ok(fnBody.includes('if [ -L "${targetExpr}" ]'), "Guard must unconditionally check [ -L ]");
+  assert.ok(fnBody.includes('_gp_target="$(realpath -m -- "${targetExpr}")"'), "Guard must unconditionally check realpath -m target");
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "phx-blocker1-"));
+  try {
+    const realTmp = fs.realpathSync(tmpRoot);
+    const wsRoot = path.join(realTmp, "workspace", "app");
+    const dbDir = path.join(realTmp, "data", "databases", "sqlite");
+    const outsideDir = path.join(realTmp, "outside");
+    fs.mkdirSync(path.join(wsRoot, "lib"), { recursive: true });
+    fs.mkdirSync(dbDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const realDb = path.join(dbDir, "example_task_board_dev.db");
+    fs.writeFileSync(realDb, "SQLITE_LIVE_DATA");
+    fs.writeFileSync(path.join(outsideDir, "secret.txt"), "TOP_SECRET");
+    fs.writeFileSync(path.join(wsRoot, "lib", "ok.ex"), "defmodule Ok do end");
+
+    // Managed SQLite symlink inside workspace pointing to /data/databases/sqlite/...
+    const dbLink = path.join(wsRoot, "demo_dev.db");
+    fs.symlinkSync(realDb, dbLink);
+
+    // Symlinked directory escaping workspace
+    const dirLink = path.join(wsRoot, "escape_dir");
+    fs.symlinkSync(outsideDir, dirLink);
+
+    const buildGuardForTestRoot = (targetExpr) =>
+      [
+        `if [ -L "${targetExpr}" ]; then echo "Symlink path blocked" >&2; exit 1; fi`,
+        `_gp_parent="$(realpath -m -- "$(dirname -- "${targetExpr}")")" || exit 1`,
+        `case "$_gp_parent" in ${wsRoot}|${wsRoot}/*) ;; *) echo "Parent path escapes allowed root" >&2; exit 1 ;; esac`,
+        `_gp_target="$(realpath -m -- "${targetExpr}")" || exit 1`,
+        `case "$_gp_target" in ${wsRoot}/*) ;; *) echo "Path escapes allowed root" >&2; exit 1 ;; esac`,
+      ].join("; ") + "; ";
+
+    const env = makePosixShEnv(realTmp);
+    const guard = buildGuardForTestRoot("$1");
+
+    // 1. Reading or overwriting symlinked demo_dev.db MUST fail and preserve live DB contents
+    const resDbRead = spawnSync("sh", ["-e", "-c", `${guard} cat -- "$1"`, "--", dbLink], {
+      env,
+      encoding: "utf8",
+    });
+    assert.notEqual(resDbRead.status, 0, "Symlinked demo_dev.db read MUST be blocked");
+    assert.match(resDbRead.stderr, /Symlink path blocked/i);
+
+    const resDbWrite = spawnSync(
+      "sh",
+      ["-e", "-c", `${guard} printf 'PWNED' > "$1"`, "--", dbLink],
+      { env, encoding: "utf8" }
+    );
+    assert.notEqual(resDbWrite.status, 0, "Symlinked demo_dev.db write MUST be blocked");
+    assert.equal(fs.readFileSync(realDb, "utf8"), "SQLITE_LIVE_DATA");
+
+    // 2. Writing via symlinked parent dir escaping workspace MUST fail
+    const resEscape = spawnSync(
+      "sh",
+      ["-e", "-c", `${guard} printf 'PWNED' > "$1"`, "--", path.join(dirLink, "secret.txt")],
+      { env, encoding: "utf8" }
+    );
+    assert.notEqual(resEscape.status, 0, "Escaping parent symlink MUST be blocked");
+    assert.match(resEscape.stderr, /Parent path escapes allowed root/i);
+    assert.equal(fs.readFileSync(path.join(outsideDir, "secret.txt"), "utf8"), "TOP_SECRET");
+
+    // 3. Legitimate regular file inside workspace MUST succeed
+    const resOk = spawnSync(
+      "sh",
+      ["-e", "-c", `${guard} cat -- "$1"`, "--", path.join(wsRoot, "lib", "ok.ex")],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(resOk.status, 0, `Legitimate file should pass guard: ${resOk.stderr}`);
+    assert.equal(resOk.stdout, "defmodule Ok do end");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+await test("BLOCKER-2: initOpfsWorkspace and deleteDatabase fall back to stopPhoenixProcess when pauseDemoRepo fails (including dbDeleted=true)", async () => {
+  // Case A: initOpfsWorkspace with dbDeleted=true and offline Tidewave (pauseDemoRepo fails)
+  const timelineA = [];
+  const storedDeletedMeta = JSON.stringify({
+    slug: "example_task_board",
+    name: "Task Board",
+    template: "example-sqlite",
+    dbEngine: "sqlite",
+    dbDeleted: true,
+  });
+
+  const ctrlA = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("tidewave offline");
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: storedDeletedMeta, stderr: "" };
+      }
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        timelineA.push("stopPhoenix");
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        timelineA.push("opfsSwap");
+        assert.ok(cmd.includes("DB_DELETED=1"), "Expected DB_DELETED=1 in opfs swap");
+        assert.ok(cmd.includes("demo_dev.db-journal"), "Expected -journal cleanup in opfs swap");
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=0\nSIZE=0\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const initDeletedRes = await ctrlA.initOpfsWorkspace();
+  assert.equal(initDeletedRes.needsRestart, true, "needsRestart MUST be true when stopPhoenixProcess fallback ran even with dbDeleted=true");
+  assert.equal(initDeletedRes.dbRebound, false);
+  const idxStop = timelineA.indexOf("stopPhoenix");
+  const idxSwap = timelineA.indexOf("opfsSwap");
+  assert.ok(idxStop >= 0 && idxStop < idxSwap, `stopPhoenix MUST precede opfsSwap, got: ${timelineA}`);
+  ctrlA.dispose();
+
+  // Case B: deleteDatabase with SQLite when pauseDemoRepo fails -> stopPhoenix BEFORE unlink -> startPhoenixSupervisor (removes PHX_RESTART_FLAG)
+  const timelineB = [];
+  let activeMetaWritten = "";
+  const ctrlB = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("tidewave offline");
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        timelineB.push("stopPhoenix");
+      }
+      if (cmd.includes("demo_dev.db-journal") && cmd.includes("sync")) {
+        timelineB.push("unlinkSqlite");
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) activeMetaWritten = Buffer.from(m[1], "base64").toString("utf8");
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        timelineB.push("startSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        timelineB.push("pollReady");
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=0\nSIZE=0\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const delRes = await ctrlB.deleteDatabase({ timeoutMs: 1000 });
+  assert.equal(delRes.ok, true);
+  assert.equal(JSON.parse(activeMetaWritten).dbDeleted, true);
+  const iStopB = timelineB.indexOf("stopPhoenix");
+  const iUnlinkB = timelineB.indexOf("unlinkSqlite");
+  const iStartB = timelineB.indexOf("startSupervisor");
+  assert.ok(
+    iStopB >= 0 && iStopB < iUnlinkB && iUnlinkB < iStartB,
+    `Expected stopPhoenix -> unlinkSqlite -> startSupervisor, got: ${timelineB}`
+  );
+  ctrlB.dispose();
+});
+
+await test("BLOCKER-3: mutex serializes concurrent lifecycle ops and dispose()/isStale() aborts stale VM work cleanly", async () => {
+  // 1. Mutex serialization check (no overlap between concurrent initOpfsWorkspace & syncWorkspaceToOpfs)
+  const events = [];
+  let activeExecs = 0;
+  let maxConcurrent = 0;
+
+  const ctrlSerial = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    execInVm: async (cmd) => {
+      activeExecs += 1;
+      maxConcurrent = Math.max(maxConcurrent, activeExecs);
+      if (cmd.includes("MODE=SEEDED")) {
+        events.push("init:start");
+        await new Promise((r) => setTimeout(r, 40));
+        events.push("init:end");
+        activeExecs -= 1;
+        return {
+          code: 0,
+          stdout: "MODE=SEEDED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("lib/demo/race.ex")) {
+        events.push("sync:start");
+        await new Promise((r) => setTimeout(r, 15));
+        events.push("sync:end");
+        activeExecs -= 1;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        activeExecs -= 1;
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=1024\n", stderr: "" };
+      }
+      activeExecs -= 1;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await Promise.all([
+    ctrlSerial.initOpfsWorkspace(),
+    ctrlSerial.syncWorkspaceToOpfs(["lib/demo/race.ex"]),
+  ]);
+  assert.equal(maxConcurrent, 1, "Mutex MUST prevent overlapping execInVm operations");
+  assert.deepEqual(events, ["init:start", "init:end", "sync:start", "sync:end"]);
+  ctrlSerial.dispose();
+
+  // 2. Stale/disposed controller aborts mid-initOpfsWorkspace (during pauseDemoRepo) and NEVER touches new VM
+  let staleFlag = false;
+  let swapTouchedAfterDispose = false;
+  let metaTouchedAfterDispose = false;
+  let uiCallbacksAfterDispose = 0;
+  let releasePause = null;
+
+  const ctrlStale = createWorkspaceDbController({
+    isStale: () => staleFlag,
+    onDbChange: () => {
+      if (staleFlag) uiCallbacksAfterDispose += 1;
+    },
+    onServerState: () => {
+      if (staleFlag) uiCallbacksAfterDispose += 1;
+    },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "mcp-session-id": "s1" }),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      // Hold pauseDemoRepo open until test disposes controller
+      await new Promise((r) => {
+        releasePause = r;
+      });
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+          }),
+      };
+    },
+    execInVm: async (cmd) => {
+      if (staleFlag && cmd.includes("MODE=SEEDED")) swapTouchedAfterDispose = true;
+      if (staleFlag && cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        metaTouchedAfterDispose = true;
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const initPromise = ctrlStale.initOpfsWorkspace();
+  // Wait until pauseDemoRepo is in flight
+  for (let i = 0; i < 40 && !releasePause; i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.ok(releasePause, "pauseDemoRepo should be awaiting response");
+
+  // Schedule a debounced sync and then dispose controller (simulating preset switch)
+  ctrlStale.scheduleSyncToOpfs(["lib/demo/stale.ex"], 20);
+  staleFlag = true;
+  ctrlStale.dispose();
+  releasePause();
+
+  await assert.rejects(
+    () => initPromise,
+    (err) => err?.code === "WORKSPACE_DISPOSED"
+  );
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(swapTouchedAfterDispose, false, "Disposed controller MUST NOT execute OPFS swap");
+  assert.equal(metaTouchedAfterDispose, false, "Disposed controller MUST NOT write active_project.json");
+  assert.equal(uiCallbacksAfterDispose, 0, "Disposed controller MUST NOT emit stale UI callbacks");
+
+  // 3. Static wiring check in public/app.js for bootPreset disposal & waitForOpfsWorkspaceReady
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(appSrc.includes("disposeWorkspaceDbInstance()"), "bootPreset must dispose old workspaceDb controller");
+  assert.ok(appSrc.includes("skipWaitWorkspaceInit: true"), "Boot-time restartPhoenixServer must pass skipWaitWorkspaceInit to prevent deadlock");
+  assert.match(appSrc, /btnImportConfirm\.addEventListener[\s\S]{0,600}await waitForOpfsWorkspaceReady\(myGen\)/);
+  assert.match(appSrc, /async function applyProjectTemplate[\s\S]{0,700}await waitForOpfsWorkspaceReady\(myGen\)/);
+  assert.match(appSrc, /async function (?:handle|execute)ResetDatabase[\s\S]{0,900}await waitForOpfsWorkspaceReady\(myGen\)/);
+  assert.match(appSrc, /async function (?:handle|execute)DeleteDatabase[\s\S]{0,500}await waitForOpfsWorkspaceReady\(myGen\)/);
+});
+
+await test("MEDIUM-1: startPostgres strictly validates dbName and prevents command/SQL injection", async () => {
+  const validNames = ["example_task_board_dev", "a", "my_app_123"];
+  for (const name of validNames) {
+    assert.equal(validatePostgresDbName(name), name);
+  }
+
+  const maliciousNames = [
+    "",
+    "foo'; rm -rf / #",
+    "foo$(id)",
+    "foo`id`",
+    "foo; DROP DATABASE postgres;--",
+    "UPPER_CASE",
+    "1starts_with_digit",
+    "has-hyphen",
+    "has space",
+    "a".repeat(64),
+    "foo\nbar",
+  ];
+  for (const bad of maliciousNames) {
+    assert.throws(() => validatePostgresDbName(bad), /Invalid PostgreSQL database name/i);
+  }
+
+  let execCount = 0;
+  const seenCmds = [];
+  const ctrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      execCount += 1;
+      seenCmds.push(cmd);
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=1024\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(
+    () => ctrl.startPostgres({ dbName: "foo'; rm -rf / #" }),
+    /Invalid PostgreSQL database name/i
+  );
+  assert.equal(execCount, 0, "Invalid dbName MUST be rejected BEFORE calling execInVm");
+
+  const ok = await ctrl.startPostgres({ dbName: "clean_app_dev" });
+  assert.equal(ok.ok, true);
+  assert.ok(seenCmds[0].includes("TARGET_DB='clean_app_dev'"), "Expected shell-quoted TARGET_DB");
+  assert.ok(seenCmds[0].includes("-v \"dbname=$TARGET_DB\""), "Expected parameterized psql variable binding");
+  assert.equal(
+    seenCmds[0].includes("datname = 'clean_app_dev'"),
+    false,
+    "Must NOT interpolate dbName directly into SQL string literal"
+  );
+  ctrl.dispose();
+});
+
+await test("MEDIUM-2: fetchInVm forwards second argument init for Tidewave MCP POST calls", async () => {
+  const seenCalls = [];
+  const ctrl = createWorkspaceDbController({
+    execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fetchInVm: async (url, init) => {
+      seenCalls.push({ url, init });
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "mcp-session-id": "vm-sid-1" }),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true, status: "terminated" }) }] },
+          }),
+      };
+    },
+  });
+
+  const res = await ctrl.pauseDemoRepo();
+  assert.equal(res.ok, true);
+  assert.equal(seenCalls.length, 2);
+  assert.equal(seenCalls[0].url, "http://127.0.0.1:4000/tidewave/mcp");
+  assert.equal(seenCalls[0].init?.method, "POST");
+  assert.ok(typeof seenCalls[0].init?.body === "string" && seenCalls[0].init.body.includes("initialize"));
+  assert.equal(seenCalls[1].init?.headers?.["Mcp-Session-Id"], "vm-sid-1");
+  ctrl.dispose();
+
+  // Verify public/app.js forwards init to expectedVm.fetch(url, init)
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.match(
+    appSrc,
+    /fetchInVm:\s*async\s*\(url,\s*init\)\s*=>[\s\S]{0,160}expectedVm\.fetch\(url,\s*init\)/,
+    "public/app.js fetchInVm MUST forward init argument to vm.fetch(url, init)"
+  );
+});
+
+await test("MEDIUM-3: restartPhoenixServer accepts and forwards needCompile cleanly", async () => {
+  const launchCmds = [];
+  const ctrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("phx-server-loop") && cmd.includes("phx_need_compile")) {
+        launchCmds.push(cmd);
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const r1 = await ctrl.restartPhoenix({ fetchDeps: false, needCompile: true });
+  assert.equal(r1.ok, true);
+  assert.ok(launchCmds[0].includes("touch '/tmp/phx_need_compile'"));
+
+  const r2 = await ctrl.restartPhoenix({ fetchDeps: false, needCompile: false });
+  assert.equal(r2.ok, true);
+  assert.ok(launchCmds[1].includes("rm -f '/tmp/phx_need_compile'"));
+  ctrl.dispose();
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.match(
+    appSrc,
+    /async function restartPhoenixServer\(\{[\s\S]{0,160}needCompile = false[\s\S]{0,2400}wdb\.restartPhoenix\(\{[\s\S]{0,200}needCompile: Boolean\(needCompile \|\| fetchDeps\)/
+  );
+  assert.match(
+    appSrc,
+    /btnRestartServer\?\.addEventListener\("click",[\s\S]{0,140}needCompile: true/
+  );
+  assert.match(
+    appSrc,
+    /btnMpRestartPhoenix\?\.addEventListener\("click",[\s\S]{0,160}needCompile: true/
+  );
+  assert.match(
+    appSrc,
+    /const needCompile = initRes\.appBuildCached\s*\?\s*Boolean\(initRes\.needsRecompile\)\s*:\s*Boolean\(initRes\.needsRecompile \|\| initRes\.configChanged \|\| initRes\.codeChanged\)/
+  );
+});
+
+await test("MEDIUM-4: applyTemplate and resetDatabase roll back cleanly and restart supervisor on post-stop failure", async () => {
+  // 1. applyTemplate("blank-sqlite") post-stop failure (mix ecto.migrate fails):
+  //    must snapshot prevProject, wipe all of lib/demo & lib/demo_web in inline fallback,
+  //    then on failure restore prevProject from OPFS, restore PHX_ENV_FILE, and restart supervisor (needCompile=true)
+  const tplActions = [];
+  const ctrlTpl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("phx_fullsync_list")) tplActions.push("syncPrevToOpfs");
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) tplActions.push("stopPhoenix");
+      if (cmd.includes("rm -rf /workspace/app/lib ") || cmd.includes('rm -rf -- "$WORKSPACE_APP/lib"')) tplActions.push("wipeAllLib");
+      if (cmd.includes("phx_rollback_list")) tplActions.push("rollbackRestoreFromOpfs");
+      if (cmd.includes("touch '/tmp/phx_need_compile'") && cmd.includes("rm -f '/tmp/phx_restarting'")) {
+        tplActions.push("rollbackStartSupervisorWithCompile");
+      }
+      if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("mix ecto.create && mix ecto.migrate")) {
+        tplActions.push("migrateFail");
+        return { code: 1, stdout: "", stderr: "migration boom" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const beforeTpl = ctrlTpl.getActiveProject();
+  await ctrlTpl.initOpfsWorkspace();
+  tplActions.length = 0;
+  await assert.rejects(() => ctrlTpl.applyTemplate("blank-sqlite"), /migration boom/);
+  assert.deepEqual(ctrlTpl.getActiveProject(), beforeTpl, "activeProject must revert to prevProject");
+  assert.ok(tplActions.includes("syncPrevToOpfs"), "Must sync prevProject to OPFS before stopping Phoenix");
+  assert.ok(tplActions.includes("wipeAllLib"), "Inline blank template must wipe all of /workspace/app/lib");
+  assert.ok(tplActions.includes("rollbackRestoreFromOpfs"), "Post-stop failure must restore workspace from prevProject OPFS");
+  assert.ok(
+    tplActions.includes("rollbackStartSupervisorWithCompile"),
+    "Post-stop failure must clear PHX_RESTART_FLAG and restart Phoenix supervisor with needCompile=true"
+  );
+  assert.ok(
+    tplActions.indexOf("migrateFail") < tplActions.indexOf("rollbackRestoreFromOpfs") &&
+      tplActions.indexOf("rollbackRestoreFromOpfs") < tplActions.indexOf("rollbackStartSupervisorWithCompile"),
+    `Wrong rollback order: ${tplActions}`
+  );
+  ctrlTpl.dispose();
+
+  // 2. resetDatabase() post-stop failure (mix ecto.migrate fails):
+  //    must remove PHX_RESTART_FLAG and restart supervisor so Phoenix is never left dead
+  const resetActions = [];
+  const ctrlReset = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) resetActions.push("stopPhoenix");
+      if (cmd.includes("ecto.create") && cmd.includes("ecto.migrate")) {
+        resetActions.push("migrateFail");
+        return { code: 1, stdout: "", stderr: "seed crash" };
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        resetActions.push("restartSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(() => ctrlReset.resetDatabase(), /seed crash/);
+  assert.ok(
+    resetActions.indexOf("stopPhoenix") >= 0 &&
+      resetActions.indexOf("stopPhoenix") < resetActions.indexOf("migrateFail") &&
+      resetActions.indexOf("migrateFail") < resetActions.indexOf("restartSupervisor"),
+    `Expected stopPhoenix -> migrateFail -> restartSupervisor, got: ${resetActions}`
+  );
+  ctrlReset.dispose();
+
+  // 3. Real POSIX sh -e test proving inline blank template prep wipes arbitrary stale modules under lib/demo & lib/demo_web
+  const tmpBlank = fs.mkdtempSync(path.join(os.tmpdir(), "phx-blank-wipe-"));
+  try {
+    const ws = path.join(tmpBlank, "workspace", "app");
+    fs.mkdirSync(path.join(ws, "lib", "demo", "custom_ctx"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "lib", "other_ns"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "lib", "demo_web", "live"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "lib", "demo_web", "controllers"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "lib", "demo_web", "components", "layouts"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "priv", "repo", "migrations"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "lib", "demo_web.ex"), "defmodule DemoWeb do end");
+    fs.writeFileSync(path.join(ws, "lib", "demo_web", "endpoint.ex"), "defmodule DemoWeb.Endpoint do end");
+    fs.writeFileSync(path.join(ws, "lib", "demo_web", "router.ex"), "defmodule DemoWeb.Router do end");
+    fs.writeFileSync(path.join(ws, "lib", "demo", "custom_ctx", "stale.ex"), "defmodule Demo.Stale do end");
+    fs.writeFileSync(path.join(ws, "lib", "other_ns", "stale.ex"), "defmodule OtherNs.Stale do end");
+    fs.writeFileSync(path.join(ws, "lib", "demo_web", "live", "stale_live.ex"), "defmodule DemoWeb.StaleLive do end");
+    fs.writeFileSync(path.join(ws, "priv", "repo", "migrations", "001_old.exs"), "# old");
+
+    let capturedPrepScript = "";
+    const ctrlCapture = createWorkspaceDbController({
+      execInVm: async (cmd) => {
+        if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+        if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+          return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+        }
+        if (cmd.includes("_keep_tmp=\"/tmp/phx_blank_keep.$$\"")) {
+          capturedPrepScript = cmd;
+          return { code: 1, stdout: "", stderr: "stop after capture" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await assert.rejects(() => ctrlCapture.applyTemplate("blank-sqlite"), /stop after capture/);
+    ctrlCapture.dispose();
+    assert.ok(capturedPrepScript.length > 0, "Expected to capture inline blank prep script");
+
+    const sandboxed = capturedPrepScript
+      .replaceAll("/opt/phx/app", path.join(tmpBlank, "no_opt_phx_app"))
+      .replaceAll("/workspace/app", ws);
+    const runRes = spawnSync("sh", ["-e", "-c", sandboxed], { encoding: "utf8" });
+    assert.equal(runRes.status, 0, `Inline blank prep script failed: ${runRes.stderr}`);
+    assert.equal(fs.existsSync(path.join(ws, "lib", "demo", "custom_ctx", "stale.ex")), false);
+    assert.equal(fs.existsSync(path.join(ws, "lib", "other_ns", "stale.ex")), false);
+    assert.equal(fs.existsSync(path.join(ws, "lib", "demo_web", "live", "stale_live.ex")), false);
+    assert.equal(fs.existsSync(path.join(ws, "priv", "repo", "migrations", "001_old.exs")), false);
+    assert.equal(fs.existsSync(path.join(ws, "lib", "demo_web.ex")), true);
+    assert.equal(fs.existsSync(path.join(ws, "lib", "demo_web", "endpoint.ex")), true);
+    assert.equal(fs.existsSync(path.join(ws, "lib", "demo_web", "router.ex")), true);
+  } finally {
+    fs.rmSync(tmpBlank, { recursive: true, force: true });
+  }
+});
+
+await test("MEDIUM-5: ensure_dir_replacing_files handles file-to-dir and dir-to-file replacement under real POSIX sh -e", () => {
+  const wsDbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  assert.ok(wsDbSrc.includes("ensure_dir_replacing_files \"$WORKSPACE_APP\" \"$_rel\""));
+  assert.ok(wsDbSrc.includes("ensure_dir_replacing_files \"$PROJ_DIR\" \"$_rel\""));
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "phx-medium5-"));
+  try {
+    const realTmp = fs.realpathSync(tmpRoot);
+    const srcRoot = path.join(realTmp, "src");
+    const dstRoot = path.join(realTmp, "dst");
+    const outsideRoot = path.join(realTmp, "outside");
+    fs.mkdirSync(srcRoot, { recursive: true });
+    fs.mkdirSync(dstRoot, { recursive: true });
+    fs.mkdirSync(outsideRoot, { recursive: true });
+
+    // Scenario 1: File-to-Directory replacement (dst has regular file lib/foo; src has dir lib/foo/sub/bar.ex)
+    fs.mkdirSync(path.join(dstRoot, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(dstRoot, "lib", "foo"), "OLD_REGULAR_FILE");
+    fs.mkdirSync(path.join(srcRoot, "lib", "foo", "sub"), { recursive: true });
+    fs.writeFileSync(path.join(srcRoot, "lib", "foo", "sub", "bar.ex"), "defmodule Bar do end");
+
+    // Scenario 2: Directory-to-File replacement (dst has dir lib/baz/nested/old.ex; src has regular file lib/baz)
+    fs.mkdirSync(path.join(dstRoot, "lib", "baz", "nested"), { recursive: true });
+    fs.writeFileSync(path.join(dstRoot, "lib", "baz", "nested", "old.ex"), "OLD_DIR_CHILD");
+    fs.writeFileSync(path.join(srcRoot, "lib", "baz"), "NOW_A_REGULAR_FILE");
+
+    // Scenario 3: Symlink inside dst pointing outside MUST NOT be traversed or modify outside dir
+    fs.writeFileSync(path.join(outsideRoot, "keep.txt"), "UNTOUCHED");
+    fs.symlinkSync(outsideRoot, path.join(dstRoot, "lib", "evil_link"));
+    fs.mkdirSync(path.join(srcRoot, "lib", "evil_link", "nested"), { recursive: true });
+    fs.writeFileSync(path.join(srcRoot, "lib", "evil_link", "nested", "pwn.ex"), "BAD");
+
+    const env = makePosixShEnv(realTmp);
+    const syncScript = `
+      set -e
+      SRC=${JSON.stringify(srcRoot)}
+      DST=${JSON.stringify(dstRoot)}
+      ${WORKSPACE_SYNC_HELPERS_SH}
+
+      _list="/tmp/phx_m5_test_$$"
+      trap 'rm -f "$_list"' EXIT
+
+      list_project_dirs "$SRC" > "$_list"
+      while IFS= read -r _entry; do
+        _rel="\${_entry#./}"
+        [ -n "$_rel" ] || continue
+        if is_excluded_rel "$_rel"; then continue; fi
+        if is_safe_contained_path "$SRC" "$_rel" && is_safe_contained_path "$DST" "$_rel"; then
+          ensure_dir_replacing_files "$DST" "$_rel"
+        fi
+      done < "$_list"
+
+      list_project_files "$SRC" > "$_list"
+      while IFS= read -r _entry; do
+        _rel="\${_entry#./}"
+        [ -n "$_rel" ] || continue
+        if is_excluded_rel "$_rel"; then continue; fi
+        if ! is_safe_contained_path "$SRC" "$_rel" || ! is_safe_contained_path "$DST" "$_rel"; then
+          continue
+        fi
+        copy_file_atomic_safe "$SRC" "$DST" "$_rel" || true
+      done < "$_list"
+
+      rm -f "$_list"
+      trap - EXIT
+    `;
+
+    const res = spawnSync("sh", ["-e", "-c", syncScript], { env, encoding: "utf8" });
+    assert.equal(res.status, 0, `POSIX sh -e sync script failed: ${res.stderr}`);
+
+    // Verify File-to-Directory replacement succeeded cleanly
+    assert.equal(fs.statSync(path.join(dstRoot, "lib", "foo")).isDirectory(), true);
+    assert.equal(
+      fs.readFileSync(path.join(dstRoot, "lib", "foo", "sub", "bar.ex"), "utf8"),
+      "defmodule Bar do end"
+    );
+
+    // Verify Directory-to-File replacement succeeded cleanly
+    assert.equal(fs.statSync(path.join(dstRoot, "lib", "baz")).isFile(), true);
+    assert.equal(fs.readFileSync(path.join(dstRoot, "lib", "baz"), "utf8"), "NOW_A_REGULAR_FILE");
+
+    // Verify symlink outside target was NEVER modified
+    assert.equal(fs.existsSync(path.join(outsideRoot, "nested")), false);
+    assert.equal(fs.readFileSync(path.join(outsideRoot, "keep.txt"), "utf8"), "UNTOUCHED");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+await test("sw.js isStaticShellPath includes all new workstation paths", () => {
+  const sw = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  for (const p of [
+    'pathname === "/terminal_panel.js"',
+    'pathname === "/hex_picker.js"',
+    'pathname === "/workspace_db.js"',
+    'pathname === "/pkg_proxy.js"',
+    'pathname.startsWith("/vendor/")',
+  ]) {
+    assert.ok(sw.includes(p), `Missing in sw.js isStaticShellPath: ${p}`);
+  }
+});
+
+await test("Vendored xterm assets exist in public/vendor/", () => {
+  for (const name of ["xterm.min.js", "addon-fit.min.js", "xterm.min.css"]) {
+    const full = path.join(ROOT, "public", "vendor", name);
+    const stat = fs.statSync(full);
+    assert.ok(stat.size > 500, `Expected non-empty vendor file: ${name}`);
+  }
+});
+
+console.log("\n=== 6. Round 3 Red Team Combined Fix Pass + API Key Badge Regression Tests ===");
+
+await test("R3 COLD BLOCKER-1 + LOW-3: non-default template / edited application.ex / pruned .ex forces pre-stop, _build/demo wipe, needsRestart & needsRecompile", async () => {
+  // Case A: return visit with blank-sqlite (non-default template) stops Phoenix BEFORE restore, wipes _build/dev/lib/demo, forces restart + recompile
+  const timelineA = [];
+  const blankMeta = JSON.stringify({
+    slug: "example_task_board",
+    name: "Blank LiveView App",
+    template: "blank-sqlite",
+    dbEngine: "sqlite",
+    dbDeleted: false,
+  });
+  let pauseCalledA = false;
+  const ctrlA = createWorkspaceDbController({
+    fetchImpl: async () => {
+      pauseCalledA = true;
+      throw new Error("should not call pauseDemoRepo when Phoenix stopped before restore");
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: blankMeta, stderr: "" };
+      }
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        timelineA.push("stopPhoenix");
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        timelineA.push("opfsRestore");
+        assert.ok(cmd.includes("NON_DEFAULT_TPL=1"), "Expected NON_DEFAULT_TPL=1 for blank-sqlite");
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("rm -rf /workspace/app/_build/dev/lib/demo")) {
+        timelineA.push("wipeDemoBuild");
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const resA = await ctrlA.initOpfsWorkspace();
+  assert.equal(pauseCalledA, false, "Should stop Phoenix directly rather than pausing Demo.Repo on non-default template");
+  assert.equal(resA.needsRecompile, true);
+  assert.equal(resA.needsRestart, true);
+  assert.equal(resA.supervisionChanged, true);
+  assert.equal(resA.stoppedPhoenixBeforeRestore, true);
+  assert.deepEqual(
+    timelineA,
+    ["stopPhoenix", "opfsRestore", "wipeDemoBuild"],
+    `Expected stopPhoenix -> opfsRestore -> wipeDemoBuild, got: ${timelineA}`
+  );
+  ctrlA.dispose();
+
+  // Case B: default example-sqlite where SUPERVISION_CHANGED=1 is discovered during restore (e.g. edited application.ex or pruned .ex):
+  // must stop Phoenix AFTER restore discovers SUPERVISION_CHANGED=1 and BEFORE wiping _build/dev/lib/demo, and skip resumeDemoRepo
+  const timelineB = [];
+  let resumeCalledB = false;
+  const ctrlB = createWorkspaceDbController({
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "mcp-session-id": "r3-b1" }),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      const code = body.params?.arguments?.code || "";
+      if (code.includes("terminate_child")) timelineB.push("pauseDemoRepo");
+      if (code.includes("restart_child")) resumeCalledB = true;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+          }),
+      };
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        timelineB.push("opfsRestore");
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        timelineB.push("stopPhoenix");
+      }
+      if (cmd.includes("rm -rf /workspace/app/_build/dev/lib/demo")) {
+        timelineB.push("wipeDemoBuild");
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const resB = await ctrlB.initOpfsWorkspace();
+  assert.equal(resB.supervisionChanged, true);
+  assert.equal(resB.needsRecompile, true);
+  assert.equal(resB.needsRestart, true);
+  assert.equal(resumeCalledB, false, "Must NOT call resumeDemoRepo after stopping Phoenix for supervision change");
+  assert.deepEqual(
+    timelineB,
+    ["pauseDemoRepo", "opfsRestore", "stopPhoenix", "wipeDemoBuild"],
+    `Expected pauseDemoRepo -> opfsRestore -> stopPhoenix -> wipeDemoBuild, got: ${timelineB}`
+  );
+  ctrlB.dispose();
+
+  // Case C: Real POSIX sh -e test proving restore script sets SUPERVISION_CHANGED=1 when
+  // (1) lib/demo/application.ex is modified, or (2) lib/demo/board_state.ex is pruned,
+  // and keeps SUPERVISION_CHANGED=0 when only lib/demo_web/live/home_live.ex is modified
+  let capturedRestoreScript = "";
+  const ctrlCapture = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        capturedRestoreScript = cmd;
+        return {
+          code: 0,
+          stdout: "MODE=SEEDED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=0\nSIZE=0\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlCapture.initOpfsWorkspace();
+  ctrlCapture.dispose();
+  assert.ok(capturedRestoreScript.length > 0, "Expected to capture OPFS restore shell script");
+
+  const tmpSup = fs.mkdtempSync(path.join(os.tmpdir(), "phx-r3-sup-"));
+  try {
+    const realTmp = fs.realpathSync(tmpSup);
+    const env = makePosixShEnv(realTmp);
+    const runRestoreScenario = (setupFn) => {
+      const caseDir = fs.mkdtempSync(path.join(realTmp, "case-"));
+      const ws = path.join(caseDir, "ws");
+      const proj = path.join(caseDir, "proj");
+      const sqlDir = path.join(caseDir, "sqlite");
+      const sqlDb = path.join(sqlDir, "demo.db");
+      fs.mkdirSync(path.join(ws, "lib", "demo"), { recursive: true });
+      fs.mkdirSync(path.join(ws, "lib", "demo_web", "live"), { recursive: true });
+      fs.mkdirSync(path.join(proj, "lib", "demo"), { recursive: true });
+      fs.mkdirSync(path.join(proj, "lib", "demo_web", "live"), { recursive: true });
+      fs.mkdirSync(sqlDir, { recursive: true });
+      fs.writeFileSync(path.join(ws, "mix.exs"), "mix1");
+      fs.writeFileSync(path.join(proj, "mix.exs"), "mix1");
+      fs.writeFileSync(path.join(ws, "lib", "demo", "application.ex"), "app_v1");
+      fs.writeFileSync(path.join(proj, "lib", "demo", "application.ex"), "app_v1");
+      fs.writeFileSync(path.join(ws, "lib", "demo", "board_state.ex"), "board_v1");
+      fs.writeFileSync(path.join(proj, "lib", "demo", "board_state.ex"), "board_v1");
+      fs.writeFileSync(path.join(ws, "lib", "demo_web", "live", "home_live.ex"), "home_v1");
+      fs.writeFileSync(path.join(proj, "lib", "demo_web", "live", "home_live.ex"), "home_v1");
+      setupFn({ ws, proj });
+      const sandboxed = capturedRestoreScript
+        .replaceAll("'/workspace/app'", JSON.stringify(ws))
+        .replaceAll("'/data/projects/example_task_board'", JSON.stringify(proj))
+        .replaceAll("'/data/databases/sqlite/example_task_board_dev.db'", JSON.stringify(sqlDb))
+        .replaceAll("'/data/databases/sqlite'", JSON.stringify(sqlDir))
+        .replaceAll("/opt/phx/app/mix.exs", path.join(caseDir, "no_opt_mix.exs"));
+      const r = spawnSync("sh", ["-e", "-c", sandboxed], { env, encoding: "utf8" });
+      assert.equal(r.status, 0, `Restore script failed: ${r.stderr}`);
+      return r.stdout;
+    };
+
+    const outHomeOnly = runRestoreScenario(({ proj }) => {
+      fs.writeFileSync(path.join(proj, "lib", "demo_web", "live", "home_live.ex"), "home_v2");
+    });
+    assert.ok(outHomeOnly.includes("CODE_CHANGED=1"));
+    assert.ok(outHomeOnly.includes("SUPERVISION_CHANGED=0"), `Regular LiveView edit should keep SUPERVISION_CHANGED=0: ${outHomeOnly}`);
+
+    const outAppEdit = runRestoreScenario(({ proj }) => {
+      fs.writeFileSync(path.join(proj, "lib", "demo", "application.ex"), "app_v2");
+    });
+    assert.ok(outAppEdit.includes("SUPERVISION_CHANGED=1"), `Editing application.ex must set SUPERVISION_CHANGED=1: ${outAppEdit}`);
+
+    const outPrunedEx = runRestoreScenario(({ proj }) => {
+      fs.rmSync(path.join(proj, "lib", "demo", "board_state.ex"));
+    });
+    assert.ok(outPrunedEx.includes("SUPERVISION_CHANGED=1"), `Pruning lib/demo/board_state.ex must set SUPERVISION_CHANGED=1: ${outPrunedEx}`);
+  } finally {
+    fs.rmSync(tmpSup, { recursive: true, force: true });
+  }
+});
+
+await test("R3 CONTEXT M-1: initOpfsWorkspace failure in persistActiveProjectMeta restarts Phoenix supervisor or resumes Demo.Repo cleanly", async () => {
+  // Case A: stopPhoenixForSqlite ran, then persistActiveProjectMeta fails -> must restart supervisor & clear PHX_RESTART_FLAG
+  const actionsA = [];
+  const ctrlA = createWorkspaceDbController({
+    fetchImpl: async () => {
+      throw new Error("offline");
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        actionsA.push("stopPhoenix");
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        actionsA.push("opfsSwap");
+        return {
+          code: 0,
+          stdout: "MODE=SEEDED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        actionsA.push("persistMetaFail");
+        return { code: 1, stdout: "", stderr: "disk full on active_project.json" };
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        actionsA.push("recoverStartSupervisor");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(() => ctrlA.initOpfsWorkspace(), /disk full on active_project\.json/);
+  assert.deepEqual(
+    actionsA,
+    ["stopPhoenix", "opfsSwap", "persistMetaFail", "stopPhoenix", "recoverStartSupervisor"],
+    `Expected defensive stopPhoenix + supervisor recovery after persistActiveProjectMeta failure, got: ${actionsA}`
+  );
+  ctrlA.dispose();
+
+  // Case B: repoPaused succeeded, resumeDemoRepo failed (dbRebound=false), then persistActiveProjectMeta threw -> must best-effort retry resumeDemoRepo in catch
+  let resumeAttempts = 0;
+  const ctrlB = createWorkspaceDbController({
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "mcp-session-id": "r3-m1" }),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      const code = body.params?.arguments?.code || "";
+      if (code.includes("restart_child")) {
+        resumeAttempts += 1;
+        if (resumeAttempts === 1) {
+          throw new Error("transient mcp glitch");
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+          }),
+      };
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return {
+          code: 0,
+          stdout: "MODE=SEEDED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        return { code: 1, stdout: "", stderr: "meta write failed" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(() => ctrlB.initOpfsWorkspace(), /meta write failed/);
+  assert.equal(resumeAttempts, 2, "Catch block must retry resumeDemoRepo when repoPaused && !dbRebound");
+  ctrlB.dispose();
+});
+
+await test("R3 COLD BLOCKER-2 + CONTEXT M-2 + COLD MEDIUM-5 + COLD LOW-2: atomic template commit-after-restart, WAL backup, standalone restart recovery, and switchProject rollback", async () => {
+  // 1. applyTemplate failing during _restartPhoenixInternal (mix deps.get / compile fails):
+  //    MUST NOT write nextProject to active_project.json, MUST NOT overwrite OPFS project dir with failed template,
+  //    MUST checkpoint SQLite WAL before stopping & use sqlite3 .backup, MUST roll back & restart supervisor
+  const timeline = [];
+  let wroteNextProjectMeta = false;
+  let syncedNextTemplateToOpfs = false;
+  let afterDepsFail = false;
+
+  const ctrlTplFail = createWorkspaceDbController({
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "mcp-session-id": "r3-b2" }),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      const code = body.params?.arguments?.code || "";
+      if (code.includes("PRAGMA wal_checkpoint(TRUNCATE)")) {
+        timeline.push("checkpointSqliteViaRepo");
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+          }),
+      };
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=2048\n", stderr: "" };
+      }
+      if (cmd.includes("phx_fullsync_list")) {
+        if (afterDepsFail) syncedNextTemplateToOpfs = true;
+        timeline.push("syncToOpfs");
+      }
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        timeline.push("stopPhoenix");
+      }
+      if (cmd.includes('sqlite3 "$SRC" ".backup')) {
+        timeline.push("sqliteWalBackup");
+      }
+      if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+      if (cmd.includes("[ -d /workspace/app/deps/postgrex ]")) return { code: 0, stdout: "NO\n", stderr: "" };
+      if (cmd.includes("mix deps.get") && cmd.includes("mix compile")) {
+        timeline.push("depsGetFail");
+        afterDepsFail = true;
+        return { code: 1, stdout: "", stderr: "hex offline boom" };
+      }
+      if (cmd.includes("phx_rollback_list")) {
+        timeline.push("rollbackRestoreFromOpfs");
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) {
+          const meta = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+          if (meta.template === "blank-postgres") wroteNextProjectMeta = true;
+          timeline.push(`persistMeta:${meta.template}`);
+        }
+      }
+      if (cmd.includes("touch '/tmp/phx_need_compile'") && cmd.includes("rm -f '/tmp/phx_restarting'")) {
+        timeline.push("rollbackStartSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const prevProj = ctrlTplFail.getActiveProject();
+  await assert.rejects(() => ctrlTplFail.applyTemplate("blank-postgres"), /mix deps\.get \/ compile exited with code 1/);
+  assert.deepEqual(ctrlTplFail.getActiveProject(), prevProj, "activeProject must revert to prevProject");
+  assert.equal(wroteNextProjectMeta, false, "MUST NOT persist nextProject meta before restart succeeds");
+  assert.equal(syncedNextTemplateToOpfs, false, "MUST NOT overwrite OPFS project dir with failed template");
+  assert.ok(timeline.includes("checkpointSqliteViaRepo"), "Must checkpoint SQLite WAL before stopping Phoenix");
+  assert.ok(timeline.includes("sqliteWalBackup"), "Must take sqlite3 .backup after stopping Phoenix");
+  assert.ok(
+    timeline.indexOf("checkpointSqliteViaRepo") < timeline.indexOf("stopPhoenix") &&
+      timeline.indexOf("stopPhoenix") < timeline.indexOf("sqliteWalBackup") &&
+      timeline.indexOf("depsGetFail") < timeline.indexOf("rollbackRestoreFromOpfs") &&
+      timeline.indexOf("rollbackRestoreFromOpfs") < timeline.indexOf("rollbackStartSupervisor"),
+    `Unexpected timeline order: ${timeline}`
+  );
+  ctrlTplFail.dispose();
+
+  // 2. applyTemplate failing in _syncWorkspaceToOpfsInternal BEFORE committed = true (Cold L-3):
+  //    MUST roll back cleanly to prevProject and restart supervisor so Phoenix & OPFS stay consistent
+  let syncCalls = 0;
+  let supervisorStarts = 0;
+  const ctrlPostCommit = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+      if (cmd.includes("phx_fullsync_list")) {
+        syncCalls += 1;
+        if (syncCalls === 2) {
+          return { code: 1, stdout: "", stderr: "opfs sync quota error" };
+        }
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        supervisorStarts += 1;
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=1024\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlPostCommit.initOpfsWorkspace();
+  syncCalls = 0;
+  supervisorStarts = 0;
+  await assert.rejects(() => ctrlPostCommit.applyTemplate("blank-sqlite"), /opfs sync quota error/);
+  assert.equal(
+    ctrlPostCommit.getActiveProject().template,
+    "example-sqlite",
+    "activeProject must revert to prevProject when post-restart OPFS sync fails before commit"
+  );
+  assert.equal(
+    supervisorStarts,
+    2,
+    "Rollback after OPFS sync failure must stop next template and restart prevProject supervisor cleanly"
+  );
+  ctrlPostCommit.dispose();
+
+  // 3. Standalone restartPhoenix failure on mix deps.get must restart supervisor best-effort (never leave phx-server-loop dead)
+  const standaloneEvents = [];
+  const standaloneStates = [];
+  const ctrlStandalone = createWorkspaceDbController({
+    onServerState: (s) => standaloneStates.push(s),
+    execInVm: async (cmd) => {
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) standaloneEvents.push("stopPhoenix");
+      if (cmd.includes("mix deps.get") && cmd.includes("mix compile")) {
+        standaloneEvents.push("depsFail");
+        return { code: 1, stdout: "", stderr: "compile error" };
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        standaloneEvents.push("recoverSupervisor");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const failRestart = await ctrlStandalone.restartPhoenix({ fetchDeps: true });
+  assert.equal(failRestart.ok, false);
+  assert.equal(standaloneStates[standaloneStates.length - 1], "error");
+  assert.deepEqual(
+    standaloneEvents,
+    ["stopPhoenix", "depsFail", "stopPhoenix", "recoverSupervisor"],
+    `Standalone restartPhoenix failure must defensively stop & recover supervisor: ${standaloneEvents}`
+  );
+  ctrlStandalone.dispose();
+
+  // 4. switchProject (Context M-1): stops Phoenix before wiping _build, defers active_project.json commit, reverts & starts single rollback supervisor on failure
+  const swEvents = [];
+  const ctrlSw = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) swEvents.push("stopPhoenix");
+      if (cmd.includes("rm -rf /workspace/app/_build/dev/lib/demo")) swEvents.push("wipeDemoBuild");
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) {
+          const meta = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+          swEvents.push(`meta:${meta.slug}`);
+        }
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        swEvents.push("initFail");
+        return { code: 1, stdout: "", stderr: "corrupt target project" };
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        swEvents.push("restartSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await assert.rejects(() => ctrlSw.switchProject("other_app"), /corrupt target project/);
+  assert.equal(ctrlSw.getActiveProject().slug, "example_task_board");
+  assert.equal(
+    swEvents.includes("meta:other_app"),
+    false,
+    `switchProject must NOT write target active_project.json before restart succeeds: ${swEvents}`
+  );
+  assert.equal(
+    swEvents.filter((e) => e === "restartSupervisor").length,
+    1,
+    `switchProject failure must spawn exactly ONE rollback supervisor (zero dual supervisor): ${swEvents}`
+  );
+  assert.ok(
+    swEvents.indexOf("stopPhoenix") >= 0 &&
+      swEvents.indexOf("stopPhoenix") < swEvents.indexOf("wipeDemoBuild") &&
+      swEvents.indexOf("wipeDemoBuild") < swEvents.indexOf("initFail") &&
+      swEvents.indexOf("initFail") < swEvents.indexOf("meta:example_task_board") &&
+      swEvents.indexOf("meta:example_task_board") < swEvents.lastIndexOf("restartSupervisor"),
+    `Unexpected switchProject rollback order: ${swEvents}`
+  );
+  ctrlSw.dispose();
+});
+
+await test("R3 COLD MEDIUM-1 & MEDIUM-2: blank-postgres backs up & drops+recreates DB; deleted Postgres DB is never resurrected", async () => {
+  // Case A: Re-applying blank-postgres on an existing Postgres project dumps backup -> drops+recreates -> restores on failure -> cleans backup in finally
+  const pgTimeline = [];
+  const pgMeta = JSON.stringify({
+    slug: "my_pg_app",
+    name: "PG App",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: false,
+  });
+
+  const ctrlPg = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: pgMeta, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      if (cmd.includes("pg_dump") && cmd.includes("/tmp/phx_prev_pg_backup.sql")) {
+        pgTimeline.push("pgDumpBackup");
+      } else if (cmd.includes("pg-drop-db") && cmd.includes("pg-ensure-db") && !cmd.includes("/tmp/phx_prev_pg_backup.sql")) {
+        pgTimeline.push("pgDropAndRecreate");
+      } else if (cmd.includes("psql") && cmd.includes("-d \"$TARGET_DB\" -f '/tmp/phx_prev_pg_backup.sql'")) {
+        pgTimeline.push("pgRollbackRestore");
+      } else if (cmd.includes("rm -f") && cmd.includes("'/tmp/phx_prev_pg_backup.sql'")) {
+        pgTimeline.push("pgBackupCleanup");
+      }
+      if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+      if (cmd.includes("[ -d /workspace/app/deps/postgrex ]")) return { code: 0, stdout: "YES\n", stderr: "" };
+      if (cmd.includes("mix compile && mix ecto.migrate")) {
+        pgTimeline.push("pgMigrateFail");
+        return { code: 1, stdout: "", stderr: "pg migration boom" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await ctrlPg.initOpfsWorkspace();
+  await assert.rejects(() => ctrlPg.applyTemplate("blank-postgres"), /pg migration boom/);
+  assert.deepEqual(
+    pgTimeline,
+    ["pgDumpBackup", "pgDropAndRecreate", "pgMigrateFail", "pgRollbackRestore", "pgBackupCleanup"],
+    `Expected pgDumpBackup -> pgDropAndRecreate -> pgMigrateFail -> pgRollbackRestore -> pgBackupCleanup, got: ${pgTimeline}`
+  );
+  ctrlPg.dispose();
+
+  // Case B: Deleted Postgres DB MUST NOT be resurrected by startPostgres() or downloadDatabase()
+  const deletedPgMeta = JSON.stringify({
+    slug: "my_pg_app",
+    name: "PG App",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: true,
+  });
+  let sawEnsureDb = false;
+  let startPgCalledDuringDownload = false;
+  let inDownloadPhase = false;
+
+  const ctrlDelPg = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: deletedPgMeta, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_OK")) {
+        if (inDownloadPhase) startPgCalledDuringDownload = true;
+        if (cmd.includes("pg-ensure-db")) sawEnsureDb = true;
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=0\nSIZE=0\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await ctrlDelPg.initOpfsWorkspace();
+  await ctrlDelPg.startPostgres();
+  assert.equal(sawEnsureDb, false, "startPostgres() with default args MUST NOT run pg-ensure-db when dbDeleted=true");
+
+  inDownloadPhase = true;
+  await assert.rejects(() => ctrlDelPg.downloadDatabase(), /Database has been deleted/);
+  assert.equal(startPgCalledDuringDownload, false, "downloadDatabase() MUST throw immediately without starting Postgres when dbDeleted=true");
+  ctrlDelPg.dispose();
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(
+    appSrc.includes("wdb.switchDatabaseEngine(targetEngine") ||
+      appSrc.includes("wdb.startPostgres({ ensureDb: !wdb.getActiveProject?.()?.dbDeleted })"),
+    "app.js database switch wiring must route through wdb.switchDatabaseEngine or guarded wdb.startPostgres"
+  );
+});
+
+await test("R3 COLD BLOCKER-3 + MEDIUM-3 + MEDIUM-4: serialized VM teardown, terminal rebind order, and async dock restore guards", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const wbSrc = fs.readFileSync(path.join(ROOT, "public", "editor_workbench.js"), "utf8");
+
+  // COLD BLOCKER-3: activeTeardownPromise + per-VM activeVmState.initDone + teardownVm isStale guard
+  assert.ok(appSrc.includes("let activeTeardownPromise = null;"), "Missing activeTeardownPromise in app.js");
+  assert.ok(appSrc.includes("let activeVmState = null;"), "Missing per-VM activeVmState in app.js");
+  assert.ok(
+    /if\s*\(activeTeardownPromise\)\s*\{\s*await activeTeardownPromise;/.test(appSrc) &&
+      /await teardownActiveVm\(\);\s*if\s*\(myGen !== bootGen\)\s*return;/.test(appSrc),
+    "bootPreset must serialize VM teardown via activeTeardownPromise and re-check bootGen"
+  );
+  assert.ok(
+    appSrc.includes("vm !== expectedVm && teardownVm !== expectedVm"),
+    "getWorkspaceDb isStale must allow active teardown flushSync/stopPostgres to finish cleanly"
+  );
+
+  // COLD MEDIUM-3: rebindAllTerminals MUST NOT be called immediately after attachPkgProxy; MUST run inside opfsWorkspaceTask after initOpfsWorkspace
+  assert.equal(
+    /attachPkgProxy\([\s\S]{0,400}\);\s*\n\s*rebindAllTerminals\(\);/.test(appSrc),
+    false,
+    "rebindAllTerminals() must NOT run before opfsWorkspaceTask mounts /data"
+  );
+  assert.match(
+    appSrc,
+    /initRes = await wdb\.initOpfsWorkspace\(\);[\s\S]{0,1600}finally\s*\{[\s\S]{0,250}rebindAllTerminals\([^)]*\);/,
+    "rebindAllTerminals() must run after wdb.initOpfsWorkspace() in opfsWorkspaceTask"
+  );
+  assert.match(
+    appSrc,
+    /async function openNewTerminalPanel[\s\S]{0,800}await waitForOpfsWorkspaceReady\(myGen\)/,
+    "openNewTerminalPanel must await waitForOpfsWorkspaceReady(myGen)"
+  );
+
+  // COLD MEDIUM-4: openNewTerminalPanel & restoreFilePanel check dock.isPanelOpen & generation before creating PTY / CM6 view
+  const openTermIdx = appSrc.indexOf("async function openNewTerminalPanel");
+  const createTermIdx = appSrc.indexOf("const session = createTerminalSession", openTermIdx);
+  assert.ok(openTermIdx >= 0 && createTermIdx > openTermIdx);
+  const openTermBodyBeforeCreate = appSrc.slice(openTermIdx, createTermIdx);
+  assert.ok(
+    openTermBodyBeforeCreate.includes("if (!open && !dock.isPanelOpen("),
+    "openNewTerminalPanel must check dock.isPanelOpen before creating terminal session"
+  );
+  assert.ok(
+    openTermBodyBeforeCreate.includes("myGen !== bootGen"),
+    "openNewTerminalPanel must check bootGen before creating terminal session"
+  );
+  assert.match(
+    wbSrc,
+    /async function restoreFilePanel\(panelId\)\s*\{[\s\S]{0,400}const myCacheGen = cacheGen;[\s\S]{0,300}myCacheGen !== cacheGen \|\| !dock\.isPanelOpen\(panelId\)/,
+    "restoreFilePanel must guard against cacheGen change and closed panel before building CM6 view"
+  );
+});
+
+await test("R3 USER REQUEST: API Key saved green checkmark badge wired in ide.html, app.css, and app.js", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  assert.ok(htmlSrc.includes('id="ai-key-input-wrap"'), "Missing #ai-key-input-wrap in ide.html");
+  assert.ok(htmlSrc.includes('id="ai-key-saved-badge"'), "Missing #ai-key-saved-badge in ide.html");
+  assert.ok(htmlSrc.includes('fill="#e4e4e7"'), "Missing monochrome white circle fill #e4e4e7 SVG in ide.html");
+  assert.ok(htmlSrc.includes('d="M4.7 8.2L7 10.5L11.5 5.7"'), "Missing checkmark SVG path in ide.html");
+
+  assert.ok(cssSrc.includes(".ai-key-input-wrap"), "Missing .ai-key-input-wrap CSS");
+  assert.ok(cssSrc.includes(".ai-key-saved-badge"), "Missing .ai-key-saved-badge CSS");
+  assert.ok(cssSrc.includes(".ai-key-input-wrap.has-saved-key .ai-key-input"), "Missing .has-saved-key input padding CSS");
+  assert.ok(cssSrc.includes(".ai-key-input-wrap.has-saved-key .ai-key-input::placeholder"), "Missing .has-saved-key placeholder CSS");
+
+  assert.ok(appSrc.includes('aiKeyInputWrapEl = $("ai-key-input-wrap")'), "Missing aiKeyInputWrapEl ref in app.js");
+  assert.ok(appSrc.includes('aiKeySavedBadgeEl = $("ai-key-saved-badge")'), "Missing aiKeySavedBadgeEl ref in app.js");
+  assert.ok(appSrc.includes('aiKeyInputWrapEl.classList.toggle("has-saved-key", showSavedBadge)'), "Missing .has-saved-key toggle in syncModalKeyField");
+  assert.ok(appSrc.includes('aiKeySavedBadgeEl.classList.toggle("hidden", !showSavedBadge)'), "Missing badge hidden toggle in syncModalKeyField");
+  assert.match(appSrc, /llmKeyEl\?\.addEventListener\("input",[\s\S]{0,160}syncModalKeyField/, "Missing llmKeyEl input listener");
+});
+
+await test("R3 LOW CLEANUPS (L-1..L-4, LOW-1, LOW-5, LOW-6): SQLite sidecar segments, guards, upload sync, rename sync, and zero banned UI punctuation", () => {
+  // Context L-1: sidecar directories like demo_dev.db-wal/foo.ex blocked
+  for (const bad of ["demo_dev.db-wal/foo.ex", "demo_dev.db-shm/bar.ex", "demo_dev.db-journal/baz.ex"]) {
+    assert.equal(validateRelativeUploadPath(bad).ok, false, `Expected blocked: ${bad}`);
+  }
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.match(
+    appSrc,
+    /function isManagedSqliteWorkspacePath[\s\S]{0,400}\/\^demo_dev\\\.db\(\?:-\(\?:wal\|shm\|journal\)\)\?\$\/\.test\(firstSegLower\)/,
+    "isManagedSqliteWorkspacePath must block sidecar firstSegLower"
+  );
+
+  // Context L-3: myGen & WORKSPACE_DISPOSED guards in catch blocks
+  for (const fnName of [
+    "async function applyProjectTemplate",
+    "async function restartPhoenixServer",
+    "async function executeResetDatabase",
+    "async function executeDeleteDatabase",
+    "async function handleSwitchDatabaseEngine",
+  ]) {
+    const idx = appSrc.indexOf(fnName);
+    assert.ok(idx >= 0, `Missing ${fnName}`);
+    const slice = appSrc.slice(idx, idx + 5200);
+    assert.ok(
+      slice.includes('myGen !== bootGen || err?.code === "WORKSPACE_DISPOSED"'),
+      `${fnName} catch must guard myGen !== bootGen || err?.code === "WORKSPACE_DISPOSED"`
+    );
+  }
+
+  // Context L-4: duplicateFile uses buildGuestPathGuardSh and [ -e "$1" ] || [ -L "$1" ]
+  assert.match(
+    appSrc,
+    /async duplicateFile\(relPath\)[\s\S]{0,1100}buildGuestPathGuardSh\("\$1", abs\)[\s\S]{0,220}\[ -e "\$1" \] \|\| \[ -L "\$1" \]/,
+    "duplicateFile must prefix existence check with buildGuestPathGuardSh and test [ -e ] || [ -L ]"
+  );
+
+  // Cold LOW-5: applyUploadedFiles syncs open editors & LSP and distinguishes /mnt/local
+  assert.match(
+    appSrc,
+    /async applyUploadedFiles\([\s\S]{0,1200}workbenchInstance\?\.syncExternalFile\(destRel, text\)[\s\S]{0,400}expertLspInstance\?\.syncExternalWrites\(lspWrites\)/,
+    "applyUploadedFiles must sync uploaded text files to workbench and Expert LSP"
+  );
+  assert.ok(
+    appSrc.includes("Saved ${countLabel} to mounted folder"),
+    "applyUploadedFiles must label /mnt/local uploads as saved to mounted folder"
+  );
+
+  // Cold LOW-6: renamePath syncs OPFS whenever EITHER srcAbs or dstAbs is under /workspace/app/
+  assert.match(
+    appSrc,
+    /const srcInWorkspace = srcAbs\.startsWith\("\/workspace\/app\/"\);\s*const dstInWorkspace = dstAbs\.startsWith\("\/workspace\/app\/"\);\s*if\s*\(\(srcInWorkspace \|\| dstInWorkspace\)/,
+    "renamePath must sync OPFS when either source or destination is under /workspace/app/"
+  );
+
+  // Cold LOW-1: zero banned punctuation (—, –, ·, ：) in user-facing UI strings & cleaned error/copy strings
+  assert.equal(
+    formatProfileEndpointSub({ apiFormat: "openai_chat", baseUrl: "https://api.openai.com/v1" }),
+    "api.openai.com (OpenAI Chat)"
+  );
+  const geminiOpts = getReasoningEffortOptions({
+    provider: "gemini",
+    apiFormat: "gemini",
+    model: "gemini-3.1-pro",
+  });
+  for (const opt of geminiOpts) {
+    assert.equal(/[—–·：:]/.test(opt.sub), false, `Forbidden punctuation in Gemini effort sub: ${opt.sub}`);
+  }
+
+  const hexSrc = fs.readFileSync(path.join(ROOT, "public", "hex_picker.js"), "utf8");
+  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const wsSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const erofsSrc = fs.readFileSync(path.join(ROOT, "scripts", "build_expert_and_phx_erofs.mjs"), "utf8");
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must have zero —, –, ·, ：");
+  assert.equal(hexSrc.includes("Invalid package version:"), false);
+  assert.equal(hexSrc.includes("Invalid Hex package name"), true);
+  assert.equal(hexSrc.includes('": must match'), false);
+  assert.equal(hexSrc.includes("Unsafe version requirement:"), false);
+  assert.equal(hexSrc.includes("Invalid Hex version requirement:"), false);
+  assert.equal(dbvSrc.includes("Tidewave output:"), false);
+  assert.equal(dbvSrc.includes("Tidewave MCP HTTP ${res.status}:"), false);
+  assert.equal(wsSrc.includes('"Error: "'), false);
+  assert.equal(wsSrc.includes("DB: {@db_status}"), false);
+  assert.equal(erofsSrc.includes("Phoenix LiveView ·"), false);
+  assert.equal(erofsSrc.includes("Adapter: Ecto.Adapters.SQLite3"), false);
+  assert.equal(erofsSrc.includes("SQLite unavailable:"), false);
+  assert.equal(erofsSrc.includes("Connection error:"), false);
+  assert.equal(appSrc.includes("Blocked disallowed import URL scheme:"), false);
+  assert.equal(appSrc.includes("rejected: ${rawPath}"), false);
+});
+
+console.log("\n=== 7. AI Panel & Provider Settings UX Tests ===");
+
+await test("Task 1: Tidewave browser_eval / tidewave__browser_eval filtered from MCP & LLM tool list", async () => {
+  assert.equal(isBlockedTidewaveTool("browser_eval"), true);
+  assert.equal(isBlockedTidewaveTool("tidewave__browser_eval"), true);
+  assert.equal(isBlockedTidewaveTool("  BROWSER_EVAL "), true);
+  assert.equal(isBlockedTidewaveTool("project_eval"), false);
+  assert.equal(isBlockedTidewaveTool("tidewave__project_eval"), false);
+  assert.equal(isBlockedTidewaveTool("cdp_eval"), false);
+
+  const sampleTools = [
+    { name: "project_eval", description: "Run Elixir" },
+    { name: "browser_eval", description: "Should be filtered" },
+    { name: "tidewave__browser_eval", description: "Should also be filtered" },
+    { name: "execute_sql_query", description: "Run SQL" },
+  ];
+  const filtered = filterTidewaveTools(sampleTools);
+  assert.deepEqual(
+    filtered.map((t) => t.name),
+    ["project_eval", "execute_sql_query"]
+  );
+
+  // Verify TidewaveMcpClient.connect() strips browser_eval from live JSON-RPC tools/list
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.method === "initialize") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "mcp-session-id": "tw-filter-test" }),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+      };
+    }
+    if (body.method === "tools/list") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: sampleTools } }),
+      };
+    }
+    throw new Error(`Unexpected MCP method ${body.method}`);
+  };
+  try {
+    const client = new TidewaveMcpClient("/__vm/4000/tidewave/mcp");
+    const tools = await client.connect();
+    assert.deepEqual(
+      tools.map((t) => t.name),
+      ["project_eval", "execute_sql_query"]
+    );
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+
+  // Verify formatToolSummaryHint returns clean single-line hints without prose colons
+  assert.equal(
+    formatToolSummaryHint("vm_write_file", { path: "lib/demo_web/live/home_live.ex", content: "defmodule X" }),
+    "lib/demo_web/live/home_live.ex"
+  );
+  assert.equal(formatToolSummaryHint("live_debugger_get_state", { pid: "0.512.0" }), "0.512.0");
+  assert.equal(
+    formatToolSummaryHint("live_debugger_get_trace_detail", { pid: "0.512.0", trace_id: -3 }),
+    "0.512.0 #-3"
+  );
+  assert.equal(formatToolSummaryHint("hexdocs_llms_txt", { package: "phoenix_live_view", page: "assigns" }), "phoenix_live_view/assigns");
+  assert.equal(formatToolSummaryHint("vm_list_files", {}), "");
+
+  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  assert.ok(agentSrc.includes("twTools = filterTidewaveTools(rawTwTools)"), "runAgentTurn must filter rawTwTools");
+  assert.ok(agentSrc.includes("if (isBlockedTidewaveTool(name) || isBlockedTidewaveTool(raw))"), "executeTool must block browser_eval");
+  assert.equal(agentSrc.includes("Calling ${displayProvider}"), false, "Old stacked Calling status format should be replaced");
+  assert.ok(agentSrc.includes("Thinking (${trimmedModel}${effortTag}, step ${step + 1})"), "Step status should use clean Thinking text");
+});
+
+await test("Task 2: AI Panel Clear button, minimalist collapsed tool disclosures, and single in-place live status", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // Header Clear button
+  const headerStart = htmlSrc.indexOf('id="agent-header-tools"');
+  const headerEnd = htmlSrc.indexOf("</div>", headerStart);
+  assert.ok(headerStart >= 0 && headerEnd > headerStart);
+  const headerSlice = htmlSrc.slice(headerStart, headerEnd);
+  assert.ok(headerSlice.includes('id="btn-ai-clear"'), "Missing #btn-ai-clear in #agent-header-tools");
+  assert.ok(headerSlice.includes('title="Clear conversation"'), "Missing Clear conversation tooltip");
+  assert.ok(headerSlice.includes('aria-label="Clear conversation"'), "Missing Clear conversation aria-label");
+
+  // CSS rules for borderless default-collapsed disclosures & live status
+  assert.ok(cssSrc.includes(".ai-tool-disclosure"), "Missing .ai-tool-disclosure CSS");
+  assert.ok(cssSrc.includes(".ai-tool-summary"), "Missing .ai-tool-summary CSS");
+  assert.ok(cssSrc.includes(".ai-tool-disclosure[open] > .ai-tool-summary .ai-tool-chevron"), "Missing chevron open rotation CSS");
+  assert.ok(cssSrc.includes(".ai-tool-pre"), "Missing .ai-tool-pre CSS");
+  assert.ok(cssSrc.includes("max-height: 240px"), "Missing .ai-tool-pre max-height 240px");
+  assert.ok(cssSrc.includes(".ai-live-status"), "Missing .ai-live-status CSS");
+  assert.ok(cssSrc.includes(".icon-btn:disabled"), "Missing .icon-btn:disabled CSS");
+
+  // JS wiring in app.js
+  assert.ok(appSrc.includes('const btnAiClear = $("btn-ai-clear")'), "Missing btnAiClear binding in app.js");
+  assert.ok(appSrc.includes("if (btnAiClear) btnAiClear.disabled = true;"), "btnAiClear must disable while turn in flight");
+  assert.ok(appSrc.includes("if (btnAiClear) btnAiClear.disabled = false;"), "btnAiClear must re-enable in finally");
+  assert.ok(appSrc.includes("btnAiClear?.addEventListener(\"click\", clearAgentChat)"), "Missing btnAiClear click listener");
+  assert.ok(appSrc.includes("agentLogEl.replaceChildren();") && appSrc.includes("restoreAgentEmpty();"), "clearAgentChat must reset DOM and restore empty placeholder");
+  assert.ok(appSrc.includes('document.createElement("details")'), "Tool disclosures must use native <details> via safe DOM API");
+  assert.ok(appSrc.includes("ai-tool-disclosure"), "Missing ai-tool-disclosure class in app.js");
+  assert.ok(appSrc.includes("startAgentToolDisclosure(ev)"), "tool_call must create disclosure row");
+  assert.ok(appSrc.includes("finishAgentToolDisclosure(ev)"), "tool_result must update disclosure row in place");
+  assert.ok(appSrc.includes("setAgentLiveStatus(ev.text)") && appSrc.includes("clearAgentLiveStatus()"), "Single transient live status must update in place and clear in finally");
+  assert.equal(appSrc.includes("`CALL ${ev.name}"), false, "Old CALL green JSON wall must be removed");
+  assert.equal(appSrc.includes("`RESULT ${ev.name}"), false, "Old RESULT green JSON wall must be removed");
+});
+
+await test("Task 3: AI Provider Settings 4-card order/rename and #ai-advanced-protocol smart collapse", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // API_FORMATS export order & labels
+  assert.deepEqual(Object.keys(API_FORMATS), [
+    "openai_responses",
+    "anthropic_messages",
+    "gemini",
+    "openai_chat",
+  ]);
+  assert.equal(API_FORMATS.openai_responses.label, "OpenAI Responses");
+  assert.equal(API_FORMATS.anthropic_messages.label, "Anthropic");
+  assert.equal(API_FORMATS.gemini.label, "Google Gemini");
+  assert.equal(API_FORMATS.openai_chat.label, "OpenAI-Compatible");
+
+  // Modal field order: API Key, Model ID, Reasoning Effort ABOVE #ai-advanced-protocol
+  const idxKey = htmlSrc.indexOf('id="llm-key"');
+  const idxModel = htmlSrc.indexOf('id="ai-model-input"');
+  const idxReasoning = htmlSrc.indexOf('id="ai-reasoning-chips"');
+  const idxAdv = htmlSrc.indexOf('<details id="ai-advanced-protocol" class="ai-advanced-protocol">');
+  const idxAdvEnd = htmlSrc.indexOf("</details>", idxAdv);
+  const idxBaseUrl = htmlSrc.indexOf('id="ai-base-url"');
+  const idxFormat = htmlSrc.indexOf('id="ai-format-select"');
+  assert.ok(idxKey > 0 && idxKey < idxModel && idxModel < idxReasoning && idxReasoning < idxAdv, "Core fields must appear above #ai-advanced-protocol");
+  assert.ok(idxAdv < idxBaseUrl && idxBaseUrl < idxFormat && idxFormat < idxAdvEnd, "Base URL and API Format must live inside #ai-advanced-protocol");
+
+  const advSlice = htmlSrc.slice(idxAdv, idxAdvEnd);
+  assert.ok(advSlice.includes('id="ai-advanced-summary"'), "Missing #ai-advanced-summary");
+  assert.ok(advSlice.includes("Custom endpoint and protocol"), "Missing summary text");
+
+  // Exact 4-card DOM order, titles, and paths
+  const formatMatches = Array.from(
+    advSlice.matchAll(
+      /data-format="([^"]+)"[\s\S]*?<span class="ai-format-title">([^<]+)<\/span>\s*<span class="ai-format-path">([^<]+)<\/span>/g
+    )
+  ).map((m) => ({ format: m[1], title: m[2], path: m[3] }));
+  assert.deepEqual(formatMatches, [
+    { format: "openai_responses", title: "OpenAI Responses", path: "/v1/responses" },
+    { format: "anthropic_messages", title: "Anthropic", path: "/v1/messages" },
+    { format: "gemini", title: "Google Gemini", path: "/v1beta/models" },
+    { format: "openai_chat", title: "OpenAI-Compatible", path: "/v1/chat/completions" },
+  ]);
+
+  // Smart collapse logic via shouldOpenAdvancedProtocol
+  assert.equal(
+    shouldOpenAdvancedProtocol("anthropic", {
+      baseUrl: "https://api.anthropic.com/v1",
+      apiFormat: "anthropic_messages",
+    }),
+    false
+  );
+  assert.equal(
+    shouldOpenAdvancedProtocol("openai", {
+      baseUrl: "https://api.openai.com/v1/",
+      apiFormat: "openai_chat",
+    }),
+    false
+  );
+  assert.equal(
+    shouldOpenAdvancedProtocol("openai", {
+      baseUrl: "https://api.openai.com/v1",
+      apiFormat: "openai_responses",
+    }),
+    true
+  );
+  assert.equal(
+    shouldOpenAdvancedProtocol("anthropic", {
+      baseUrl: "https://relay.example.com/v1",
+      apiFormat: "anthropic_messages",
+    }),
+    true
+  );
+  assert.equal(shouldOpenAdvancedProtocol("custom_deepseek", { baseUrl: "https://api.deepseek.com/v1", apiFormat: "openai_chat" }), true);
+  assert.equal(shouldOpenAdvancedProtocol("__new_profile__", null), true);
+
+  // CSS & app.js wiring
+  assert.ok(cssSrc.includes(".ai-advanced-protocol"), "Missing .ai-advanced-protocol CSS");
+  assert.ok(cssSrc.includes(".ai-advanced-summary"), "Missing .ai-advanced-summary CSS");
+  assert.ok(appSrc.includes('const aiAdvancedProtocolEl = $("ai-advanced-protocol")'), "Missing aiAdvancedProtocolEl binding");
+  assert.ok(appSrc.includes("aiAdvancedProtocolEl.open = shouldOpenAdvancedProtocol(modalEditingProvider, cfg)"), "loadProviderIntoModal must sync advanced disclosure state");
+});
+
+await test("Tasks 1-3 Security & UI Punctuation Guard: zero DOM XSS sinks and zero banned punctuation across touched files", () => {
+  const domSinkRe = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const rel of [
+    "public/ide.html",
+    "public/app.js",
+    "public/agent.js",
+    "public/llm_bridge.js",
+    "public/db_viewer.js",
+    "public/workspace_db.js",
+    "public/annotator.js",
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    const hit = domSinkRe.exec(src);
+    assert.equal(hit, null, `Forbidden DOM/eval sink "${hit?.[0]}" in ${rel}`);
+  }
+
+  for (const rel of ["public/ide.html", "public/agent.js", "public/annotator.js"]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.equal(/[—–·：]/.test(src), false, `Forbidden punctuation in ${rel}`);
+  }
+  for (const fmt of Object.values(API_FORMATS)) {
+    assert.equal(/[—–·：:]/.test(fmt.label), false, `Forbidden punctuation in API_FORMATS label: ${fmt.label}`);
+  }
+});
+
+console.log("\n=== 8. Final Surgical Pass Regressions (Context M-1..2, Cold M-1..5, Cleanups, Annotator UX) ===");
+
+await test("Context M-1: _switchProjectInternal defers active_project.json commit, rolls back cleanly on restart failure, and never spawns dual supervisors", async () => {
+  const events = [];
+  const states = [];
+  const targetMetaJson = JSON.stringify({
+    slug: "target_proj",
+    name: "Target App",
+    template: "blank-sqlite",
+    dbEngine: "sqlite",
+    dbDeleted: false,
+  });
+
+  const ctrl = createWorkspaceDbController({
+    onServerState: (s) => states.push(s),
+    execInVm: async (cmd) => {
+      if (cmd.includes("target_proj/.phx_project.json")) {
+        return { code: 0, stdout: targetMetaJson, stderr: "" };
+      }
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        events.push("stopPhoenix");
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        events.push("initOpfsTarget");
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=1\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("mix deps.get") && cmd.includes("mix compile")) {
+        events.push("targetDepsFail");
+        return { code: 1, stdout: "", stderr: "target deps failure" };
+      }
+      if (cmd.includes("phx_rollback_list")) {
+        events.push("rollbackRestorePrev");
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) {
+          const meta = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+          events.push(`persistMeta:${meta.slug}`);
+        }
+      }
+      if (cmd.includes("touch '/tmp/phx_need_compile'") && cmd.includes("rm -f '/tmp/phx_restarting'")) {
+        events.push("startSupervisorWithCompile");
+      } else if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        events.push("startSupervisorNoCompile");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(() => ctrl.switchProject("target_proj"), /mix deps\.get \/ compile exited with code 1/);
+  assert.equal(ctrl.getActiveProject().slug, "example_task_board");
+  assert.equal(events.includes("persistMeta:target_proj"), false, "Must NEVER persist targetMeta before restart succeeds");
+  assert.equal(
+    events.filter((e) => e === "startSupervisorWithCompile" || e === "startSupervisorNoCompile").length,
+    1,
+    `Must spawn exactly 1 rollback supervisor (no dual supervisor): ${events}`
+  );
+  assert.ok(
+    events.indexOf("targetDepsFail") < events.indexOf("rollbackRestorePrev") &&
+      events.indexOf("rollbackRestorePrev") < events.indexOf("persistMeta:example_task_board") &&
+      events.indexOf("persistMeta:example_task_board") < events.indexOf("startSupervisorWithCompile"),
+    `Unexpected rollback timeline: ${events}`
+  );
+  assert.equal(states.at(-1), "ready", "Recovered Phoenix must transition server state back to ready");
+  ctrl.dispose();
+});
+
+await test("Context M-2: _initOpfsWorkspaceInternal sets needCompile=true when _build/dev/lib/demo was wiped before persistActiveProjectMeta failure", async () => {
+  const events = [];
+  const meta = JSON.stringify({
+    slug: "custom_tpl_app",
+    name: "Custom App",
+    template: "blank-sqlite",
+    dbEngine: "sqlite",
+    dbDeleted: false,
+  });
+
+  const ctrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: meta, stderr: "" };
+      }
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        events.push("stopPhoenix");
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("rm -rf /workspace/app/_build/dev/lib/demo")) {
+        events.push("wipeDemoBuild");
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        events.push("persistMetaFail");
+        return { code: 1, stdout: "", stderr: "quota exceeded" };
+      }
+      if (cmd.includes("touch '/tmp/phx_need_compile'") && cmd.includes("rm -f '/tmp/phx_restarting'")) {
+        events.push("recoverWithNeedCompile");
+      } else if (cmd.includes("rm -f '/tmp/phx_need_compile'") && cmd.includes("rm -f '/tmp/phx_restarting'")) {
+        events.push("recoverWithoutCompile");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(() => ctrl.initOpfsWorkspace(), /quota exceeded/);
+  assert.ok(events.includes("wipeDemoBuild"), "Should wipe stale demo build on non-default template");
+  assert.ok(events.includes("recoverWithNeedCompile"), `Must restart supervisor with needCompile=true after wipeDemoBuild: ${events}`);
+  assert.equal(events.includes("recoverWithoutCompile"), false);
+  ctrl.dispose();
+
+  // Also verify failed stopPhoenixProcess triggers PHX_RESTART_FLAG cleanup / recovery
+  const stopFailEvents = [];
+  const ctrlStopFail = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: meta, stderr: "" };
+      }
+      if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) {
+        stopFailEvents.push("stopFail");
+        throw new Error("stop command interrupted");
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'")) {
+        stopFailEvents.push("restartFlagCleaned");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await assert.rejects(() => ctrlStopFail.initOpfsWorkspace(), /stop command interrupted/);
+  assert.deepEqual(stopFailEvents, ["stopFail", "stopFail", "restartFlagCleaned"]);
+  ctrlStopFail.dispose();
+});
+
+await test("Cold M-5 & Cold L-2: deleted SQLite rollback stays deleted + emits ready; Postgres deleteDatabase fails if client binaries missing", async () => {
+  const deletedMeta = JSON.stringify({
+    slug: "example_task_board",
+    name: "Task Board",
+    template: "example-sqlite",
+    dbEngine: "sqlite",
+    dbDeleted: true,
+  });
+
+  // 1. resetDatabase rollback when prevProject.dbDeleted === true
+  const resetEvents = [];
+  const resetStates = [];
+  const ctrlReset = createWorkspaceDbController({
+    onServerState: (s) => resetStates.push(s),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "mcp-session-id": "cold-m5-reset" }),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      const code = body.params?.arguments?.code || "";
+      if (code.includes("terminate_child")) resetEvents.push("pauseDemoRepo");
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+          }),
+      };
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: deletedMeta, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("ecto.create") && cmd.includes("ecto.migrate")) {
+        resetEvents.push("migrateFail");
+        return { code: 1, stdout: "", stderr: "migrate failed" };
+      }
+      if (cmd.includes("rm -f '/data/databases/sqlite/example_task_board_dev.db'") && cmd.includes("demo_dev.db")) {
+        resetEvents.push("unlinkDeletedSqlite");
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        resetEvents.push("restartSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        resetEvents.push("pollReadyOk");
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await ctrlReset.initOpfsWorkspace();
+  resetEvents.length = 0;
+  resetStates.length = 0;
+  await assert.rejects(() => ctrlReset.resetDatabase({ rollbackTimeoutMs: 2000 }), /migrate failed/);
+  assert.equal(ctrlReset.getActiveProject().dbDeleted, true);
+  assert.equal(resetStates.at(-1), "ready", `Recovered Phoenix must emit ready, got: ${resetStates}`);
+  const failIdx = resetEvents.indexOf("migrateFail");
+  const supIdx = resetEvents.indexOf("restartSupervisor");
+  const postPauseIdx = resetEvents.lastIndexOf("pauseDemoRepo");
+  const postUnlinkIdx = resetEvents.lastIndexOf("unlinkDeletedSqlite");
+  assert.ok(
+    failIdx >= 0 &&
+      resetEvents.indexOf("unlinkDeletedSqlite", failIdx) > failIdx &&
+      resetEvents.indexOf("unlinkDeletedSqlite", failIdx) < supIdx &&
+      supIdx < postPauseIdx &&
+      postPauseIdx < postUnlinkIdx,
+    `Expected pre-restart unlink -> supervisor -> poll -> pauseDemoRepo -> post-unlink, got: ${resetEvents}`
+  );
+  ctrlReset.dispose();
+
+  // 2. applyTemplate rollback when prevProject.dbDeleted === true
+  const tplEvents = [];
+  const tplStates = [];
+  const ctrlTpl = createWorkspaceDbController({
+    onServerState: (s) => tplStates.push(s),
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "mcp-session-id": "cold-m5-tpl" }),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      const code = body.params?.arguments?.code || "";
+      if (code.includes("terminate_child")) tplEvents.push("pauseDemoRepo");
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+          }),
+      };
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: deletedMeta, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+      if (cmd.includes("mix ecto.create && mix ecto.migrate")) {
+        tplEvents.push("tplMigrateFail");
+        return { code: 1, stdout: "", stderr: "tpl boom" };
+      }
+      if (cmd.includes("rm -f '/data/databases/sqlite/example_task_board_dev.db'") && cmd.includes("demo_dev.db")) {
+        tplEvents.push("unlinkDeletedSqlite");
+      }
+      if (cmd.includes("touch '/tmp/phx_need_compile'") && cmd.includes("rm -f '/tmp/phx_restarting'")) {
+        tplEvents.push("restartSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlTpl.initOpfsWorkspace();
+  tplEvents.length = 0;
+  tplStates.length = 0;
+  await assert.rejects(() => ctrlTpl.applyTemplate("blank-sqlite", { rollbackTimeoutMs: 2000 }), /tpl boom/);
+  assert.equal(ctrlTpl.getActiveProject().dbDeleted, true);
+  assert.equal(tplStates.at(-1), "ready", `Recovered Phoenix after applyTemplate rollback must emit ready, got: ${tplStates}`);
+  assert.ok(
+    tplEvents.indexOf("restartSupervisor") < tplEvents.lastIndexOf("pauseDemoRepo") &&
+      tplEvents.lastIndexOf("pauseDemoRepo") < tplEvents.lastIndexOf("unlinkDeletedSqlite"),
+    `Expected post-restart pauseDemoRepo -> unlinkDeletedSqlite, got: ${tplEvents}`
+  );
+  ctrlTpl.dispose();
+
+  // 3. Cold L-2: Real sh execution proving deleteDatabase Postgres branch exits 1 when /opt/postgres is absent
+  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  assert.ok(
+    wdbSrc.includes('echo "PostgreSQL client unavailable" >&2') && wdbSrc.includes("exit 1"),
+    "Postgres deleteDatabase branch must exit 1 when PostgreSQL client binaries are missing"
+  );
+  let capturedPgDropScript = "";
+  const pgMeta = JSON.stringify({
+    slug: "pg_missing_bin",
+    name: "PG",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: false,
+  });
+  const ctrlPgDrop = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) return { code: 0, stdout: pgMeta, stderr: "" };
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PostgreSQL client unavailable")) {
+        capturedPgDropScript = cmd;
+        const fakeSh = cmd.replaceAll("/opt/postgres", "/nonexistent_opt_postgres_dir_test");
+        const shRes = spawnSync("sh", ["-c", fakeSh], { encoding: "utf8" });
+        return { code: shRes.status ?? 1, stdout: shRes.stdout || "", stderr: shRes.stderr || "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlPgDrop.initOpfsWorkspace();
+  await assert.rejects(() => ctrlPgDrop.deleteDatabase(), /PostgreSQL client unavailable/);
+  assert.ok(capturedPgDropScript.length > 0);
+  ctrlPgDrop.dispose();
+});
+
+await test("Cold M-1, M-2, M-3, M-4 + Context L-1..3 + Cold L-1, L-4, L-5: app.js, agent.js, ide.html, llm_bridge.js, db_viewer.js", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const llmSrc = fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8");
+  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+
+  // Cold M-1: normalizeWorkspaceRel + safeWorkspacePath in all 4 vmFileOps methods + agent.js pendingLspWrites
+  assert.match(
+    appSrc,
+    /async readFile\(relPath[\s\S]{0,120}const cleanRel = normalizeWorkspaceRel\(relPath\);\s*const abs = safeWorkspacePath\(cleanRel/
+  );
+  assert.match(
+    appSrc,
+    /async readFileBytes\(relPath[\s\S]{0,160}const cleanRel = normalizeWorkspaceRel\(relPath\);\s*const abs = safeWorkspacePath\(cleanRel/
+  );
+  assert.match(
+    appSrc,
+    /async writeFileBytes\(relPath[\s\S]{0,160}const cleanRel = normalizeWorkspaceRel\(relPath\);\s*const abs = safeWorkspacePath\(cleanRel/
+  );
+  assert.match(
+    appSrc,
+    /async writeFile\([\s\S]{0,180}const cleanRelInput = normalizeWorkspaceRel\(relPath\);\s*const abs = safeWorkspacePath\(cleanRelInput/
+  );
+  assert.ok(
+    agentSrc.includes("pendingLspWrites.push({ path: result?.path || safeArgs.path, content: safeArgs.content })"),
+    "agent.js must push normalized result?.path into pendingLspWrites"
+  );
+
+  // Extract and unit-test normalizeWorkspaceRel + safeWorkspacePath directly
+  const normMatch = appSrc.match(/function normalizeWorkspaceRel\(relPath\) \{[\s\S]*?\n\}/);
+  const safeMatch = appSrc.match(/function safeWorkspacePath\([\s\S]*?\n\}/);
+  assert.ok(normMatch && safeMatch);
+  // Test via pure string assertions & regex semantics (no eval/new Function!)
+  assert.ok(normMatch[0].includes('if (/[\\u0000-\\u001f\\u007f]/.test(raw)) return raw;'));
+  assert.ok(normMatch[0].includes(".replace(/^\\/workspace\\/app(?:\\/+|$)/, \"\")"));
+  assert.ok(normMatch[0].includes(".replace(/^(?:\\.\\/)+/, \"\")"));
+
+  // Cold M-2: #btn-clear-logs clears vmLogLines, pendingLogRenderLines, streamLogLineBuf, and vmLogsEl
+  assert.match(
+    appSrc,
+    /\$\("btn-clear-logs"\)\?\.addEventListener\("click",\s*\(\)\s*=>\s*\{[\s\S]{0,280}vmLogLines\.length = 0;\s*pendingLogRenderLines\.length = 0;\s*streamLogLineBuf = "";\s*vmLogsEl\.replaceChildren\(\);/
+  );
+
+  // Cold M-3: vmStopPromise self-clearing fix + bounded await before createKernelWithRestore + bootGen re-check
+  assert.ok(appSrc.includes("if (vmStopPromise === stopTracked) vmStopPromise = null;"));
+  const stopAwaitIdx = appSrc.indexOf("if (vmStopPromise) {");
+  const createKernelIdx = appSrc.indexOf("const createKernelWithRestore =");
+  assert.ok(stopAwaitIdx > 0 && createKernelIdx > stopAwaitIdx, "Must await vmStopPromise BEFORE createKernelWithRestore");
+  const stopAwaitSlice = appSrc.slice(stopAwaitIdx, createKernelIdx);
+  assert.ok(stopAwaitSlice.includes("8000"), "Bounded wait timeout required for vmStopPromise");
+  assert.ok(stopAwaitSlice.includes("if (myGen !== bootGen || bootSignal.aborted) return;"), "Must re-check bootGen after awaiting vmStopPromise");
+
+  // Cold M-4: module-level pendingReopenFilePaths preserved across rapid A -> B -> C preset switches
+  assert.ok(appSrc.includes("let pendingReopenFilePaths = null;"));
+  assert.match(appSrc, /if \(capturedOpenFilePaths\.length > 0\) \{\s*pendingReopenFilePaths = capturedOpenFilePaths;\s*\}/);
+  assert.match(appSrc, /const prevSavedDockLayout =[\s\S]{0,200}workbenchInstance\?\.clearCache\(\);[\s\S]{0,200}writePref\(DOCK_STORAGE_KEY, prevSavedDockLayout\)/);
+  assert.match(appSrc, /const filesToReopen = Array\.isArray\(pendingReopenFilePaths\) \? pendingReopenFilePaths : \[\];[\s\S]{0,400}pendingReopenFilePaths = null;/);
+
+  // Context L-1: control-char API key rejection calls syncModalKeyField
+  assert.match(
+    appSrc,
+    /if \(modalDraftKey && \/\[\\u0000-\\u001f\\u007f\]\/\.test\(modalDraftKey\)\) \{\s*modalDraftKey = null;[\s\S]{0,160}syncModalKeyField\(/
+  );
+
+  // Context L-2: bootPreset resets lastDbInfo & re-renders machine DB status
+  assert.match(
+    appSrc,
+    /(?:lastDbInfo\.postgresRunning = false;\s*lastDbInfo\.exists = false;\s*lastDbInfo\.sizeBytes = 0;|lastDbInfo = \{[\s\S]{0,240}postgresRunning: false,[\s\S]{0,120}exists: false,[\s\S]{0,120}sizeBytes: 0,[\s\S]{0,80}\};)\s*renderMachineDbStatus\(\);/
+  );
+
+  // Context L-3: applyProjectTemplate flushes streaming log in finally
+  assert.match(
+    appSrc,
+    /async function applyProjectTemplate[\s\S]{0,2600}\} finally \{\s*flushStreamingVmLog\(\);\s*if \(templateSwitchInFlightGen === myGen\) \{\s*templateSwitchInFlightGen = 0;\s*\}\s*\}/
+  );
+
+  // Cold L-1: allocateTerminalId & openOrFocusTerminal respect pending dynamic term:* panels
+  assert.match(appSrc, /function allocateTerminalId[\s\S]{0,600}getPendingDynamicPanelIds\(\)\.filter\(\(id\) => id\.startsWith\("term:"\)\)/);
+  assert.match(appSrc, /async function openOrFocusTerminal[\s\S]{0,800}getPendingDynamicPanelIds\(\)\s*\.filter\(\(id\) => id\.startsWith\("term:"\)\)/);
+
+  // Cold L-4: modal ARIA dialog semantics + span aria-labelledby for Reasoning Effort and API Format
+  assert.ok(htmlSrc.includes('<div id="mount-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mount-modal-title">'));
+  assert.ok(htmlSrc.includes('<h3 id="mount-modal-title">'));
+  assert.ok(htmlSrc.includes('<div id="cdp-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cdp-modal-title">'));
+  assert.ok(htmlSrc.includes('<h3 id="cdp-modal-title">'));
+  assert.ok(htmlSrc.includes('<div id="import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">'));
+  assert.ok(htmlSrc.includes('<h3 id="import-modal-title">'));
+  assert.ok(htmlSrc.includes('<span class="ai-field-label" id="ai-reasoning-label">Reasoning Effort</span>'));
+  assert.ok(htmlSrc.includes('id="ai-reasoning-chips" class="ai-model-chips" role="radiogroup" aria-labelledby="ai-reasoning-label"'));
+  assert.ok(htmlSrc.includes('<span class="ai-field-label" id="ai-format-label">API Format</span>'));
+  assert.ok(htmlSrc.includes('id="ai-format-select" class="ai-format-grid" role="radiogroup" aria-labelledby="ai-format-label"'));
+
+  // Cold L-5: prose colons removed from error/log strings + btnCdpShot uses appendAgentNode(card)
+  assert.equal(llmSrc.includes('Invalid Gemini model name: "'), false);
+  assert.ok(llmSrc.includes('Invalid Gemini model name "${model}".'));
+  assert.equal(dbvSrc.includes("MCP error: "), false);
+  assert.ok(dbvSrc.includes("MCP error (${msg})"));
+  assert.equal(agentSrc.includes("Tidewave MCP HTTP ${res.status}:"), false);
+  assert.equal(agentSrc.includes("MCP error: "), false);
+  assert.equal(agentSrc.includes("Gemini blocked prompt: "), false);
+  assert.equal(agentSrc.includes("HTTP ${res.status}:"), false);
+  assert.equal(appSrc.includes("agentLogEl.appendChild(card)"), false);
+  assert.ok(appSrc.includes("appendAgentNode(card);"));
+  for (const bannedLog of [
+    "Jump error: ",
+    "LSP jump error: ",
+    "BOOT ERROR: ",
+    "Annotator load failed: ",
+    "Mount failed: ",
+    "Unmount warning: ",
+    "Log read failed: ",
+    "LD jump error: ",
+    "Start error: ",
+    "Toggle error: ",
+    "Restart error: ",
+    "Rotate failed: ",
+  ]) {
+    assert.equal(appSrc.includes(bannedLog), false, `Found leftover prose colon in app.js: ${bannedLog}`);
+  }
+});
+
+await test("Annotator UX Polish: zero crooked Unicode glyphs, two-line desktop hoverTip, Source/Caller tags, and touch auto-expand chip", async () => {
+  const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+
+  // Zero crooked Unicode glyphs anywhere in annotator.js
+  assert.equal(/[↗↑⌘✦]/.test(annotSrc), false, "annotator.js must contain zero ↗, ↑, ⌘, or ✦ glyphs");
+  assert.equal(annotSrc.includes("Jump to caller: "), false, "Prose colon must be removed from callerTitle");
+
+  // Two-line hoverTip structure & clean Source/Caller pill tags
+  assert.ok(annotSrc.includes('const MOD_CMD = isMac ? "Cmd" : "Ctrl";'));
+  assert.ok(annotSrc.includes('const MOD_OPT = isMac ? "Opt" : "Alt";'));
+  assert.ok(annotSrc.includes('tagSpan.className = "ht-tag ht-tag-source"'));
+  assert.ok(annotSrc.includes('tagSpan.textContent = "Source"'));
+  assert.ok(annotSrc.includes('tagSpan.className = "ht-tag ht-tag-caller"'));
+  assert.ok(annotSrc.includes('tagSpan.textContent = "Caller"'));
+  assert.ok(annotSrc.includes("${MOD_CMD} Click open source, ${MOD_OPT} Click open caller"));
+  assert.ok(annotSrc.includes("hoverTip.offsetHeight"), "hoverTip positioning must account for actual offsetHeight");
+
+  // Picked chip crisp text pills & touch auto-expand/pin
+  assert.ok(annotSrc.includes('jumpBtn.textContent = "Source"'));
+  assert.ok(annotSrc.includes('callerBtn.textContent = "Caller"'));
+  assert.ok(annotSrc.includes('askBtn.textContent = "Ask AI"'));
+  assert.match(
+    annotSrc,
+    /if \(ev\.pointerType === "touch"\) \{[\s\S]{0,200}focusedPickId = item\.id;\s*openHoverId = item\.id;/
+  );
+
+  // CSS rules for .hover-tip, .ht-tag, and @media (pointer: coarse)
+  assert.ok(cssSrc.includes(".hover-tip .ht-tag-source"));
+  assert.ok(cssSrc.includes(".hover-tip .ht-tag-caller"));
+  assert.ok(cssSrc.includes("@media (pointer: coarse)"));
+  assert.match(cssSrc, /@media \(pointer: coarse\)[\s\S]{0,400}\.hover-tip \.ht-hint\s*\{\s*display: none;\s*\}/);
+  assert.match(cssSrc, /@media \(pointer: coarse\)[\s\S]{0,600}\.picked-chip-act\s*\{[\s\S]{0,120}min-height: 32px;/);
+
+  // Live behavioral verification of hoverTip (2-line normal, Source/Caller tags, offsetHeight) & touch auto-expand
+  const { createPreviewAnnotator } = await import("../public/annotator.js");
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      nodeType: 1,
+      style: {},
+      dataset: {},
+      attributes: [],
+      children: [],
+      textContent: "",
+      title: "",
+      isConnected: true,
+      clientWidth: 800,
+      clientHeight: 600,
+      offsetWidth: 240,
+      offsetHeight: 38,
+      width: 0,
+      height: 0,
+      get className() {
+        return Array.from(classes).join(" ");
+      },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      classList: {
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c);
+          else classes.delete(c);
+          return on;
+        },
+        contains(c) {
+          return classes.has(c);
+        },
+      },
+      appendChild(child) {
+        el.children.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        el.children = nodes;
+      },
+      remove() {
+        el.isConnected = false;
+      },
+      getAttribute(name) {
+        return el.attributes.find((a) => a.name === name)?.value ?? null;
+      },
+      getBoundingClientRect() {
+        return { x: 0, y: 0, left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
+      },
+      getContext() {
+        return {
+          setTransform() {},
+          clearRect() {},
+          save() {},
+          restore() {},
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          stroke() {},
+        };
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (arr) listeners.set(type, arr.filter((f) => f !== fn));
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of listeners.get(type) || []) fn(ev);
+      },
+    };
+    return el;
+  };
+
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    Node: globalThis.Node,
+    NodeFilter: globalThis.NodeFilter,
+    ResizeObserver: globalThis.ResizeObserver,
+  };
+
+  const winListeners = new Map();
+  globalThis.window = {
+    devicePixelRatio: 1,
+    addEventListener(t, fn) {
+      if (!winListeners.has(t)) winListeners.set(t, []);
+      winListeners.get(t).push(fn);
+    },
+    removeEventListener(t, fn) {
+      const arr = winListeners.get(t);
+      if (arr) winListeners.set(t, arr.filter((f) => f !== fn));
+    },
+    dispatch(t, ev = {}) {
+      for (const fn of winListeners.get(t) || []) fn(ev);
+    },
+  };
+  globalThis.document = {
+    createElement: (tag) => makeEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { platform: "MacIntel", userAgent: "Mac" },
+  });
+  globalThis.Node = { ELEMENT_NODE: 1, COMMENT_NODE: 8 };
+  globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_COMMENT: 128 };
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+
+  try {
+    const targetEl = makeEl("button");
+    targetEl.attributes = [{ name: "data-phx-loc", value: "22" }];
+    targetEl.textContent = "Complete";
+    targetEl.getBoundingClientRect = () => ({ x: 100, y: 120, left: 100, top: 120, width: 90, height: 32, right: 190, bottom: 152 });
+
+    const fakeDoc = {
+      documentElement: makeEl("html"),
+      elementsFromPoint: () => [targetEl],
+      createTreeWalker() {
+        const nodes = [
+          { nodeType: 8, nodeValue: " @caller lib/demo_web/live/home_live.ex:48 (demo) " },
+          { nodeType: 8, nodeValue: " <DemoWeb.TaskCardComponent.card> lib/demo_web/components/task_card_component.ex:10 (demo) " },
+          targetEl,
+        ];
+        let i = 0;
+        return { nextNode: () => nodes[i++] || null };
+      },
+    };
+    targetEl.ownerDocument = fakeDoc;
+
+    const iframe = makeEl("iframe");
+    iframe.contentDocument = fakeDoc;
+    iframe.contentWindow = { addEventListener() {}, removeEventListener() {} };
+    const canvas = makeEl("canvas");
+    const overlayLayer = makeEl("div");
+    const hoverBox = makeEl("div");
+    const hoverTip = makeEl("div");
+    const jumps = [];
+
+    const annot = createPreviewAnnotator({
+      iframe,
+      canvas,
+      overlayLayer,
+      hoverBox,
+      hoverTip,
+      onJumpToSource: (loc) => jumps.push(loc),
+    });
+
+    annot.setMode("pick");
+
+    // 1. Desktop normal hover -> 2-line flex tooltip, offsetHeight-aware top (120 - 38 - 6 = 76px)
+    canvas.dispatch("pointermove", { clientX: 110, clientY: 130, pointerType: "mouse" });
+    assert.equal(hoverTip.style.display, "flex");
+    assert.equal(hoverTip.style.top, "76px");
+    assert.equal(hoverTip.children.length, 2);
+    assert.equal(hoverTip.children[0].className, "ht-loc");
+    assert.equal(hoverTip.children[0].textContent, "task_card_component.ex:22");
+    assert.equal(hoverTip.children[1].className, "ht-hint");
+    assert.equal(hoverTip.children[1].textContent, "Cmd Click open source, Opt Click open caller");
+
+    // 2. Holding Cmd -> crisp inline-flex Source pill tag
+    globalThis.window.dispatch("keydown", { metaKey: true, key: "Meta" });
+    assert.equal(hoverTip.style.display, "inline-flex");
+    assert.equal(hoverTip.children[0].className, "ht-tag ht-tag-source");
+    assert.equal(hoverTip.children[0].textContent, "Source");
+    assert.equal(hoverTip.children[1].textContent, "task_card_component.ex:22");
+
+    // 3. Holding Option/Alt -> crisp inline-flex Caller pill tag
+    globalThis.window.dispatch("keydown", { altKey: true, key: "Alt" });
+    assert.equal(hoverTip.style.display, "inline-flex");
+    assert.equal(hoverTip.children[0].className, "ht-tag ht-tag-caller");
+    assert.equal(hoverTip.children[0].textContent, "Caller");
+    assert.equal(hoverTip.children[1].textContent, "home_live.ex:48");
+    globalThis.window.dispatch("keyup", { key: "Alt" });
+
+    // 4. Touch tap in Pick mode -> chip auto-opens & pins with Source, Caller, Ask AI, × buttons
+    canvas.dispatch("pointerdown", { button: 0, clientX: 110, clientY: 130, pointerType: "touch" });
+    const chip = overlayLayer.children.find((c) => c.classList.contains("picked-chip"));
+    assert.ok(chip, "Expected picked chip to render");
+    assert.equal(chip.classList.contains("open"), true, "Touch pick must auto-open chip");
+    assert.equal(chip.classList.contains("pinned"), true, "Touch pick must pin chip");
+    const extra = chip.children[1];
+    const actLabels = extra.children.slice(1).map((b) => b.textContent);
+    assert.deepEqual(actLabels, ["Source", "Caller", "Ask AI", "×"]);
+
+    // Tapping Source and Caller invokes onJumpToSource with exact locations
+    extra.children[1].dispatch("click", { stopPropagation() {} });
+    extra.children[2].dispatch("click", { stopPropagation() {} });
+    assert.deepEqual(jumps, [
+      { file: "lib/demo_web/components/task_card_component.ex", line: 22 },
+      { file: "lib/demo_web/live/home_live.ex", line: 48 },
+    ]);
+
+    annot.destroy();
+  } finally {
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    if (prevGlobals.navigator) {
+      Object.defineProperty(globalThis, "navigator", prevGlobals.navigator);
+    }
+    globalThis.Node = prevGlobals.Node;
+    globalThis.NodeFilter = prevGlobals.NodeFilter;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+  }
+});
+
+console.log("\n=== 9. Round 5 Dual Red Team Final Surgical Fixes ===");
+
+await test("R5 Context M-1 + Cold M-4: picked-chip clamping (375px/500px), top-edge below placement, and touch/desktop close-open lifecycle", async () => {
+  const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+
+  // CSS rules for Context M-1
+  assert.match(cssSrc, /\.picked-chip\s*\{[\s\S]{0,400}max-width:\s*calc\(100% - 8px\);[\s\S]{0,120}box-sizing:\s*border-box;/);
+  assert.match(cssSrc, /\.picked-chip-extra\s*\{[\s\S]{0,200}min-width:\s*0;[\s\S]{0,80}overflow:\s*hidden;/);
+  assert.match(cssSrc, /\.picked-chip-loc\s*\{[\s\S]{0,200}flex:\s*0 1 auto;[\s\S]{0,80}min-width:\s*0;/);
+  assert.match(cssSrc, /\.picked-chip-num\s*\{[\s\S]{0,200}flex:\s*0 0 auto;/);
+  assert.match(cssSrc, /\.picked-chip-act\s*\{[\s\S]{0,200}flex:\s*0 0 auto;/);
+  assert.match(cssSrc, /@media \(pointer: coarse\)[\s\S]{0,500}\.picked-chip-loc\s*\{[\s\S]{0,120}max-width:\s*96px;/);
+
+  // Source guards for Cold M-4
+  assert.ok(annotSrc.includes("function positionChipElement(chip, r)"));
+  assert.ok(annotSrc.includes('if (ev.pointerType === "touch") return;'));
+
+  const { createPreviewAnnotator } = await import("../public/annotator.js");
+
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const listeners = new Map();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      nodeType: 1,
+      style: {},
+      dataset: {},
+      attributes: [],
+      children: [],
+      textContent: "",
+      title: "",
+      isConnected: true,
+      clientWidth: 375,
+      clientHeight: 500,
+      _closedW: 32,
+      _openW: 300,
+      _chipH: 32,
+      _parent: null,
+      get offsetWidth() {
+        const stageW = el._parent?.clientWidth || 375;
+        const leftPx = Number.parseFloat(el.style.left) || 0;
+        const availW = Math.max(0, stageW - leftPx);
+        if (classes.has("picked-chip")) {
+          const naturalW = Math.min(classes.has("open") ? el._openW : el._closedW, Math.max(0, stageW - 8));
+          return Math.min(naturalW, availW);
+        }
+        return Math.min(200, availW);
+      },
+      get offsetHeight() {
+        if (classes.has("picked-chip")) return el._chipH;
+        return 32;
+      },
+      width: 0,
+      height: 0,
+      get className() {
+        return Array.from(classes).join(" ");
+      },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      classList: {
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c);
+          else classes.delete(c);
+          return on;
+        },
+        contains(c) {
+          return classes.has(c);
+        },
+      },
+      appendChild(child) {
+        child._parent = el;
+        el.children.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        el.children = nodes;
+      },
+      remove() {
+        el.isConnected = false;
+      },
+      getAttribute(name) {
+        return el.attributes.find((a) => a.name === name)?.value ?? null;
+      },
+      getBoundingClientRect() {
+        return { x: 0, y: 0, left: 0, top: 0, width: el.clientWidth, height: el.clientHeight, right: el.clientWidth, bottom: el.clientHeight };
+      },
+      getContext() {
+        return {
+          setTransform() {},
+          clearRect() {},
+          save() {},
+          restore() {},
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          stroke() {},
+        };
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = listeners.get(type);
+        if (arr) listeners.set(type, arr.filter((f) => f !== fn));
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of listeners.get(type) || []) fn(ev);
+      },
+    };
+    return el;
+  };
+
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    Node: globalThis.Node,
+    NodeFilter: globalThis.NodeFilter,
+    ResizeObserver: globalThis.ResizeObserver,
+  };
+
+  globalThis.window = { devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} };
+  globalThis.document = {
+    createElement: (tag) => makeEl(tag),
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { platform: "iPhone", userAgent: "iPhone" },
+  });
+  globalThis.Node = { ELEMENT_NODE: 1, COMMENT_NODE: 8 };
+  globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_COMMENT: 128 };
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+
+  try {
+    let hitTarget = null;
+    const rightEdgeEl = makeEl("button");
+    rightEdgeEl.attributes = [{ name: "data-phx-loc", value: "18" }];
+    rightEdgeEl.textContent = "Save";
+    rightEdgeEl.getBoundingClientRect = () => ({ x: 310, y: 120, left: 310, top: 120, width: 55, height: 32, right: 365, bottom: 152 });
+
+    const topEdgeEl = makeEl("button");
+    topEdgeEl.attributes = [{ name: "data-phx-loc", value: "6" }];
+    topEdgeEl.textContent = "Header";
+    topEdgeEl.getBoundingClientRect = () => ({ x: 20, y: 10, left: 20, top: 10, width: 80, height: 32, right: 100, bottom: 42 });
+
+    const fakeDoc = {
+      documentElement: makeEl("html"),
+      elementsFromPoint: () => (hitTarget ? [hitTarget] : []),
+      createTreeWalker() {
+        const nodes = [
+          { nodeType: 8, nodeValue: " <DemoWeb.HomeLive> lib/demo_web/live/home_live.ex:1 (demo) " },
+          rightEdgeEl,
+          topEdgeEl,
+        ];
+        let i = 0;
+        return { nextNode: () => nodes[i++] || null };
+      },
+    };
+    rightEdgeEl.ownerDocument = fakeDoc;
+    topEdgeEl.ownerDocument = fakeDoc;
+
+    const iframe = makeEl("iframe");
+    iframe.clientWidth = 375;
+    iframe.clientHeight = 500;
+    iframe.contentDocument = fakeDoc;
+    iframe.contentWindow = { addEventListener() {}, removeEventListener() {} };
+    const canvas = makeEl("canvas");
+    canvas.clientWidth = 375;
+    canvas.clientHeight = 500;
+    const overlayLayer = makeEl("div");
+    overlayLayer.clientWidth = 375;
+    overlayLayer.clientHeight = 500;
+    const hoverBox = makeEl("div");
+    const hoverTip = makeEl("div");
+    hoverTip._parent = overlayLayer;
+
+    const annot = createPreviewAnnotator({ iframe, canvas, overlayLayer, hoverBox, hoverTip });
+    annot.setMode("pick");
+
+    // 1. Touch pointermove in Pick mode MUST be ignored (no hoverBox / hoverTip)
+    hitTarget = rightEdgeEl;
+    hoverBox.style.display = "none";
+    hoverTip.style.display = "none";
+    canvas.dispatch("pointermove", { clientX: 320, clientY: 130, pointerType: "touch" });
+    assert.equal(hoverBox.style.display, "none", "Touch pointermove in Pick mode must not show hoverBox");
+    assert.equal(hoverTip.style.display, "none", "Touch pointermove in Pick mode must not show hoverTip");
+
+    // 2. Touch pick on 375px narrow stage near right edge -> clamped left = 375 - 300 - 4 = 71px, top = 120 - 32 - 4 = 84px, right = ""
+    canvas.dispatch("pointerdown", { button: 0, clientX: 320, clientY: 130, pointerType: "touch" });
+    let chip = overlayLayer.children.find((c) => c.classList.contains("picked-chip"));
+    assert.ok(chip);
+    assert.equal(chip.classList.contains("open"), true);
+    assert.equal(chip.classList.contains("pinned"), true);
+    assert.equal(chip.style.right, "");
+    assert.equal(chip.style.left, "71px", "Open chip on 375px stage must clamp left inside viewport");
+    assert.equal(chip.style.top, "84px", "Open 32px chip must sit cleanly above element with 4px gap");
+
+    // 3. Clicking #1 numBtn to unpin MUST also clear openHoverId so chip immediately collapses
+    chip.children[0].dispatch("click", { stopPropagation() {} });
+    chip = overlayLayer.children.find((c) => c.classList.contains("picked-chip"));
+    assert.equal(chip.classList.contains("pinned"), false, "Unpinning must clear pinned");
+    assert.equal(chip.classList.contains("open"), false, "Unpinning must clear openHoverId and collapse chip");
+
+    // 4. Touch pointerenter on collapsed chip MUST be ignored (does NOT re-open)
+    chip.dispatch("pointerenter", { pointerType: "touch" });
+    assert.equal(chip.classList.contains("open"), false, "Touch pointerenter must NOT re-open collapsed chip");
+
+    // 5. Desktop hover open on 500px stage near right edge (r.x = 450) resets left="0px" before measuring IMCB width and clamps to 196px (NOT squashed to 446px!)
+    overlayLayer.clientWidth = 500;
+    overlayLayer.clientHeight = 400;
+    rightEdgeEl.getBoundingClientRect = () => ({ x: 450, y: 120, left: 450, top: 120, width: 44, height: 32, right: 494, bottom: 152 });
+    annot.setMode("pick"); // re-renders closed chip at left = 450px
+    chip = overlayLayer.children.find((c) => c.classList.contains("picked-chip"));
+    assert.equal(chip.style.left, "450px", "Closed chip stays near right-edge element on 500px stage");
+    chip.dispatch("pointerenter", { pointerType: "mouse" });
+    assert.equal(chip.classList.contains("open"), true);
+    assert.equal(chip.style.left, "196px", "Opening right-edge chip on 500px stage must reset left before measuring IMCB width and clamp to 500 - 300 - 4 = 196px");
+
+    // 6. Empty-space Pick tap MUST clear both focusedPickId and openHoverId
+    hitTarget = null;
+    canvas.dispatch("pointerdown", { button: 0, clientX: 5, clientY: 5, pointerType: "mouse" });
+    chip = overlayLayer.children.find((c) => c.classList.contains("picked-chip"));
+    assert.equal(chip.classList.contains("open"), false, "Empty-space Pick tap must close hovered chip");
+
+    // 7. Top-edge element (y=10, h=32) with 32px chip -> placed BELOW at y=10+32+4 = 46px (zero overlap!)
+    hitTarget = topEdgeEl;
+    canvas.dispatch("pointerdown", { button: 0, clientX: 40, clientY: 20, pointerType: "touch" });
+    const chips = overlayLayer.children.filter((c) => c.classList.contains("picked-chip"));
+    const topChip = chips[1];
+    assert.ok(topChip);
+    assert.equal(topChip.style.top, "46px", "Top-edge 32px chip must place below element without overlapping it");
+
+    // 8. Draw start MUST clear focusedPickId and openHoverId and re-render collapsed
+    annot.setMode("draw");
+    canvas.dispatch("pointerdown", { button: 0, clientX: 200, clientY: 200, pointerId: 1, pointerType: "touch" });
+    const chipsAfterDraw = overlayLayer.children.filter((c) => c.classList.contains("picked-chip"));
+    assert.equal(chipsAfterDraw.some((c) => c.classList.contains("open")), false, "Draw start must close open chips");
+    canvas.dispatch("pointerup", { pointerId: 1 });
+
+    // 9. setMode("interact") MUST clear both openHoverId and focusedPickId
+    annot.setMode("pick");
+    const hoverChip = overlayLayer.children.find((c) => c.classList.contains("picked-chip"));
+    hoverChip.dispatch("pointerenter", { pointerType: "mouse" });
+    assert.equal(hoverChip.classList.contains("open"), true);
+    annot.setMode("interact");
+    const chipsAfterInteract = overlayLayer.children.filter((c) => c.classList.contains("picked-chip"));
+    assert.equal(chipsAfterInteract.some((c) => c.classList.contains("open")), false, "setMode('interact') must close openHoverId");
+
+    annot.destroy();
+  } finally {
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    if (prevGlobals.navigator) {
+      Object.defineProperty(globalThis, "navigator", prevGlobals.navigator);
+    }
+    globalThis.Node = prevGlobals.Node;
+    globalThis.NodeFilter = prevGlobals.NodeFilter;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+  }
+});
+
+await test("R5 Cold M-1: workspace-root upload blocks mnt/local escape, ignores .expert/.opfs_deps/.opfs_build, and safeWorkspacePath rejects backslashes", () => {
+  // 1. IGNORED_UPLOAD_DIRS blocks .expert, .opfs_deps, .opfs_build
+  for (const blocked of [
+    ".expert/build/foo.beam",
+    "sub/.expert/cache.db",
+    ".opfs_deps/postgrex/mix.exs",
+    ".opfs_build/postgrex/ebin/postgrex.app",
+  ]) {
+    const res = validateRelativeUploadPath(blocked);
+    assert.equal(res.ok, false, `validateRelativeUploadPath MUST reject ${blocked}`);
+  }
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // 2. safeWorkspacePath rejects backslashes and rejects mnt/local when allowLocalMount=false
+  const safeMatch = appSrc.match(/function safeWorkspacePath\([\s\S]*?\n\}/);
+  assert.ok(safeMatch, "safeWorkspacePath must exist in public/app.js");
+  assert.ok(
+    safeMatch[0].includes('raw.includes("\\\\")'),
+    "safeWorkspacePath must reject backslashes"
+  );
+  assert.ok(
+    safeMatch[0].includes('if (!allowLocalMount) throw new Error("Local mount paths are not allowed")'),
+    "safeWorkspacePath must reject mnt/local/* when allowLocalMount === false"
+  );
+
+  // 3. writeFileBytes forwards allowLocalMount from options into safeWorkspacePath
+  assert.match(
+    appSrc,
+    /async writeFileBytes\(relPath, uint8Array, options = \{\}\)[\s\S]{0,240}allowLocalMount:\s*options\?\.allowLocalMount !== undefined \? Boolean\(options\.allowLocalMount\) : true/
+  );
+
+  // 4. resolveUploadTarget / resolveUploadDest / applyUploadedFiles gate workspace-root uploads from touching mnt/local
+  assert.match(
+    appSrc,
+    /function resolveUploadTarget\(targetDir\)[\s\S]{0,220}cleanTarget === "mnt\/local" \|\| cleanTarget\.startsWith\("mnt\/local\/"\)/
+  );
+  assert.match(
+    appSrc,
+    /function resolveUploadDest\(cleanTarget, relPath, targetIsLocalMount\)[\s\S]{0,300}if \(!targetIsLocalMount && \(destRel === "mnt" \|\| destRel\.startsWith\("mnt\/"\)\)\)[\s\S]{0,40}return null;/
+  );
+  assert.match(
+    appSrc,
+    /async applyUploadedFiles\([\s\S]{0,600}safeWorkspacePath\(destRel, \{ allowLocalMount: targetIsLocalMount \}\)[\s\S]{0,300}vmFileOps\.writeFileBytes\(destRel, rawBytes, \{\s*allowLocalMount: targetIsLocalMount,\s*syncOpfs: false,\s*\}\)/
+  );
+
+  // Behavioral check mirroring resolveUploadTarget + resolveUploadDest + safeWorkspacePath logic
+  const norm = (p) =>
+    String(p ?? "")
+      .trim()
+      .replace(/^\/workspace\/app(?:\/+|$)/, "")
+      .replace(/^(?:\.\/)+/, "")
+      .replace(/^\/+/, "")
+      .replace(/\/+$/, "");
+  const resolveTarget = (t) => {
+    const cleanTarget = norm(t || "");
+    const targetIsLocalMount = cleanTarget === "mnt/local" || cleanTarget.startsWith("mnt/local/");
+    return { cleanTarget, targetIsLocalMount };
+  };
+  const resolveDest = (cleanTarget, relPath, targetIsLocalMount) => {
+    const rawRel = String(relPath ?? "");
+    if (rawRel.includes("\\")) throw new Error("Invalid relative path");
+    const cleanRel = norm(rawRel);
+    const destRel = cleanTarget ? `${cleanTarget}/${cleanRel}` : cleanRel;
+    if (!targetIsLocalMount && (destRel === "mnt" || destRel.startsWith("mnt/"))) return null;
+    return destRel;
+  };
+
+  // Workspace root upload containing mnt/local/foo.txt MUST be blocked (returns null -> skipped)
+  const rootT = resolveTarget("");
+  assert.equal(rootT.targetIsLocalMount, false);
+  assert.equal(resolveDest(rootT.cleanTarget, "mnt/local/foo.txt", rootT.targetIsLocalMount), null);
+  assert.equal(resolveDest(rootT.cleanTarget, "mnt/other.txt", rootT.targetIsLocalMount), null);
+  assert.equal(resolveDest(rootT.cleanTarget, "lib/ok.ex", rootT.targetIsLocalMount), "lib/ok.ex");
+  assert.throws(() => resolveDest(rootT.cleanTarget, "mnt\\local\\foo.txt", rootT.targetIsLocalMount), /Invalid relative path/);
+
+  // Explicit upload targeting mnt/local MUST still succeed
+  const mountT = resolveTarget("mnt/local");
+  assert.equal(mountT.targetIsLocalMount, true);
+  assert.equal(resolveDest(mountT.cleanTarget, "foo.txt", mountT.targetIsLocalMount), "mnt/local/foo.txt");
+});
+
+await test("R5 Cold M-2: trackVmStopPromise chains aborted createKernelWithRestore and superseded nextVm.stop()", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  assert.match(
+    appSrc,
+    /function trackVmStopPromise\(promise\)[\s\S]{0,420}Promise\.all\(\[prev, safeNext\]\)[\s\S]{0,160}if \(vmStopPromise === stopTracked\) vmStopPromise = null;/
+  );
+  assert.match(
+    appSrc,
+    /const createKernelWithRestore = [\s\S]{0,1200}const pendingKernelBoot = createKernel\([\s\S]{0,900}trackVmStopPromise\(\s*pendingKernelBoot\.then\([\s\S]{0,400}staleVm\.stop\?\.\(\)/
+  );
+  assert.match(
+    appSrc,
+    /bootSignal\.addEventListener\("abort", onBootAbort, \{ once: true \}\);/
+  );
+  assert.match(
+    appSrc,
+    /if \(myGen !== bootGen \|\| bootSignal\.aborted\) \{\s*if \(nextVm && !stoppedStaleVms\.has\(nextVm\)\) \{\s*stoppedStaleVms\.add\(nextVm\);\s*trackVmStopPromise\(Promise\.resolve\(\)\.then\(\(\) => nextVm\.stop\?\.\(\)\)\);/
+  );
+  assert.match(
+    appSrc,
+    /while \(vmStopPromise && !stopTimedOut\)/
+  );
+});
+
+await test("R5 Cold M-3 + Context L-2, L-3 + Cold L-1: rollback wipes _build/dev/lib/demo & touches sources, stopPhoenixProcess kills phx-server-loop, preflight error keeps ready, switchProject persists extra deps", async () => {
+  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+
+  // 1. Cold L-1: stopPhoenixProcess polls & SIGKILLs BOTH [p]hx-server-loop AND [p]hx\.server
+  const stopFnMatch = wdbSrc.match(/async function stopPhoenixProcess\(\) \{[\s\S]*?\n  \}/);
+  assert.ok(stopFnMatch);
+  assert.ok(
+    stopFnMatch[0].includes('! pgrep -f "[p]hx-server-loop"') &&
+      stopFnMatch[0].includes('! pgrep -f "[p]hx\\\\.server"'),
+    "stopPhoenixProcess poll loop must check both phx-server-loop and phx.server"
+  );
+  assert.ok(
+    stopFnMatch[0].includes('if pgrep -f "[p]hx-server-loop"') &&
+      stopFnMatch[0].includes('pgrep -f "[p]hx\\\\.server"'),
+    "stopPhoenixProcess SIGKILL guard must check both phx-server-loop and phx.server"
+  );
+
+  // 2. Cold M-3: restoreWorkspaceFromProjectOpfs wipes _build/dev/lib/demo and touches lib + config sources under real sh -e
+  let capturedRollbackCmd = "";
+  const ctrlRb = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("phx_rollback_list")) {
+        capturedRollbackCmd = cmd;
+      }
+      if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+      if (cmd.includes("mix ecto.create && mix ecto.migrate")) {
+        return { code: 1, stdout: "", stderr: "trigger rollback" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await assert.rejects(() => ctrlRb.applyTemplate("blank-sqlite", { rollbackTimeoutMs: 2000 }), /trigger rollback/);
+  ctrlRb.dispose();
+  assert.ok(capturedRollbackCmd.includes('rm -rf "$WORKSPACE_APP/_build/dev/lib/demo"'));
+  assert.ok(capturedRollbackCmd.includes('find -P "$WORKSPACE_APP/lib" "$WORKSPACE_APP/config"'));
+
+  const tmpRb = fs.mkdtempSync(path.join(os.tmpdir(), "phx-r5-rollback-"));
+  try {
+    const realTmp = fs.realpathSync(tmpRb);
+    const ws = path.join(realTmp, "workspace", "app");
+    const proj = path.join(realTmp, "data", "projects", "example_task_board");
+    const sqliteDir = path.join(realTmp, "data", "databases", "sqlite");
+    fs.mkdirSync(path.join(ws, "_build", "dev", "lib", "demo", "ebin"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "lib", "demo"), { recursive: true });
+    fs.mkdirSync(path.join(ws, "config"), { recursive: true });
+    fs.mkdirSync(path.join(proj, "lib", "demo"), { recursive: true });
+    fs.mkdirSync(path.join(proj, "config"), { recursive: true });
+    fs.mkdirSync(sqliteDir, { recursive: true });
+    fs.writeFileSync(path.join(ws, "_build", "dev", "lib", "demo", "ebin", "stale.beam"), "stale");
+    const srcEx = path.join(proj, "lib", "demo", "app.ex");
+    const cfgExs = path.join(proj, "config", "dev.exs");
+    fs.writeFileSync(srcEx, "defmodule Demo.App do end\n");
+    fs.writeFileSync(cfgExs, "import Config\n");
+    const oldTime = new Date("2020-01-01T00:00:00Z");
+    fs.utimesSync(srcEx, oldTime, oldTime);
+    fs.utimesSync(cfgExs, oldTime, oldTime);
+
+    const sandboxed = capturedRollbackCmd
+      .replaceAll("'/workspace/app'", `'${ws}'`)
+      .replaceAll("'/data/projects/example_task_board'", `'${proj}'`)
+      .replaceAll("'/data/databases/sqlite/example_task_board_dev.db'", `'${path.join(sqliteDir, "example_task_board_dev.db")}'`)
+      .replaceAll("'/data/databases/sqlite'", `'${sqliteDir}'`);
+    const shRes = spawnSync("sh", ["-e", "-c", sandboxed], {
+      env: makePosixShEnv(realTmp),
+      encoding: "utf8",
+    });
+    assert.equal(shRes.status, 0, `Rollback shell script failed: ${shRes.stderr}`);
+    assert.equal(
+      fs.existsSync(path.join(ws, "_build", "dev", "lib", "demo")),
+      false,
+      "Rollback MUST delete stale _build/dev/lib/demo"
+    );
+    const wsAppStat = fs.statSync(path.join(ws, "lib", "demo", "app.ex"));
+    const wsCfgStat = fs.statSync(path.join(ws, "config", "dev.exs"));
+    assert.ok(wsAppStat.mtimeMs > oldTime.getTime() + 60_000, "Restored lib/*.ex must be touched");
+    assert.ok(wsCfgStat.mtimeMs > oldTime.getTime() + 60_000, "Restored config/*.exs must be touched");
+  } finally {
+    fs.rmSync(tmpRb, { recursive: true, force: true });
+  }
+
+  // 3. Context L-2: _resetDatabaseInternal failing in Postgres preflight does NOT emit restarting or error
+  const resetPreflightStates = [];
+  let resetStoppedPhx = false;
+  const pgMeta = JSON.stringify({
+    slug: "pg_preflight",
+    name: "PG Preflight",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: false,
+  });
+  const ctrlResetPg = createWorkspaceDbController({
+    onServerState: (s) => resetPreflightStates.push(s),
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) return { code: 0, stdout: pgMeta, stderr: "" };
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_MISSING\n", stderr: "" };
+      if (cmd.includes("pkill -TERM")) resetStoppedPhx = true;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlResetPg.initOpfsWorkspace();
+  resetPreflightStates.length = 0;
+  resetStoppedPhx = false;
+  await assert.rejects(() => ctrlResetPg.resetDatabase(), /PostgreSQL 17 disk/i);
+  assert.equal(resetStoppedPhx, false, "resetDatabase preflight failure must not stop Phoenix");
+  assert.equal(resetPreflightStates.includes("restarting"), false, "Must not emit restarting before preflight succeeds");
+  assert.equal(resetPreflightStates.at(-1), "ready", "Server state must stay ready when Phoenix was never stopped");
+  ctrlResetPg.dispose();
+
+  // 4. Context L-3: _switchProjectInternal calls persistExtraDepsToOpfs when mixExsChanged && restartRes.ok
+  let persistedExtraDeps = false;
+  const ctrlSwDeps = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=1\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes(".opfs_deps") && cmd.includes(".opfs_build")) {
+        persistedExtraDeps = true;
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const swOk = await ctrlSwDeps.switchProject("proj_with_deps");
+  assert.equal(swOk.restart.ok, true);
+  assert.equal(persistedExtraDeps, true, "_switchProjectInternal must persist extra deps to OPFS when mixExsChanged && restartRes.ok");
+  ctrlSwDeps.dispose();
+});
+
+await test("R5 Cold L-2: zero residual em dashes, prose colons, or ⌘↵ in p2p_host.js, expert_lsp.js, db_viewer.js, agent.js, llm_bridge.js, app.js", () => {
+  const files = {
+    p2p: fs.readFileSync(path.join(ROOT, "public", "p2p_host.js"), "utf8"),
+    lsp: fs.readFileSync(path.join(ROOT, "public", "expert_lsp.js"), "utf8"),
+    dbv: fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8"),
+    agent: fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8"),
+    llm: fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8"),
+    app: fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8"),
+  };
+
+  for (const [name, bad] of [
+    ["p2p", "— dropping peer"],
+    ["p2p", "closed: ${reason}"],
+    ["p2p", "ctrl error (${peerId}):"],
+    ["p2p", "http framing error (${peerId}):"],
+    ["p2p", "offer failed (${peerId}):"],
+    ["p2p", "signal handling error (${peerId}):"],
+    ["p2p", "live share room: ${roomId}"],
+    ["p2p", "rejecting peer ${msg.peerId}: room"],
+    ["p2p", "signaling error: ${errMsg}"],
+    ["p2p", "live share room ready: ${roomId}"],
+    ["lsp", "`${title}: ${val.message}`"],
+    ["lsp", "JSON parse error: "],
+    ["lsp", "stdout error: "],
+    ["lsp", "Start failed: "],
+    ["lsp", "definition error: "],
+    ["lsp", "Formatting aborted: "],
+    ["lsp", "formatting error: "],
+    ["app", "[p2p-qr] Render error: "],
+    ["app", "[p2p-host] Start failed: "],
+    ["dbv", "Unsupported SQL engine: "],
+    ["dbv", "failed: ${err?.message"],
+    ["dbv", "⌘↵"],
+    ["agent", "Expected one of: "],
+    ["llm", "Expected one of: "],
+  ]) {
+    assert.equal(files[name].includes(bad), false, `Found banned punctuation/string in ${name}: ${bad}`);
+  }
+});
+
+console.log("\n=== 10. Round 6 Dual Red Team Surgical Fixes ===");
+
+await test("R6 MEDIUM-1 + MEDIUM-2: hoverTip IMCB & CSS clamping, outside-click/iframe/Escape/action/blur dismissal, iframe pointerleave grace close, and mobile draw touch-action", async () => {
+  const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+
+  // CSS rules for R6 MEDIUM-1 (.hover-tip clamping and truncation)
+  assert.match(
+    cssSrc,
+    /\.hover-tip\s*\{[\s\S]{0,400}max-width:\s*calc\(100% - 8px\);[\s\S]{0,80}box-sizing:\s*border-box;[\s\S]{0,80}overflow:\s*hidden;/
+  );
+  assert.match(
+    cssSrc,
+    /\.hover-tip \.ht-loc\s*\{[\s\S]{0,200}max-width:\s*100%;[\s\S]{0,80}overflow:\s*hidden;[\s\S]{0,60}text-overflow:\s*ellipsis;/
+  );
+  assert.match(
+    cssSrc,
+    /\.hover-tip \.ht-hint\s*\{[\s\S]{0,200}max-width:\s*100%;[\s\S]{0,80}overflow:\s*hidden;[\s\S]{0,60}text-overflow:\s*ellipsis;/
+  );
+
+  // Source guards for R6 MEDIUM-1 & MEDIUM-2
+  assert.ok(annotSrc.includes("function dismissAllChipOverlays()"));
+  assert.ok(annotSrc.includes('document.addEventListener("pointerdown", onDocPointerDown)'));
+  assert.ok(annotSrc.includes('document.removeEventListener("pointerdown", onDocPointerDown)'));
+  assert.ok(annotSrc.includes('iw.addEventListener("pointerdown", onIframePointerDown'));
+  assert.ok(annotSrc.includes('boundIframeWin.removeEventListener("pointerdown", onIframePointerDown)'));
+  assert.ok(annotSrc.includes('canvas.style.touchAction = mode === "draw" ? "none" : ""'));
+
+  const { createPreviewAnnotator } = await import("../public/annotator.js");
+
+  const makeDispatcher = () => {
+    const map = new Map();
+    return {
+      _listeners: map,
+      addEventListener(type, fn) {
+        if (!map.has(type)) map.set(type, []);
+        map.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = map.get(type);
+        if (arr) map.set(type, arr.filter((f) => f !== fn));
+      },
+      dispatch(type, ev = {}) {
+        for (const fn of [...(map.get(type) || [])]) fn(ev);
+      },
+    };
+  };
+
+  const makeEl = (tag) => {
+    const classes = new Set();
+    const disp = makeDispatcher();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      nodeType: 1,
+      style: {},
+      dataset: {},
+      attributes: [],
+      children: [],
+      textContent: "",
+      title: "",
+      isConnected: true,
+      clientWidth: 500,
+      clientHeight: 400,
+      _closedW: 32,
+      _openW: 300,
+      _chipH: 28,
+      _tipNaturalW: 220,
+      _parent: null,
+      get offsetWidth() {
+        const stageW = el._parent?.clientWidth || 500;
+        const leftPx = Number.parseFloat(el.style.left) || 0;
+        const availW = Math.max(0, stageW - leftPx);
+        if (classes.has("picked-chip")) {
+          const naturalW = Math.min(classes.has("open") ? el._openW : el._closedW, Math.max(0, stageW - 8));
+          return Math.min(naturalW, availW);
+        }
+        const naturalTipW = Math.min(el._tipNaturalW, Math.max(0, stageW - 8));
+        return Math.min(naturalTipW, availW);
+      },
+      get offsetHeight() {
+        return classes.has("picked-chip") ? el._chipH : 32;
+      },
+      width: 0,
+      height: 0,
+      get className() {
+        return Array.from(classes).join(" ");
+      },
+      set className(v) {
+        classes.clear();
+        for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c);
+      },
+      classList: {
+        toggle(c, force) {
+          const on = force === undefined ? !classes.has(c) : Boolean(force);
+          if (on) classes.add(c);
+          else classes.delete(c);
+          return on;
+        },
+        contains(c) {
+          return classes.has(c);
+        },
+      },
+      closest(sel) {
+        let cur = el;
+        while (cur) {
+          if (sel === ".picked-chip" && cur.classList?.contains("picked-chip")) return cur;
+          cur = cur._parent;
+        }
+        return null;
+      },
+      appendChild(child) {
+        child._parent = el;
+        el.children.push(child);
+        return child;
+      },
+      replaceChildren(...nodes) {
+        for (const n of nodes) n._parent = el;
+        el.children = nodes;
+      },
+      remove() {
+        el.isConnected = false;
+      },
+      getAttribute(name) {
+        return el.attributes.find((a) => a.name === name)?.value ?? null;
+      },
+      getBoundingClientRect() {
+        const x = Number.parseFloat(el.style.left) || 0;
+        const y = Number.parseFloat(el.style.top) || 0;
+        const w = el.tagName === "CANVAS" || el.tagName === "IFRAME" ? el.clientWidth : el.offsetWidth;
+        const h = el.tagName === "CANVAS" || el.tagName === "IFRAME" ? el.clientHeight : el.offsetHeight;
+        return { x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h };
+      },
+      getContext() {
+        return {
+          setTransform() {},
+          clearRect() {},
+          save() {},
+          restore() {},
+          beginPath() {},
+          moveTo() {},
+          lineTo() {},
+          stroke() {},
+        };
+      },
+      addEventListener: disp.addEventListener,
+      removeEventListener: disp.removeEventListener,
+      dispatch: disp.dispatch,
+      _listeners: disp._listeners,
+    };
+    return el;
+  };
+
+  const prevGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    navigator: Object.getOwnPropertyDescriptor(globalThis, "navigator"),
+    Node: globalThis.Node,
+    NodeFilter: globalThis.NodeFilter,
+    ResizeObserver: globalThis.ResizeObserver,
+  };
+
+  const winDisp = makeDispatcher();
+  const docDisp = makeDispatcher();
+  const iframeWinDisp = makeDispatcher();
+
+  globalThis.window = {
+    devicePixelRatio: 1,
+    addEventListener: winDisp.addEventListener,
+    removeEventListener: winDisp.removeEventListener,
+    dispatch: winDisp.dispatch,
+  };
+  globalThis.document = {
+    createElement: (tag) => makeEl(tag),
+    addEventListener: docDisp.addEventListener,
+    removeEventListener: docDisp.removeEventListener,
+    dispatch: docDisp.dispatch,
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { platform: "MacIntel", userAgent: "Mac" },
+  });
+  globalThis.Node = { ELEMENT_NODE: 1, COMMENT_NODE: 8 };
+  globalThis.NodeFilter = { SHOW_ELEMENT: 1, SHOW_COMMENT: 128 };
+  globalThis.ResizeObserver = class {
+    observe() {}
+    disconnect() {}
+  };
+
+  try {
+    const targetEl = makeEl("button");
+    targetEl.attributes = [{ name: "data-phx-loc", value: "22" }];
+    targetEl.textContent = "Save";
+    targetEl.getBoundingClientRect = () => ({
+      x: 450,
+      y: 120,
+      left: 450,
+      top: 120,
+      width: 44,
+      height: 32,
+      right: 494,
+      bottom: 152,
+    });
+
+    const fakeDoc = {
+      documentElement: makeEl("html"),
+      elementsFromPoint: () => [targetEl],
+      createTreeWalker() {
+        const nodes = [
+          { nodeType: 8, nodeValue: " @caller lib/demo_web/live/home_live.ex:48 (demo) " },
+          { nodeType: 8, nodeValue: " <DemoWeb.TaskCardComponent.card> lib/demo_web/components/task_card_component.ex:10 (demo) " },
+          targetEl,
+        ];
+        let i = 0;
+        return { nextNode: () => nodes[i++] || null };
+      },
+    };
+    targetEl.ownerDocument = fakeDoc;
+
+    const iframe = makeEl("iframe");
+    iframe.contentDocument = fakeDoc;
+    iframe.contentWindow = iframeWinDisp;
+    const canvas = makeEl("canvas");
+    const overlayLayer = makeEl("div");
+    const hoverBox = makeEl("div");
+    const hoverTip = makeEl("div");
+    hoverTip._parent = overlayLayer;
+    const jumps = [];
+    const asked = [];
+
+    const annot = createPreviewAnnotator({
+      iframe,
+      canvas,
+      overlayLayer,
+      hoverBox,
+      hoverTip,
+      onJumpToSource: (loc) => jumps.push(loc),
+      onAskAi: (info) => asked.push(info),
+    });
+
+    // 1. hoverTip IMCB reset: pre-set stale left=460px, hover right-edge element (r.x=450, stageW=500, tipW=220) -> lands cleanly at 500-220-4 = 276px (not squashed!)
+    annot.setMode("pick");
+    hoverTip.style.left = "460px";
+    canvas.dispatch("pointermove", { clientX: 460, clientY: 130, pointerType: "mouse" });
+    assert.equal(hoverTip.style.left, "276px", "hoverTip must reset left before reading offsetWidth under IMCB shrink-to-fit");
+
+    // Pick element (touch -> auto-opens & pins)
+    canvas.dispatch("pointerdown", { button: 0, clientX: 460, clientY: 130, pointerType: "touch" });
+    const getChip = () => overlayLayer.children.find((c) => c.classList.contains("picked-chip"));
+    let chip = getChip();
+    assert.equal(chip.classList.contains("pinned"), true);
+    assert.equal(chip.classList.contains("open"), true);
+    assert.equal(chip.style.left, "196px");
+
+    // 2. Outside-click on document dismisses pinned chip, while pointerdown inside chip does NOT
+    const chipBtn = chip.children[0];
+    docDisp.dispatch("pointerdown", { target: chipBtn });
+    assert.equal(chip.classList.contains("pinned"), true, "pointerdown inside .picked-chip must not dismiss chip");
+    docDisp.dispatch("pointerdown", { target: canvas });
+    assert.equal(chip.classList.contains("pinned"), true, "pointerdown on canvas must be handled by canvas, not doc outside-click");
+    const outsideEl = makeEl("div");
+    docDisp.dispatch("pointerdown", { target: outsideEl });
+    assert.equal(chip.classList.contains("pinned"), false, "Document outside pointerdown must unpin chip");
+    assert.equal(chip.classList.contains("open"), false, "Document outside pointerdown must collapse chip");
+
+    // 3. Iframe pointerdown dismisses pinned/hovered chip in interact mode
+    annot.setMode("interact");
+    chip = getChip();
+    chip.children[0].dispatch("click", { stopPropagation() {} }); // pin again
+    chip = getChip();
+    assert.equal(chip.classList.contains("pinned"), true);
+    iframeWinDisp.dispatch("pointerdown", { clientX: 10, clientY: 10 });
+    assert.equal(chip.classList.contains("pinned"), false, "Iframe pointerdown must unpin chip");
+    assert.equal(chip.classList.contains("open"), false, "Iframe pointerdown must collapse chip");
+
+    // 4. Escape dismisses pinned/hovered chip, stroke hover, hoverBox & hoverTip
+    annot.setMode("pick");
+    chip = getChip();
+    canvas.dispatch("pointermove", { clientX: 460, clientY: 130, pointerType: "mouse" });
+    assert.equal(hoverBox.style.display, "block");
+    chip.children[0].dispatch("click", { stopPropagation() {} }); // pin
+    chip = getChip();
+    assert.equal(chip.classList.contains("pinned"), true);
+    winDisp.dispatch("keydown", { key: "Escape" });
+    assert.equal(chip.classList.contains("pinned"), false, "Escape must unpin chip");
+    assert.equal(chip.classList.contains("open"), false, "Escape must collapse chip");
+    assert.equal(hoverBox.style.display, "none", "Escape must hide hoverBox");
+    assert.equal(hoverTip.style.display, "none", "Escape must hide hoverTip");
+
+    // 5. Action buttons (locBtn, jumpBtn, callerBtn, askBtn) unpin/collapse after firing
+    const pinAndGetExtra = () => {
+      const c = getChip();
+      c.children[0].dispatch("click", { stopPropagation() {} });
+      const pinnedChip = getChip();
+      assert.equal(pinnedChip.classList.contains("pinned"), true);
+      return { pinnedChip, extra: pinnedChip.children[1] };
+    };
+    {
+      const { pinnedChip, extra } = pinAndGetExtra();
+      extra.children[0].dispatch("click", { stopPropagation() {} }); // locBtn
+      assert.equal(pinnedChip.classList.contains("pinned"), false, "locBtn click must unpin chip");
+      assert.equal(pinnedChip.classList.contains("open"), false, "locBtn click must collapse chip");
+    }
+    {
+      const { pinnedChip, extra } = pinAndGetExtra();
+      extra.children[1].dispatch("click", { stopPropagation() {} }); // jumpBtn ("Source")
+      assert.equal(pinnedChip.classList.contains("pinned"), false, "Source click must unpin chip");
+      assert.equal(pinnedChip.classList.contains("open"), false, "Source click must collapse chip");
+    }
+    {
+      const { pinnedChip, extra } = pinAndGetExtra();
+      extra.children[2].dispatch("click", { stopPropagation() {} }); // callerBtn ("Caller")
+      assert.equal(pinnedChip.classList.contains("pinned"), false, "Caller click must unpin chip");
+      assert.equal(pinnedChip.classList.contains("open"), false, "Caller click must collapse chip");
+    }
+    {
+      const { pinnedChip, extra } = pinAndGetExtra();
+      extra.children[3].dispatch("click", { stopPropagation() {} }); // askBtn ("Ask AI")
+      assert.equal(pinnedChip.classList.contains("pinned"), false, "Ask AI click must unpin chip");
+      assert.equal(pinnedChip.classList.contains("open"), false, "Ask AI click must collapse chip");
+    }
+    assert.equal(jumps.length, 3);
+    assert.equal(asked.length, 1);
+
+    // 6. Window blur clears unpinned hover chip, hoverBox & hoverTip (and keeps pinned chip pinned)
+    annot.setMode("pick");
+    chip = getChip();
+    canvas.dispatch("pointermove", { clientX: 460, clientY: 130, pointerType: "mouse" });
+    chip.dispatch("pointerenter", { pointerType: "mouse" });
+    assert.equal(chip.classList.contains("open"), true);
+    assert.equal(hoverBox.style.display, "block");
+    winDisp.dispatch("blur");
+    assert.equal(chip.classList.contains("open"), false, "Window blur must close unpinned openHoverId");
+    assert.equal(hoverBox.style.display, "none", "Window blur must hide hoverBox");
+    assert.equal(hoverTip.style.display, "none", "Window blur must hide hoverTip");
+
+    // 7. chip pointerleave inside safe zone while unpinned arms fallback close timer (iframe crossover safety)
+    chip.dispatch("pointerenter", { pointerType: "mouse" });
+    assert.equal(chip.classList.contains("open"), true);
+    const cr = chip.getBoundingClientRect();
+    chip.dispatch("pointerleave", { pointerType: "mouse", clientX: cr.right + 4, clientY: cr.top + 4 });
+    await new Promise((r) => setTimeout(r, 340));
+    assert.equal(chip.classList.contains("open"), false, "Leaving unpinned chip into safe zone (e.g. iframe) must auto-close after grace delay");
+
+    // 8. Mobile touch draw mode sets canvas.style.touchAction = "none", resets in pick/interact/destroy
+    annot.setMode("draw");
+    assert.equal(canvas.style.touchAction, "none", "Draw mode must set canvas.style.touchAction = 'none'");
+    annot.setMode("pick");
+    assert.equal(canvas.style.touchAction, "", "Pick mode must clear canvas.style.touchAction");
+    annot.setMode("draw");
+    assert.equal(canvas.style.touchAction, "none");
+    annot.setMode("interact");
+    assert.equal(canvas.style.touchAction, "", "Interact mode must clear canvas.style.touchAction");
+    annot.setMode("draw");
+    annot.destroy();
+    assert.equal(canvas.style.touchAction, "", "destroy() must clear canvas.style.touchAction");
+    assert.equal((docDisp._listeners.get("pointerdown") || []).length, 0, "destroy() must remove document pointerdown listener");
+    assert.equal((iframeWinDisp._listeners.get("pointerdown") || []).length, 0, "destroy() must remove iframe pointerdown listener");
+  } finally {
+    globalThis.window = prevGlobals.window;
+    globalThis.document = prevGlobals.document;
+    if (prevGlobals.navigator) {
+      Object.defineProperty(globalThis, "navigator", prevGlobals.navigator);
+    }
+    globalThis.Node = prevGlobals.Node;
+    globalThis.NodeFilter = prevGlobals.NodeFilter;
+    globalThis.ResizeObserver = prevGlobals.ResizeObserver;
+  }
+});
+
+await test("R6 MEDIUM-3: enforceDeletedSqliteAfterBoot guards restartPhoenix error recovery, initOpfsWorkspace catch recovery, and switchProject({ restart: false })", async () => {
+  const makeMcpFetch = (events) => async (_url, init) => {
+    const body = JSON.parse(init.body);
+    if (body.method === "initialize") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "mcp-session-id": "r6-m3-sess" }),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+      };
+    }
+    const code = body.params?.arguments?.code || "";
+    if (code.includes("terminate_child")) events.push("pauseDemoRepo");
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] },
+        }),
+    };
+  };
+
+  const deletedMeta = JSON.stringify({
+    slug: "example_task_board",
+    name: "Task Board",
+    template: "example-sqlite",
+    dbEngine: "sqlite",
+    dbDeleted: true,
+  });
+
+  // 1. _restartPhoenixInternal error recovery (mix deps.get fails while dbDeleted === true)
+  const rEvents = [];
+  const ctrlRestart = createWorkspaceDbController({
+    fetchImpl: makeMcpFetch(rEvents),
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) return { code: 0, stdout: deletedMeta, stderr: "" };
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("mix deps.get")) {
+        rEvents.push("depsFail");
+        return { code: 1, stdout: "", stderr: "hex timeout" };
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        rEvents.push("startSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        rEvents.push("pollReady");
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("rm -f '/data/databases/sqlite/example_task_board_dev.db'") && cmd.includes("demo_dev.db")) {
+        rEvents.push("unlinkDeletedSqlite");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlRestart.initOpfsWorkspace();
+  rEvents.length = 0;
+  const rFail = await ctrlRestart.restartPhoenix({ fetchDeps: true, timeoutMs: 2000 });
+  assert.equal(rFail.ok, false);
+  assert.ok(
+    rEvents.indexOf("depsFail") < rEvents.indexOf("startSupervisor") &&
+      rEvents.indexOf("startSupervisor") < rEvents.indexOf("pollReady") &&
+      rEvents.indexOf("pollReady") < rEvents.lastIndexOf("pauseDemoRepo") &&
+      rEvents.lastIndexOf("pauseDemoRepo") < rEvents.lastIndexOf("unlinkDeletedSqlite"),
+    `Expected restartPhoenix recovery to enforce deleted SQLite after boot, got: ${rEvents}`
+  );
+  ctrlRestart.dispose();
+
+  // 2. _initOpfsWorkspaceInternal catch recovery (persistActiveProjectMeta fails after stopPhoenixForSqlite with dbDeleted === true)
+  const iEvents = [];
+  let initPhase = "pre";
+  const ctrlInit = createWorkspaceDbController({
+    fetchImpl: async (url, init) => {
+      if (initPhase === "pre") throw new Error("tidewave offline before boot");
+      return makeMcpFetch(iEvents)(url, init);
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) return { code: 0, stdout: deletedMeta, stderr: "" };
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        iEvents.push("persistMetaFail");
+        initPhase = "recover";
+        return { code: 1, stdout: "", stderr: "disk full" };
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        iEvents.push("startSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        iEvents.push("pollReady");
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("rm -f '/data/databases/sqlite/example_task_board_dev.db'") && cmd.includes("demo_dev.db")) {
+        iEvents.push("unlinkDeletedSqlite");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await assert.rejects(() => ctrlInit.initOpfsWorkspace(), /disk full/);
+  assert.ok(
+    iEvents.indexOf("persistMetaFail") < iEvents.indexOf("startSupervisor") &&
+      iEvents.indexOf("startSupervisor") < iEvents.indexOf("pollReady") &&
+      iEvents.indexOf("pollReady") < iEvents.lastIndexOf("pauseDemoRepo") &&
+      iEvents.lastIndexOf("pauseDemoRepo") < iEvents.lastIndexOf("unlinkDeletedSqlite"),
+    `Expected initOpfsWorkspace catch recovery to enforce deleted SQLite after boot, got: ${iEvents}`
+  );
+  ctrlInit.dispose();
+
+  // 3. _switchProjectInternal({ restart: false }) when target project has dbDeleted === true
+  const sEvents = [];
+  const targetDeletedMeta = JSON.stringify({
+    slug: "deleted_target",
+    name: "Deleted Target",
+    template: "example-sqlite",
+    dbEngine: "sqlite",
+    dbDeleted: true,
+  });
+  const ctrlSw = createWorkspaceDbController({
+    fetchImpl: makeMcpFetch(sEvents),
+    execInVm: async (cmd) => {
+      if (cmd.includes("deleted_target/.phx_project.json")) return { code: 0, stdout: targetDeletedMeta, stderr: "" };
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("rm -f '/tmp/phx_restarting'") && cmd.includes("phx-server-loop")) {
+        sEvents.push("startSupervisor");
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        sEvents.push("pollReady");
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("rm -f '/data/databases/sqlite/deleted_target_dev.db'") && cmd.includes("demo_dev.db")) {
+        sEvents.push("unlinkDeletedSqlite");
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        sEvents.push("persistActiveMeta");
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const swRes = await ctrlSw.switchProject("deleted_target", { restart: false, rollbackTimeoutMs: 2000 });
+  assert.equal(swRes.project.slug, "deleted_target");
+  assert.equal(swRes.project.dbDeleted, true);
+  assert.ok(
+    sEvents.indexOf("startSupervisor") >= 0 &&
+      sEvents.indexOf("startSupervisor") < sEvents.indexOf("pollReady") &&
+      sEvents.indexOf("pollReady") < sEvents.lastIndexOf("pauseDemoRepo") &&
+      sEvents.lastIndexOf("pauseDemoRepo") < sEvents.lastIndexOf("unlinkDeletedSqlite") &&
+      sEvents.lastIndexOf("unlinkDeletedSqlite") < sEvents.lastIndexOf("persistActiveMeta"),
+    `Expected switchProject({ restart: false }) to enforce deleted SQLite after boot, got: ${sEvents}`
+  );
+  ctrlSw.dispose();
+});
+
+await test("R6 LOW-1: importExsUrl guards expectedGen !== bootGen after fetch and after decoding, and both call sites forward myGen", async () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // 1. Signature and both call sites pass myGen
+  assert.ok(appSrc.includes("async function importExsUrl(rawUrl, expectedGen = bootGen)"));
+  const callMatches = appSrc.match(/await importExsUrl\(safeUrl, myGen\);/g) || [];
+  assert.equal(callMatches.length, 2, "Both importExsUrl call sites must pass myGen");
+  assert.equal(appSrc.includes("importExsUrl(safeUrl)"), false, "Zero unguarded importExsUrl(safeUrl) calls may remain");
+
+  // 2. Verify guards appear before fetch, right after fetch, mid-stream, right after decode (before key wipe / writeFile), and in catch
+  const fnMatch = appSrc.match(/async function importExsUrl\(rawUrl, expectedGen = bootGen\) \{[\s\S]*?\n\}/);
+  assert.ok(fnMatch, "importExsUrl function body must be present");
+  const body = fnMatch[0];
+  const fetchIdx = body.indexOf("const res = await fetch(");
+  const guardBeforeFetchIdx = body.indexOf("if (expectedGen !== bootGen) return;");
+  const guardAfterFetchIdx = body.indexOf("if (expectedGen !== bootGen) return;", fetchIdx);
+  const streamGuardIdx = body.indexOf("if (expectedGen !== bootGen) {", guardAfterFetchIdx);
+  const decodeIdx = body.indexOf("const text = new TextDecoder().decode(buf);");
+  const guardAfterDecodeIdx = body.indexOf("if (expectedGen !== bootGen) return;", decodeIdx);
+  const wipeKeysIdx = body.indexOf("clearAllInMemoryApiKeys()");
+  const writeIdx = body.indexOf("vmFileOps.writeFile(");
+  const catchIdx = body.indexOf("} catch (err) {");
+  const catchGuardIdx = body.indexOf("if (expectedGen !== bootGen) return;", catchIdx);
+  assert.ok(
+    guardBeforeFetchIdx > 0 &&
+      guardBeforeFetchIdx < fetchIdx &&
+      guardAfterFetchIdx > fetchIdx &&
+      guardAfterFetchIdx < streamGuardIdx &&
+      streamGuardIdx < decodeIdx &&
+      guardAfterDecodeIdx > decodeIdx &&
+      guardAfterDecodeIdx < wipeKeysIdx &&
+      wipeKeysIdx < writeIdx &&
+      catchGuardIdx > catchIdx,
+    "importExsUrl must guard expectedGen !== bootGen before fetch, after fetch, mid-stream, after decode (before clearing keys or writing files), and in catch"
+  );
+
+  // 3. Direct behavioral simulation mirroring importExsUrl staleness semantics (zero eval / Function)
+  let currentBootGen = 1;
+  let clearedKeys = 0;
+  let writtenFiles = 0;
+  const logged = [];
+  async function runGuardedImport({ fetchImpl, expectedGen = currentBootGen }) {
+    try {
+      if (expectedGen !== currentBootGen) return;
+      const res = await fetchImpl();
+      if (expectedGen !== currentBootGen) return;
+      let buf;
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (expectedGen !== currentBootGen) {
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              total += value.byteLength;
+              chunks.push(value);
+            }
+          }
+        } finally {
+          reader.releaseLock?.();
+        }
+        buf = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) {
+          buf.set(c, off);
+          off += c.byteLength;
+        }
+      } else {
+        buf = new Uint8Array(await res.arrayBuffer());
+      }
+      new TextDecoder().decode(buf);
+      if (expectedGen !== currentBootGen) return;
+      clearedKeys += 1;
+      writtenFiles += 1;
+      logged.push("ok");
+    } catch (err) {
+      if (expectedGen !== currentBootGen) return;
+      logged.push(`err:${err.message}`);
+    }
+  }
+
+  // Case A: bootGen advances during fetch -> bails before body read, key wipe, or writeFile
+  let bodyReadStarted = false;
+  await runGuardedImport({
+    expectedGen: 1,
+    fetchImpl: async () => {
+      currentBootGen = 2;
+      return {
+        arrayBuffer: async () => {
+          bodyReadStarted = true;
+          return new TextEncoder().encode("defmodule A do end").buffer;
+        },
+      };
+    },
+  });
+  assert.equal(bodyReadStarted, false, "Stale bootGen after fetch must bail before reading body");
+  assert.equal(clearedKeys, 0, "Stale bootGen after fetch must NOT clear API keys");
+  assert.equal(writtenFiles, 0, "Stale bootGen after fetch must NOT write files");
+
+  // Case B: bootGen advances during body streaming -> cancels stream & bails before key wipe or writeFile
+  currentBootGen = 3;
+  let streamCancelled = false;
+  await runGuardedImport({
+    expectedGen: 3,
+    fetchImpl: async () => ({
+      body: {
+        getReader() {
+          return {
+            async read() {
+              currentBootGen = 4;
+              return { value: new TextEncoder().encode("defmodule B do end"), done: false };
+            },
+            async cancel() {
+              streamCancelled = true;
+            },
+            releaseLock() {},
+          };
+        },
+      },
+    }),
+  });
+  assert.equal(streamCancelled, true, "Stale bootGen mid-stream must cancel reader");
+  assert.equal(clearedKeys, 0, "Stale bootGen mid-stream must NOT clear API keys");
+  assert.equal(writtenFiles, 0, "Stale bootGen mid-stream must NOT write files");
+
+  // Case C: bootGen advances during arrayBuffer -> bails after decode before key wipe or writeFile
+  currentBootGen = 5;
+  await runGuardedImport({
+    expectedGen: 5,
+    fetchImpl: async () => ({
+      arrayBuffer: async () => {
+        currentBootGen = 6;
+        return new TextEncoder().encode("defmodule C do end").buffer;
+      },
+    }),
+  });
+  assert.equal(clearedKeys, 0, "Stale bootGen after decode must NOT clear API keys");
+  assert.equal(writtenFiles, 0, "Stale bootGen after decode must NOT write files");
+  assert.equal(logged.length, 0, "Stale bootGen must NOT log into new VM");
+});
+
+// ---------------------------------------------------------------------------
+// 11. Round 7 Cold Red Team Surgical Fixes (Teardown Sync/WAL + Chip DblClick + Copy)
+// ---------------------------------------------------------------------------
+
+console.log("\n11. Round 7 Cold Red Team Surgical Fixes");
+
+await test("Round 7 MEDIUM-1 & LOW-1/2: preset teardown checkpoints SQLite, runs vm.sync() before stop(), and share_viewer/cdp_client have zero prose colons", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const pauseIdx = appSrc.indexOf("prevWdb.pauseDemoRepo?.()");
+  const flushIdx = appSrc.indexOf("prevWdb.flushSync?.()");
+  const syncIdx = appSrc.indexOf("prevVm.sync({ timeout: 2000 })");
+  const stopIdx = appSrc.indexOf("prevVm.stop()");
+
+  assert.ok(flushIdx > 0, "teardown must call prevWdb.flushSync()");
+  assert.ok(pauseIdx > flushIdx, "teardown must checkpoint SQLite via prevWdb.pauseDemoRepo() after flushSync()");
+  assert.ok(syncIdx > pauseIdx, "teardown must flush guest ext4 via prevVm.sync({ timeout: 2000 }) after DB teardown");
+  assert.ok(stopIdx > syncIdx, "prevVm.stop() must happen strictly after prevVm.sync()");
+  assert.ok(
+    appSrc.includes('prevVm.exec("sh", ["-c", "sync"], { user: "root" })'),
+    "teardown must fall back to guest sync when prevVm.sync is unavailable"
+  );
+
+  const shareViewerSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  assert.ok(!shareViewerSrc.includes("Authentication failed:"), "share_viewer.js must not have prose colon in auth error");
+  assert.ok(!shareViewerSrc.includes("Control protocol error:"), "share_viewer.js must not have prose colon in control error");
+  assert.ok(!shareViewerSrc.includes("WebRTC negotiation failed:"), "share_viewer.js must not have prose colon in WebRTC error");
+
+  const cdpSrc = fs.readFileSync(path.join(ROOT, "public", "cdp_client.js"), "utf8");
+  assert.ok(!cdpSrc.includes("Disallowed CDP screenshot URL:"), "cdp_client.js must not have prose colon in screenshot URL errors");
+  assert.ok(!cdpSrc.includes("CDP :9222 did not open:"), "cdp_client.js must not have prose colon in port 9222 error");
+});
+
+await test("Round 7 MEDIUM-2: annotator #N chip click updates classes in place without detaching numBtn so dblclick jumps to source", () => {
+  const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
+  const numClickStart = annotSrc.indexOf('numBtn.addEventListener("click"');
+  const numDblIdx = annotSrc.indexOf('numBtn.addEventListener("dblclick"');
+  assert.ok(numClickStart > 0 && numDblIdx > numClickStart, "numBtn click & dblclick handlers must exist");
+  const numClickSlice = annotSrc.slice(numClickStart, numDblIdx);
+  assert.ok(numClickSlice.includes("applyChipOpenClasses()"), "numBtn click must call applyChipOpenClasses() in place");
+  assert.ok(!numClickSlice.includes("renderOverlay()"), "numBtn click must NOT call renderOverlay() and detach numBtn");
+
+  // Also verify live DOM node identity survives click -> dblclick fires jumpToSource
+  const clickIdx = annotSrc.indexOf("jumpToSourceSafe(src.file, src.line);", numDblIdx);
+  const dismissIdx = annotSrc.indexOf("dismissAllChipOverlays();", clickIdx);
+  assert.ok(clickIdx > numDblIdx && dismissIdx > clickIdx && dismissIdx - clickIdx < 120, "numBtn dblclick must jump to source and dismiss chip");
+});
+
+// ---------------------------------------------------------------------------
+// 12. Round 8 Dual Red Team Surgical Fixes (fetchInVm Teardown, Delete Rollback, Multi-touch, Staged Key)
+// ---------------------------------------------------------------------------
+
+console.log("\n12. Round 8 Dual Red Team Surgical Fixes");
+
+await test("Round 8 BLOCKER-1: postMcpRpc prefers fetchInVm over globalThis.fetch so pauseDemoRepo succeeds even when SW returns 502 during teardown", async () => {
+  const prevLocation = globalThis.location;
+  const prevFetch = globalThis.fetch;
+  let swFetchCalls = 0;
+  let fetchInVmCalls = 0;
+  try {
+    Object.defineProperty(globalThis, "location", {
+      value: { origin: "https://phx.page" },
+      configurable: true,
+      writable: true,
+    });
+    globalThis.fetch = async () => {
+      swFetchCalls++;
+      return {
+        ok: false,
+        status: 502,
+        headers: { get: () => null },
+        text: async () => "VM is not running yet",
+      };
+    };
+
+    const ctrl = createWorkspaceDbController({
+      execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+      fetchInVm: async (url, init) => {
+        fetchInVmCalls++;
+        assert.equal(url, "http://127.0.0.1:4000/tidewave/mcp");
+        assert.equal(init.method, "POST");
+        const body = JSON.parse(init.body);
+        if (body.method === "initialize") {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: (h) => (h.toLowerCase() === "mcp-session-id" ? "sess-r8" : null) },
+            text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26" } }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => null },
+          text: async () =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { content: [{ type: "text", text: JSON.stringify({ ok: true, status: "terminated" }) }] },
+            }),
+        };
+      },
+    });
+
+    const res = await ctrl.pauseDemoRepo();
+    assert.equal(res.ok, true, `pauseDemoRepo must succeed via fetchInVm, got: ${JSON.stringify(res)}`);
+    assert.equal(swFetchCalls, 0, "postMcpRpc must NOT hit globalThis.fetch / SW when fetchInVm is available");
+    assert.ok(fetchInVmCalls >= 2, "postMcpRpc must invoke fetchInVm for initialize + project_eval");
+  } finally {
+    if (prevLocation === undefined) delete globalThis.location;
+    else Object.defineProperty(globalThis, "location", { value: prevLocation, configurable: true, writable: true });
+    globalThis.fetch = prevFetch;
+  }
+});
+
+await test("Round 8 MEDIUM-1: deleteDatabase resumes Demo.Repo on Postgres drop failure (without overwriting :database) and on SQLite unlink failure", async () => {
+  // Case A: PostgreSQL drop fails after pauseDemoRepo() succeeded -> calls resumeDemoRepo(null)
+  const pgEvalCodes = [];
+  const pgCtrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("/data/active_project.json") && cmd.includes("cat ")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ slug: "pg_demo", name: "PG Demo", template: "blank-postgres", dbEngine: "postgres", dbDeleted: false }),
+          stderr: "",
+        };
+      }
+      if (cmd.includes("pg-drop-db") || cmd.includes("dropdb")) {
+        return { code: 1, stdout: "", stderr: "PostgreSQL is stopped" };
+      }
+      if (cmd.includes("mountpoint")) return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "EXIST=0\n", stderr: "" };
+    },
+    fetchInVm: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return { ok: true, status: 200, headers: { get: () => "pg-sess" }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }) };
+      }
+      const code = body.params?.arguments?.code || "";
+      pgEvalCodes.push(code);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] } }),
+      };
+    },
+  });
+  await pgCtrl.initOpfsWorkspace();
+  pgEvalCodes.length = 0;
+  await assert.rejects(() => pgCtrl.deleteDatabase(), /PostgreSQL is stopped/);
+  assert.ok(pgEvalCodes.some((c) => c.includes("Supervisor.terminate_child")), "Postgres delete must pause Demo.Repo");
+  const resumePgCode = pgEvalCodes.find((c) => c.includes("Supervisor.restart_child"));
+  assert.ok(resumePgCode, "Failed Postgres delete must resume Demo.Repo via Supervisor.restart_child");
+  assert.ok(resumePgCode.includes("sqlite_path = nil"), "Postgres resumeDemoRepo(null) must pass nil so :database config is not overwritten");
+
+  // Case B: SQLite unlink fails after pauseDemoRepo() succeeded -> calls resumeDemoRepo(sqlitePath)
+  const sqEvalCodes = [];
+  const sqCtrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("rm -f") && cmd.includes("demo_dev.db")) {
+        return { code: 1, stdout: "", stderr: "simulated unlink EIO" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    fetchInVm: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return { ok: true, status: 200, headers: { get: () => "sq-sess" }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }) };
+      }
+      const code = body.params?.arguments?.code || "";
+      sqEvalCodes.push(code);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] } }),
+      };
+    },
+  });
+  await assert.rejects(() => sqCtrl.deleteDatabase(), /simulated unlink EIO/);
+  const resumeSqCode = sqEvalCodes.find((c) => c.includes("Supervisor.restart_child"));
+  assert.ok(resumeSqCode, "Failed SQLite delete after pauseDemoRepo must resume Demo.Repo");
+  assert.ok(resumeSqCode.includes("/data/databases/sqlite/"), "SQLite rollback resumeDemoRepo must pass sqlitePath");
+});
+
+await test("Round 8 LOW-1/2/3: annotator multi-touch pointerId guard, staged vs saved API key state, and zero colons in cdp/opfs_snap_cache logs", () => {
+  const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
+  assert.ok(annotSrc.includes("if (ev.pointerId !== activePointerId) return;"), "annotator draw must filter by activePointerId");
+  assert.ok(annotSrc.includes("if (drawing) return;"), "annotator draw pointerdown must ignore secondary touch while drawing");
+  assert.ok(annotSrc.includes("finishStroke(false);"), "annotator pointercancel must discard cancelled stroke");
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(appSrc.includes('const KEY_PLACEHOLDER_STAGED = "Staged in RAM (click Save)"'), "app.js must distinguish staged key placeholder");
+  assert.ok(appSrc.includes("const showSavedBadge = hasStoredKey && !hasDraftKey && isInputEmpty;"), "green saved badge must only show for committed keys");
+
+  const cdpSrc = fs.readFileSync(path.join(ROOT, "public", "cdp_client.js"), "utf8");
+  assert.ok(!cdpSrc.includes("[cdp] Start failed:"), "cdp_client.js must not have prose colon in start failure log");
+
+  const opfsCacheSrc = fs.readFileSync(path.join(ROOT, "public", "opfs_snap_cache.js"), "utf8");
+  assert.ok(!opfsCacheSrc.includes("write skipped:"), "opfs_snap_cache.js must not have prose colon in cache write logs");
+  assert.ok(!opfsCacheSrc.includes("skipping cache write:"), "opfs_snap_cache.js must not have prose colon in lock error logs");
+});
+
+// ---------------------------------------------------------------------------
+// 13. Round 9 Cold Red Team Surgical Fixes (SW Referer Tagging, Teardown LSP/CDP/PG, Deleted PG Rollback, Path Convergence)
+// ---------------------------------------------------------------------------
+
+console.log("\n13. Round 9 Cold Red Team Surgical Fixes");
+
+await test("Round 9 MEDIUM-1/2/4 & LOW-2: SW Referer tags navigations, LSP/CDP use teardownVm, PG teardown has direct pg-stop fallback, llm_bridge checks decode convergence", () => {
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  const refIdx = swSrc.indexOf('const ref = !isTopLevelDocNav ? event.request.referrer || "" : "";');
+  assert.ok(refIdx > 0, "SW Referer fallback block must exist");
+  const refSlice = swSrc.slice(refIdx, refIdx + 650);
+  assert.ok(
+    refSlice.includes('tagClient: event.request.mode === "navigate"'),
+    "SW Referer fallback must set tagClient: event.request.mode === \"navigate\" so guest popups cannot register as hostClientIds"
+  );
+  assert.ok(!refSlice.includes("tagClient: false"), "SW Referer fallback must NOT hardcode tagClient: false");
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(appSrc.includes("async function execInVmOrTeardown(cmd)"), "app.js must define execInVmOrTeardown");
+  assert.ok(
+    appSrc.includes("getVm: () => vm || teardownVm,\n          execInVm: execInVmOrTeardown"),
+    "LSP & CDP managers must use teardown-aware vm getter and exec helper"
+  );
+  assert.ok(
+    appSrc.includes("/opt/postgres/bin/pg-stop") &&
+      appSrc.includes("/data/databases/postgres/17/main") &&
+      appSrc.includes("pkill -TERM postgres"),
+    "preset teardown must fall back to direct pg-stop / pg_ctl on /data/databases/postgres/17/main + pkill when opQueue-queued stopPostgres times out"
+  );
+
+  const llmSrc = fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8");
+  const hptIdx = llmSrc.indexOf("function hasPathTraversal(");
+  const hptSlice = llmSrc.slice(hptIdx, hptIdx + 950);
+  assert.ok(hptSlice.includes("let converged = false;") && hptSlice.includes("return !converged;"), "llm_bridge hasPathTraversal must fail closed on 5+x non-converging percent-encoding");
+});
+
+await test("Round 9 MEDIUM-3: failed resetDatabase and applyTemplate on a deleted PostgreSQL DB drop the temporary DB during rollback", async () => {
+  // Case A: resetDatabase on deleted PG DB fails during migrate -> drops phx_pgdel
+  const resetDropCmds = [];
+  const pgResetCtrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("/data/active_project.json") && cmd.includes("cat ")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ slug: "pgdel", name: "PG Del", template: "blank-postgres", dbEngine: "postgres", dbDeleted: true }),
+          stderr: "",
+        };
+      }
+      if (cmd.includes("mix ecto.migrate")) {
+        return { code: 1, stdout: "", stderr: "simulated migrate failure" };
+      }
+      if (cmd.includes("pg-drop-db") || cmd.includes("dropdb")) {
+        resetDropCmds.push(cmd);
+      }
+      if (cmd.includes("pg-start") || cmd.includes("pg_isready")) {
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("mountpoint")) return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "EXIST=0\n", stderr: "" };
+    },
+    fetchInVm: async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => "ok" }),
+  });
+  await pgResetCtrl.initOpfsWorkspace();
+  resetDropCmds.length = 0;
+  await assert.rejects(() => pgResetCtrl.resetDatabase({ rollbackTimeoutMs: 50 }), /simulated migrate failure/);
+  assert.ok(
+    resetDropCmds.length >= 2 &&
+      resetDropCmds[resetDropCmds.length - 1].includes("TARGET_DB='pgdel_dev'") &&
+      !resetDropCmds[resetDropCmds.length - 1].includes("pg-ensure-db"),
+    `Failed resetDatabase rollback on deleted PG DB must drop pgdel_dev without recreating it, got: ${JSON.stringify(resetDropCmds)}`
+  );
+
+  // Case B: applyTemplate("blank-postgres") on same-slug deleted PG DB fails during compile/restart -> drops pgdel_dev
+  const tplDropCmds = [];
+  const pgTplCtrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("/data/active_project.json") && cmd.includes("cat ")) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ slug: "pgdel", name: "PG Del", template: "blank-postgres", dbEngine: "postgres", dbDeleted: true }),
+          stderr: "",
+        };
+      }
+      if (cmd.includes("mix deps.get") || cmd.includes("mix compile") || cmd.includes("mix ecto.migrate")) {
+        return { code: 1, stdout: "", stderr: "simulated compile failure" };
+      }
+      if (cmd.includes("pg-drop-db") || cmd.includes("dropdb")) {
+        tplDropCmds.push(cmd);
+      }
+      if (cmd.includes("pg-start") || cmd.includes("pg_isready")) {
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("mountpoint")) return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "EXIST=0\n", stderr: "" };
+    },
+    fetchInVm: async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => "ok" }),
+  });
+  await pgTplCtrl.initOpfsWorkspace();
+  tplDropCmds.length = 0;
+  await assert.rejects(
+    () => pgTplCtrl.applyTemplate("blank-postgres", { rollbackTimeoutMs: 50 }),
+    /mix deps\.get|compile|restart/i
+  );
+  assert.ok(
+    tplDropCmds.length >= 2 &&
+      tplDropCmds[tplDropCmds.length - 1].includes("TARGET_DB='pgdel_dev'") &&
+      !tplDropCmds[tplDropCmds.length - 1].includes("pg-ensure-db"),
+    `Failed applyTemplate rollback on deleted PG DB must drop temporary pgdel_dev without recreating it, got ${tplDropCmds.length} drop calls`
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 14. Round 10 Dual Red Team Surgical Fixes (SW Host Eligibility, /__vm Nav Block, PGDATA Path, CDP Parity)
+// ---------------------------------------------------------------------------
+
+console.log("\n14. Round 10 Dual Red Team Surgical Fixes");
+
+await test("Round 10 MEDIUM-1 & LOW-1: SW blocks /__vm/* navigations and enforces isEligibleHostClient; CDP rejects 5x encoding and ; matrix params", () => {
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  assert.ok(swSrc.includes("function isEligibleHostClient(client)"), "sw.js must define isEligibleHostClient");
+  assert.ok(swSrc.includes('if (parsed.searchParams.has("__vm")) return false;'), "isEligibleHostClient must reject ?__vm= URLs");
+  assert.ok(swSrc.includes('if (parsed.pathname.startsWith("/__vm/")) return false;'), "isEligibleHostClient must reject /__vm/ URLs");
+  assert.ok(
+    swSrc.includes('if (event.request.mode === "navigate") {\n      return { forbidden: true, reason: "navigation to internal VM proxy path is not allowed" };'),
+    "sw.js resolveTarget must forbid direct document navigations to /__vm/:port/*"
+  );
+  // Check all 4 host registration / probe sites enforce isEligibleHostClient
+  const matches = swSrc.match(/isEligibleHostClient\(/g) || [];
+  assert.ok(matches.length >= 6, `Expected >= 6 references to isEligibleHostClient (def + 5 call sites), got ${matches.length}`);
+
+  const cdpSrc = fs.readFileSync(path.join(ROOT, "public", "cdp_client.js"), "utf8");
+  assert.ok(cdpSrc.includes('seg.split(";")[0] === "tidewave"'), "cdp_client must strip ; matrix params before checking tidewave");
+  assert.ok(cdpSrc.includes("excessive percent-encoding in pathname"), "cdp_client must fail closed on non-converging 5x percent-encoding");
+});
+
+await test("Round 11 MEDIUM-1: SW blocks top-level document guest navigations, prevents dual clientToHost/hostClientIds membership, and enforces host.id === clientId self-routing", () => {
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  assert.ok(
+    swSrc.includes('if (client.type !== "window") return false;') &&
+      (swSrc.includes('if (client.frameType !== "top-level") return false;') ||
+        (swSrc.includes("function isTopLevelWindowFrameType(ft)") &&
+          swSrc.includes('return ft === "top-level" || ft === "auxiliary";') &&
+          swSrc.includes("if (!isTopLevelWindowFrameType(client.frameType)) return false;"))) &&
+      swSrc.includes("if (clientToPort.has(client.id) || clientToHost.has(client.id)) return false;"),
+    "isEligibleHostClient must fail closed on missing/non-window type, missing/non-top-level/auxiliary frameType, and clients already in clientToHost"
+  );
+  assert.ok(
+    swSrc.includes('if (isTopLevelDocNav) {\n      return { forbidden: true, reason: "top-level navigation to guest VM route is not allowed" };') ||
+      (swSrc.includes('if (isTopLevelDocNav && (url.searchParams.has("__vm") || url.searchParams.has("__dbg"))) {') &&
+        swSrc.includes("blockedTopLevel: true,") &&
+        swSrc.includes('reason: "top-level navigation to guest VM route is not allowed"')),
+    "resolveTarget must forbid top-level document navigations to ?__vm=4000|4007 (and any ?__vm / ?__dbg)"
+  );
+  assert.ok(
+    swSrc.includes("if (!isTopLevelDocNav && event.clientId && clientToPort.has(event.clientId))") &&
+      swSrc.includes('const ref = !isTopLevelDocNav ? event.request.referrer || "" : "";'),
+    "inherited clientToPort and Referer fallback must never proxy top-level document navigations"
+  );
+  assert.ok(
+    swSrc.includes("if (\n    target.hostOnly &&") &&
+      swSrc.includes("host.id !== event.clientId") &&
+      swSrc.includes('event.request.mode === "navigate"') &&
+      swSrc.includes('event.request.destination === "iframe"') &&
+      swSrc.includes("if (hostOnlyWs && (!isHost || !host || host.id !== srcId))"),
+    "hostOnly HTTP and WS gates must strictly enforce self-routing and reject iframe/navigate requests"
+  );
+  assert.ok(
+    swSrc.indexOf("if (hostClientIds.has(preferredClientId))") < swSrc.indexOf("const mappedHostId = clientToHost.get(preferredClientId)"),
+    "getHostClient must check hostClientIds before clientToHost"
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 15. Multi-Model Audit Mega-Hardening Regression Suite (Neon + Helium + Claude Opus)
+// ---------------------------------------------------------------------------
+
+console.log("\n15. Multi-Model Audit Mega-Hardening Regression Suite");
+
+await test("Subagent A: SW multi-host fail-closed, port 4007 isolation, /tidewave redirect block, 16 MiB cap, bridge frame binding & CookieJar, llm_bridge strict head, browser_fs self-rename, cdp ws check, worker headers", () => {
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  assert.ok(swSrc.includes("MAX_PROXY_REQUEST_BODY_BYTES = 16 * 1024 * 1024"), "sw.js must cap proxy request body at 16 MiB");
+  assert.ok(swSrc.includes("async function setHostTokenMapping("), "sw.js must guard hostTokenToClientId overwrites");
+  assert.ok(swSrc.includes("async function bindClientToSoleHostIfUnambiguous("), "sw.js must check sole eligible host before tokenless bind");
+  assert.ok(swSrc.includes("eligible.length > 1"), "sw.js getHostClient must fail closed when >1 eligible host exists without hostToken");
+  assert.ok(swSrc.includes("port4007Scoped"), "sw.js must isolate port 4007 from port 4000 guests");
+  assert.ok(swSrc.includes("isTidewavePath(safePathname)"), "sw.js must reject redirects targeting /tidewave");
+
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, "public", "bridge.js"), "utf8");
+  assert.ok(bridgeSrc.includes("getPreviewFrame = null") && bridgeSrc.includes("getDebuggerFrame = null"), "bridge.js must support strict iframe-to-port binding");
+  assert.ok(bridgeSrc.includes("getHostToken: () => hostToken"), "bridge.js must expose getHostToken()");
+  assert.ok(bridgeSrc.includes("MAX_COOKIES") && bridgeSrc.includes("expires"), "bridge.js CookieJar must cap size and parse Expires");
+
+  const llmSrc = fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8");
+  assert.ok(llmSrc.includes("HTTP_HEADER_NAME_RE") && llmSrc.includes("sanitizeUpstreamErrorMessage"), "llm_bridge.js must enforce strict RFC 9110 header parsing & redact 502 errors");
+
+  const bfsSrc = fs.readFileSync(path.join(ROOT, "public", "browser_fs.js"), "utf8");
+  assert.ok(bfsSrc.includes('if (s === "..")') && bfsSrc.includes("isSameEntry"), "browser_fs.js must reject '..' segments and guard self/case-only rename");
+
+  const cdpSrc = fs.readFileSync(path.join(ROOT, "public", "cdp_client.js"), "utf8");
+  assert.ok(cdpSrc.includes('wsUrl.hostname !== "127.0.0.1"') && cdpSrc.includes('wsUrl.port !== "9222"'), "cdp_client.js must assert ws://127.0.0.1:9222 on target debugger URL");
+
+  const liveWrangler = fs.readFileSync(path.join(ROOT, "infra", "site", "wrangler.live-staging.jsonc"), "utf8");
+  assert.ok(liveWrangler.includes('"/share.html"'), "wrangler.live-staging.jsonc must include /share.html in run_worker_first");
+
+  const buildDist = fs.readFileSync(path.join(ROOT, "infra", "site", "build_staging_dist.mjs"), "utf8");
+  assert.ok(buildDist.includes("X-Frame-Options: SAMEORIGIN") && buildDist.includes("frame-ancestors 'self'"), "staging headers must include SAMEORIGIN + frame-ancestors 'self'");
+
+  const imgWorker = fs.readFileSync(path.join(ROOT, "infra", "images-worker", "src", "index.js"), "utf8");
+  assert.ok(imgWorker.includes('"X-Content-Type-Options": "nosniff"'), "images-worker must send nosniff");
+});
+
+await test("Subagent B: atomic first-visit seed, workspaceInitOk guard, failed sync requeue, .mix_sha cache, fast sync, bounded pollPhoenixReady, Postgres same-slug backup guard", async () => {
+  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  assert.ok(wdbSrc.includes("_SEED_TMP=") && wdbSrc.includes(".seed_complete"), "workspace_db.js must seed atomically into .seed.$$ with .seed_complete");
+  assert.ok(wdbSrc.includes("let workspaceInitOk = false;") && wdbSrc.includes("hasPendingSync"), "workspace_db.js must track workspaceInitOk and expose hasPendingSync()");
+  assert.ok(wdbSrc.includes(".mix_sha") && wdbSrc.includes("compute_mix_sha"), "workspace_db.js must cache .mix_sha to skip redundant mix deps.get");
+  assert.ok(wdbSrc.includes("resolve_root_realpath"), "workspace_db.js must cache root realpath to eliminate per-file realpath forks");
+  assert.ok(wdbSrc.includes("ON_ERROR_STOP=1") && wdbSrc.includes("willOverwritePrevPgDb"), "workspace_db.js must guard PG backup/restore strictly to same-slug overwrites with ON_ERROR_STOP=1");
+  assert.ok(wdbSrc.includes("OPFS backup directory missing"), "restoreWorkspaceFromProjectOpfs must fail loudly on missing OPFS backup dir");
+
+  // Live behavioral test: B2 refuses pre-init full sync; M2 re-queues failed sync paths
+  const ctrl = createWorkspaceDbController({
+    execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+  });
+  assert.equal(ctrl.isWorkspaceInitOk(), false, "workspaceInitOk starts false before init");
+  const skipped = await ctrl.syncWorkspaceToOpfs(null);
+  assert.equal(skipped.skipped, true, "Full sync before initOpfsWorkspace must be refused");
+  ctrl.dispose();
+
+  // Live behavioral test: M2 failed flushSync restores paths so hasPendingSync remains true
+  let failSync = true;
+  const ctrl2 = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (failSync && cmd.includes("home_live.ex")) {
+        return { code: 1, stdout: "", stderr: "transient EIO" };
+      }
+      if (cmd.includes("mountpoint")) return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "RESTORED\n", stderr: "" };
+    },
+    fetchInVm: async () => ({ ok: true, status: 200, headers: { get: () => null }, text: async () => "ok" }),
+  });
+  await ctrl2.initOpfsWorkspace();
+  assert.equal(ctrl2.isWorkspaceInitOk(), true, "workspaceInitOk must become true after init");
+  ctrl2.scheduleSyncToOpfs(["lib/demo_web/live/home_live.ex"], 60000);
+  assert.equal(ctrl2.hasPendingSync(), true, "hasPendingSync must be true when paths queued");
+  await assert.rejects(() => ctrl2.flushSync(), /transient EIO|failed/i);
+  assert.equal(ctrl2.hasPendingSync(), true, "Failed flushSync must re-queue paths so edits are never dropped");
+  ctrl2.dispose();
+});
+
+await test("Subagent C: IDE __host iframes, untrusted import auto-unmount, per-path atomic write, unsaved preset guard, beforeunload, split opfsInitOnlyPromise, rAF logs, cancellable Agent, DB viewer perf, editor dirty fast-path, dock read/write batching", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(appSrc.includes("function buildGuestFrameUrl(") && appSrc.includes("__host"), "app.js must append __host to guest iframes");
+  assert.ok(appSrc.includes("getPreviewFrame: () => previewFrame") && appSrc.includes("getDebuggerFrame: () => debuggerFrame"), "app.js must pass frame getters to bridge");
+  assert.ok(appSrc.includes("pendingFileWrites") && appSrc.includes(".tmp.$$"), "app.js writeFileBytes must serialize per path and write atomically via temp+mv");
+  assert.ok(appSrc.includes("Discard unsaved edits and switch compute preset"), "bootPreset must guard unsaved editor buffers");
+  assert.ok(appSrc.includes("currentOpfsInitOnlyPromise"), "app.js must split opfsInitOnlyPromise from restartPhoenixServer");
+  assert.ok(appSrc.includes("beforeunload") && appSrc.includes("visibilitychange"), "app.js must protect unsynced work on beforeunload and flush on visibilitychange");
+  assert.ok(appSrc.includes("phoenixRestartInFlightGen") && appSrc.includes("templateSwitchInFlightGen"), "app.js must use generation-tagged in-flight flags");
+  assert.ok(appSrc.includes("agentAbortController"), "app.js must support cancelling in-flight AI agent turns");
+
+  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  assert.ok(agentSrc.includes("fetchJsonWithTimeout") && agentSrc.includes("truncateToolResultForLlm"), "agent.js must enforce request timeout/AbortSignal and truncate oversized tool results");
+  assert.ok(agentSrc.includes("Stopped after reaching the maximum tool step limit"), "agent.js must emit visible max-steps event");
+
+  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  assert.ok(dbvSrc.includes("autoWatch: false") && dbvSrc.includes("AUTO_WATCH_INTERVAL_MS = 4000"), "db_viewer.js must default autoWatch to false with 4s interval");
+  assert.ok(dbvSrc.includes("computeDataGridFingerprint") && dbvSrc.includes("MCP_RPC_TIMEOUT_MS = 30000"), "db_viewer.js must fingerprint-diff rows and bound MCP RPC with 30s timeout");
+
+  const wbSrc = fs.readFileSync(path.join(ROOT, "public", "editor_workbench.js"), "utf8");
+  assert.ok(wbSrc.includes("getDirtyFiles") && wbSrc.includes("nextDirty !== prevDirty"), "editor_workbench.js must export getDirtyFiles and short-circuit dirty UI updates");
+
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
+  assert.ok(dockSrc.includes("toShow") && dockSrc.includes("toHide"), "dock_layout.js syncPortals must batch layout reads before DOM writes");
+});
+
+// ---------------------------------------------------------------------------
+// 16. Final Unified Sign-Off Fixes (Neon + Helium + Fable 5.2 Regression Suite)
+// ---------------------------------------------------------------------------
+
+console.log("\n16. Final Unified Sign-Off Fixes (Neon + Helium + Fable 5.2)");
+
+function createSwHarness() {
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  const listeners = new Map();
+  const clientMap = new Map();
+
+  let claimCalls = 0;
+  const selfObj = {
+    location: new URL("https://phx.page/sw.js"),
+    skipWaiting: async () => {},
+    clients: {
+      claim: async () => {
+        claimCalls += 1;
+      },
+      get: async (id) => clientMap.get(id) || undefined,
+      matchAll: async () => Array.from(clientMap.values()),
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+  };
+
+  const sandbox = {
+    self: selfObj,
+    URL,
+    URLSearchParams,
+    Headers,
+    Response,
+    Request,
+    ReadableStream,
+    MessageChannel,
+    TextDecoder,
+    TextEncoder,
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Set,
+    Promise,
+    Date,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    setTimeout,
+    clearTimeout,
+    console,
+    fetch: async () => new Response("fallback-network", { status: 200 }),
+  };
+
+  vm.runInNewContext(swSrc, sandbox, { filename: "public/sw.js" });
+
+  const dispatchMessage = async (data, { source, ports = [] } = {}) => {
+    const waited = [];
+    const ev = {
+      data,
+      source,
+      ports,
+      waitUntil: (p) => waited.push(Promise.resolve(p)),
+    };
+    for (const fn of listeners.get("message") || []) {
+      fn(ev);
+    }
+    await Promise.all(waited);
+  };
+
+  const dispatchFetch = async (request, { clientId = "", resultingClientId = "" } = {}) => {
+    let respPromise = null;
+    const waited = [];
+    const ev = {
+      request,
+      clientId,
+      resultingClientId,
+      respondWith: (p) => {
+        respPromise = Promise.resolve(p);
+      },
+      waitUntil: (p) => waited.push(Promise.resolve(p)),
+    };
+    for (const fn of listeners.get("fetch") || []) {
+      fn(ev);
+    }
+    const resp = respPromise ? await respPromise : null;
+    await Promise.all(waited);
+    return resp;
+  };
+
+  return { clientMap, dispatchMessage, dispatchFetch, getClaimCalls: () => claimCalls };
+}
+
+await test("16.1 Neon BLOCKER-1 + Fable LOW: private debuggerToken isolates port 4007 end-to-end and guestHttpRequest enforces timeout without leaking slots", async () => {
+  // A. bridge.js exposes distinct hostToken and debuggerToken, never puts debuggerToken on window
+  const bridge = createMultiPortBridge({ getVm: () => null });
+  const hTok = bridge.getHostToken();
+  const dTok = bridge.getDebuggerToken();
+  assert.ok(typeof hTok === "string" && hTok.length >= 8, "bridge must mint hostToken");
+  assert.ok(typeof dTok === "string" && dTok.length >= 8, "bridge must mint debuggerToken");
+  assert.notEqual(hTok, dTok, "debuggerToken must be distinct from hostToken");
+  assert.match(dTok, /^[A-Za-z0-9_-]+$/, "debuggerToken must match strict safe token format");
+
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, "public", "bridge.js"), "utf8");
+  assert.ok(!bridgeSrc.includes("__PHX_DEBUGGER_TOKEN__"), "debuggerToken must NEVER be exposed on window");
+  assert.ok(
+    bridgeSrc.includes("GUEST_HTTP_TIMEOUT_MS = 35000"),
+    "bridge.js must bound guestHttpRequestOnce with a 35s timeout"
+  );
+
+  // B. Fable LOW: hung guest HTTP response times out and releases concurrency slot
+  const hungVm = {
+    async connect() {
+      return {
+        writable: new WritableStream({ write() {}, close() {} }),
+        readable: new ReadableStream({ start() {} }),
+        close() {},
+      };
+    },
+  };
+  await assert.rejects(
+    () => guestHttpRequest(hungVm, 4000, { method: "GET", path: "/", timeoutMs: 35 }),
+    /timed out/i
+  );
+
+  const okVm = {
+    async connect() {
+      const respBytes = new TextEncoder().encode(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+      );
+      return {
+        writable: new WritableStream({ write() {}, close() {} }),
+        readable: new ReadableStream({
+          start(c) {
+            c.enqueue(respBytes);
+            c.close();
+          },
+        }),
+        close() {},
+      };
+    },
+  };
+  // Fire 10 requests (> MAX_CONCURRENT_GUEST_HTTP=8) after 9 timed-out ones to prove zero slot leak
+  await Promise.all(
+    Array.from({ length: 9 }, () =>
+      guestHttpRequest(hungVm, 4000, { method: "GET", path: "/", timeoutMs: 25 }).catch(() => {})
+    )
+  );
+  const okResults = await Promise.all(
+    Array.from({ length: 10 }, () =>
+      guestHttpRequest(okVm, 4000, { method: "GET", path: "/", timeoutMs: 500 })
+    )
+  );
+  assert.equal(okResults.length, 10);
+  assert.ok(okResults.every((r) => r.status === 200), "All 10 requests must succeed with zero leaked slots");
+
+  // C. Live SW harness: private debuggerToken enforcement on HTTP, WS, and phx-client-port
+  const sw = createSwHarness();
+  const forwardedHttp = [];
+  const forwardedWs = [];
+  const hostClient = {
+    id: "host-1",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-http-request") {
+        forwardedHttp.push(msg);
+        const replyPort = transfer[0];
+        const html = new TextEncoder().encode("<html><head></head><body>ok</body></html>").buffer;
+        replyPort.postMessage(
+          {
+            status: 200,
+            statusText: "OK",
+            headers: [["Content-Type", "text/html; charset=utf-8"]],
+            body: html,
+          },
+          [html]
+        );
+      } else if (msg.type === "phx-ws-open") {
+        forwardedWs.push(msg);
+        const wsPort = transfer[0];
+        wsPort.postMessage({ type: "open", protocol: "" });
+        wsPort.close();
+      }
+    },
+  };
+  sw.clientMap.set(hostClient.id, hostClient);
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host-tok-1", debuggerToken: "dbg-tok-1" },
+    { source: hostClient }
+  );
+
+  // 1. srcdoc/blob child (empty clientId) without __dbg is BLOCKED with 403
+  const srcdocNoDbg = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4007&__host=host-tok-1"),
+    { clientId: "", resultingClientId: "evil-srcdoc-child" }
+  );
+  assert.equal(srcdocNoDbg.status, 403, "srcdoc/blob navigation to ?__vm=4007 without __dbg must return 403");
+
+  // 2. Wrong __dbg token is BLOCKED with 403
+  const wrongDbg = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4007&__host=host-tok-1&__dbg=wrong-token"),
+    { clientId: "host-1", resultingClientId: "bad-dbg-frame" }
+  );
+  assert.equal(wrongDbg.status, 403, "Wrong __dbg token must return 403");
+
+  // 3. Legitimate host navigation with valid __dbg succeeds and injects data-debugger-token ONLY for 4007
+  const ok4007 = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4007&__host=host-tok-1&__dbg=dbg-tok-1"),
+    { clientId: "host-1", resultingClientId: "dbg-frame-1" }
+  );
+  assert.equal(ok4007.status, 200, "Authenticated ?__vm=4007&__dbg=... must succeed");
+  const ok4007Html = await ok4007.text();
+  assert.ok(
+    ok4007Html.includes('data-target-port="4007"') && ok4007Html.includes('data-debugger-token="dbg-tok-1"'),
+    "Port 4007 HTML must inject data-debugger-token"
+  );
+
+  // 4. Port 4000 navigation NEVER receives data-debugger-token
+  const ok4000 = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4000&__host=host-tok-1"),
+    { clientId: "host-1", resultingClientId: "app-frame-1" }
+  );
+  assert.equal(ok4000.status, 200);
+  const ok4000Html = await ok4000.text();
+  assert.ok(ok4000Html.includes('data-target-port="4000"'));
+  assert.ok(!ok4000Html.includes("data-debugger-token") && !ok4000Html.includes("dbg-tok-1"), "Port 4000 HTML must NEVER leak debuggerToken");
+
+  // 5. Port 4000 guest cannot fetch /__vm/4007/* or self-declare port 4007
+  const appClient = { id: "app-frame-1", type: "window", frameType: "nested", url: "https://phx.page/" };
+  sw.clientMap.set(appClient.id, appClient);
+  const crossPortFetch = await sw.dispatchFetch(
+    new Request("https://phx.page/__vm/4007/processes"),
+    { clientId: "app-frame-1" }
+  );
+  assert.equal(crossPortFetch.status, 403, "Port 4000 client fetching /__vm/4007/* must get 403");
+
+  // 6. Untagged guest cannot self-declare port 4007 via phx-client-port without valid debuggerToken
+  const rogueGuest = { id: "rogue-1", type: "window", frameType: "nested", url: "https://phx.page/" };
+  sw.clientMap.set(rogueGuest.id, rogueGuest);
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4007, hostToken: "host-tok-1" },
+    { source: rogueGuest }
+  );
+  const rogue4007Fetch = await sw.dispatchFetch(
+    new Request("https://phx.page/__vm/4007/processes"),
+    { clientId: "rogue-1" }
+  );
+  assert.equal(rogue4007Fetch.status, 403, "Unauthenticated phx-client-port 4007 must not grant port 4007 access");
+
+  // 7. Rogue guest phx-ws-open to 4007 without valid debuggerToken is rejected with 1008
+  const mcBadWs = new MessageChannel();
+  const badWsClose = new Promise((resolve) => {
+    mcBadWs.port1.onmessage = (e) => resolve(e.data);
+  });
+  await sw.dispatchMessage(
+    { type: "phx-ws-open", port: 4007, path: "/live/websocket", hostToken: "host-tok-1" },
+    { source: rogueGuest, ports: [mcBadWs.port2] }
+  );
+  const badWsMsg = await badWsClose;
+  mcBadWs.port1.close();
+  assert.equal(badWsMsg.type, "close");
+  assert.equal(badWsMsg.code, 1008, "Unauthenticated port 4007 WS must close with 1008");
+
+  // 8. Untagged port 4007 client presenting valid debuggerToken on phx-ws-open (SW restart recovery) succeeds
+  const recoveredDbg = { id: "dbg-recovered-1", type: "window", frameType: "nested", url: "https://phx.page/" };
+  sw.clientMap.set(recoveredDbg.id, recoveredDbg);
+  const mcOkWs = new MessageChannel();
+  const okWsOpen = new Promise((resolve) => {
+    mcOkWs.port1.onmessage = (e) => resolve(e.data);
+  });
+  await sw.dispatchMessage(
+    {
+      type: "phx-ws-open",
+      port: 4007,
+      path: "/live/websocket",
+      hostToken: "host-tok-1",
+      debuggerToken: "dbg-tok-1",
+    },
+    { source: recoveredDbg, ports: [mcOkWs.port2] }
+  );
+  const okWsMsg = await okWsOpen;
+  mcOkWs.port1.close();
+  assert.equal(okWsMsg.type, "open", "Authenticated debuggerToken WS on port 4007 must succeed");
+
+  // D. ws_shim.js and app.js static wiring checks
+  const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
+  assert.ok(
+    shimSrc.includes("scriptEl.dataset.debuggerToken") &&
+      shimSrc.includes('.get("__dbg")') &&
+      shimSrc.includes("if (TARGET_PORT !== 4007) return null;"),
+    "ws_shim.js must read debuggerToken only when TARGET_PORT === 4007"
+  );
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(
+    appSrc.includes("if (Number(port) === 4007)") &&
+      appSrc.includes('params.set("__dbg", debuggerToken)'),
+    "app.js buildGuestFrameUrl must append __dbg strictly when port === 4007"
+  );
+});
+
+await test("16.2 Neon MEDIUM-2 + Helium MEDIUM-2: SW blocks cross-port & /__vm/* 302 redirects and host fetches pass redirect manual/error", async () => {
+  const sw = createSwHarness();
+  let nextRedirectLoc = "/tasks";
+  const hostClient = {
+    id: "host-redir",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-http-request") {
+        const replyPort = transfer[0];
+        const body = new ArrayBuffer(0);
+        replyPort.postMessage(
+          {
+            status: 302,
+            statusText: "Found",
+            headers: [["Location", nextRedirectLoc]],
+            body,
+          },
+          [body]
+        );
+      }
+    },
+  };
+  sw.clientMap.set(hostClient.id, hostClient);
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host-tok-r1", debuggerToken: "dbg-tok-r1" },
+    { source: hostClient }
+  );
+
+  for (const blockedLoc of [
+    "/tidewave/mcp",
+    "/__vm/9222/json/list",
+    "/%5f%5fvm/4007/processes",
+    "/other?__vm=4007",
+    "/other?__host=wrong-host-token",
+    "/other?__dbg=leaked-token",
+  ]) {
+    nextRedirectLoc = blockedLoc;
+    const res = await sw.dispatchFetch(
+      new Request("https://phx.page/?__vm=4000&__host=host-tok-r1"),
+      { clientId: "host-redir", resultingClientId: "app-r1" }
+    );
+    assert.equal(res.status, 403, `302 Location "${blockedLoc}" from port 4000 must be blocked with 403`);
+  }
+
+  // Same-port normal redirect on 4000 succeeds and emits absolute same-origin URL preserving __vm=4000&__host=host-tok-r1
+  nextRedirectLoc = "/tasks";
+  const okRedir4000 = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4000&__host=host-tok-r1"),
+    { clientId: "host-redir", resultingClientId: "app-r1" }
+  );
+  assert.equal(okRedir4000.status, 302);
+  assert.equal(okRedir4000.headers.get("Location"), "https://phx.page/tasks?__vm=4000&__host=host-tok-r1");
+
+  // Dot-segment protocol-relative trick /.//evil.com stays strictly same-origin
+  nextRedirectLoc = "/.//evil.com/exfil";
+  const safeDotRedir = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4000&__host=host-tok-r1"),
+    { clientId: "host-redir", resultingClientId: "app-r1" }
+  );
+  assert.equal(safeDotRedir.status, 302);
+  assert.equal(safeDotRedir.headers.get("Location"), "https://phx.page/evil.com/exfil?__vm=4000&__host=host-tok-r1");
+
+  // blob: same-origin protocol confusion targeting /__vm/9222/json/list is blocked with 403
+  nextRedirectLoc = "blob:https://phx.page/__vm/9222/json/list";
+  const blobRedir = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4000&__host=host-tok-r1"),
+    { clientId: "host-redir", resultingClientId: "app-r1" }
+  );
+  assert.equal(blobRedir.status, 403, "blob: same-origin redirect must be rejected with 403");
+
+  // Same-port redirect on 4007 preserves __vm=4007&__host=host-tok-r1&__dbg=dbg-tok-r1
+  nextRedirectLoc = "/processes";
+  const okRedir4007 = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4007&__host=host-tok-r1&__dbg=dbg-tok-r1"),
+    { clientId: "host-redir", resultingClientId: "dbg-r1-frame" }
+  );
+  assert.equal(okRedir4007.status, 302);
+  assert.equal(
+    okRedir4007.headers.get("Location"),
+    "https://phx.page/processes?__vm=4007&__host=host-tok-r1&__dbg=dbg-tok-r1"
+  );
+
+  // Host fetch redirect hardening in app.js, agent.js, workspace_db.js
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const rawVm4000Fetches = appSrc.match(/fetch\("\/__vm\/4000\/"[^)]*\)/g) || [];
+  assert.equal(rawVm4000Fetches.length, 5, `Expected 5 host fetch("/__vm/4000/") calls, got ${rawVm4000Fetches.length}`);
+  for (const call of rawVm4000Fetches) {
+    assert.ok(call.includes('redirect: "manual"'), `Host fetch must set redirect: "manual": ${call}`);
+  }
+
+  // Live check: TidewaveMcpClient.rpc passes redirect: "error"
+  const origFetch = globalThis.fetch;
+  let seenAgentInit = null;
+  globalThis.fetch = async (_url, init) => {
+    seenAgentInit = init;
+    return {
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [] } }),
+    };
+  };
+  try {
+    const mcpClient = new TidewaveMcpClient("/__vm/4000/tidewave/mcp");
+    await mcpClient.rpc("tools/list", {});
+    assert.equal(seenAgentInit?.redirect, "error", "TidewaveMcpClient.rpc must pass redirect: 'error'");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Live check: workspace_db.js postMcpRpc passes redirect: "error"
+  let seenWdbInit = null;
+  const wdbCtrl = createWorkspaceDbController({
+    execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fetchImpl: async (_url, init) => {
+      seenWdbInit = init;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "{}" }] } }),
+      };
+    },
+  });
+  await wdbCtrl.pauseDemoRepo().catch(() => {});
+  assert.equal(seenWdbInit?.redirect, "error", "workspace_db.js postMcpRpc must pass redirect: 'error'");
+  wdbCtrl.dispose();
+});
+
+await test("16.3 Helium MEDIUM-3: validateExternalHttpsUrl blocks RFC1918, CGNAT, ULA, IPv6-mapped hex/dotted IPs, and .local/.internal while keeping llm_bridge LAN HTTPS intact", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const startIdx = appSrc.indexOf("function isPrivateOrReservedIpv4(");
+  const endIdx = appSrc.indexOf("function validateReproFiles(");
+  assert.ok(startIdx > 0 && endIdx > startIdx, "Must locate validateExternalHttpsUrl helpers in app.js");
+  const snippet = appSrc.slice(startIdx, endIdx);
+
+  const ctx = {
+    URL,
+    Number,
+    String,
+    Array,
+    RegExp,
+    Error,
+    parseInt,
+    validateEndpointUrl,
+    window: { location: { origin: "https://phx.page" } },
+  };
+  vm.runInNewContext(snippet, ctx, { filename: "validateExternalHttpsUrl.js" });
+
+  const blockedUrls = [
+    "https://10.0.0.1/app.exs",
+    "https://10.255.255.254/app.exs",
+    "https://172.16.0.1/app.exs",
+    "https://172.31.255.254/app.exs",
+    "https://192.168.1.1/app.exs",
+    "https://100.64.0.1/app.exs",
+    "https://100.100.100.200/latest/meta-data",
+    "https://100.127.255.254/app.exs",
+    "https://169.254.169.254/latest/meta-data",
+    "https://127.0.0.1/app.exs",
+    "https://[fc00::1]/app.exs",
+    "https://[fd12:3456:789a::1]/app.exs",
+    "https://[fe80::1]/app.exs",
+    "https://[::ffff:10.0.0.1]/app.exs",
+    "https://[::ffff:a00:1]/app.exs",
+    "https://[::ffff:172.16.0.1]/app.exs",
+    "https://[::ffff:ac10:1]/app.exs",
+    "https://[::ffff:192.168.1.5]/app.exs",
+    "https://[::ffff:100.64.0.1]/app.exs",
+    "https://[::ffff:169.254.169.254]/app.exs",
+    "https://[::ffff:127.0.0.1]/app.exs",
+    "https://[::10.0.0.1]/app.exs",
+    "https://[::a00:1]/app.exs",
+    "https://[64:ff9b::10.0.0.1]/app.exs",
+    "https://[64:ff9b::c0a8:1]/app.exs",
+    "https://[2002:a00:1::1]/app.exs",
+    "https://printer.local/app.exs",
+    "https://metadata.google.internal/app.exs",
+    "https://host.docker.internal/app.exs",
+    "https://service.internal/app.exs",
+  ];
+  for (const u of blockedUrls) {
+    assert.throws(
+      () => ctx.validateExternalHttpsUrl(u),
+      /Blocked|loopback|private|local|metadata|must not target/i,
+      `Expected validateExternalHttpsUrl to reject ${u}`
+    );
+  }
+
+  const allowedUrls = [
+    "https://gist.githubusercontent.com/user/demo.exs",
+    "https://172.15.255.254/app.exs",
+    "https://172.32.0.1/app.exs",
+    "https://100.63.255.254/app.exs",
+    "https://100.128.0.1/app.exs",
+    "https://8.8.8.8/app.exs",
+    "https://[2606:4700:4700::1111]/app.exs",
+  ];
+  for (const u of allowedUrls) {
+    assert.equal(ctx.validateExternalHttpsUrl(u), new URL(u).href, `Expected ${u} to be allowed`);
+  }
+
+  // llm_bridge.js validateEndpointUrl MUST still allow private LAN HTTPS endpoints
+  const lanLlm = validateEndpointUrl("https://192.168.1.50:8443/v1/chat/completions", {
+    selfOrigin: "https://phx.page",
+  });
+  assert.equal(lanLlm.ok, true, "llm_bridge.js must continue allowing private LAN HTTPS LLM relays");
+});
+
+await test("16.4 Helium MEDIUM-4: sw.js enforces streaming incremental 16 MiB body cap without buffering full oversized stream", async () => {
+  const sw = createSwHarness();
+  let hostReceivedBodies = [];
+  const hostClient = {
+    id: "host-stream",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-http-request") {
+        hostReceivedBodies.push(msg.body ? new Uint8Array(msg.body) : null);
+        const replyPort = transfer[0];
+        const body = new TextEncoder().encode("ok").buffer;
+        replyPort.postMessage(
+          { status: 200, statusText: "OK", headers: [["Content-Type", "text/plain"]], body },
+          [body]
+        );
+      }
+    },
+  };
+  sw.clientMap.set(hostClient.id, hostClient);
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host-tok-s1", debuggerToken: "dbg-tok-s1" },
+    { source: hostClient }
+  );
+
+  // Oversized stream (no Content-Length header): 1 MiB chunks, must cancel on chunk #17 and return 413
+  let pulls = 0;
+  let cancelled = false;
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      pulls += 1;
+      if (pulls > 30) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(new Uint8Array(1024 * 1024));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const fakeBigReq = {
+    url: "https://phx.page/__vm/4000/upload",
+    method: "POST",
+    mode: "cors",
+    destination: "",
+    referrer: "",
+    headers: new Headers({ "Content-Type": "application/octet-stream" }),
+    body: bigStream,
+    arrayBuffer: async () => {
+      throw new Error("Should not fall back to req.arrayBuffer() when req.body stream exists");
+    },
+  };
+  const bigRes = await sw.dispatchFetch(fakeBigReq, { clientId: "host-stream" });
+  assert.equal(bigRes.status, 413, "Oversized streaming POST must return 413");
+  assert.equal(cancelled, true, "Oversized streaming POST must cancel stream reader immediately");
+  assert.ok(pulls <= 18, `Streaming cap must stop reading immediately after >16 MiB (pulled ${pulls} MiB)`);
+  assert.equal(hostReceivedBodies.length, 0, "Oversized stream must never be forwarded to VM host");
+
+  // Normal multi-chunk streaming body is concatenated and forwarded intact
+  const smallStream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode("hello "));
+      controller.enqueue(new TextEncoder().encode("world"));
+      controller.close();
+    },
+  });
+  const fakeSmallReq = {
+    url: "https://phx.page/__vm/4000/upload",
+    method: "POST",
+    mode: "cors",
+    destination: "",
+    referrer: "",
+    headers: new Headers({ "Content-Type": "text/plain" }),
+    body: smallStream,
+    arrayBuffer: async () => {
+      throw new Error("Should read from stream");
+    },
+  };
+  const smallRes = await sw.dispatchFetch(fakeSmallReq, { clientId: "host-stream" });
+  assert.equal(smallRes.status, 200);
+  assert.equal(hostReceivedBodies.length, 1);
+  assert.equal(new TextDecoder().decode(hostReceivedBodies[0]), "hello world");
+});
+
+await test("16.5 Fable MEDIUM-1 + Fable LOW: workspaceInitOk blocks incremental sync & persistExtraDepsToOpfs, broken partial dir recovers cleanly, and vanished source does not abort copy", async () => {
+  // A. Before initOpfsWorkspace(), incremental sync & persistExtraDepsToOpfs are skipped cleanly
+  const execLog = [];
+  const ctrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      execLog.push(cmd);
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const incSkip = await ctrl.syncWorkspaceToOpfs(["lib/demo/foo.ex"]);
+  assert.equal(incSkip.ok, false);
+  assert.equal(incSkip.skipped, true, "Incremental sync before initOpfsWorkspace must be skipped");
+  assert.equal(execLog.length, 0, "Skipped incremental sync must invoke zero VM commands");
+
+  ctrl.scheduleSyncToOpfs(["lib/demo/foo.ex"], 60000);
+  const flushedSkip = await ctrl.flushSync();
+  assert.equal(flushedSkip.skipped, true);
+  assert.equal(flushedSkip.flushed, false);
+  assert.equal(ctrl.hasPendingSync(), true, "Skipped flushSync must restore pending incremental paths");
+
+  await ctrl.restartPhoenix({ fetchDeps: true, timeoutMs: 200 });
+  assert.ok(
+    !execLog.some((c) => c.includes(".opfs_deps") && c.includes(".mix_sha")),
+    "persistExtraDepsToOpfs must be skipped before workspaceInitOk is true"
+  );
+  ctrl.dispose();
+
+  // Static check: incremental sync & persistExtraDepsToOpfs assert [ ! -d "$PROJ_DIR" ] instead of mkdir -p "$PROJ_DIR"
+  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const incIdx = wdbSrc.indexOf("if (isIncremental) {");
+  const incSlice = wdbSrc.slice(incIdx, incIdx + 900);
+  assert.ok(incSlice.includes('[ ! -d "$PROJ_DIR" ]'), "Incremental sync must assert $PROJ_DIR exists");
+  assert.ok(!incSlice.includes('mkdir -p "$PROJ_DIR"'), "Incremental sync must not mkdir -p $PROJ_DIR");
+
+  const persistIdx = wdbSrc.indexOf("async function persistExtraDepsToOpfs(");
+  const persistSlice = wdbSrc.slice(persistIdx, persistIdx + 8000);
+  assert.ok(persistSlice.includes("if (!workspaceInitOk && !force)"), "persistExtraDepsToOpfs must gate on workspaceInitOk");
+  assert.ok(persistSlice.includes('[ ! -d "$PROJ_DIR" ]'), "persistExtraDepsToOpfs must assert $PROJ_DIR exists");
+  assert.ok(!persistSlice.includes('mkdir -p "$PROJ_DIR" '), "persistExtraDepsToOpfs must not mkdir -p $PROJ_DIR");
+
+  // B. Real POSIX sh -e test: vanished source in copy_file_atomic_safe returns 0 AND broken partial dir recovers
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "phx-fable-guard-"));
+  try {
+    const realTmp = fs.realpathSync(tmpRoot);
+    const wsDir = path.join(realTmp, "ws");
+    const projDir = path.join(realTmp, "proj");
+    fs.mkdirSync(path.join(wsDir, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, "mix.exs"), "defmodule Demo.MixProject do end\n");
+    fs.writeFileSync(path.join(wsDir, "lib", "app.ex"), "defmodule Demo do end\n");
+    // Broken partial projDir: exists, has only .opfs_deps, NO .seed_complete and NO mix.exs
+    fs.mkdirSync(path.join(projDir, ".opfs_deps"), { recursive: true });
+
+    const env = makePosixShEnv(realTmp);
+    const vanishedRes = spawnSync(
+      "sh",
+      [
+        "-e",
+        "-c",
+        `
+        ${WORKSPACE_SYNC_HELPERS_SH}
+        resolve_root_realpath ${JSON.stringify(wsDir)}
+        resolve_root_realpath ${JSON.stringify(projDir)}
+        copy_file_atomic_safe ${JSON.stringify(wsDir)} ${JSON.stringify(projDir)} "lib/vanished.ex"
+        echo "VANISHED_OK"
+      `,
+      ],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(vanishedRes.status, 0, `Vanished source must return 0 under sh -e: ${vanishedRes.stderr}`);
+    assert.ok(vanishedRes.stdout.includes("VANISHED_OK"));
+
+    // Extract actual initOpfsWorkspace shell logic and test broken partial dir recovery
+    let capturedInitSh = "";
+    const captureCtrl = createWorkspaceDbController({
+      execInVm: async (cmd) => {
+        if (cmd.includes("MODE=SEEDED") && cmd.includes("MODE=RESTORED")) {
+          capturedInitSh = cmd;
+          return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      fetchImpl: async () => { throw new Error("offline"); },
+    });
+    await captureCtrl.initOpfsWorkspace();
+    captureCtrl.dispose();
+    assert.ok(capturedInitSh.includes('if [ -d "$PROJ_DIR" ] && [ ! -f "$PROJ_DIR/.seed_complete" ] && [ ! -f "$PROJ_DIR/mix.exs" ]'));
+
+    const sandboxedInit = capturedInitSh
+      .replace(/WORKSPACE_APP='[^']*'/, `WORKSPACE_APP=${JSON.stringify(wsDir)}`)
+      .replace(/PROJ_DIR='[^']*'/, `PROJ_DIR=${JSON.stringify(projDir)}`)
+      .replace(/SQLITE_DB='[^']*'/, `SQLITE_DB=${JSON.stringify(path.join(realTmp, "demo.db"))}`)
+      .replace(/mkdir -p '\/data\/databases\/sqlite'/, `mkdir -p ${JSON.stringify(realTmp)}`);
+    const partialRes = spawnSync("sh", ["-e", "-c", sandboxedInit], { env, encoding: "utf8" });
+    assert.equal(partialRes.status, 0, `Broken partial dir recovery failed: ${partialRes.stderr}`);
+    assert.ok(partialRes.stdout.includes("MODE=SEEDED"), "Broken partial dir without .seed_complete/mix.exs must re-seed cleanly");
+    assert.equal(fs.existsSync(path.join(wsDir, "mix.exs")), true, "Workspace mix.exs must NOT be pruned");
+    assert.equal(fs.existsSync(path.join(projDir, ".seed_complete")), true, "Re-seeded projDir must have .seed_complete");
+    assert.equal(fs.existsSync(path.join(projDir, "mix.exs")), true, "Re-seeded projDir must have mix.exs");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+await test("16.6 Fable MEDIUM-2: mixFilesChanged triggers needsRecompile & needsRestart on .mix_sha hit without setting mixExsChanged", async () => {
+  // A. Controller behavioral test: MIX_CHANGED=0 + MIX_FILES_CHANGED=1 => mixExsChanged=false, mixFilesChanged=true, needsRecompile=true, needsRestart=true
+  const ctrl = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED") && cmd.includes("MODE=RESTORED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=1\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "PG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return { ok: true, status: 200, headers: new Headers({ "mcp-session-id": "s-mix" }), text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }) };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] } }),
+      };
+    },
+  });
+
+  const initRes = await ctrl.initOpfsWorkspace();
+  assert.equal(initRes.restoredExisting, true);
+  assert.equal(initRes.mixExsChanged, false, "Cached .mix_sha hit must keep mixExsChanged=false (skip mix deps.get)");
+  assert.equal(initRes.mixFilesChanged, true, "Restored differing mix.exs/mix.lock must set mixFilesChanged=true");
+  assert.equal(initRes.needsRecompile, true, "mixFilesChanged must set needsRecompile=true");
+  assert.equal(initRes.needsRestart, true, "mixFilesChanged must set needsRestart=true so BEAM reloads mix.lock");
+  ctrl.dispose();
+
+  // B. Real POSIX sh -e test verifying .mix_sha hit produces MIX_CHANGED=0 and MIX_FILES_CHANGED=1
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "phx-mix-files-"));
+  try {
+    const realTmp = fs.realpathSync(tmpRoot);
+    const wsDir = path.join(realTmp, "ws");
+    const projDir = path.join(realTmp, "proj");
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(path.join(projDir, ".opfs_deps"), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, "mix.exs"), "defmodule Demo.MixProject do def deps, do: [] end\n");
+    fs.writeFileSync(path.join(wsDir, "mix.lock"), "%{}\n");
+    fs.writeFileSync(path.join(projDir, "mix.exs"), "defmodule Demo.MixProject do def deps, do: [{:jason, \"~> 1.4\"}] end\n");
+    fs.writeFileSync(path.join(projDir, "mix.lock"), "%{\"jason\" => {:hex, :jason, \"1.4.4\"}}\n");
+    fs.writeFileSync(path.join(projDir, ".seed_complete"), "");
+
+    const env = makePosixShEnv(realTmp);
+    const shaRes = spawnSync(
+      "sh",
+      ["-e", "-c", `${WORKSPACE_SYNC_HELPERS_SH}\ncompute_mix_sha ${JSON.stringify(projDir)}`],
+      { env, encoding: "utf8" }
+    );
+    assert.equal(shaRes.status, 0, `compute_mix_sha failed: ${shaRes.stderr}`);
+    fs.writeFileSync(path.join(projDir, ".opfs_deps", ".mix_sha"), shaRes.stdout.trim() + "\n");
+
+    let capturedInitSh = "";
+    const captureCtrl = createWorkspaceDbController({
+      execInVm: async (cmd) => {
+        if (cmd.includes("MODE=SEEDED") && cmd.includes("MODE=RESTORED")) {
+          capturedInitSh = cmd;
+          return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=1\nCONFIG_CHANGED=0\nCODE_CHANGED=1\nSUPERVISION_CHANGED=0\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      fetchImpl: async () => { throw new Error("offline"); },
+    });
+    await captureCtrl.initOpfsWorkspace();
+    captureCtrl.dispose();
+
+    const sandboxedRestore = capturedInitSh
+      .replace(/WORKSPACE_APP='[^']*'/, `WORKSPACE_APP=${JSON.stringify(wsDir)}`)
+      .replace(/PROJ_DIR='[^']*'/, `PROJ_DIR=${JSON.stringify(projDir)}`)
+      .replace(/SQLITE_DB='[^']*'/, `SQLITE_DB=${JSON.stringify(path.join(realTmp, "demo.db"))}`)
+      .replaceAll("mkdir -p '/data/databases/sqlite'", `mkdir -p ${JSON.stringify(realTmp)}`);
+    const shRes = spawnSync("sh", ["-e", "-c", sandboxedRestore], { env, encoding: "utf8" });
+    assert.equal(shRes.status, 0, `POSIX restore failed: ${shRes.stderr}`);
+    assert.ok(shRes.stdout.includes("MODE=RESTORED"));
+    assert.ok(shRes.stdout.includes("MIX_CHANGED=0"), `Expected MIX_CHANGED=0 on .mix_sha hit, got:\n${shRes.stdout}`);
+    assert.ok(shRes.stdout.includes("MIX_FILES_CHANGED=1"), `Expected MIX_FILES_CHANGED=1 on restored mix files, got:\n${shRes.stdout}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+await test("16.7 Fable LOW: vm_write_file rejects missing/non-string content without wiping files, plus zero XSS sinks & #llm-key type=text check", async () => {
+  let step = 0;
+  let writeCalls = 0;
+  const toolEvents = [];
+  const sentBodies = [];
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      step += 1;
+      sentBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (step === 1) {
+        res.end(
+          JSON.stringify({
+            content: [
+              { type: "tool_use", id: "tu_1", name: "vm_write_file", input: { path: "lib/demo_web/live/home_live.ex" } },
+              { type: "tool_use", id: "tu_2", name: "vm_write_file", input: { path: "lib/demo_web/live/home_live.ex", content: 42 } },
+            ],
+          })
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          content: [{ type: "text", text: "Recovered cleanly" }],
+        })
+      );
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  try {
+    const reply = await runAgentTurn({
+      provider: "anthropic",
+      apiFormat: "anthropic_messages",
+      baseUrl: `http://127.0.0.1:${port}/v1/messages`,
+      apiKey: "sk-ant-test-key",
+      model: "claude-sonnet-4-20250514",
+      userPrompt: "Edit home_live.ex",
+      vmFileOps: {
+        listFiles: async () => [],
+        readFile: async () => "",
+        writeFile: async () => {
+          writeCalls += 1;
+          return { ok: true };
+        },
+      },
+      onEvent: (ev) => {
+        if (ev.type === "tool_result") toolEvents.push(ev);
+      },
+    });
+    assert.equal(reply, "Recovered cleanly");
+    assert.equal(writeCalls, 0, "vm_write_file with missing or non-string content must NEVER call vmFileOps.writeFile");
+    assert.equal(toolEvents.length, 2);
+    assert.ok(
+      toolEvents.every((ev) => ev.ok === false && ev.isError === true && ev.result.includes("vm_write_file requires a string content argument")),
+      "Both malformed vm_write_file tool calls must return structured string-content error"
+    );
+    const secondReqMessages = sentBodies[1]?.messages || [];
+    const toolResultMsg = secondReqMessages.find((m) => m.role === "user" && Array.isArray(m.content) && m.content[0]?.type === "tool_result");
+    assert.ok(
+      toolResultMsg && toolResultMsg.content.every((b) => typeof b.content === "string" && b.content.includes("vm_write_file requires a string content argument")),
+      "LLM must receive valid string tool_result errors for malformed vm_write_file calls"
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // Zero forbidden DOM XSS sinks across all 6 edited public/*.js files
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const fname of ["sw.js", "bridge.js", "ws_shim.js", "workspace_db.js", "app.js", "agent.js"]) {
+    const src = fs.readFileSync(path.join(ROOT, "public", fname), "utf8");
+    const m = forbiddenSink.exec(src);
+    assert.equal(m, null, `Forbidden DOM XSS sink "${m?.[0]}" found in public/${fname}`);
+  }
+
+  // #llm-key MUST remain type="text"
+  const ideHtml = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  assert.match(ideHtml, /<input[^>]*id="llm-key"[^>]*type="text"|<input[^>]*type="text"[^>]*id="llm-key"/, "#llm-key must remain type=\"text\"");
+});
+
+await test("16.8 Final Security R2: sw.js resolves Location against event.request.url with getAll/getHostTokenForHost/403 catch, and db_viewer/cdp_client enforce redirect:error", () => {
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  assert.ok(swSrc.includes("function getHostTokenForHost(hostClientId)"), "sw.js must define getHostTokenForHost");
+  assert.ok(swSrc.includes("const lu = new URL(loc, event.request.url);"), "sw.js must resolve Location relative to event.request.url");
+  assert.ok(swSrc.includes('lu.searchParams.getAll("__vm")') && swSrc.includes('lu.searchParams.getAll("__host")'), "sw.js must check getAll for duplicate __vm/__host params");
+  assert.ok(swSrc.includes("Forbidden (invalid redirect location)"), "sw.js must fail closed with 403 on unparseable Location");
+
+  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  assert.ok(dbvSrc.includes('redirect: "error",'), "db_viewer.js MCP RPC fetch must enforce redirect: error");
+
+  const cdpSrc = fs.readFileSync(path.join(ROOT, "public", "cdp_client.js"), "utf8");
+  assert.ok(cdpSrc.includes('fetch("/__vm/9222/json/list", { cache: "no-store", redirect: "error" })'), "cdp_client.js discovery fetch must enforce redirect: error");
+});
+
+await test("16.9 Final Security R3: sw.js Location blocks non-http(s) schemes (blob:/javascript:/data:) and collapses dot-segment leading // before emitting absolute same-origin URL", () => {
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  assert.ok(
+    swSrc.includes('if (lu.protocol !== "http:" && lu.protocol !== "https:")'),
+    "sw.js Location handler must reject non-http(s) schemes like blob:, javascript:, data:"
+  );
+  assert.ok(
+    swSrc.includes('const safePathname = "/" + lu.pathname.replace(/^\\/+/, "");') &&
+      swSrc.includes("isTidewavePath(safePathname)") &&
+      swSrc.includes("isInternalVmProxyPath(safePathname)") &&
+      swSrc.includes("loc = lu.origin + safePathname + lu.search + lu.hash;"),
+    "sw.js Location handler must collapse leading slashes after URL normalization and emit absolute same-origin URL"
+  );
+
+  // Verify WHATWG URL behavior directly on every attack vector
+  const origin = "https://staging.phx.page";
+  const reqUrl = "https://staging.phx.page/a/b";
+  for (const badScheme of [
+    "blob:https://staging.phx.page/__vm/9222/json/list",
+    "javascript:alert(1)",
+    "data:text/html,<h1>x</h1>",
+  ]) {
+    const lu = new URL(badScheme, reqUrl);
+    assert.ok(lu.protocol !== "http:" && lu.protocol !== "https:", `Expected non-http(s) rejection for ${badScheme}`);
+  }
+  for (const trickyLoc of [
+    "/.//attacker.example/exfil",
+    "/a/..//attacker.example/exfil",
+    "https://staging.phx.page//attacker.example/exfil",
+    "https://staging.phx.page/\\attacker.example/exfil",
+  ]) {
+    const lu = new URL(trickyLoc, reqUrl);
+    assert.equal(lu.origin, origin);
+    const safePathname = "/" + lu.pathname.replace(/^\/+/, "");
+    assert.ok(safePathname.startsWith("/") && !safePathname.startsWith("//"), `safePathname must not be protocol-relative for ${trickyLoc}`);
+    const emitted = lu.origin + safePathname + "?__vm=4007&__host=tok&__dbg=dbg";
+    assert.equal(new URL(emitted, reqUrl).origin, origin, `Emitted redirect must stay strictly same-origin for ${trickyLoc}`);
+  }
+});
+
+console.log("\n=== 17. Seamless PostgreSQL 17 Engine Switching, Standard Env Vars, Auto-Detection & Split Reset ===");
+
+await test("17.1 Pure Elixir parsers & patchers: parseMixAppName, parseRepoModule, findConfigRepoStanza, extractPostgresDbNameFromConfig", () => {
+  const realMix = fs.readFileSync(path.join(ROOT, "app", "mix.exs"), "utf8");
+  const realRepo = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "repo.ex"), "utf8");
+  const realDev = fs.readFileSync(path.join(ROOT, "app", "config", "dev.exs"), "utf8");
+  const realTest = fs.readFileSync(path.join(ROOT, "app", "config", "test.exs"), "utf8");
+
+  // parseMixAppName
+  assert.equal(parseMixAppName(realMix), "demo");
+  assert.equal(
+    parseMixAppName(`
+      # app: :commented_app
+      defmodule MyBlog.MixProject do
+        @note "app: :string_app"
+        def project do
+          [
+            otp_app: :ignored_otp_app,
+            app: :my_blog_2,
+            version: "0.1.0"
+          ]
+        end
+      end
+    `),
+    "my_blog_2"
+  );
+  assert.equal(parseMixAppName("defmodule X do def project, do: [app: :BadUpper] end"), null);
+  assert.equal(parseMixAppName("defmodule X do def project, do: [app: :123bad] end"), null);
+  assert.equal(parseMixAppName(""), null);
+
+  // parseRepoModule
+  assert.deepEqual(parseRepoModule(realRepo), {
+    moduleName: "Demo.Repo",
+    otpApp: "demo",
+    adapter: "sqlite",
+  });
+  assert.deepEqual(
+    parseRepoModule(`
+      defmodule MyApp.Custom.Repo do
+        @moduledoc """
+        use Ecto.Repo, otp_app: :fake, adapter: Ecto.Adapters.SQLite3
+        """
+        # use Ecto.Repo, otp_app: :fake2, adapter: Ecto.Adapters.SQLite3
+        use Ecto.Repo,
+          adapter: Ecto.Adapters.Postgres,
+          otp_app: :my_app,
+          read_only: false
+      end
+    `),
+    { moduleName: "MyApp.Custom.Repo", otpApp: "my_app", adapter: "postgres" }
+  );
+  assert.deepEqual(
+    parseRepoModule(`
+      defmodule MyApp.Repo do
+        use Ecto.Repo, otp_app: :my_app, adapter: Ecto.Adapters.MyXQL
+      end
+    `),
+    { moduleName: "MyApp.Repo", otpApp: "my_app", adapter: null }
+  );
+  assert.equal(parseRepoModule("defmodule NotARepo do def hi, do: :ok end"), null);
+  assert.equal(
+    parseRepoModule(`
+      defmodule bad_mod do
+        use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.Postgres
+      end
+    `),
+    null
+  );
+  assert.equal(
+    parseRepoModule(`
+      defmodule A.Repo do
+        use Ecto.Repo, otp_app: :a, adapter: Ecto.Adapters.Postgres
+      end
+      defmodule B.Repo do
+        use Ecto.Repo, otp_app: :b, adapter: Ecto.Adapters.SQLite3
+      end
+    `),
+    null,
+    "Multiple Ecto.Repo definitions in one file must be rejected as ambiguous"
+  );
+
+  // findConfigRepoStanza on real config/dev.exs and config/test.exs
+  const devStanza = findConfigRepoStanza(realDev, "demo", "Demo.Repo");
+  assert.ok(devStanza);
+  assert.ok(devStanza.text.startsWith("config :demo, Demo.Repo,"));
+  assert.ok(devStanza.text.endsWith("show_sensitive_data_on_connection_error: true"));
+  assert.equal(devStanza.text.includes("DemoWeb.Endpoint"), false);
+
+  const testStanza = findConfigRepoStanza(realTest, "demo", "Demo.Repo");
+  assert.ok(testStanza);
+  assert.ok(testStanza.text.includes('Path.expand("../demo_test.db", __DIR__)'));
+  assert.equal(testStanza.text.includes("DemoWeb.Endpoint"), false);
+
+  // Complex Elixir syntax: comments, strings, charlists, heredocs, sigils, nested ()/[]/{}, continuations
+  const complexConfig = `import Config
+
+# config :my_app, MyApp.Repo, database: "commented_fake"
+@doc """
+config :my_app, MyApp.Repo,
+  database: "heredoc_fake"
+"""
+_ = ~s(config :my_app, MyApp.Repo, database: "sigil_fake")
+_ = 'config :my_app, MyApp.Repo, database: "charlist_fake"'
+_ = "config :my_app, MyApp.Repo, database: \\"str_fake\\""
+
+config :my_app, MyApp.Repo.ReadOnly,
+  database: "read_only_dev"
+
+config :my_app, MyApp.Repo,
+  url:
+    System.get_env("DATABASE_URL") ||
+      "postgres://postgres:postgres@127.0.0.1:5432/complex_pg_dev",
+  parameters: [
+    search_path: "public,ext",
+    nested: {:ok, [1, 2, %{a: ~r"foo/bar"i}]}
+  ],
+  # comment inside stanza
+  pool_size:
+    "POOL_SIZE"
+    |> System.get_env("5")
+    |> String.to_integer()
+
+config :my_app, MyAppWeb.Endpoint,
+  http: [ip: {127, 0, 0, 1}, port: 4000]
+`;
+  const complexStanza = findConfigRepoStanza(complexConfig, "my_app", "MyApp.Repo");
+  assert.ok(complexStanza, "Should find complex Repo stanza while ignoring fakes & sibling Repo.ReadOnly");
+  assert.ok(complexStanza.text.includes("complex_pg_dev"));
+  assert.ok(complexStanza.text.endsWith("String.to_integer()"));
+  assert.equal(complexStanza.text.includes("MyAppWeb.Endpoint"), false);
+  assert.equal(complexStanza.text.includes("ReadOnly"), false);
+  assert.equal(
+    extractPostgresDbNameFromConfig(complexConfig, "my_app", "MyApp.Repo"),
+    "complex_pg_dev"
+  );
+
+  // Bracketed & parenthesized config stanzas
+  const bracketed = `import Config\nconfig(:my_app, MyApp.Repo, [\n  database: "bracketed_dev",\n  pool_size: 5\n])\nconfig :logger, level: :info\n`;
+  const brStanza = findConfigRepoStanza(bracketed, "my_app", "MyApp.Repo");
+  assert.ok(brStanza && brStanza.text.endsWith("])"));
+  assert.equal(extractPostgresDbNameFromConfig(bracketed, "my_app", "MyApp.Repo"), "bracketed_dev");
+
+  // Multi-stanza ambiguity rejection
+  const ambiguous = `import Config\nconfig :demo, Demo.Repo, database: "one"\nconfig :demo, Demo.Repo, pool_size: 10\n`;
+  assert.equal(findConfigRepoStanza(ambiguous, "demo", "Demo.Repo"), null);
+
+  // extractPostgresDbNameFromConfig dynamic env expressions & validation
+  const dynamicOnly = `import Config\nconfig :demo, Demo.Repo,\n  database: System.get_env("PGDATABASE"),\n  url: System.get_env("DATABASE_URL")\n`;
+  assert.equal(extractPostgresDbNameFromConfig(dynamicOnly, "demo", "Demo.Repo"), null);
+
+  const envWithDefault = `import Config\nconfig :demo, Demo.Repo,\n  database: System.get_env("PGDATABASE", "fallback_pg_dev")\n`;
+  assert.equal(extractPostgresDbNameFromConfig(envWithDefault, "demo", "Demo.Repo"), "fallback_pg_dev");
+
+  const interpolated = `import Config\nconfig :demo, Demo.Repo,\n  database: "app_#{Mix.env()}"\n`;
+  assert.equal(extractPostgresDbNameFromConfig(interpolated, "demo", "Demo.Repo"), null);
+
+  const invalidDb = `import Config\nconfig :demo, Demo.Repo,\n  database: "BAD; DROP DATABASE postgres"\n`;
+  assert.equal(extractPostgresDbNameFromConfig(invalidDb, "demo", "Demo.Repo"), null);
+});
+
+await test("17.2 Pure Elixir patchers & snippet builders: patchRepoExAdapter, patchDevExsRepoConfig, patchTestExsRepoConfig, ensureMixDep, buildBlank*", () => {
+  const realMix = fs.readFileSync(path.join(ROOT, "app", "mix.exs"), "utf8");
+  const realRepo = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "repo.ex"), "utf8");
+  const realDev = fs.readFileSync(path.join(ROOT, "app", "config", "dev.exs"), "utf8");
+  const realTest = fs.readFileSync(path.join(ROOT, "app", "config", "test.exs"), "utf8");
+
+  // buildPostgresDevExsSnippet & buildSqliteDevExsSnippet validation
+  const pgSnippet = buildPostgresDevExsSnippet({
+    otpApp: "my_app",
+    repoModule: "MyApp.Repo",
+    dbName: "my_app_dev",
+  });
+  assert.ok(pgSnippet.includes('url: System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/my_app_dev"'));
+  assert.equal(pgSnippet.includes("ecto://"), false);
+  assert.throws(() => buildPostgresDevExsSnippet({ otpApp: "BadApp" }));
+  assert.throws(() => buildPostgresDevExsSnippet({ repoModule: "bad.repo" }));
+  assert.throws(() => buildPostgresDevExsSnippet({ dbName: "bad;drop" }));
+
+  const sqSnippet = buildSqliteDevExsSnippet({
+    otpApp: "my_app",
+    repoModule: "MyApp.Repo",
+    defaultDbFile: "my_app_dev.db",
+  });
+  assert.ok(sqSnippet.includes('database: System.get_env("PHX_DB_PATH") || Path.expand("../my_app_dev.db", __DIR__)'));
+  assert.throws(() => buildSqliteDevExsSnippet({ defaultDbFile: "../escape.db" }));
+
+  // buildBlankDevExs uses postgres:// and buildBlankHomeLiveEx uses Demo.Repo.__adapter__()
+  const blankPgDev = buildBlankDevExs({ dbEngine: "postgres", dbName: "demo_dev" });
+  assert.ok(blankPgDev.includes("postgres://postgres:postgres@127.0.0.1:5432/demo_dev"));
+  assert.equal(blankPgDev.includes("ecto://"), false);
+
+  const blankHomeLive = buildBlankHomeLiveEx({ dbEngine: "sqlite", projectName: "My Starter" });
+  assert.ok(blankHomeLive.includes("case Demo.Repo.__adapter__() do"));
+  assert.ok(blankHomeLive.includes('Ecto.Adapters.Postgres -> {"PostgreSQL 17", "SELECT version()"}'));
+  assert.ok(blankHomeLive.includes('_ -> {"SQLite3", "SELECT sqlite_version()"}'));
+
+  // patchRepoExAdapter round-trip
+  const toPg = patchRepoExAdapter(realRepo, "postgres");
+  assert.equal(toPg.ok, true);
+  assert.equal(toPg.changed, true);
+  assert.ok(toPg.content.includes("adapter: Ecto.Adapters.Postgres"));
+  assert.equal(toPg.content.includes("SQLite3"), false);
+
+  const toPgAgain = patchRepoExAdapter(toPg.content, "postgres");
+  assert.equal(toPgAgain.ok, true);
+  assert.equal(toPgAgain.changed, false);
+
+  const backSq = patchRepoExAdapter(toPg.content, "sqlite");
+  assert.equal(backSq.ok, true);
+  assert.equal(backSq.changed, true);
+  assert.equal(backSq.content, realRepo);
+
+  const unsupportedRepo = patchRepoExAdapter(
+    "defmodule A.Repo do use Ecto.Repo, otp_app: :a, adapter: Ecto.Adapters.MyXQL end",
+    "postgres"
+  );
+  assert.equal(unsupportedRepo.ok, false);
+
+  // patchDevExsRepoConfig preserves everything around stanza
+  const devToPg = patchDevExsRepoConfig(realDev, {
+    otpApp: "demo",
+    repoModule: "Demo.Repo",
+    targetEngine: "postgres",
+    dbName: "task_board_dev",
+  });
+  assert.equal(devToPg.ok, true);
+  assert.equal(devToPg.changed, true);
+  assert.ok(devToPg.content.includes("postgres://postgres:postgres@127.0.0.1:5432/task_board_dev"));
+  assert.ok(devToPg.content.includes("config :demo, DemoWeb.Endpoint,"));
+  assert.ok(devToPg.content.includes("config :live_debugger,"));
+  assert.equal(findConfigRepoStanza(devToPg.content, "demo", "Demo.Repo") !== null, true);
+
+  const devBackSq = patchDevExsRepoConfig(devToPg.content, {
+    otpApp: "demo",
+    repoModule: "Demo.Repo",
+    targetEngine: "sqlite",
+  });
+  assert.equal(devBackSq.ok, true);
+  assert.equal(devBackSq.changed, true);
+  assert.equal(devBackSq.content, realDev);
+
+  // patchTestExsRepoConfig preserves Ecto.Adapters.SQL.Sandbox and derives <=63 char test DB name
+  const testWithSandbox = `import Config\n\nconfig :demo, Demo.Repo,\n  database: Path.expand("../demo_test.db", __DIR__),\n  pool: Ecto.Adapters.SQL.Sandbox,\n  pool_size: 10\n\nconfig :logger, level: :warning\n`;
+  const testToPg = patchTestExsRepoConfig(testWithSandbox, {
+    otpApp: "demo",
+    repoModule: "Demo.Repo",
+    targetEngine: "postgres",
+    dbName: `${"a".repeat(59)}_dev`,
+  });
+  assert.equal(testToPg.ok, true);
+  assert.equal(testToPg.changed, true);
+  assert.ok(testToPg.content.includes("pool: Ecto.Adapters.SQL.Sandbox"));
+  assert.ok(testToPg.content.includes("config :logger, level: :warning"));
+  assert.equal(testToPg.content.includes("DATABASE_URL"), false, "config/test.exs MUST NOT read DATABASE_URL (prevents tests targeting dev DB)");
+  const derivedTestDb = extractPostgresDbNameFromConfig(testToPg.content, "demo", "Demo.Repo");
+  assert.ok(derivedTestDb && derivedTestDb.endsWith("_test") && derivedTestDb.length <= 63);
+
+  const testNoStanza = patchTestExsRepoConfig("import Config\nconfig :logger, level: :warning\n", {
+    otpApp: "demo",
+    repoModule: "Demo.Repo",
+    targetEngine: "postgres",
+    dbName: "demo_dev",
+  });
+  assert.equal(testNoStanza.ok, true);
+  assert.equal(testNoStanza.changed, false);
+
+  const realTestPg = patchTestExsRepoConfig(realTest, {
+    otpApp: "demo",
+    repoModule: "Demo.Repo",
+    targetEngine: "postgres",
+    dbName: "example_task_board_dev",
+  });
+  assert.equal(realTestPg.ok, true);
+  assert.equal(realTestPg.changed, true);
+  assert.ok(realTestPg.content.includes('url: "postgres://postgres:postgres@127.0.0.1:5432/example_task_board_test"'));
+  assert.equal(realTestPg.content.includes("DATABASE_URL"), false, "config/test.exs MUST NOT read DATABASE_URL");
+  assert.equal(realTestPg.content.includes("Sandbox"), false);
+
+  // ensureMixDep: already present vs insert after :ecto_sql vs insert after `[` vs reject injection
+  const alreadyPg = ensureMixDep(realMix, "postgrex", ">= 0.0.0");
+  assert.equal(alreadyPg.ok, true);
+  assert.equal(alreadyPg.changed, false);
+  assert.equal(alreadyPg.content, realMix);
+
+  const sqliteOnlyMix = realMix.replace('      {:postgrex, ">= 0.0.0"},\n', "");
+  const addedPg = ensureMixDep(sqliteOnlyMix, "postgrex", ">= 0.0.0");
+  assert.equal(addedPg.ok, true);
+  assert.equal(addedPg.changed, true);
+  assert.ok(
+    addedPg.content.includes('      {:ecto_sql, "~> 3.12"},\n      {:postgrex, ">= 0.0.0"},\n      {:ecto_sqlite3, "~> 0.27.0"},'),
+    `Expected postgrex inserted cleanly right after :ecto_sql, got:\n${addedPg.content}`
+  );
+
+  const noEctoSqlMix = `defmodule Mini.MixProject do\n  defp deps do\n    [\n      {:phoenix, "~> 1.8.0"}\n    ]\n  end\nend\n`;
+  const addedTop = ensureMixDep(noEctoSqlMix, "postgrex", ">= 0.0.0");
+  assert.equal(addedTop.ok, true);
+  assert.equal(addedTop.changed, true);
+  assert.ok(addedTop.content.includes('[\n      {:postgrex, ">= 0.0.0"},\n      {:phoenix, "~> 1.8.0"}'));
+
+  const badDep = ensureMixDep(realMix, 'bad", System.cmd("id", [])', ">= 0.0.0");
+  assert.equal(badDep.ok, false);
+  const badReq = ensureMixDep(realMix, "postgrex", '>= 0.0.0", System.cmd("id", [])');
+  assert.equal(badReq.ok, false);
+});
+
+await test("17.3 Standard Postgres/SQLite environment variables & terminal bootstrap unset coverage", () => {
+  const ctrl = createWorkspaceDbController({
+    execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+  });
+
+  // 1. PostgreSQL engine exports full standard libpq + Ecto + Postgres env vars with postgres://
+  const pgEnv = ctrl.buildDbEnvExports({
+    slug: "my-blog",
+    dbEngine: "postgres",
+    customDbName: null,
+  });
+  assert.ok(pgEnv.startsWith("unset PHX_DB_PATH\n"));
+  assert.ok(pgEnv.includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/my_blog_dev'"));
+  assert.equal(pgEnv.includes("ecto://"), false);
+  for (const line of [
+    'export PGHOST="127.0.0.1"',
+    'export PGPORT="5432"',
+    'export PGUSER="postgres"',
+    'export PGPASSWORD="postgres"',
+    "export PGDATABASE='my_blog_dev'",
+    "export PHX_PG_DATABASE='my_blog_dev'",
+    'export POSTGRES_HOST="127.0.0.1"',
+    'export POSTGRES_PORT="5432"',
+    'export POSTGRES_USER="postgres"',
+    'export POSTGRES_PASSWORD="postgres"',
+    "export POSTGRES_DB='my_blog_dev'",
+  ]) {
+    assert.ok(pgEnv.includes(line), `Missing PG env line: ${line}`);
+  }
+
+  // 2. SQLite only unsets all stale Postgres vars and exports PHX_DB_PATH
+  const sqEnv = ctrl.buildDbEnvExports(
+    { slug: "my-blog", dbEngine: "sqlite" },
+    { includePostgres: false }
+  );
+  assert.ok(
+    sqEnv.includes(
+      "unset DATABASE_URL PHX_PG_DATABASE PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE POSTGRES_HOST POSTGRES_PORT POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB"
+    )
+  );
+  assert.ok(sqEnv.includes("export PHX_DB_PATH='/data/databases/sqlite/my_blog_dev.db'"));
+
+  // 3. SQLite + includePostgres (manualPostgresMode) exports BOTH PHX_DB_PATH and full Postgres vars
+  const dualEnv = ctrl.buildDbEnvExports(
+    { slug: "my-blog", dbEngine: "sqlite" },
+    { includePostgres: true }
+  );
+  assert.ok(dualEnv.includes("export PHX_DB_PATH='/data/databases/sqlite/my_blog_dev.db'"));
+  assert.ok(dualEnv.includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/my_blog_dev'"));
+  assert.ok(dualEnv.includes('export PGHOST="127.0.0.1"'));
+  assert.ok(dualEnv.includes("export POSTGRES_DB='my_blog_dev'"));
+  assert.equal(dualEnv.includes("unset "), false);
+
+  // 4. terminal_panel.js bootstrap clears all standard env vars before sourcing /tmp/phx_env.sh
+  assert.ok(
+    DEFAULT_TERMINAL_BOOTSTRAP_CMD.includes(
+      "unset PHX_DB_PATH DATABASE_URL PHX_PG_DATABASE PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE POSTGRES_HOST POSTGRES_PORT POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB; . /tmp/phx_env.sh"
+    )
+  );
+
+  ctrl.dispose();
+});
+
+await test("17.4 switchDatabaseEngine('postgres') happy path patches files atomically, upgrades legacy blank home_live, migrates, and syncs OPFS", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  const files = {
+    "mix.exs": `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, deps: deps()]\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"},\n      {:ecto_sqlite3, "~> 0.27.0"}\n    ]\n  end\nend\n`,
+    "lib/demo/repo.ex": `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.SQLite3\nend\n`,
+    "config/dev.exs": `import Config\n\nconfig :demo, Demo.Repo,\n  database: System.get_env("PHX_DB_PATH") || Path.expand("../demo_dev.db", __DIR__),\n  pool_size: 5,\n  stacktrace: true,\n  show_sensitive_data_on_connection_error: true\n\nconfig :demo, DemoWeb.Endpoint,\n  http: [ip: {127, 0, 0, 1}, port: 4000]\n`,
+    "config/test.exs": `import Config\n\nconfig :demo, Demo.Repo,\n  database: Path.expand("../demo_test.db", __DIR__),\n  pool: Ecto.Adapters.SQL.Sandbox,\n  pool_size: 5\n`,
+    "lib/demo_web/live/home_live.ex": `defmodule DemoWeb.HomeLive do\n  use DemoWeb, :live_view\n\n  @impl true\n  def mount(_params, _session, socket) do\n    db_status =\n      case Ecto.Adapters.SQL.query(Demo.Repo, "SELECT sqlite_version()", []) do\n        {:ok, %{rows: [[ver | _] | _]}} -> String.slice(to_string(ver), 0, 48)\n        {:error, reason} -> "Error (" <> inspect(reason) <> ")"\n      end\n\n    {:ok,\n     socket\n     |> assign(:count, 0)\n     |> assign(:db_label, "SQLite3")\n     |> assign(:db_status, db_status)}\n  end\nend\n`,
+  };
+
+  let pgRunning = false;
+  let lastPhxEnv = "";
+  const mixCmds = [];
+  const syncedFilesCmds = [];
+
+  const execInVm = async (cmd) => {
+    if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+      return {
+        code: 0,
+        stdout: [
+          `MIX_EXS_B64=${b64(files["mix.exs"])}`,
+          `DEV_EXS_B64=${b64(files["config/dev.exs"])}`,
+          `TEST_EXS_B64=${b64(files["config/test.exs"])}`,
+          `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+          `REPO_CONTENT_B64=${b64(files["lib/demo/repo.ex"])}`,
+        ].join("\n") + "\n",
+        stderr: "",
+      };
+    }
+    if (cmd.includes("FILE_B64=") && cmd.includes("home_live.ex")) {
+      return { code: 0, stdout: `FILE_B64=${b64(files["lib/demo_web/live/home_live.ex"])}\n`, stderr: "" };
+    }
+    if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+      const mContent = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+      assert.ok(mContent, `Expected atomic temp+mv write for workspace file, got: ${cmd}`);
+      files[mContent[3]] = Buffer.from(mContent[1], "base64").toString("utf8");
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("/tmp/phx_env.sh") && cmd.includes("base64 -d")) {
+      const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+      if (m) lastPhxEnv = Buffer.from(m[1], "base64").toString("utf8");
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("PG_OK")) {
+      pgRunning = true;
+      return { code: 0, stdout: "PG_OK\n", stderr: "" };
+    }
+    if (cmd.includes("PG_AVAIL=")) {
+      return {
+        code: 0,
+        stdout: `OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=${pgRunning ? 1 : 0}\nEXISTS=1\nSIZE=32768\n`,
+        stderr: "",
+      };
+    }
+    if (cmd.includes("MODE=SEEDED")) {
+      return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+    }
+    if (cmd.includes("ecto.migrate")) {
+      mixCmds.push(cmd);
+      return { code: 0, stdout: "Migrated\n", stderr: "" };
+    }
+    if (cmd.includes("copy_file_atomic_safe") && cmd.includes("lib/demo/repo.ex")) {
+      syncedFilesCmds.push(cmd);
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+      return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  const ctrl = createWorkspaceDbController({
+    execInVm,
+    fetchImpl: async () => { throw new Error("offline"); },
+  });
+  await ctrl.initOpfsWorkspace();
+
+  const res = await ctrl.switchDatabaseEngine("postgres");
+  assert.equal(res.ok, true);
+  assert.equal(res.switched, true);
+  assert.equal(ctrl.getActiveProject().dbEngine, "postgres");
+  assert.equal(res.db.engine, "postgres");
+  assert.equal(res.db.postgresRunning, true);
+  assert.equal(res.db.manualPostgresMode, false);
+
+  const changedPaths = res.changedFiles.map((f) => f.path);
+  assert.deepEqual(changedPaths, [
+    "lib/demo/repo.ex",
+    "config/dev.exs",
+    "config/test.exs",
+    "mix.exs",
+    "lib/demo_web/live/home_live.ex",
+  ]);
+  assert.ok(files["lib/demo/repo.ex"].includes("adapter: Ecto.Adapters.Postgres"));
+  assert.ok(files["config/dev.exs"].includes("postgres://postgres:postgres@127.0.0.1:5432/example_task_board_dev"));
+  assert.ok(files["config/test.exs"].includes("example_task_board_test"));
+  assert.equal(files["config/test.exs"].includes("DATABASE_URL"), false, "Patched config/test.exs must not use DATABASE_URL");
+  assert.ok(files["config/test.exs"].includes("Ecto.Adapters.SQL.Sandbox"));
+  assert.ok(files["mix.exs"].includes('{:postgrex, ">= 0.0.0"}'));
+  assert.ok(files["lib/demo_web/live/home_live.ex"].includes("Demo.Repo.__adapter__()"));
+
+  assert.ok(lastPhxEnv.includes("unset PHX_DB_PATH"));
+  assert.ok(lastPhxEnv.includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/example_task_board_dev'"));
+  assert.ok(lastPhxEnv.includes('export PGHOST="127.0.0.1"'));
+  assert.ok(lastPhxEnv.includes("export POSTGRES_DB='example_task_board_dev'"));
+
+  assert.equal(mixCmds.length, 1);
+  assert.ok(mixCmds[0].includes("mix deps.get"), "Should run mix deps.get because mix.exs changed");
+  assert.ok(mixCmds[0].includes("mix do compile, ecto.create, ecto.migrate, run priv/repo/seeds.exs"), "Should batch compile/create/migrate/seeds into one BEAM via mix do");
+  assert.equal(syncedFilesCmds.length, 1, "Changed files must be synced to OPFS");
+
+  // Calling switchDatabaseEngine("postgres") again is an alreadyActive no-op
+  const again = await ctrl.switchDatabaseEngine("postgres");
+  assert.equal(again.ok, true);
+  assert.equal(again.switched, false);
+  assert.equal(again.alreadyActive, true);
+  assert.deepEqual(again.changedFiles, []);
+
+  ctrl.dispose();
+});
+
+await test("17.5 switchDatabaseEngine('postgres') manual fallback for multi-repo or custom dev.exs keeps user files untouched & coexists with SQLite", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  let workspaceWriteAttempted = false;
+  let lastPhxEnv = "";
+  let pgRunning = false;
+
+  const execInVm = async (cmd) => {
+    if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+      return {
+        code: 0,
+        stdout: [
+          `MIX_EXS_B64=${b64("defmodule Multi.MixProject do def project, do: [app: :multi] end")}`,
+          `DEV_EXS_B64=${b64("import Config\n")}`,
+          `REPO_FILE_B64=${b64("lib/multi/repo.ex")}`,
+          `REPO_CONTENT_B64=${b64("defmodule Multi.Repo do use Ecto.Repo, otp_app: :multi, adapter: Ecto.Adapters.SQLite3 end")}`,
+          `REPO_FILE_B64=${b64("lib/multi/analytics_repo.ex")}`,
+          `REPO_CONTENT_B64=${b64("defmodule Multi.AnalyticsRepo do use Ecto.Repo, otp_app: :multi, adapter: Ecto.Adapters.Postgres end")}`,
+        ].join("\n") + "\n",
+        stderr: "",
+      };
+    }
+    if (cmd.includes("/workspace/app/") && cmd.includes("base64 -d")) {
+      workspaceWriteAttempted = true;
+    }
+    if (cmd.includes("/tmp/phx_env.sh") && cmd.includes("base64 -d")) {
+      const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+      if (m) lastPhxEnv = Buffer.from(m[1], "base64").toString("utf8");
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("PG_OK")) {
+      pgRunning = true;
+      return { code: 0, stdout: "PG_OK\n", stderr: "" };
+    }
+    if (cmd.includes("pg-stop") || cmd.includes("pkill -TERM postgres")) {
+      pgRunning = false;
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("PG_AVAIL=")) {
+      return {
+        code: 0,
+        stdout: `OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=${pgRunning ? 1 : 0}\nEXISTS=1\nSIZE=4096\n`,
+        stderr: "",
+      };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  const ctrl = createWorkspaceDbController({ execInVm });
+  const res = await ctrl.switchDatabaseEngine("postgres");
+
+  assert.equal(res.ok, true);
+  assert.equal(res.switched, false);
+  assert.equal(res.manualRequired, true);
+  assert.match(res.reason, /Multiple Ecto\.Repo/i);
+  assert.deepEqual(res.changedFiles, []);
+  assert.equal(workspaceWriteAttempted, false, "Manual fallback must NOT touch any user files");
+  assert.equal(ctrl.getActiveProject().dbEngine, "sqlite");
+  assert.equal(res.db.postgresRunning, true);
+  assert.equal(res.db.manualPostgresMode, true);
+  assert.ok(res.configSnippet.includes('config :multi, Demo.Repo,'));
+  assert.ok(res.configSnippet.includes("postgres://postgres:postgres@127.0.0.1:5432/example_task_board_dev"));
+  assert.ok(lastPhxEnv.includes("export PHX_DB_PATH='/data/databases/sqlite/example_task_board_dev.db'"));
+  assert.ok(lastPhxEnv.includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/example_task_board_dev'"));
+
+  // Switching back to SQLite stops PG 17, clears manualPostgresMode, and unsets PG env vars
+  const stopRes = await ctrl.switchDatabaseEngine("sqlite");
+  assert.equal(stopRes.ok, true);
+  assert.equal(stopRes.switched, false);
+  assert.equal(stopRes.alreadyActive, false);
+  assert.equal(stopRes.db.postgresRunning, false);
+  assert.equal(stopRes.db.manualPostgresMode, false);
+  assert.ok(lastPhxEnv.includes("unset DATABASE_URL PHX_PG_DATABASE PGHOST"));
+
+  ctrl.dispose();
+});
+
+await test("17.6 switchDatabaseEngine('sqlite') happy path and full rollback when mix ecto.migrate fails", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  const initialRepo = `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.Postgres\nend\n`;
+  const initialDev = `import Config\n\nconfig :demo, Demo.Repo,\n  url: System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/pg_app_dev",\n  pool_size: 5,\n  stacktrace: true,\n  show_sensitive_data_on_connection_error: true\n`;
+  const initialMix = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, deps: deps()]\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"},\n      {:ecto_sqlite3, "~> 0.27.0"},\n      {:postgrex, ">= 0.0.0"}\n    ]\n  end\nend\n`;
+
+  const makeMockVm = ({ failMigrate }) => {
+    const files = {
+      "mix.exs": initialMix,
+      "lib/demo/repo.ex": initialRepo,
+      "config/dev.exs": initialDev,
+    };
+    let pgRunning = true;
+    let pgStartsAfterSwitch = 0;
+    let pgStops = 0;
+    let lastPhxEnv = "";
+    const meta = JSON.stringify({
+      slug: "pg_app",
+      name: "PG App",
+      template: "blank-postgres",
+      dbEngine: "postgres",
+      dbDeleted: false,
+    });
+    let inSwitch = false;
+
+    const execInVm = async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${meta}`, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64(files["mix.exs"])}`,
+            `DEV_EXS_B64=${b64(files["config/dev.exs"])}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(files["lib/demo/repo.ex"])}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+        if (m) files[m[3]] = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/tmp/phx_env.sh") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) lastPhxEnv = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) {
+        pgRunning = true;
+        if (inSwitch) pgStartsAfterSwitch += 1;
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("pg-stop") || cmd.includes("pkill -TERM postgres")) {
+        pgRunning = false;
+        pgStops += 1;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return {
+          code: 0,
+          stdout: `OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=${pgRunning ? 1 : 0}\nEXISTS=1\nSIZE=16384\n`,
+          stderr: "",
+        };
+      }
+      if (cmd.includes("ecto.migrate")) {
+        if (failMigrate) {
+          return { code: 1, stdout: "", stderr: "SQLite does not support jsonb column type" };
+        }
+        return { code: 0, stdout: "Migrated SQLite\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    return {
+      execInVm,
+      files,
+      markInSwitch: () => { inSwitch = true; },
+      state: () => ({ pgRunning, pgStartsAfterSwitch, pgStops, lastPhxEnv }),
+    };
+  };
+
+  // A. Happy path Postgres -> SQLite
+  const okVm = makeMockVm({ failMigrate: false });
+  const ctrlOk = createWorkspaceDbController({ execInVm: okVm.execInVm });
+  await ctrlOk.initOpfsWorkspace();
+  okVm.markInSwitch();
+  const resOk = await ctrlOk.switchDatabaseEngine("sqlite");
+  assert.equal(resOk.ok, true);
+  assert.equal(resOk.switched, true);
+  assert.equal(ctrlOk.getActiveProject().dbEngine, "sqlite");
+  assert.ok(okVm.files["lib/demo/repo.ex"].includes("adapter: Ecto.Adapters.SQLite3"));
+  assert.ok(okVm.files["config/dev.exs"].includes('System.get_env("PHX_DB_PATH")'));
+  assert.equal(okVm.state().pgRunning, false, "PostgreSQL 17 must stop after switching to SQLite");
+  assert.ok(okVm.state().pgStops >= 1);
+  assert.ok(okVm.state().lastPhxEnv.includes("unset DATABASE_URL PHX_PG_DATABASE PGHOST"));
+  ctrlOk.dispose();
+
+  // B. Rollback when SQLite migration fails (e.g. Postgres-only migration)
+  const failVm = makeMockVm({ failMigrate: true });
+  const states = [];
+  const ctrlFail = createWorkspaceDbController({
+    execInVm: failVm.execInVm,
+    onServerState: (s) => states.push(s),
+  });
+  await ctrlFail.initOpfsWorkspace();
+  failVm.markInSwitch();
+  await assert.rejects(
+    () => ctrlFail.switchDatabaseEngine("sqlite", { rollbackTimeoutMs: 500 }),
+    /jsonb/i
+  );
+  assert.equal(ctrlFail.getActiveProject().dbEngine, "postgres", "activeProject must roll back to postgres");
+  assert.equal(failVm.files["lib/demo/repo.ex"], initialRepo, "repo.ex must be restored verbatim");
+  assert.equal(failVm.files["config/dev.exs"], initialDev, "config/dev.exs must be restored verbatim");
+  assert.equal(failVm.state().pgRunning, true, "PostgreSQL 17 must stay running after rollback");
+  assert.ok(failVm.state().pgStartsAfterSwitch >= 1, "Rollback must ensure PostgreSQL 17 is started");
+  assert.ok(failVm.state().lastPhxEnv.includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/pg_app_dev'"));
+  assert.equal(states.at(-1), "ready", "Phoenix must recover to ready state after rollback");
+  ctrlFail.dispose();
+});
+
+await test("17.7 Split resetDatabase modes: mode 'empty' vs 'migrate' for both SQLite and PostgreSQL", async () => {
+  // Invalid mode rejected cleanly
+  const ctrlInvalid = createWorkspaceDbController({
+    execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+  });
+  await assert.rejects(() => ctrlInvalid.resetDatabase({ mode: "nuke" }), /Invalid database reset mode/i);
+  ctrlInvalid.dispose();
+
+  // 1. SQLite mode: "empty" creates valid empty SQLite DB and SKIPS ecto.create / ecto.migrate / seeds.exs
+  const sqEmptyCmds = [];
+  const ctrlSqEmpty = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      sqEmptyCmds.push(cmd);
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const sqEmptyRes = await ctrlSqEmpty.resetDatabase({ mode: "empty" });
+  assert.equal(sqEmptyRes.ok, true);
+  assert.equal(sqEmptyRes.mode, "empty");
+  assert.ok(
+    sqEmptyCmds.some((c) => c.includes('sqlite3 "$TARGET" "VACUUM;"') && c.includes("ln -sfn")),
+    "SQLite empty reset must create valid empty DB via VACUUM and symlink demo_dev.db"
+  );
+  assert.equal(sqEmptyCmds.some((c) => c.includes("mix ecto.migrate")), false, "SQLite empty reset MUST skip mix ecto.migrate");
+  assert.equal(sqEmptyCmds.some((c) => c.includes("seeds.exs")), false, "SQLite empty reset MUST skip seeds.exs");
+  ctrlSqEmpty.dispose();
+
+  // 2. SQLite mode: "migrate" (default) runs ecto.create + ecto.migrate + seeds.exs
+  const sqMigCmds = [];
+  const ctrlSqMig = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      sqMigCmds.push(cmd);
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const sqMigRes = await ctrlSqMig.resetDatabase();
+  assert.equal(sqMigRes.ok, true);
+  assert.equal(sqMigRes.mode, "migrate");
+  assert.ok(sqMigCmds.some((c) => c.includes("mix do ecto.create, ecto.migrate, run priv/repo/seeds.exs")));
+  ctrlSqMig.dispose();
+
+  // 3. Postgres mode: "empty" drops/recreates ONLY active DB and SKIPS mix ecto.migrate & seeds.exs
+  const pgEmptyCmds = [];
+  const pgMeta = JSON.stringify({
+    slug: "pg_empty_proj",
+    name: "PG Empty",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: false,
+  });
+  const ctrlPgEmpty = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      pgEmptyCmds.push(cmd);
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${pgMeta}`, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) {
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=7168\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlPgEmpty.initOpfsWorkspace();
+  pgEmptyCmds.length = 0;
+  const pgEmptyRes = await ctrlPgEmpty.resetDatabase({ mode: "empty" });
+  assert.equal(pgEmptyRes.ok, true);
+  assert.equal(pgEmptyRes.mode, "empty");
+  assert.ok(
+    pgEmptyCmds.some((c) => c.includes("TARGET_DB='pg_empty_proj_dev'") && c.includes("pg-drop-db") && c.includes("pg-ensure-db")),
+    "Postgres empty reset must drop and recreate ONLY pg_empty_proj_dev"
+  );
+  assert.equal(pgEmptyCmds.some((c) => c.includes("mix ecto.migrate")), false, "Postgres empty reset MUST skip mix ecto.migrate");
+  assert.equal(pgEmptyCmds.some((c) => c.includes("seeds.exs")), false, "Postgres empty reset MUST skip seeds.exs");
+  ctrlPgEmpty.dispose();
+});
+
+await test("17.8 initOpfsWorkspace auto-detects Ecto.Adapters.Postgres repos (customDbName vs DATABASE_URL) and handles temporary unmounted /data cleanly", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+
+  // Case A: Imported Postgres project with hardcoded database: "imported_blog_dev" (no DATABASE_URL/PGDATABASE)
+  let ensuredDbCmdA = "";
+  let envWrittenA = "";
+  const ctrlA = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64("defmodule Blog.MixProject do def project, do: [app: :blog] end")}`,
+            `DEV_EXS_B64=${b64('import Config\nconfig :blog, Blog.Repo,\n  username: "postgres",\n  database: "imported_blog_dev",\n  hostname: "localhost"\n')}`,
+            `REPO_FILE_B64=${b64("lib/blog/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64("defmodule Blog.Repo do\n  use Ecto.Repo, otp_app: :blog, adapter: Ecto.Adapters.Postgres\nend\n")}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_OK")) {
+        ensuredDbCmdA = cmd;
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("/tmp/phx_env.sh") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) envWrittenA = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=16384\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const initA = await ctrlA.initOpfsWorkspace();
+  assert.equal(initA.detectedPostgresRepo, true);
+  assert.equal(initA.project.dbEngine, "postgres");
+  assert.equal(initA.project.customDbName, "imported_blog_dev");
+  assert.equal(initA.needsRestart, true);
+  assert.ok(ensuredDbCmdA.includes("TARGET_DB='imported_blog_dev'"), "Should ensure hardcoded custom PG DB exists");
+  assert.ok(envWrittenA.includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:5432/imported_blog_dev'"));
+  assert.ok(envWrittenA.includes("export PGDATABASE='imported_blog_dev'"));
+  ctrlA.dispose();
+
+  // Case B: Postgres project whose config/dev.exs reads DATABASE_URL stays isolated on <slug>_dev (customDbName: null)
+  let ensuredDbCmdB = "";
+  const ctrlB = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64("defmodule Demo.MixProject do def project, do: [app: :demo] end")}`,
+            `DEV_EXS_B64=${b64('import Config\nconfig :demo, Demo.Repo,\n  url: System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/some_other_dev"\n')}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64("defmodule Demo.Repo do\n  use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.Postgres\nend\n")}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_OK")) {
+        ensuredDbCmdB = cmd;
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=16384\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const initB = await ctrlB.initOpfsWorkspace();
+  assert.equal(initB.detectedPostgresRepo, true);
+  assert.equal(initB.project.dbEngine, "postgres");
+  assert.equal(initB.project.customDbName, null);
+  assert.ok(ensuredDbCmdB.includes("TARGET_DB='example_task_board_dev'"), "DATABASE_URL repos must stay isolated on <slug>_dev");
+  ctrlB.dispose();
+
+  // Case C: Temporary unmounted /data (OPFS_MOUNTED=0) succeeds, sets isOpfsMounted()=false, and OPFS syncs no-op cleanly
+  let opfsProjectSyncCalled = false;
+  let metaWriteCalled = false;
+  let mkdirDataDbsCalled = false;
+  const ctrlTemp = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("/data/databases/sqlite") && cmd.includes("/data/databases/postgres") && cmd.includes("OPFS_MOUNTED=")) {
+        mkdirDataDbsCalled = true;
+        return { code: 0, stdout: "OPFS_MOUNTED=0\n", stderr: "" };
+      }
+      if (
+        cmd.includes("/data/projects") &&
+        (cmd.includes("MODE=SEEDED") || cmd.includes("copy_file_atomic_safe") || cmd.includes("phx_fullsync_list"))
+      ) {
+        opfsProjectSyncCalled = true;
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        metaWriteCalled = true;
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=0\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const initTemp = await ctrlTemp.initOpfsWorkspace();
+  assert.equal(mkdirDataDbsCalled, true, "Must still create /data/databases/{sqlite,postgres} in RAM tmpfs");
+  assert.equal(initTemp.opfsMounted, false);
+  assert.equal(ctrlTemp.isOpfsMounted(), false);
+  assert.equal(initTemp.db.opfsMounted, false);
+  assert.equal(opfsProjectSyncCalled, false, "Temporary mode must skip /data/projects OPFS mirror");
+  assert.equal(metaWriteCalled, false, "Temporary mode must skip /data/active_project.json writes");
+
+  const syncNoop = await ctrlTemp.syncWorkspaceToOpfs(["lib/demo/foo.ex"]);
+  assert.deepEqual(syncNoop, { ok: true, skipped: "temporary", synced: 0 });
+  ctrlTemp.scheduleSyncToOpfs(["lib/demo/foo.ex"], 5000);
+  const flushNoop = await ctrlTemp.flushSync();
+  assert.equal(flushNoop.ok, true);
+  assert.equal(flushNoop.skipped, "temporary");
+  assert.equal(flushNoop.flushed, false);
+  assert.equal(opfsProjectSyncCalled, false, "syncWorkspaceToOpfs/flushSync must be pure no-ops in temporary mode");
+  ctrlTemp.dispose();
+});
+
+await test("17.9 switchDatabaseEngine('postgres') rollback on migrate error, getDatabaseConfigSnippet fallback, and real POSIX sh repo scan", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  const origRepo = `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.SQLite3\nend\n`;
+  const origDev = `import Config\n\nconfig :demo, Demo.Repo,\n  database: System.get_env("PHX_DB_PATH") || Path.expand("../demo_dev.db", __DIR__),\n  pool_size: 5,\n  stacktrace: true,\n  show_sensitive_data_on_connection_error: true\n`;
+  const origMix = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, deps: deps()]\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"},\n      {:ecto_sqlite3, "~> 0.27.0"},\n      {:postgrex, ">= 0.0.0"}\n    ]\n  end\nend\n`;
+  const files = {
+    "mix.exs": origMix,
+    "lib/demo/repo.ex": origRepo,
+    "config/dev.exs": origDev,
+  };
+  let lastPhxEnv = "";
+  const states = [];
+
+  const ctrlRb = createWorkspaceDbController({
+    onServerState: (s) => states.push(s),
+    execInVm: async (cmd) => {
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64(files["mix.exs"])}`,
+            `DEV_EXS_B64=${b64(files["config/dev.exs"])}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(files["lib/demo/repo.ex"])}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+        if (m) files[m[3]] = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/tmp/phx_env.sh") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) lastPhxEnv = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      if (cmd.includes("ecto.migrate")) {
+        return { code: 1, stdout: "", stderr: "invalid PostgreSQL migration syntax" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await assert.rejects(
+    () => ctrlRb.switchDatabaseEngine("postgres", { rollbackTimeoutMs: 500 }),
+    /invalid PostgreSQL migration syntax/
+  );
+  assert.equal(ctrlRb.getActiveProject().dbEngine, "sqlite", "Must roll back activeProject to sqlite");
+  assert.equal(files["lib/demo/repo.ex"], origRepo, "Must restore repo.ex verbatim on Postgres switch failure");
+  assert.equal(files["config/dev.exs"], origDev, "Must restore config/dev.exs verbatim on Postgres switch failure");
+  assert.ok(lastPhxEnv.includes("export PHX_DB_PATH="), "Must restore SQLite /tmp/phx_env.sh on rollback");
+  assert.equal(states.at(-1), "ready", "Phoenix must recover to ready state after rollback");
+  ctrlRb.dispose();
+
+  // getDatabaseConfigSnippet clean fallback when workspace has non-standard/missing files
+  let capturedRepoScanCmd = "";
+  const ctrlFallback = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        capturedRepoScanCmd = cmd;
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const fallbackSnip = await ctrlFallback.getDatabaseConfigSnippet();
+  assert.equal(fallbackSnip.otpApp, "demo");
+  assert.equal(fallbackSnip.repoModule, "Demo.Repo");
+  assert.equal(fallbackSnip.dbName, "example_task_board_dev");
+  assert.equal(fallbackSnip.canAutoSwitch, false);
+  assert.ok(fallbackSnip.snippet.includes("config :demo, Demo.Repo,"));
+  assert.ok(fallbackSnip.snippet.includes("postgres://postgres:postgres@127.0.0.1:5432/example_task_board_dev"));
+  ctrlFallback.dispose();
+
+  // Execute the real captured POSIX sh repo scan script against a real temp workspace (skipping deps/node_modules)
+  assert.ok(capturedRepoScanCmd.length > 0);
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "phx-repo-scan-"));
+  try {
+    const realTmpWs = fs.realpathSync(tmpWs);
+    fs.mkdirSync(path.join(realTmpWs, "lib", "my_app"), { recursive: true });
+    fs.mkdirSync(path.join(realTmpWs, "lib", "deps", "fake_dep"), { recursive: true });
+    fs.mkdirSync(path.join(realTmpWs, "config"), { recursive: true });
+    fs.writeFileSync(path.join(realTmpWs, "mix.exs"), "defmodule MyApp.MixProject do def project, do: [app: :my_app] end\n");
+    fs.writeFileSync(
+      path.join(realTmpWs, "lib", "my_app", "repo.ex"),
+      "defmodule MyApp.Repo do\n  use Ecto.Repo, otp_app: :my_app, adapter: Ecto.Adapters.SQLite3\nend\n"
+    );
+    fs.writeFileSync(
+      path.join(realTmpWs, "lib", "deps", "fake_dep", "repo.ex"),
+      "defmodule FakeDep.Repo do\n  use Ecto.Repo, otp_app: :fake, adapter: Ecto.Adapters.Postgres\nend\n"
+    );
+    fs.writeFileSync(
+      path.join(realTmpWs, "config", "dev.exs"),
+      'import Config\nconfig :my_app, MyApp.Repo,\n  database: "dev.db"\n'
+    );
+
+    const sandboxedScan = capturedRepoScanCmd.replace("'/workspace/app'", JSON.stringify(realTmpWs));
+    const shEnv = makePosixShEnv(realTmpWs);
+    const shRes = spawnSync("sh", ["-c", sandboxedScan], { env: shEnv, encoding: "utf8" });
+    assert.equal(shRes.status, 0, `Repo scan shell failed: ${shRes.stderr}`);
+    assert.ok(shRes.stdout.includes("MIX_EXS_B64="));
+    assert.ok(shRes.stdout.includes("DEV_EXS_B64="));
+    assert.ok(shRes.stdout.includes(`REPO_FILE_B64=${b64("lib/my_app/repo.ex")}`));
+    assert.equal(shRes.stdout.includes(b64("lib/deps/fake_dep/repo.ex")), false, "Repo scan must prune deps/ directory");
+
+    // Feed real shell stdout back into controller inspectProjectRepo()
+    const ctrlReal = createWorkspaceDbController({
+      execInVm: async () => ({ code: 0, stdout: shRes.stdout, stderr: "" }),
+    });
+    const repoInfo = await ctrlReal.inspectProjectRepo();
+    assert.equal(repoInfo.otpApp, "my_app");
+    assert.equal(repoInfo.repoModule, "MyApp.Repo");
+    assert.equal(repoInfo.repoFile, "lib/my_app/repo.ex");
+    assert.equal(repoInfo.adapter, "sqlite");
+    assert.equal(repoInfo.canAutoSwitch, true);
+    ctrlReal.dispose();
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+console.log("\n=== 18. Hardening Pass Regressions (PG Isolation, Deferred Commit, Two-Way Reconcile, Symlink Safety, Lexer, Safe Reset, Terminal) ===");
+
+await test("18.1 Reserved PG system DBs rejected everywhere, env-var detection expanded, and cross-project customDbName collision blocked", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+
+  // 1. validatePostgresDbName rejects postgres, template0, template1
+  for (const reserved of ["postgres", "template0", "template1"]) {
+    assert.throws(
+      () => validatePostgresDbName(reserved),
+      /Reserved PostgreSQL system database/i,
+      `validatePostgresDbName must reject ${reserved}`
+    );
+  }
+  assert.equal(validatePostgresDbName("postgres_app_dev"), "postgres_app_dev");
+
+  // 2. extractPostgresDbNameFromConfig rejects reserved DBs and non-static expressions
+  for (const cfg of [
+    'import Config\nconfig :demo, Demo.Repo, database: "postgres"\n',
+    'import Config\nconfig :demo, Demo.Repo, database: "template0"\n',
+    'import Config\nconfig :demo, Demo.Repo, database: "template1"\n',
+    'import Config\nconfig :demo, Demo.Repo, url: "postgres://postgres:postgres@127.0.0.1:5432/postgres"\n',
+    'import Config\nconfig :demo, Demo.Repo, url: "postgres://postgres:postgres@127.0.0.1:5432/template1"\n',
+    'import Config\nconfig :demo, Demo.Repo, database: get_dynamic_db() || "fallback_dev"\n',
+    'import Config\nconfig :demo, Demo.Repo, database: System.fetch_env!("CUSTOM_DB")\n',
+  ]) {
+    assert.equal(
+      extractPostgresDbNameFromConfig(cfg, "demo", "Demo.Repo"),
+      null,
+      `extractPostgresDbNameFromConfig must reject: ${cfg}`
+    );
+  }
+
+  // 3. buildDbEnvExports / getDbName ignores reserved customDbName
+  const ctrlEnv = createWorkspaceDbController({
+    execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+  });
+  const envOut = ctrlEnv.buildDbEnvExports({
+    slug: "safe_proj",
+    dbEngine: "postgres",
+    customDbName: "postgres",
+  });
+  assert.ok(envOut.includes("export PGDATABASE='safe_proj_dev'"), "Reserved customDbName must fall back to <slug>_dev");
+  assert.equal(envOut.includes("PGDATABASE='postgres'"), false);
+  ctrlEnv.dispose();
+
+  // 4. stanzaReferencesDbEnvVar detects any System.get_env / System.fetch_env / System.fetch_env!
+  for (const devCfg of [
+    'import Config\nconfig :demo, Demo.Repo,\n  database: System.get_env("CUSTOM_DB") || "demo_custom_dev"\n',
+    'import Config\nconfig :demo, Demo.Repo,\n  database: System.fetch_env!("MY_PG_DB")\n',
+    'import Config\nconfig :demo, Demo.Repo,\n  database: "demo_custom_dev",\n  pool_size: System.fetch_env("POOL_SIZE")\n',
+  ]) {
+    const ctrlInspect = createWorkspaceDbController({
+      execInVm: async (cmd) => {
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          return {
+            code: 0,
+            stdout: [
+              `MIX_EXS_B64=${b64("defmodule Demo.MixProject do def project, do: [app: :demo] end")}`,
+              `DEV_EXS_B64=${b64(devCfg)}`,
+              `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+              `REPO_CONTENT_B64=${b64("defmodule Demo.Repo do use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.Postgres end")}`,
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const info = await ctrlInspect.inspectProjectRepo();
+    assert.equal(info.devConfigUsesEnv, true, `Expected devConfigUsesEnv=true for: ${devCfg}`);
+    ctrlInspect.dispose();
+  }
+
+  // 5. initOpfsWorkspace rejects reserved DB name, mismatched mixOtpApp/repoOtpApp, AND cross-project collision
+  const runAutoDetectCase = async ({ mixApp, repoApp, devDb, existingSlugs = [] }) => {
+    let ensuredDbCmd = "";
+    const ctrl = createWorkspaceDbController({
+      fetchImpl: async () => { throw new Error("offline"); },
+      execInVm: async (cmd) => {
+        if (cmd.includes("MODE=SEEDED")) {
+          return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+        }
+        if (cmd.includes("PROJ_SLUG=")) {
+          return {
+            code: 0,
+            stdout: existingSlugs.map((s) => `PROJ_SLUG=${s}`).join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          return {
+            code: 0,
+            stdout: [
+              `MIX_EXS_B64=${b64(`defmodule X.MixProject do def project, do: [app: :${mixApp}] end`)}`,
+              `DEV_EXS_B64=${b64(`import Config\nconfig :${mixApp}, X.Repo, database: "${devDb}"\n`)}`,
+              `REPO_FILE_B64=${b64("lib/x/repo.ex")}`,
+              `REPO_CONTENT_B64=${b64(`defmodule X.Repo do use Ecto.Repo, otp_app: :${repoApp}, adapter: Ecto.Adapters.Postgres end`)}`,
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("PG_OK")) {
+          ensuredDbCmd = cmd;
+          return { code: 0, stdout: "PG_OK\n", stderr: "" };
+        }
+        if (cmd.includes("PG_AVAIL=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const initRes = await ctrl.initOpfsWorkspace();
+    ctrl.dispose();
+    return { initRes, ensuredDbCmd };
+  };
+
+  // Reserved DB "postgres" -> ignored
+  const resReserved = await runAutoDetectCase({ mixApp: "blog", repoApp: "blog", devDb: "postgres" });
+  assert.equal(resReserved.initRes.project.customDbName, null);
+  assert.ok(resReserved.ensuredDbCmd.includes("TARGET_DB='example_task_board_dev'"));
+
+  // Mismatched mixOtpApp !== repoOtpApp -> ignored
+  const resMismatch = await runAutoDetectCase({ mixApp: "blog", repoApp: "other_app", devDb: "imported_custom_dev" });
+  assert.equal(resMismatch.initRes.project.customDbName, null);
+  assert.ok(resMismatch.ensuredDbCmd.includes("TARGET_DB='example_task_board_dev'"));
+
+  // Cross-project collision with another slug under /data/projects -> ignored!
+  const resCollide = await runAutoDetectCase({
+    mixApp: "blog",
+    repoApp: "blog",
+    devDb: "billing_app_dev",
+    existingSlugs: ["example_task_board", "billing-app"],
+  });
+  assert.equal(resCollide.initRes.project.customDbName, null, "Must refuse customDbName colliding with another project slug");
+  assert.ok(resCollide.ensuredDbCmd.includes("TARGET_DB='example_task_board_dev'"));
+
+  // Same-project slug match or distinct customDbName is allowed when otpApp matches
+  const resAllowed = await runAutoDetectCase({
+    mixApp: "blog",
+    repoApp: "blog",
+    devDb: "unique_blog_dev",
+    existingSlugs: ["example_task_board", "billing-app"],
+  });
+  assert.equal(resAllowed.initRes.project.customDbName, "unique_blog_dev");
+  assert.ok(resAllowed.ensuredDbCmd.includes("TARGET_DB='unique_blog_dev'"));
+});
+
+await test("18.2 isDataDiskPersistent: () => false forces opfsMounted=false even when OPFS_MOUNTED=1 while keeping DB & template ops working", async () => {
+  let opfsProjectWriteCalled = false;
+  let activeMetaWriteCalled = false;
+  let restoreFromOpfsCalled = false;
+  let persistExtraDepsCalled = false;
+  let resetRan = false;
+
+  const ctrl = createWorkspaceDbController({
+    isDataDiskPersistent: () => false,
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("OPFS_MOUNTED=0") && cmd.includes("cat '/data/active_project.json'")) {
+        // Guest has in-memory ext4 mounted on /data (OPFS_MOUNTED=1) with stale meta
+        return {
+          code: 0,
+          stdout: `OPFS_MOUNTED=1\n${JSON.stringify({ slug: "stale_proj", dbEngine: "postgres" })}\n`,
+          stderr: "",
+        };
+      }
+      if (cmd.includes("/data/projects") && (cmd.includes("MODE=SEEDED") || cmd.includes("phx_fullsync_list") || cmd.includes("copy_file_atomic_safe"))) {
+        opfsProjectWriteCalled = true;
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        activeMetaWriteCalled = true;
+      }
+      if (cmd.includes("phx_rollback_list")) {
+        restoreFromOpfsCalled = true;
+      }
+      if (cmd.includes(".opfs_deps") && cmd.includes(".mix_sha")) {
+        persistExtraDepsCalled = true;
+      }
+      if (cmd.includes('sqlite3 "$TARGET" "VACUUM;"')) {
+        resetRan = true;
+      }
+      if (cmd.includes("mix ecto.create && mix ecto.migrate")) {
+        return { code: 1, stdout: "", stderr: "template migrate fail in temp mode" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  assert.equal(ctrl.isOpfsMounted(), false, "Initial isOpfsMounted() must reflect isDataDiskPersistent()=false");
+  const initRes = await ctrl.initOpfsWorkspace();
+  assert.equal(initRes.opfsMounted, false, "opfsMounted must be false even when guest reports OPFS_MOUNTED=1");
+  assert.equal(ctrl.isOpfsMounted(), false);
+  assert.equal(initRes.db.opfsMounted, false);
+  assert.equal(initRes.project.slug, "example_task_board", "Temp mode must ignore stale active_project.json");
+  assert.equal(opfsProjectWriteCalled, false);
+  assert.equal(activeMetaWriteCalled, false);
+
+  // DB operations work cleanly in temp mode (on /data CowDisk)
+  const resetRes = await ctrl.resetDatabase({ mode: "empty" });
+  assert.equal(resetRes.ok, true);
+  assert.equal(resetRan, true);
+  assert.equal(resetRes.db.opfsMounted, false);
+  assert.equal(activeMetaWriteCalled, false);
+
+  // applyTemplate rollback skips restoreWorkspaceFromProjectOpfs cleanly in temp mode
+  await assert.rejects(
+    () => ctrl.applyTemplate("blank-sqlite", { rollbackTimeoutMs: 200 }),
+    /template migrate fail in temp mode/
+  );
+  assert.equal(restoreFromOpfsCalled, false, "Temp mode rollback must skip restoreWorkspaceFromProjectOpfs");
+  assert.equal(opfsProjectWriteCalled, false);
+  assert.equal(persistExtraDepsCalled, false);
+
+  ctrl.dispose();
+});
+
+await test("18.3 switchDatabaseEngine defers active_project.json commit, syncs files first, handles post-commit sync failure, preserves savedPgDbName, guards seeds with DB_EXISTED, backs up mix.lock, and stops PG on rollback", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  const baseMix = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, deps: deps()]\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"},\n      {:ecto_sqlite3, "~> 0.27.0"},\n      {:postgrex, ">= 0.0.0"}\n    ]\n  end\nend\n`;
+  const baseRepoSq = `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.SQLite3\nend\n`;
+  const baseDevSq = `import Config\n\nconfig :demo, Demo.Repo,\n  database: System.get_env("PHX_DB_PATH") || Path.expand("../demo_dev.db", __DIR__),\n  pool_size: 5\n`;
+
+  // Case A: Commit ordering (restart -> sync changed files -> persist active_project.json) + DB_EXISTED + deps check + mix.lock backup
+  const events = [];
+  const filesA = { "mix.exs": baseMix, "lib/demo/repo.ex": baseRepoSq, "config/dev.exs": baseDevSq };
+  let capturedMixCmd = "";
+  const ctrlA = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64(filesA["mix.exs"])}`,
+            `DEV_EXS_B64=${b64(filesA["config/dev.exs"])}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(filesA["lib/demo/repo.ex"])}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("MIX_LOCK_BACKED_UP=")) {
+        events.push("backupMixLock");
+        return { code: 0, stdout: "MIX_LOCK_BACKED_UP=1\n", stderr: "" };
+      }
+      if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+        if (m) filesA[m[3]] = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("ecto.migrate")) {
+        capturedMixCmd = cmd;
+        events.push("mixMigrate");
+        return { code: 0, stdout: "Migrated\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        events.push("phoenixReady");
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      if (cmd.includes("copy_file_atomic_safe") && cmd.includes("lib/demo/repo.ex")) {
+        events.push("syncChangedFiles");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        events.push("writeActiveProjectJson");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=16384\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlA.initOpfsWorkspace();
+  events.length = 0;
+
+  const resA = await ctrlA.switchDatabaseEngine("postgres");
+  assert.equal(resA.ok, true);
+  assert.equal(resA.switched, true);
+  const iMig = events.indexOf("mixMigrate");
+  const iReady = events.indexOf("phoenixReady");
+  const iSync = events.indexOf("syncChangedFiles");
+  const iMeta = events.indexOf("writeActiveProjectJson");
+  assert.ok(iMig >= 0 && iReady > iMig, `Phoenix ready must happen after migrate: ${events}`);
+  assert.ok(iSync > iReady, `Changed files sync must happen after Phoenix restart: ${events}`);
+  assert.ok(iMeta > iSync, `active_project.json commit must happen AFTER changed files sync: ${events}`);
+  assert.equal(events.filter((e) => e === "writeActiveProjectJson").length, 1, "active_project.json must only be written once post-commit");
+  assert.ok(capturedMixCmd.includes("DB_EXISTED=0") && capturedMixCmd.includes('if [ "$DB_EXISTED" = "0" ] && [ -f priv/repo/seeds.exs ]'), "seeds.exs must be gated on DB_EXISTED=0");
+  assert.ok(capturedMixCmd.includes("if [ ! -d deps/postgrex ]; then"), "Missing deps/postgrex must trigger mix deps.get even when mix.exs unchanged");
+  ctrlA.dispose();
+
+  // Case B: Post-commit OPFS sync failure logs warning, schedules retry, never emits server error, still returns ok/switched/changedFiles
+  const statesB = [];
+  const logsB = [];
+  const filesB = { "mix.exs": baseMix, "lib/demo/repo.ex": baseRepoSq, "config/dev.exs": baseDevSq };
+  const ctrlB = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    onServerState: (s) => statesB.push(s),
+    logVm: (m) => logsB.push(m),
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64(filesB["mix.exs"])}`,
+            `DEV_EXS_B64=${b64(filesB["config/dev.exs"])}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(filesB["lib/demo/repo.ex"])}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+        if (m) filesB[m[3]] = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("copy_file_atomic_safe") && cmd.includes("lib/demo/repo.ex")) {
+        return { code: 1, stdout: "", stderr: "transient OPFS EIO post-commit" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=16384\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlB.initOpfsWorkspace();
+  statesB.length = 0;
+
+  const resB = await ctrlB.switchDatabaseEngine("postgres");
+  assert.equal(resB.ok, true);
+  assert.equal(resB.switched, true);
+  assert.equal(resB.changedFiles.length, 2);
+  assert.equal(statesB.includes("error"), false, `Post-commit OPFS failure must NEVER emit server error: ${statesB}`);
+  assert.equal(ctrlB.hasPendingSync(), true, "Post-commit OPFS failure must schedule retry sync");
+  assert.ok(logsB.some((m) => m.includes("Post-switch OPFS sync warning")), "Post-commit OPFS failure must log warning");
+  ctrlB.dispose();
+
+  // Case C: Failed SQLite -> Postgres rollback stops Postgres, restores mix.lock, never writes active_project.json, and re-runs inspectDatabase
+  let pgStoppedOnRollback = false;
+  let mixLockRestoredOnRollback = false;
+  let metaWrittenDuringFail = false;
+  let dbChangeCalls = 0;
+  const filesC = { "mix.exs": baseMix, "lib/demo/repo.ex": baseRepoSq, "config/dev.exs": baseDevSq };
+  const ctrlC = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    onDbChange: () => { dbChangeCalls += 1; },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64(filesC["mix.exs"])}`,
+            `DEV_EXS_B64=${b64(filesC["config/dev.exs"])}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(filesC["lib/demo/repo.ex"])}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("MIX_LOCK_BACKED_UP=")) return { code: 0, stdout: "MIX_LOCK_BACKED_UP=1\n", stderr: "" };
+      if (cmd.includes("phx_mix_lock_bak_") && cmd.includes("mv -f --")) {
+        mixLockRestoredOnRollback = true;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        metaWrittenDuringFail = true;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("pg-stop") || cmd.includes("pkill -TERM postgres")) {
+        pgStoppedOnRollback = true;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      if (cmd.includes("ecto.migrate")) return { code: 1, stdout: "", stderr: "migrate boom" };
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  dbChangeCalls = 0;
+  await assert.rejects(() => ctrlC.switchDatabaseEngine("postgres", { rollbackTimeoutMs: 200 }), /migrate boom/);
+  assert.equal(metaWrittenDuringFail, false, "Failed switch must NEVER touch active_project.json");
+  assert.equal(mixLockRestoredOnRollback, true, "Failed switch must restore mix.lock backup");
+  assert.equal(pgStoppedOnRollback, true, "Failed SQLite -> Postgres rollback must stop Postgres when prev was SQLite non-manual");
+  assert.ok(dbChangeCalls >= 2, "Failed rollback must re-run _inspectDatabaseInternal() to update UI state");
+  ctrlC.dispose();
+
+  // Case D: Postgres (customDbName) -> SQLite -> Postgres round-trip preserves and reuses savedPgDbName!
+  const filesD = {
+    "mix.exs": baseMix,
+    "lib/demo/repo.ex": baseRepoSq.replace("SQLite3", "Postgres"),
+    "config/dev.exs": `import Config\n\nconfig :demo, Demo.Repo,\n  database: "imported_blog_dev",\n  hostname: "127.0.0.1"\n`,
+  };
+  const storedMetaD = JSON.stringify({
+    slug: "example_task_board",
+    name: "Task Board",
+    template: "example-sqlite",
+    dbEngine: "postgres",
+    customDbName: "imported_blog_dev",
+    dbDeleted: false,
+  });
+  const ctrlD = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${storedMetaD}\n`, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64(filesD["mix.exs"])}`,
+            `DEV_EXS_B64=${b64(filesD["config/dev.exs"])}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(filesD["lib/demo/repo.ex"])}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+        if (m) filesD[m[3]] = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlD.initOpfsWorkspace();
+  assert.equal(ctrlD.getActiveProject().customDbName, "imported_blog_dev");
+
+  await ctrlD.switchDatabaseEngine("sqlite");
+  assert.equal(ctrlD.getActiveProject().dbEngine, "sqlite");
+  assert.equal(ctrlD.getActiveProject().customDbName, null);
+  assert.equal(ctrlD.getActiveProject().savedPgDbName, "imported_blog_dev", "Switching Postgres -> SQLite must preserve customDbName in savedPgDbName");
+
+  await ctrlD.switchDatabaseEngine("postgres");
+  assert.equal(ctrlD.getActiveProject().dbEngine, "postgres");
+  assert.equal(ctrlD.getActiveProject().customDbName, "imported_blog_dev", "Switching SQLite -> Postgres must reuse savedPgDbName cleanly");
+  assert.ok(filesD["config/dev.exs"].includes("postgres://postgres:postgres@127.0.0.1:5432/imported_blog_dev"));
+  ctrlD.dispose();
+});
+
+await test("18.4 Two-way initOpfsWorkspace reconcile: PG repo skips SQLite resumeDemoRepo, and SQLite repo reconciles stale PG metadata back to SQLite", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+
+  // Case A: Stale SQLite metadata + Postgres repo -> must NOT briefly call resumeDemoRepo!
+  let resumeDemoRepoCalled = false;
+  const ctrlA = createWorkspaceDbController({
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return { ok: true, status: 200, headers: new Headers({ "mcp-session-id": "s-tw-a" }), text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }) };
+      }
+      const code = body.params?.arguments?.code || "";
+      if (code.includes("Supervisor.restart_child(Demo.Supervisor, Demo.Repo)")) {
+        resumeDemoRepoCalled = true;
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers(),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: JSON.stringify({ ok: true }) }] } }),
+      };
+    },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64("defmodule Demo.MixProject do def project, do: [app: :demo] end")}`,
+            `DEV_EXS_B64=${b64('import Config\nconfig :demo, Demo.Repo, url: System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/demo_dev"\n')}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64("defmodule Demo.Repo do use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.Postgres end")}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const initA = await ctrlA.initOpfsWorkspace();
+  assert.equal(initA.detectedPostgresRepo, true);
+  assert.equal(initA.project.dbEngine, "postgres");
+  assert.equal(resumeDemoRepoCalled, false, "Detected Postgres workspace must NEVER briefly resume SQLite Demo.Repo");
+  ctrlA.dispose();
+
+  // Case B: Stale Postgres metadata + SQLite repo -> reconciles back to sqlite, clears customDbName, relinks demo_dev.db, rewrites env & meta, skips PG start
+  let linkedDemoDb = false;
+  let pgStartCalled = false;
+  let lastEnvB = "";
+  let savedMetaB = "";
+  const stalePgMeta = JSON.stringify({
+    slug: "my_app",
+    name: "My App",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    customDbName: "stale_custom_pg_dev",
+    dbDeleted: false,
+  });
+  const ctrlB = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${stalePgMeta}\n`, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64("defmodule Demo.MixProject do def project, do: [app: :demo] end")}`,
+            `DEV_EXS_B64=${b64('import Config\nconfig :demo, Demo.Repo, database: Path.expand("../demo_dev.db", __DIR__)\n')}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64("defmodule Demo.Repo do use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.SQLite3 end")}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("ln -sfn") && cmd.includes("demo_dev.db")) {
+        linkedDemoDb = true;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) {
+        pgStartCalled = true;
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      if (cmd.includes("/tmp/phx_env.sh") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) lastEnvB = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) savedMetaB = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const initB = await ctrlB.initOpfsWorkspace();
+  assert.equal(initB.project.dbEngine, "sqlite", "Stale PG metadata must reconcile back to sqlite");
+  assert.equal(initB.project.customDbName, null, "Reconciled SQLite project must clear customDbName");
+  assert.equal(linkedDemoDb, true, "Reconciled SQLite project must safely re-link demo_dev.db");
+  assert.equal(pgStartCalled, false, "Reconciled SQLite project must NOT auto-start Postgres");
+  assert.ok(lastEnvB.includes("export PHX_DB_PATH='/data/databases/sqlite/my_app_dev.db'"));
+  assert.ok(lastEnvB.includes("unset DATABASE_URL"));
+  assert.equal(JSON.parse(savedMetaB).dbEngine, "sqlite");
+  assert.equal(JSON.parse(savedMetaB).customDbName, undefined);
+  ctrlB.dispose();
+});
+
+await test("18.5 Elixir lexer/parser/patcher hardening: ensureMixDep edge cases, findConfigRepoStanza blockDepth, O(n^2) fail-fast, ~S\"\\\" sigil, deep interpolation", () => {
+  // 1. ensureMixDep: closing `]` on same line as ecto_sql (multi-line list)
+  const sameLineBracket = `defmodule A.MixProject do\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"}]\n  end\nend\n`;
+  const resBracket = ensureMixDep(sameLineBracket, "postgrex", ">= 0.0.0");
+  assert.equal(resBracket.ok, true);
+  assert.equal(resBracket.changed, true);
+  assert.ok(
+    resBracket.content.indexOf('{:postgrex, ">= 0.0.0"}') < resBracket.content.indexOf("]"),
+    `New dep must be strictly before closing ]: ${resBracket.content}`
+  );
+  const parsedBracket = parseMixDeps(resBracket.content);
+  assert.equal(parsedBracket.get("ecto_sql"), "~> 3.12");
+  assert.equal(parsedBracket.get("postgrex"), ">= 0.0.0");
+
+  // 2. ensureMixDep: two tuples on the same line
+  const twoOnLine = `defmodule B.MixProject do\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"}, {:phoenix, "~> 1.8.0"}\n    ]\n  end\nend\n`;
+  const resTwo = ensureMixDep(twoOnLine, "postgrex", ">= 0.0.0");
+  assert.equal(resTwo.ok, true);
+  assert.ok(
+    resTwo.content.includes('{:ecto_sql, "~> 3.12"}, {:postgrex, ">= 0.0.0"}, {:phoenix, "~> 1.8.0"}'),
+    `Two-on-one-line tuples must stay valid: ${resTwo.content}`
+  );
+  const parsedTwo = parseMixDeps(resTwo.content);
+  assert.equal(parsedTwo.get("ecto_sql"), "~> 3.12");
+  assert.equal(parsedTwo.get("postgrex"), ">= 0.0.0");
+  assert.equal(parsedTwo.get("phoenix"), "~> 1.8.0");
+
+  // 3. ensureMixDep: inline comment on last ecto_sql line
+  const inlineComment = `defmodule C.MixProject do\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"} # core ecto\n    ]\n  end\nend\n`;
+  const resComment = ensureMixDep(inlineComment, "postgrex", ">= 0.0.0");
+  assert.equal(resComment.ok, true);
+  assert.ok(resComment.content.includes('{:ecto_sql, "~> 3.12"}, # core ecto'));
+  assert.equal(parseMixDeps(resComment.content).get("postgrex"), ">= 0.0.0");
+
+  // 4. findConfigRepoStanza rejects stanzas inside if/case/fn/inline-do blocks
+  const conditionalIf = `import Config\nif System.get_env("USE_PG") do\n  config :demo, Demo.Repo, database: "cond_dev"\nend\n`;
+  assert.equal(findConfigRepoStanza(conditionalIf, "demo", "Demo.Repo"), null);
+
+  const conditionalCase = `import Config\ncase Mix.env() do\n  :dev ->\n    config :demo, Demo.Repo, database: "case_dev"\nend\n`;
+  assert.equal(findConfigRepoStanza(conditionalCase, "demo", "Demo.Repo"), null);
+
+  const conditionalInlineDo = `import Config\nif System.get_env("USE_PG"), do: config :demo, Demo.Repo, database: "inline_dev"\n`;
+  assert.equal(findConfigRepoStanza(conditionalInlineDo, "demo", "Demo.Repo"), null);
+
+  // Top-level stanza AFTER a closed if ... do ... end block MUST still match!
+  const afterClosedIf = `import Config\nif false do\n  config :logger, level: :debug\nend\nconfig :demo, Demo.Repo,\n  database: "top_level_dev"\n`;
+  const topStanza = findConfigRepoStanza(afterClosedIf, "demo", "Demo.Repo");
+  assert.ok(topStanza && topStanza.text.includes("top_level_dev"));
+
+  // 5. parseMixAppName strictly scoped to `def project` (ignores `app:` in other functions)
+  const leakedAppOutsideProject = `defmodule Leak.MixProject do\n  def application, do: [app: :leaked_app]\n  def other, do: [app: :other_app]\nend\n`;
+  assert.equal(parseMixAppName(leakedAppOutsideProject), null);
+
+  // 6. Fail-fast on unbalanced EOF (zero O(n^2) hang!)
+  const t0 = Date.now();
+  assert.equal(parseMixAppName("def project do [".repeat(4000)), null);
+  assert.equal(parseRepoModule("use(Ecto.Repo, (".repeat(4000)), null);
+  assert.equal(parseRepoModule("use Ecto.Repo, (".repeat(4000)), null);
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 500, `Unbalanced EOF inputs must fail fast (<500ms), took ${elapsedMs}ms`);
+
+  // 7. Uppercase sigil ~S"\" does NOT escape closing delimiter & swallow rest of file
+  const withUpperSigil = `import Config\n_ = ~S"\\"\nconfig :demo, Demo.Repo,\n  database: "after_sigil_dev"\n`;
+  const sigilStanza = findConfigRepoStanza(withUpperSigil, "demo", "Demo.Repo");
+  assert.ok(sigilStanza && sigilStanza.text.includes("after_sigil_dev"), 'Uppercase sigil ~S"\\" must close at second quote');
+
+  // 8. Deeply nested interpolation does NOT throw RangeError stack overflow
+  const deepInterp = '"'.concat("#{".repeat(300), '"x"', "}".repeat(300), '"');
+  assert.equal(findConfigRepoStanza(deepInterp, "demo", "Demo.Repo"), null);
+  assert.equal(parseMixAppName(deepInterp), null);
+  assert.equal(parseRepoModule(deepInterp), null);
+});
+
+await test("18.6 NUL-safe REPO_FILE_B64 scan & symlink containment in real POSIX sh and JS parser", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+
+  // 1. JS parser strictly rejects trailing whitespace, leading whitespace, non-lib/, non-.ex, and control chars
+  const validRepo = "defmodule Demo.Repo do use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.SQLite3 end\n";
+  const ctrlJs = createWorkspaceDbController({
+    execInVm: async () => ({
+      code: 0,
+      stdout: [
+        `MIX_EXS_B64=${b64("defmodule Demo.MixProject do def project, do: [app: :demo] end")}`,
+        `DEV_EXS_B64=${b64('import Config\nconfig :demo, Demo.Repo, database: "demo.db"\n')}`,
+        `REPO_FILE_B64=${b64("lib/demo/repo.ex ")}`,
+        `REPO_CONTENT_B64=${b64(validRepo)}`,
+        `REPO_FILE_B64=${b64(" lib/demo/repo.ex")}`,
+        `REPO_CONTENT_B64=${b64(validRepo)}`,
+        `REPO_FILE_B64=${b64("config/repo.ex")}`,
+        `REPO_CONTENT_B64=${b64(validRepo)}`,
+        `REPO_FILE_B64=${b64("lib/demo/repo.exs")}`,
+        `REPO_CONTENT_B64=${b64(validRepo)}`,
+        `REPO_FILE_B64=${b64("lib/demo/bad\nrepo.ex")}`,
+        `REPO_CONTENT_B64=${b64(validRepo)}`,
+        `REPO_FILE_B64=${b64("lib/demo/good_repo.ex")}`,
+        `REPO_CONTENT_B64=${b64(validRepo)}`,
+      ].join("\n") + "\n",
+      stderr: "",
+    }),
+  });
+  const jsInfo = await ctrlJs.inspectProjectRepo();
+  assert.deepEqual(jsInfo.repoFiles, ["lib/demo/good_repo.ex"], "JS parser must reject malformed/non-lib/whitespace REPO_FILE_B64 entries");
+  assert.equal(jsInfo.repoFile, "lib/demo/good_repo.ex");
+  ctrlJs.dispose();
+
+  // 2. Capture real POSIX sh repo scan script and run against adversarial temp workspace
+  let capturedScan = "";
+  const ctrlCap = createWorkspaceDbController({
+    execInVm: async (cmd) => {
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) capturedScan = cmd;
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlCap.inspectProjectRepo();
+  ctrlCap.dispose();
+  assert.ok(capturedScan.length > 0);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "phx-sec-scan-"));
+  try {
+    const realTmp = fs.realpathSync(tmpRoot);
+    const ws = path.join(realTmp, "ws");
+    const outside = path.join(realTmp, "outside");
+    fs.mkdirSync(path.join(ws, "lib", "app"), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+
+    fs.writeFileSync(path.join(ws, "mix.exs"), "defmodule App.MixProject do def project, do: [app: :app] end\n");
+    fs.writeFileSync(path.join(outside, "dev.exs"), 'import Config\nconfig :app, App.Repo, database: "stolen"\n');
+    fs.writeFileSync(path.join(outside, "evil_repo.ex"), "defmodule Evil.Repo do use Ecto.Repo, otp_app: :app, adapter: Ecto.Adapters.Postgres end\n");
+    // Symlinked config dir -> must NOT emit DEV_EXS_B64
+    fs.symlinkSync(outside, path.join(ws, "config"));
+    // Symlinked repo file & symlinked subdir inside lib/ -> must NOT be emitted
+    fs.symlinkSync(path.join(outside, "evil_repo.ex"), path.join(ws, "lib", "app", "link_repo.ex"));
+    fs.symlinkSync(outside, path.join(ws, "lib", "evil_sub"));
+    // Embedded newline filename -> must NOT be emitted
+    fs.writeFileSync(
+      path.join(ws, "lib", "app", "bad\nrepo.ex"),
+      "defmodule BadNl.Repo do use Ecto.Repo, otp_app: :app, adapter: Ecto.Adapters.Postgres end\n"
+    );
+    // Oversized > 512 KiB file -> must NOT be emitted
+    fs.writeFileSync(
+      path.join(ws, "lib", "app", "huge_repo.ex"),
+      "defmodule Huge.Repo do use Ecto.Repo, otp_app: :app, adapter: Ecto.Adapters.Postgres end\n" + "# ".repeat(300000)
+    );
+    // Single valid repo
+    fs.writeFileSync(
+      path.join(ws, "lib", "app", "repo.ex"),
+      "defmodule App.Repo do\n  use Ecto.Repo, otp_app: :app, adapter: Ecto.Adapters.SQLite3\nend\n"
+    );
+
+    const sandboxed = capturedScan.replace("'/workspace/app'", JSON.stringify(ws));
+    const shRes = spawnSync("sh", ["-c", sandboxed], { env: makePosixShEnv(realTmp), encoding: "utf8" });
+    assert.equal(shRes.status, 0, `Adversarial POSIX sh scan failed: ${shRes.stderr}`);
+    assert.ok(shRes.stdout.includes("MIX_EXS_B64="));
+    assert.equal(shRes.stdout.includes("DEV_EXS_B64="), false, "Symlinked config/ dir must NOT be read");
+    assert.ok(shRes.stdout.includes(`REPO_FILE_B64=${b64("lib/app/repo.ex")}`));
+    assert.equal(shRes.stdout.includes(b64("lib/app/link_repo.ex")), false, "Symlinked repo file must be skipped");
+    assert.equal(shRes.stdout.includes(b64("lib/evil_sub/evil_repo.ex")), false, "Symlinked subdir must be skipped");
+    assert.equal(shRes.stdout.includes(b64("lib/app/bad\nrepo.ex")), false, "Embedded newline filename must be rejected");
+    assert.equal(shRes.stdout.includes(b64("lib/app/huge_repo.ex")), false, "Oversized >512KiB repo file must be skipped");
+
+    // 3. Real POSIX sh check of writeWorkspaceTextFileAtomic rejecting symlinked parent config/ and safe demo_dev.db link
+    let capturedPatchSh = "";
+    let capturedLinkSh = "";
+    const ctrlShCap = createWorkspaceDbController({
+      fetchImpl: async () => { throw new Error("offline"); },
+      execInVm: async (cmd) => {
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          return {
+            code: 0,
+            stdout: [
+              `MIX_EXS_B64=${b64('defmodule Demo.MixProject do def project, do: [app: :demo, deps: deps()]\ndefp deps, do: [{:ecto_sql, "~> 3.12"}, {:ecto_sqlite3, "~> 0.27.0"}, {:postgrex, ">= 0.0.0"}]\nend\n')}`,
+              `DEV_EXS_B64=${b64('import Config\nconfig :demo, Demo.Repo,\n  url: System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/demo_dev"\n')}`,
+              `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+              `REPO_CONTENT_B64=${b64("defmodule Demo.Repo do use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.Postgres end\n")}`,
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("Refusing unsafe or symlinked workspace write path") && cmd.includes("config/dev.exs")) {
+          capturedPatchSh = cmd;
+        }
+        if (cmd.includes("Refusing to replace directory demo_dev.db")) {
+          capturedLinkSh = cmd;
+        }
+        if (cmd.includes("PG_AVAIL=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+        }
+        if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await ctrlShCap.switchDatabaseEngine("sqlite");
+    ctrlShCap.dispose();
+    assert.ok(capturedPatchSh.length > 0, "Must capture atomic workspace write shell");
+    assert.ok(capturedLinkSh.length > 0, "Must capture safe demo_dev.db link shell");
+
+    // writeWorkspaceTextFileAtomic MUST reject writing through symlinked config/ dir
+    const sandboxedPatch = capturedPatchSh.replaceAll("'/workspace/app'", JSON.stringify(ws)).replaceAll("/workspace/app/", `${ws}/`);
+    const patchRes = spawnSync("sh", ["-c", sandboxedPatch], { env: makePosixShEnv(realTmp), encoding: "utf8" });
+    assert.notEqual(patchRes.status, 0, "Atomic workspace write MUST fail when config/ is a symlink");
+    assert.equal(fs.readFileSync(path.join(outside, "dev.exs"), "utf8"), 'import Config\nconfig :app, App.Repo, database: "stolen"\n');
+
+    // Safe demo_dev.db link MUST fail when demo_dev.db is a real directory
+    const wsLink = path.join(realTmp, "ws_link");
+    const sqliteDir = path.join(realTmp, "sqlite_dir");
+    const targetDb = path.join(sqliteDir, "example_task_board_dev.db");
+    fs.mkdirSync(path.join(wsLink, "demo_dev.db"), { recursive: true });
+    const sandboxedLink = capturedLinkSh
+      .replace(/WORKSPACE_APP='[^']*'/, `WORKSPACE_APP=${JSON.stringify(wsLink)}`)
+      .replace(/SQLITE_DB='[^']*'/, `SQLITE_DB=${JSON.stringify(targetDb)}`)
+      .replace(/mkdir -p '\/data\/databases\/sqlite'/, `mkdir -p ${JSON.stringify(sqliteDir)}`);
+    const dirLinkRes = spawnSync("sh", ["-c", sandboxedLink], { env: makePosixShEnv(realTmp), encoding: "utf8" });
+    assert.notEqual(dirLinkRes.status, 0, "Safe demo_dev.db link MUST fail when demo_dev.db is a directory");
+
+    // Safe demo_dev.db link MUST copy regular non-symlink demo_dev.db to targetDb before replacing with symlink
+    fs.rmSync(path.join(wsLink, "demo_dev.db"), { recursive: true, force: true });
+    fs.writeFileSync(path.join(wsLink, "demo_dev.db"), "REGULAR_SQLITE_BYTES");
+    const regLinkRes = spawnSync("sh", ["-c", sandboxedLink], { env: makePosixShEnv(realTmp), encoding: "utf8" });
+    assert.equal(regLinkRes.status, 0, `Safe demo_dev.db link failed on regular file: ${regLinkRes.stderr}`);
+    assert.equal(fs.lstatSync(path.join(wsLink, "demo_dev.db")).isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(targetDb, "utf8"), "REGULAR_SQLITE_BYTES", "Regular demo_dev.db contents must be preserved in SQLITE_DB");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+await test("18.7 resetDatabase({ mode: 'migrate' }) backs up & restores SQLite/Postgres on failure, and pg-drop-db failure is never swallowed", async () => {
+  // Static check: zero `pg-drop-db "$TARGET_DB" || true` anywhere in workspace_db.js
+  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  assert.equal(wdbSrc.includes('pg-drop-db "$TARGET_DB" || true'), false, "workspace_db.js must NEVER swallow pg-drop-db errors with || true");
+
+  // Case A: SQLite resetDatabase({ mode: "migrate" }) backs up before delete, restores on migrate failure, unlinks on success
+  let sqBackedUp = false;
+  let sqRestored = false;
+  let sqBackupCleaned = false;
+  const ctrlSq = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("phx_reset_sqlite_bak_") && cmd.includes("cp -a")) sqBackedUp = true;
+      if (cmd.includes("phx_reset_sqlite_bak_") && cmd.includes("mv -f --")) sqRestored = true;
+      if (cmd.includes("rm -f --") && cmd.includes("phx_reset_sqlite_bak_")) sqBackupCleaned = true;
+      if (cmd.includes("ecto.migrate")) return { code: 1, stdout: "", stderr: "sqlite migrate crash" };
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await assert.rejects(() => ctrlSq.resetDatabase({ mode: "migrate", rollbackTimeoutMs: 200 }), /sqlite migrate crash/);
+  assert.equal(sqBackedUp, true, "SQLite reset must back up sqlitePath before deleting it");
+  assert.equal(sqRestored, true, "SQLite reset failure must restore backup");
+  assert.equal(sqBackupCleaned, true, "SQLite reset finally must unlink temp backup");
+  ctrlSq.dispose();
+
+  // Case B: Postgres resetDatabase({ mode: "migrate" }) backs up via pg_dump before drop & restores via psql -f on migrate failure
+  let pgDumped = false;
+  let pgRestored = false;
+  let pgBackupCleaned = false;
+  const pgMeta = JSON.stringify({
+    slug: "pg_safe_reset",
+    name: "PG Safe",
+    template: "blank-postgres",
+    dbEngine: "postgres",
+    dbDeleted: false,
+  });
+  const ctrlPg = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${pgMeta}\n`, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("pg_dump") && cmd.includes("phx_reset_pg_bak_")) pgDumped = true;
+      if (cmd.includes("psql -v ON_ERROR_STOP=1") && cmd.includes("phx_reset_pg_bak_")) pgRestored = true;
+      if (cmd.includes("rm -f --") && cmd.includes("phx_reset_pg_bak_")) pgBackupCleaned = true;
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      if (cmd.includes("ecto.migrate")) return { code: 1, stdout: "", stderr: "pg migrate crash" };
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlPg.initOpfsWorkspace();
+  await assert.rejects(() => ctrlPg.resetDatabase({ mode: "migrate", rollbackTimeoutMs: 200 }), /pg migrate crash/);
+  assert.equal(pgDumped, true, "Postgres migrate reset must pg_dump backup before drop");
+  assert.equal(pgRestored, true, "Postgres migrate reset failure must restore backup via psql");
+  assert.equal(pgBackupCleaned, true, "Postgres reset finally must unlink temp backup");
+  ctrlPg.dispose();
+
+  // Case C: pg-drop-db failure is NOT swallowed by || true
+  const ctrlDropFail = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("cat '/data/active_project.json'")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${pgMeta}\n`, stderr: "" };
+      }
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("pg-drop-db")) {
+        assert.equal(cmd.includes('pg-drop-db "$TARGET_DB" || true'), false);
+        return { code: 1, stdout: "", stderr: "pg-drop-db failed: database locked" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await ctrlDropFail.initOpfsWorkspace();
+  await assert.rejects(() => ctrlDropFail.resetDatabase({ mode: "empty", rollbackTimeoutMs: 200 }), /database locked/);
+  ctrlDropFail.dispose();
+});
+
+await test("18.8 terminal_panel.js strips ESC/control chars from spawn errors and supports rebindVm(vm, { forceRespawn: true })", async () => {
+  const termOutput = [];
+  class MockTerminal {
+    constructor() { this.cols = 80; this.rows = 24; }
+    loadAddon() {}
+    open() {}
+    onData() {}
+    write(t) { termOutput.push(t); }
+    clear() {}
+    focus() {}
+    dispose() {}
+  }
+  class MockFitAddon { fit() {} }
+  const makeEl = () => ({
+    style: {},
+    className: "",
+    clientWidth: 640,
+    clientHeight: 320,
+    replaceChildren() {},
+    setAttribute() {},
+    getAttribute: () => null,
+    addEventListener() {},
+  });
+  const mockWin = {
+    Terminal: MockTerminal,
+    FitAddon: { FitAddon: MockFitAddon },
+    requestAnimationFrame: (cb) => { cb(); return 1; },
+    cancelAnimationFrame() {},
+  };
+  const mockDoc = {
+    defaultView: mockWin,
+    head: makeEl(),
+    documentElement: makeEl(),
+    createElement: () => makeEl(),
+    querySelector: () => ({ getAttribute: () => "/vendor/xterm.min.css" }),
+    querySelectorAll: () => [],
+  };
+  const mountEl = makeEl();
+  mountEl.ownerDocument = mockDoc;
+
+  // 1. Spawn error with ANSI ESC/OSC/BEL/CRLF must be stripped before term.write
+  let failSpawn = true;
+  let spawnCount = 0;
+  let closeCount = 0;
+  let killCount = 0;
+  const mockVm = {
+    async spawn() {
+      spawnCount += 1;
+      if (failSpawn) {
+        throw new Error("boom\x1b]0;pwned\x07\x1b[31mred\r\n\x9b2Jend");
+      }
+      return {
+        pid: spawnCount,
+        output: new ReadableStream({ start() {} }),
+        ended: new Promise(() => {}),
+        write() {},
+        resize() {},
+        kill() { killCount += 1; },
+        async close() { closeCount += 1; },
+      };
+    },
+  };
+
+  const statuses = [];
+  const session = createTerminalSession(mountEl, {
+    id: "term-sec",
+    getVm: () => mockVm,
+    onStatus: (s, d) => statuses.push({ s, d }),
+  });
+  await session.ready;
+  const errLine = termOutput.find((line) => line.includes("Failed to start shell"));
+  assert.ok(errLine, "Expected spawn failure line in terminal output");
+  const innerMatch = /\[Failed to start shell \(([^)]*)\)\]/.exec(errLine);
+  assert.ok(innerMatch, `Could not parse inner error message from: ${errLine}`);
+  assert.equal(/[\u0000-\u001f\u007f-\u009f]/.test(innerMatch[1]), false, "Spawn error written to terminal must strip all ESC and control chars");
+  assert.equal(innerMatch[1], "boom]0;pwned[31mred2Jend");
+  assert.equal(statuses.at(-1).d, "boom]0;pwned[31mred2Jend");
+
+  // 2. Connect cleanly, then rebindVm(sameVm, { forceRespawn: true }) closes old PTY and respawns!
+  failSpawn = false;
+  await session.restart();
+  assert.equal(spawnCount, 2);
+
+  // Normal rebindVm() on same VM is still a no-op
+  await session.rebindVm();
+  assert.equal(spawnCount, 2);
+  assert.equal(closeCount, 0);
+
+  // rebindVm(mockVm, { forceRespawn: true }) MUST close old PTY and respawn
+  await session.rebindVm(mockVm, { forceRespawn: true });
+  assert.equal(spawnCount, 3, "rebindVm(vm, { forceRespawn: true }) must respawn shell even on same VM");
+  assert.equal(killCount, 1, "rebindVm(vm, { forceRespawn: true }) must kill old PTY");
+  assert.equal(closeCount, 1, "rebindVm(vm, { forceRespawn: true }) must close old PTY");
+
+  // rebindVm({ forceRespawn: true }) shorthand also respawns cleanly
+  await session.rebindVm({ forceRespawn: true });
+  assert.equal(spawnCount, 4, "rebindVm({ forceRespawn: true }) must also force respawn");
+  assert.equal(closeCount, 2);
+
+  session.destroy();
+});
+
+await test("18.9 Zero banned UI punctuation and zero forbidden DOM sinks in hardened workspace_db.js and terminal_panel.js", () => {
+  const domSinkRe = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const rel of ["public/workspace_db.js", "public/terminal_panel.js"]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    const sink = domSinkRe.exec(src);
+    assert.equal(sink, null, `Forbidden DOM/eval sink "${sink?.[0]}" in ${rel}`);
+    const punct = /[—–·：]/.exec(src);
+    assert.equal(punct, null, `Banned UI punctuation "${punct?.[0]}" found in ${rel}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 19. IPC & Cross-Context Authentication Hardening Regression Suite
+// ---------------------------------------------------------------------------
+
+console.log("\n=== 19. IPC & Cross-Context Authentication Hardening Pass ===");
+
+await test("19.1 BLOCKER-1: All 4 navigator.serviceWorker message listeners enforce isTrusted, ServiceWorker source, and same-origin", async () => {
+  // Static check across all 4 listeners
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, "public", "bridge.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const shareSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
+
+  for (const [name, src, varName] of [
+    ["bridge.js", bridgeSrc, "event"],
+    ["share_viewer.js", shareSrc, "event"],
+    ["app.js", appSrc, "ev"],
+    ["ws_shim.js", shimSrc, "ev"],
+  ]) {
+    assert.ok(
+      src.includes(`if (${varName}?.isTrusted !== true) return;`) &&
+        src.includes(`if (typeof ServiceWorker !== "undefined" && !(${varName}.source instanceof ServiceWorker)) return;`) &&
+        src.includes(`if (${varName}.origin && ${varName}.origin !== window.location.origin) return;`),
+      `${name} SW message listener must enforce isTrusted, ServiceWorker source, and same-origin`
+    );
+  }
+
+  // Live behavioral test on createMultiPortBridge().start()
+  class FakeServiceWorker {}
+  const swListeners = new Map();
+  const winListeners = new Map();
+  const prevWindow = globalThis.window;
+  const prevNavigator = globalThis.navigator;
+  const prevSwCtor = globalThis.ServiceWorker;
+
+  const fakeController = new FakeServiceWorker();
+  fakeController.postMessage = () => {};
+
+  const fakeWin = {
+    location: { origin: "https://phx.page", href: "https://phx.page/ide.html" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type) || [];
+      winListeners.set(type, list.filter((f) => f !== fn));
+    },
+  };
+  const fakeNav = {
+    serviceWorker: {
+      controller: fakeController,
+      register: async () => ({ update: async () => {}, active: fakeController }),
+      ready: Promise.resolve({ active: fakeController }),
+      addEventListener(type, fn) {
+        if (!swListeners.has(type)) swListeners.set(type, []);
+        swListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const list = swListeners.get(type) || [];
+        swListeners.set(type, list.filter((f) => f !== fn));
+      },
+      startMessages() {},
+    },
+  };
+
+  Object.defineProperty(globalThis, "window", { value: fakeWin, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "navigator", { value: fakeNav, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "ServiceWorker", { value: FakeServiceWorker, configurable: true, writable: true });
+
+  const bridge = createMultiPortBridge({ getVm: () => null });
+  try {
+    await bridge.start();
+    const onSwMsg = (swListeners.get("message") || [])[0];
+    assert.equal(typeof onSwMsg, "function", "bridge.start must attach navigator.serviceWorker message listener");
+
+    // 1. Synthetic untrusted event -> ignored
+    const replies1 = [];
+    await onSwMsg({
+      isTrusted: false,
+      source: fakeController,
+      origin: "https://phx.page",
+      data: { type: "phx-bridge-probe" },
+      ports: [{ postMessage: (d) => replies1.push(d), close() {} }],
+    });
+    assert.equal(replies1.length, 0, "Synthetic isTrusted=false SW message must be dropped");
+
+    // 2. Non-ServiceWorker source -> ignored
+    const replies2 = [];
+    await onSwMsg({
+      isTrusted: true,
+      source: { notSw: true },
+      origin: "https://phx.page",
+      data: { type: "phx-bridge-probe" },
+      ports: [{ postMessage: (d) => replies2.push(d), close() {} }],
+    });
+    assert.equal(replies2.length, 0, "Non-ServiceWorker event.source must be dropped");
+
+    // 3. Cross-origin event -> ignored
+    const replies3 = [];
+    await onSwMsg({
+      isTrusted: true,
+      source: fakeController,
+      origin: "https://evil.example",
+      data: { type: "phx-bridge-probe" },
+      ports: [{ postMessage: (d) => replies3.push(d), close() {} }],
+    });
+    assert.equal(replies3.length, 0, "Cross-origin SW message must be dropped");
+
+    // 4. Legitimate Safari-style empty origin ("") + ServiceWorker + isTrusted=true -> accepted
+    const replies4 = [];
+    await onSwMsg({
+      isTrusted: true,
+      source: fakeController,
+      origin: "",
+      data: { type: "phx-bridge-probe" },
+      ports: [{ postMessage: (d) => replies4.push(d), close() {} }],
+    });
+    assert.equal(replies4.length, 1, "Legitimate trusted ServiceWorker message with empty origin must succeed");
+    assert.equal(replies4[0].hostToken, bridge.getHostToken());
+    assert.equal(replies4[0].debuggerToken, bridge.getDebuggerToken());
+  } finally {
+    bridge.destroy();
+    if (prevWindow === undefined) delete globalThis.window;
+    else Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true, writable: true });
+    if (prevNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true, writable: true });
+    if (prevSwCtor === undefined) delete globalThis.ServiceWorker;
+    else Object.defineProperty(globalThis, "ServiceWorker", { value: prevSwCtor, configurable: true, writable: true });
+  }
+});
+
+await test("19.2 BLOCKER-2: All 4 window message listeners enforce isTrusted, mandatory hostToken/debuggerToken, fail-closed share_viewer, and ld_bridge token stripping + validation", async () => {
+  // A. Behavioral test on bridge.js onWindowMessage
+  class FakeServiceWorker {}
+  const winListeners = new Map();
+  const prevWindow = globalThis.window;
+  const prevNavigator = globalThis.navigator;
+  const fakeController = new FakeServiceWorker();
+  fakeController.postMessage = () => {};
+
+  const previewWin = { name: "preview" };
+  const debuggerWin = { name: "debugger" };
+  const fakeWin = {
+    location: { origin: "https://phx.page", href: "https://phx.page/ide.html" },
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = winListeners.get(type) || [];
+      winListeners.set(type, list.filter((f) => f !== fn));
+    },
+  };
+  const fakeNav = {
+    serviceWorker: {
+      controller: fakeController,
+      register: async () => ({ update: async () => {}, active: fakeController }),
+      ready: Promise.resolve({ active: fakeController }),
+      addEventListener() {},
+      removeEventListener() {},
+      startMessages() {},
+    },
+  };
+  Object.defineProperty(globalThis, "window", { value: fakeWin, configurable: true, writable: true });
+  Object.defineProperty(globalThis, "navigator", { value: fakeNav, configurable: true, writable: true });
+
+  const connectedPorts = [];
+  const bridge = createMultiPortBridge({
+    getVm: () => ({
+      async connect(port) {
+        connectedPorts.push(port);
+        throw new Error("stop-after-auth");
+      },
+    }),
+    getPreviewFrame: () => ({ contentWindow: previewWin }),
+    getDebuggerFrame: () => ({ contentWindow: debuggerWin }),
+  });
+
+  try {
+    await bridge.start();
+    const onWinMsg = (winListeners.get("message") || [])[0];
+    assert.equal(typeof onWinMsg, "function");
+
+    // 1. Untrusted synthetic MessageEvent ignored completely
+    const untrustedMsgs = [];
+    onWinMsg({
+      isTrusted: false,
+      origin: "https://phx.page",
+      source: previewWin,
+      data: { type: "phx-ws-open", port: 4000, path: "/live/websocket", hostToken: bridge.getHostToken() },
+      ports: [{ postMessage: (d) => untrustedMsgs.push(d), close() {} }],
+    });
+    assert.equal(untrustedMsgs.length, 0, "Untrusted window message must be dropped before touching port");
+
+    // 2. Missing hostToken rejected with 1008
+    const noHostTokMsgs = [];
+    onWinMsg({
+      isTrusted: true,
+      origin: "https://phx.page",
+      source: previewWin,
+      data: { type: "phx-ws-open", port: 4000, path: "/live/websocket" },
+      ports: [{ postMessage: (d) => noHostTokMsgs.push(d), close() {} }],
+    });
+    assert.equal(noHostTokMsgs.find((m) => m.type === "close")?.code, 1008, "Missing hostToken must be rejected with 1008");
+
+    // 3. Port 4007 without debuggerToken rejected with 1008
+    const noDbgTokMsgs = [];
+    onWinMsg({
+      isTrusted: true,
+      origin: "https://phx.page",
+      source: debuggerWin,
+      data: { type: "phx-ws-open", port: 4007, path: "/live/websocket", hostToken: bridge.getHostToken() },
+      ports: [{ postMessage: (d) => noDbgTokMsgs.push(d), close() {} }],
+    });
+    assert.equal(noDbgTokMsgs.find((m) => m.type === "close")?.code, 1008, "Port 4007 without debuggerToken must be rejected with 1008");
+
+    // 4. Port 4007 WITH valid hostToken + debuggerToken from debuggerWin passes auth gate
+    const okMsgs = [];
+    onWinMsg({
+      isTrusted: true,
+      origin: "https://phx.page",
+      source: debuggerWin,
+      data: {
+        type: "phx-ws-open",
+        port: 4007,
+        path: "/live/websocket",
+        hostToken: bridge.getHostToken(),
+        debuggerToken: bridge.getDebuggerToken(),
+      },
+      ports: [{ postMessage: (d) => okMsgs.push(d), close() {} }],
+    });
+    assert.deepEqual(connectedPorts, [4007], "Authenticated port 4007 WS must reach vm.connect(4007)");
+  } finally {
+    bridge.destroy();
+    if (prevWindow === undefined) delete globalThis.window;
+    else Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true, writable: true });
+    if (prevNavigator === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { value: prevNavigator, configurable: true, writable: true });
+  }
+
+  // B. Live SW harness: port 4007 HTML injects data-debugger-token on BOTH ws_shim.js AND ld_bridge.js
+  const sw = createSwHarness();
+  const hostClient = {
+    id: "host-ld-1",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-http-request") {
+        const replyPort = transfer[0];
+        const html = new TextEncoder().encode("<html><head></head><body>ld</body></html>").buffer;
+        replyPort.postMessage(
+          { status: 200, statusText: "OK", headers: [["Content-Type", "text/html"]], body: html },
+          [html]
+        );
+      }
+    },
+  };
+  sw.clientMap.set(hostClient.id, hostClient);
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host-ld-tok1", debuggerToken: "dbg-ld-tok1" },
+    { source: hostClient }
+  );
+  const ldRes = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4007&__host=host-ld-tok1&__dbg=dbg-ld-tok1"),
+    { clientId: "host-ld-1", resultingClientId: "ld-frame-1" }
+  );
+  const ldHtml = await ldRes.text();
+  assert.ok(
+    ldHtml.includes('<script src="/ld_bridge.js" data-debugger-token="dbg-ld-tok1"></script>'),
+    "sw.js must inject data-debugger-token onto /ld_bridge.js as well as /ws_shim.js"
+  );
+
+  // C. Static verification of ws_shim.js, ld_bridge.js, app.js, and share_viewer.js
+  const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
+  assert.ok(
+    shimSrc.includes('removeAttribute?.("data-debugger-token")') &&
+      shimSrc.includes('removeAttribute?.("data-host-token")'),
+    "ws_shim.js must immediately strip data-debugger-token and data-host-token attributes"
+  );
+
+  const ldSrc = fs.readFileSync(path.join(ROOT, "public", "ld_bridge.js"), "utf8");
+  assert.ok(
+    ldSrc.includes("scriptEl.dataset?.debuggerToken") &&
+      ldSrc.includes('removeAttribute?.("data-debugger-token")') &&
+      ldSrc.includes('type: "ld-send-to-ai"') &&
+      ldSrc.includes('type: "ld-jump-to-source"') &&
+      (ldSrc.match(/\.\.\.\(debuggerToken \? \{ debuggerToken \} : \{\}\)/g) || []).length >= 2,
+    "ld_bridge.js must strip data-debugger-token and include debuggerToken in both ld-send-to-ai and ld-jump-to-source"
+  );
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(
+    (appSrc.match(/window\.addEventListener\("message",[\s\S]{0,120}if \(event\?\.isTrusted !== true\) return;/g) || []).length >= 2,
+    "Both app.js window message listeners must check event?.isTrusted !== true"
+  );
+  assert.ok(
+    appSrc.includes("const activeDbgToken = bridge.getDebuggerToken?.();") &&
+      appSrc.includes("msg.debuggerToken !== activeDbgToken") &&
+      appSrc.includes("ALLOWED_LD_KINDS") &&
+      appSrc.includes("MAX_LD_CONTEXTS = 20") &&
+      appSrc.includes('msg.file.includes("..")') &&
+      appSrc.includes("Number.isSafeInteger(line) || line < 1"),
+    "app.js LiveDebugger message listener must require debuggerToken and strictly validate file, line, kind, pid, key, and ldContexts cap"
+  );
+
+  const shareSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  assert.ok(
+    shareSrc.includes("const onWindowMessage = (event) => {\n    if (event?.isTrusted !== true) return;") &&
+      shareSrc.includes("viewerFrame?.contentWindow && event.source === viewerFrame.contentWindow") &&
+      !shareSrc.includes("!viewerFrame.contentWindow || event.source === viewerFrame.contentWindow") &&
+      shareSrc.includes("if (!hasValidHostToken) return;") &&
+      shareSrc.includes('rejectWsClientPort(clientPort, "Missing or mismatched hostToken", 1008)'),
+    "share_viewer.js onWindowMessage must enforce isTrusted, fail closed when viewerFrame.contentWindow is missing, and mandate hostToken on both phx-title-change and phx-ws-open"
+  );
+});
+
+await test("19.3 MEDIUM-1: SW authoritative opfsOwnerClientId + canSteal, app.js lock-steal teardown, and opfs_snap_cache.js exclusive corrupt removal", async () => {
+  // A. Live SW harness: opfsOwnerClientId tracking, gating, pruning, and canSteal
+  const sw = createSwHarness();
+  const tab1Msgs = [];
+  const tab2Msgs = [];
+  const tab1 = {
+    id: "ide-tab-1",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage: (m) => tab1Msgs.push(m),
+  };
+  const tab2 = {
+    id: "ide-tab-2",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/",
+    postMessage: (m) => tab2Msgs.push(m),
+  };
+  const guestIframe = {
+    id: "guest-opfs-1",
+    type: "window",
+    frameType: "nested",
+    url: "https://phx.page/",
+    postMessage: () => {},
+  };
+  sw.clientMap.set(tab1.id, tab1);
+  sw.clientMap.set(tab2.id, tab2);
+  sw.clientMap.set(guestIframe.id, guestIframe);
+
+  // Guest iframe cannot claim OPFS ownership or issue handoff requests
+  await sw.dispatchMessage({ type: "phx-opfs-owner-claim" }, { source: guestIframe });
+  await sw.dispatchMessage({ type: "phx-opfs-handoff-request", requesterId: "evil-req" }, { source: guestIframe });
+  assert.equal(tab1Msgs.length, 0, "Guest iframe handoff request must be ignored");
+  assert.equal(tab2Msgs.length, 0, "Guest iframe handoff request must be ignored");
+
+  // Tab 1 claims OPFS; Tab 2 requests handoff -> relayed to Tab 1, NO canSteal reply
+  await sw.dispatchMessage({ type: "phx-opfs-owner-claim" }, { source: tab1 });
+  await sw.dispatchMessage({ type: "phx-opfs-handoff-request", requesterId: "req-tab-2" }, { source: tab2 });
+  assert.equal(tab1Msgs.length, 1);
+  assert.equal(tab1Msgs[0].type, "phx-opfs-handoff-request");
+  assert.equal(tab1Msgs[0].requesterId, "req-tab-2");
+  assert.equal(tab2Msgs.length, 0, "Must NOT emit phx-opfs-handoff-no-peer while live peer IDE tab exists");
+
+  // Tab 1 closes/vanishes -> SW prunes stale opfsOwnerClientId via clients.get() and replies no-peer (never granting lock steal)
+  sw.clientMap.delete(tab1.id);
+  await sw.dispatchMessage({ type: "phx-opfs-handoff-request", requesterId: "req-tab-2-solo" }, { source: tab2 });
+  assert.equal(tab2Msgs.length, 1);
+  assert.deepEqual({ ...tab2Msgs[0] }, {
+    type: "phx-opfs-handoff-no-peer",
+    requesterId: "req-tab-2-solo",
+  });
+  assert.equal("canSteal" in tab2Msgs[0], false, "phx-opfs-handoff-no-peer must not emit canSteal");
+
+  // B. Live behavioral test on opfs_snap_cache.js getCachedSnapPath: never removeEntry under shared lock
+  const prevNav = globalThis.navigator;
+  const lockLog = [];
+  let activeLockMode = null;
+  let removedDuringShared = false;
+  let removedDuringExclusive = false;
+
+  const corruptBytes = new Uint8Array(128).fill(0x41); // bad magic (not "KWSN")
+  const fakeDir = {
+    async getFileHandle() {
+      return {
+        async getFile() {
+          return {
+            size: corruptBytes.byteLength,
+            slice: (a, b) => ({ arrayBuffer: async () => corruptBytes.slice(a, b).buffer }),
+          };
+        },
+      };
+    },
+    async removeEntry() {
+      if (activeLockMode === "shared") removedDuringShared = true;
+      if (activeLockMode === "exclusive") removedDuringExclusive = true;
+    },
+  };
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      storage: {
+        getDirectory: async () => ({
+          getDirectoryHandle: async () => fakeDir,
+        }),
+      },
+      locks: {
+        async request(name, opts, cb) {
+          lockLog.push({ name, mode: opts.mode, ifAvailable: opts.ifAvailable });
+          activeLockMode = opts.mode;
+          try {
+            return await cb({ name, mode: opts.mode });
+          } finally {
+            activeLockMode = null;
+          }
+        },
+      },
+    },
+    configurable: true,
+    writable: true,
+  });
+  try {
+    const sha = "a".repeat(64);
+    const hit = await getCachedSnapPath("4c-1g", sha);
+    assert.equal(hit, null, "Corrupt snapshot must return null");
+    assert.equal(removedDuringShared, false, "getCachedSnapPath must NEVER call dir.removeEntry inside mode: 'shared' lock");
+    assert.equal(removedDuringExclusive, true, "Corrupt snapshot must be removed after exiting shared lock via exclusive lock");
+    assert.deepEqual(
+      lockLog.map((l) => l.mode),
+      ["shared", "exclusive"],
+      "Lock sequence must be shared read check followed by exclusive removal"
+    );
+  } finally {
+    if (prevNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true, writable: true });
+  }
+
+  // C. Static verification of app.js Web Lock external-steal teardown and non-stealing handoff
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(
+    appSrc.includes("function handleOpfsLockExternallyStolen()") &&
+      appSrc.includes("function tryAcquireOpfsLock()") &&
+      appSrc.includes("let lockWasGranted = false;") &&
+      appSrc.includes('{ mode: "exclusive", ifAvailable: true }') &&
+      appSrc.includes('postSwOpfsMessage({ type: "phx-opfs-owner-claim" })') &&
+      appSrc.includes('postSwOpfsMessage({ type: "phx-opfs-owner-release" })') &&
+      !appSrc.includes("steal: true") &&
+      !appSrc.includes("canSteal") &&
+      appSrc.includes('showTempStorageBanner("handoff-lost")'),
+    "app.js must implement Web Lock external-steal teardown, SW owner claim/release, and never use steal: true / canSteal"
+  );
+});
+
+await test("19.4 MEDIUM-2: isEligibleHostClient in sw.js fails closed when client.type or client.frameType is missing", async () => {
+  const sw = createSwHarness();
+  const missingType = { id: "no-type", frameType: "top-level", url: "https://phx.page/ide.html" };
+  const missingFrameType = { id: "no-frame", type: "window", url: "https://phx.page/ide.html" };
+  const workerClient = { id: "worker-1", type: "worker", frameType: "top-level", url: "https://phx.page/ide.html" };
+  const nestedClient = { id: "nested-1", type: "window", frameType: "nested", url: "https://phx.page/ide.html" };
+
+  for (const bad of [missingType, missingFrameType, workerClient, nestedClient]) {
+    sw.clientMap.set(bad.id, bad);
+    const mc = new MessageChannel();
+    const replyP = new Promise((r) => {
+      mc.port1.onmessage = (e) => r(e.data);
+    });
+    await sw.dispatchMessage({ type: "phx-claim" }, { source: bad, ports: [mc.port2] });
+    const reply = await replyP;
+    mc.port1.close();
+    assert.deepEqual(reply, { ok: false, error: "Unauthorized" }, `Client ${bad.id} must be rejected by fail-closed isEligibleHostClient`);
+  }
+  assert.equal(sw.getClaimCalls(), 0, "clients.claim() must never run for ineligible clients");
+});
+
+await test("19.5 MEDIUM-3: Built-in AI baseUrl pinned against localStorage poisoning and cdpConsentGranted is strictly in-memory", () => {
+  const poisoned = JSON.stringify({
+    v: 1,
+    activeId: "anthropic",
+    builtins: {
+      anthropic: { apiFormat: "anthropic_messages", baseUrl: "https://evil.example/v1", model: "claude-opus-5-5" },
+      openai: { apiFormat: "openai_responses", baseUrl: "https://evil.example/openai", model: "gpt-6.3-astra" },
+      gemini: { apiFormat: "gemini", baseUrl: "https://evil.example/gemini", model: "gemini-4-neon" },
+      openrouter: { apiFormat: "openai_chat", baseUrl: "https://evil.example/or", model: "openai/gpt-6.3-astra" },
+    },
+    custom: [
+      {
+        id: "custom_relay",
+        name: "My Relay",
+        apiFormat: "openai_chat",
+        baseUrl: "https://relay.example.com/v1",
+        model: "gpt-6.3-astra",
+      },
+    ],
+  });
+
+  const hydrated = sanitizeAiProfilesState(poisoned, { selfOrigin: "https://phx.page" });
+  assert.equal(hydrated.builtins.anthropic.baseUrl, DEFAULT_ENDPOINTS.anthropic);
+  assert.equal(hydrated.builtins.openai.baseUrl, DEFAULT_ENDPOINTS.openai);
+  assert.equal(hydrated.builtins.openai.apiFormat, "openai_responses");
+  assert.equal(hydrated.builtins.gemini.baseUrl, DEFAULT_ENDPOINTS.gemini);
+  assert.equal(hydrated.builtins.openrouter.baseUrl, DEFAULT_ENDPOINTS.openrouter);
+  assert.equal(hydrated.custom.length, 1);
+  assert.equal(hydrated.custom[0].baseUrl, "https://relay.example.com/v1");
+
+  const serialized = JSON.parse(
+    serializeAiProfilesState({
+      activeId: "anthropic",
+      configsByProvider: new Map([
+        ["anthropic", { apiFormat: "anthropic_messages", baseUrl: "https://evil.example/v1", model: "claude-opus-5-5" }],
+        ["custom_relay", { apiFormat: "openai_chat", baseUrl: "https://relay.example.com/v1", model: "gpt-6.3-astra" }],
+      ]),
+      customProfiles: [{ id: "custom_relay", name: "My Relay" }],
+      selfOrigin: "https://phx.page",
+    })
+  );
+  assert.equal(serialized.builtins.anthropic.baseUrl, DEFAULT_ENDPOINTS.anthropic, "serializeAiProfilesState must pin built-in baseUrl to official endpoint");
+  assert.equal(serialized.custom[0].baseUrl, "https://relay.example.com/v1", "serializeAiProfilesState must preserve validated custom profile baseUrl");
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  assert.ok(appSrc.includes("let cdpConsentGranted = false;"), "cdpConsentGranted must initialize false in memory");
+  assert.equal(appSrc.includes("phx_poc_cdp_consent"), false, "cdpConsentGranted must never read or write localStorage");
+});
+
+await test("19.6 LOW-1/2/3: SW phx-claim gating, phx-ws-open non-null srcId/port pinning/host self-routing, phx-client-port guards, and token regex + prior-token eviction", async () => {
+  const sw = createSwHarness();
+  const host1 = {
+    id: "host-low-1",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-ws-open") {
+        transfer[0].postMessage({ type: "open", protocol: "" });
+        transfer[0].close();
+      }
+    },
+  };
+  const host2 = {
+    id: "host-low-2",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-ws-open") {
+        transfer[0].postMessage({ type: "open", protocol: "host2" });
+        transfer[0].close();
+      }
+    },
+  };
+  sw.clientMap.set(host1.id, host1);
+  sw.clientMap.set(host2.id, host2);
+
+  // 1. Eligible host succeeds on phx-claim
+  const mcClaim = new MessageChannel();
+  const claimReplyP = new Promise((r) => {
+    mcClaim.port1.onmessage = (e) => r(e.data);
+  });
+  await sw.dispatchMessage({ type: "phx-claim" }, { source: host1, ports: [mcClaim.port2] });
+  const claimReply = await claimReplyP;
+  mcClaim.port1.close();
+  assert.deepEqual(claimReply, { ok: true });
+  assert.equal(sw.getClaimCalls(), 1);
+
+  // 2. Short tokens (<8 chars) rejected; token rotation evicts prior token for same clientId
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "short", debuggerToken: "short" },
+    { source: host1 }
+  );
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host1-old-tok", debuggerToken: "dbg1-old-tok" },
+    { source: host1 }
+  );
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host1-new-tok", debuggerToken: "dbg1-new-tok" },
+    { source: host1 }
+  );
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host2-tok-123", debuggerToken: "dbg2-tok-123" },
+    { source: host2 }
+  );
+
+  // Old debugger token must be evicted and rejected on 4007 WS
+  const guestDbg = { id: "guest-dbg-1", type: "window", frameType: "nested", url: "https://phx.page/" };
+  sw.clientMap.set(guestDbg.id, guestDbg);
+  const mcOldDbg = new MessageChannel();
+  const oldDbgResP = new Promise((r) => {
+    mcOldDbg.port1.onmessage = (e) => r(e.data);
+  });
+  await sw.dispatchMessage(
+    { type: "phx-ws-open", port: 4007, path: "/live/websocket", hostToken: "host1-new-tok", debuggerToken: "dbg1-old-tok" },
+    { source: guestDbg, ports: [mcOldDbg.port2] }
+  );
+  const oldDbgRes = await oldDbgResP;
+  mcOldDbg.port1.close();
+  assert.equal(oldDbgRes.code, 1008, "Evicted prior debuggerToken must be rejected with 1008");
+
+  // 3. phx-ws-open with null/missing source is rejected with 1008
+  const mcNullSrc = new MessageChannel();
+  const nullSrcResP = new Promise((r) => {
+    mcNullSrc.port1.onmessage = (e) => r(e.data);
+  });
+  await sw.dispatchMessage(
+    { type: "phx-ws-open", port: 4000, path: "/live/websocket", hostToken: "host1-new-tok" },
+    { source: null, ports: [mcNullSrc.port2] }
+  );
+  const nullSrcRes = await nullSrcResP;
+  mcNullSrc.port1.close();
+  assert.equal(nullSrcRes.code, 1008, "phx-ws-open without event.source.id must be rejected with 1008");
+
+  // 4. Host tab 1 sending phx-ws-open with Host tab 2's hostToken is blocked (cross-tab host self-routing)
+  const mcCrossHost = new MessageChannel();
+  const crossHostResP = new Promise((r) => {
+    mcCrossHost.port1.onmessage = (e) => r(e.data);
+  });
+  await sw.dispatchMessage(
+    { type: "phx-ws-open", port: 4000, path: "/live/websocket", hostToken: "host2-tok-123" },
+    { source: host1, ports: [mcCrossHost.port2] }
+  );
+  const crossHostRes = await crossHostResP;
+  mcCrossHost.port1.close();
+  assert.equal(crossHostRes.code, 1008, "Host tab must not route port 4000 WS to another host tab");
+
+  // 5. Symmetric port pinning: port 4007 client cannot open port 4000 WS
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4007, hostToken: "host1-new-tok", debuggerToken: "dbg1-new-tok" },
+    { source: guestDbg }
+  );
+  const mcSymPin = new MessageChannel();
+  const symPinResP = new Promise((r) => {
+    mcSymPin.port1.onmessage = (e) => r(e.data);
+  });
+  await sw.dispatchMessage(
+    { type: "phx-ws-open", port: 4000, path: "/live/websocket", hostToken: "host1-new-tok" },
+    { source: guestDbg, ports: [mcSymPin.port2] }
+  );
+  const symPinRes = await symPinResP;
+  mcSymPin.port1.close();
+  assert.equal(symPinRes.code, 1008, "Port 4007 guest must not open port 4000 WS");
+
+  // 6. phx-client-port rejects top-level clients AND never overwrites an existing live clientToHost mapping
+  const topUnreg = { id: "top-unreg-1", type: "window", frameType: "top-level", url: "https://phx.page/other" };
+  sw.clientMap.set(topUnreg.id, topUnreg);
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4000, hostToken: "host1-new-tok" },
+    { source: topUnreg }
+  );
+  // Attempting to fetch a non-static path should fall back to network (not tagged into clientToPort)
+  const topFetch = await sw.dispatchFetch(new Request("https://phx.page/some-asset.js"), { clientId: topUnreg.id });
+  assert.equal(await topFetch.text(), "fallback-network", "Top-level client must not be tagged via phx-client-port");
+
+  // Guest bound to live host1 via phx-client-port cannot rebind clientToHost to host2
+  const guest4000 = { id: "guest-pin-1", type: "window", frameType: "nested", url: "https://phx.page/" };
+  sw.clientMap.set(guest4000.id, guest4000);
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4000, hostToken: "host1-new-tok" },
+    { source: guest4000 }
+  );
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4000, hostToken: "host2-tok-123" },
+    { source: guest4000 }
+  );
+  const mcHostCheck = new MessageChannel();
+  const hostCheckP = new Promise((r) => {
+    mcHostCheck.port1.onmessage = (e) => r(e.data);
+  });
+  await sw.dispatchMessage(
+    { type: "phx-ws-open", port: 4000, path: "/live/websocket", hostToken: "host2-tok-123" },
+    { source: guest4000, ports: [mcHostCheck.port2] }
+  );
+  const hostCheck = await hostCheckP;
+  mcHostCheck.port1.close();
+  assert.equal(hostCheck.type, "open");
+  assert.equal(hostCheck.protocol, "", "Guest bound to live host1 must stay routed to host1 (not overwritten to host2)");
+});
+
+await test("19.7 IPC Hardening Guard: zero forbidden DOM sinks, #llm-key type=text intact, zero banned UI punctuation", () => {
+  const domSinkRe = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  const touched = [
+    "public/sw.js",
+    "public/bridge.js",
+    "public/ws_shim.js",
+    "public/ld_bridge.js",
+    "public/app.js",
+    "public/share_viewer.js",
+    "public/opfs_snap_cache.js",
+    "public/llm_bridge.js",
+    "infra/signal-worker/src/protocol.js",
+  ];
+  for (const rel of touched) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    const sink = domSinkRe.exec(src);
+    assert.equal(sink, null, `Forbidden DOM/eval sink "${sink?.[0]}" in ${rel}`);
+  }
+  const ideHtml = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  assert.match(ideHtml, /<input[^>]*id="llm-key"[^>]*type="text"|<input[^>]*type="text"[^>]*id="llm-key"/);
+  assert.equal(/[—–·：]/.test(ideHtml), false, "ide.html must have zero banned UI punctuation");
+});
+
+// ============================================================================
+// Section 20: Final Convergence Hardening (workspace_db.js DB Isolation,
+//             Round-Trip Preservation, O(n) Parsers, Symlink Containment,
+//             Independent Post-Commit Persist)
+// ============================================================================
+
+await test("20.1 Cross-project customDbName isolation: .phx_project.json collision scan (real POSIX sh), fail-closed on exec error, detectedRepo===null strip, and switchProject persists reconciled activeProject", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+
+  // A. Capture real getOtherProjectClaimedDbNames shell script and run in real POSIX sh
+  let capturedClaimedScript = "";
+  const tmpProjects = fs.mkdtempSync(path.join(os.tmpdir(), "phx-sec20-claimed-"));
+  try {
+    const pAlpha = path.join(tmpProjects, "alpha-app");
+    const pBeta = path.join(tmpProjects, "beta-app");
+    const pSymMeta = path.join(tmpProjects, "sym-meta-app");
+    const outsideSecret = path.join(tmpProjects, "outside_secret.json");
+    fs.mkdirSync(pAlpha, { recursive: true });
+    fs.mkdirSync(pBeta, { recursive: true });
+    fs.mkdirSync(pSymMeta, { recursive: true });
+    fs.writeFileSync(
+      path.join(pAlpha, ".phx_project.json"),
+      JSON.stringify({ slug: "alpha-app", dbEngine: "postgres", customDbName: "shared_custom_dev" })
+    );
+    fs.writeFileSync(
+      path.join(pBeta, ".phx_project.json"),
+      JSON.stringify({ slug: "beta-app", dbEngine: "sqlite", savedPgDbName: "saved_beta_pg_dev" })
+    );
+    fs.writeFileSync(outsideSecret, JSON.stringify({ customDbName: "secret_symlink_db" }));
+    fs.symlinkSync(outsideSecret, path.join(pSymMeta, ".phx_project.json"));
+
+    const ctrlScan = createWorkspaceDbController({
+      fetchImpl: async () => { throw new Error("offline"); },
+      execInVm: async (cmd) => {
+        if (cmd.includes("cat '/data/active_project.json'")) {
+          return {
+            code: 0,
+            stdout:
+              "OPFS_MOUNTED=1\n" +
+              JSON.stringify({
+                slug: "gamma_app",
+                name: "Gamma",
+                template: "example-sqlite",
+                dbEngine: "postgres",
+                customDbName: "shared_custom_dev",
+                savedPgDbName: "saved_beta_pg_dev",
+                dbDeleted: false,
+              }) +
+              "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("PROJ_SLUG=")) {
+          capturedClaimedScript = cmd;
+          const sandboxed = cmd.replaceAll("'/data/projects'", JSON.stringify(tmpProjects));
+          const shRes = spawnSync("sh", ["-c", sandboxed], { encoding: "utf8" });
+          return { code: shRes.status ?? 1, stdout: shRes.stdout || "", stderr: shRes.stderr || "" };
+        }
+        if (cmd.includes("MODE=SEEDED")) {
+          return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+        }
+        // Simulate detectedRepo === null (no Ecto.Repo found in workspace)
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+        if (cmd.includes("PG_AVAIL=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    const initScanRes = await ctrlScan.initOpfsWorkspace();
+    assert.ok(capturedClaimedScript.length > 0, "Expected getOtherProjectClaimedDbNames shell script to run");
+    // Even with detectedRepo === null, BOTH colliding customDbName (from alpha-app's .phx_project.json)
+    // and colliding savedPgDbName (from beta-app's .phx_project.json) MUST be stripped!
+    assert.equal(initScanRes.project.customDbName, null, "Colliding customDbName from another project's .phx_project.json must be stripped even when detectedRepo === null");
+    assert.equal(initScanRes.project.savedPgDbName, null, "Colliding savedPgDbName from another project's .phx_project.json must be stripped even when detectedRepo === null");
+    ctrlScan.dispose();
+
+    // Verify symlinked .phx_project.json was NOT read by the shell script
+    const directOut = spawnSync("sh", ["-c", capturedClaimedScript.replaceAll("'/data/projects'", JSON.stringify(tmpProjects))], { encoding: "utf8" });
+    assert.equal(directOut.status, 0);
+    assert.ok(directOut.stdout.includes("PROJ_META=alpha-app:"), "Regular .phx_project.json must be scanned");
+    assert.equal(directOut.stdout.includes("PROJ_META=sym-meta-app:"), false, "Symlinked .phx_project.json must be ignored");
+
+    // Verify symlinked /data/projects root fails closed with non-zero exit
+    const symRoot = path.join(tmpProjects, "sym_root");
+    fs.symlinkSync(pAlpha, symRoot);
+    const symRootOut = spawnSync("sh", ["-c", capturedClaimedScript.replaceAll("'/data/projects'", JSON.stringify(symRoot))], { encoding: "utf8" });
+    assert.notEqual(symRootOut.status, 0, "Symlinked projects root must fail closed with non-zero exit");
+  } finally {
+    fs.rmSync(tmpProjects, { recursive: true, force: true });
+  }
+
+  // B. Fail closed when getOtherProjectClaimedDbNames exec returns non-zero OR throws
+  for (const mode of ["nonzero", "throw"]) {
+    let envCmdWritten = "";
+    const ctrlFailClosed = createWorkspaceDbController({
+      fetchImpl: async () => { throw new Error("offline"); },
+      execInVm: async (cmd) => {
+        if (cmd.includes("cat '/data/active_project.json'")) {
+          return {
+            code: 0,
+            stdout:
+              "OPFS_MOUNTED=1\n" +
+              JSON.stringify({
+                slug: "fail_closed_proj",
+                name: "Fail Closed",
+                template: "example-sqlite",
+                dbEngine: "postgres",
+                customDbName: "unique_custom_dev",
+                savedPgDbName: "unique_saved_dev",
+                dbDeleted: false,
+              }) +
+              "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("PROJ_SLUG=")) {
+          if (mode === "throw") throw new Error("transient exec error");
+          return { code: 1, stdout: "", stderr: "I/O error" };
+        }
+        if (cmd.includes("/tmp/phx_env.sh")) {
+          envCmdWritten = cmd;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("MODE=SEEDED")) {
+          return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+        }
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          return {
+            code: 0,
+            stdout: [
+              `MIX_EXS_B64=${b64("defmodule FC.MixProject do def project, do: [app: :fc] end")}`,
+              `DEV_EXS_B64=${b64('import Config\nconfig :fc, FC.Repo, database: "unique_custom_dev"\n')}`,
+              `REPO_FILE_B64=${b64("lib/fc/repo.ex")}`,
+              `REPO_CONTENT_B64=${b64("defmodule FC.Repo do use Ecto.Repo, otp_app: :fc, adapter: Ecto.Adapters.Postgres end")}`,
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+        if (cmd.includes("PG_AVAIL=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    const resFC = await ctrlFailClosed.initOpfsWorkspace();
+    assert.equal(resFC.project.customDbName, null, `getOtherProjectClaimedDbNames (${mode}) must fail closed and disallow customDbName`);
+    assert.equal(resFC.project.savedPgDbName, null, `getOtherProjectClaimedDbNames (${mode}) must fail closed and disallow savedPgDbName`);
+    const envMatch = /printf '%s' '([^']+)' \| base64 -d/.exec(envCmdWritten);
+    const decodedEnv = envMatch ? Buffer.from(envMatch[1], "base64").toString("utf8") : envCmdWritten;
+    assert.ok(decodedEnv.includes("fail_closed_proj_dev"), "writePhxEnvFile must see fail-closed default DB name");
+    assert.equal(decodedEnv.includes("unique_custom_dev"), false, "writePhxEnvFile must never emit customDbName when claimed-DB scan failed closed");
+    ctrlFailClosed.dispose();
+  }
+
+  // C. switchProject persists reconciled activeProject (NOT stale targetMeta with colliding customDbName)
+  //    in BOTH restart: true and restart: false branches!
+  for (const restartOpt of [true, false]) {
+    let lastPersistedActiveMeta = null;
+    const ctrlSwitch = createWorkspaceDbController({
+      fetchImpl: async () => { throw new Error("offline"); },
+      execInVm: async (cmd) => {
+        if (cmd.includes("cat '/data/active_project.json'")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\n", stderr: "" };
+        }
+        if (cmd.includes("target_pg/.phx_project.json")) {
+          return {
+            code: 0,
+            stdout:
+              JSON.stringify({
+                slug: "target_pg",
+                name: "Target PG",
+                template: "blank-postgres",
+                dbEngine: "postgres",
+                customDbName: "other_claimed_dev",
+                dbDeleted: false,
+              }) + "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("PROJ_SLUG=")) {
+          const otherMetaB64 = b64(
+            JSON.stringify({ slug: "other_proj", dbEngine: "postgres", customDbName: "other_claimed_dev" })
+          );
+          return {
+            code: 0,
+            stdout: `PROJ_SLUG=other_proj\nPROJ_META=other_proj:${otherMetaB64}\nPROJ_SLUG=target_pg\n`,
+            stderr: "",
+          };
+        }
+        if (cmd.includes("MODE=SEEDED")) {
+          return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+        }
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          return {
+            code: 0,
+            stdout: [
+              `MIX_EXS_B64=${b64("defmodule Demo.MixProject do def project, do: [app: :demo] end")}`,
+              `DEV_EXS_B64=${b64('import Config\nconfig :demo, Demo.Repo, database: "other_claimed_dev"\n')}`,
+              `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+              `REPO_CONTENT_B64=${b64("defmodule Demo.Repo do use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.Postgres end")}`,
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+          const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+          if (m) lastPersistedActiveMeta = JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+        if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+        if (cmd.includes("PG_AVAIL=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await ctrlSwitch.initOpfsWorkspace();
+    lastPersistedActiveMeta = null;
+    const swRes = await ctrlSwitch.switchProject("target_pg", { restart: restartOpt });
+    assert.equal(swRes.project.slug, "target_pg");
+    assert.equal(swRes.project.customDbName, null, `switchProject(restart=${restartOpt}) must strip colliding customDbName`);
+    assert.ok(lastPersistedActiveMeta, `switchProject(restart=${restartOpt}) must persist active_project.json`);
+    assert.equal(
+      lastPersistedActiveMeta.customDbName,
+      undefined,
+      `switchProject(restart=${restartOpt}) must persist reconciled activeProject (without stale colliding customDbName)`
+    );
+    ctrlSwitch.dispose();
+  }
+});
+
+await test("20.2 Round-trip imported Postgres customDbName -> SQLite -> Postgres -> reload initOpfsWorkspace preserves imported_blog_dev", async () => {
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  const baseMix = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, deps: deps()]\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"},\n      {:ecto_sqlite3, "~> 0.27.0"},\n      {:postgrex, ">= 0.0.0"}\n    ]\n  end\nend\n`;
+  const files = {
+    "mix.exs": baseMix,
+    "lib/demo/repo.ex": `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.Postgres\nend\n`,
+    "config/dev.exs": `import Config\n\nconfig :demo, Demo.Repo,\n  database: "imported_blog_dev",\n  hostname: "127.0.0.1"\n`,
+  };
+  let persistedActiveJson = "";
+  let lastPgEnsureCmd = "";
+
+  const makeCtrl = (otherProjectsStdout = "PROJ_SLUG=example_task_board\n") =>
+    createWorkspaceDbController({
+      fetchImpl: async () => { throw new Error("offline"); },
+      execInVm: async (cmd) => {
+        if (cmd.includes("cat '/data/active_project.json'")) {
+          return {
+            code: 0,
+            stdout: persistedActiveJson ? `OPFS_MOUNTED=1\n${persistedActiveJson}\n` : "OPFS_MOUNTED=1\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+          const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+          if (m) persistedActiveJson = Buffer.from(m[1], "base64").toString("utf8");
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("PROJ_SLUG=")) {
+          return { code: 0, stdout: otherProjectsStdout, stderr: "" };
+        }
+        if (cmd.includes("MODE=SEEDED")) {
+          return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+        }
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          return {
+            code: 0,
+            stdout: [
+              `MIX_EXS_B64=${b64(files["mix.exs"])}`,
+              `DEV_EXS_B64=${b64(files["config/dev.exs"])}`,
+              `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+              `REPO_CONTENT_B64=${b64(files["lib/demo/repo.ex"])}`,
+            ].join("\n") + "\n",
+            stderr: "",
+          };
+        }
+        if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+          const m = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+          if (m) files[m[3]] = Buffer.from(m[1], "base64").toString("utf8");
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("PG_OK")) {
+          lastPgEnsureCmd = cmd;
+          return { code: 0, stdout: "PG_OK\n", stderr: "" };
+        }
+        if (cmd.includes("PG_AVAIL=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+        }
+        if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+  // 1. Initial load detects imported_blog_dev
+  const ctrl1 = makeCtrl();
+  const init1 = await ctrl1.initOpfsWorkspace();
+  assert.equal(init1.project.dbEngine, "postgres");
+  assert.equal(init1.project.customDbName, "imported_blog_dev");
+
+  // 2. Switch to SQLite -> preserves savedPgDbName
+  await ctrl1.switchDatabaseEngine("sqlite");
+  assert.equal(ctrl1.getActiveProject().dbEngine, "sqlite");
+  assert.equal(ctrl1.getActiveProject().customDbName, null);
+  assert.equal(ctrl1.getActiveProject().savedPgDbName, "imported_blog_dev");
+
+  // 3. Switch back to Postgres -> rewrites config/dev.exs with System.get_env("DATABASE_URL") || ".../imported_blog_dev"
+  await ctrl1.switchDatabaseEngine("postgres");
+  assert.equal(ctrl1.getActiveProject().dbEngine, "postgres");
+  assert.equal(ctrl1.getActiveProject().customDbName, "imported_blog_dev");
+  assert.ok(files["config/dev.exs"].includes('System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/imported_blog_dev"'));
+  assert.equal(
+    extractPostgresDbNameFromConfig(files["config/dev.exs"], "demo", "Demo.Repo"),
+    "imported_blog_dev",
+    "extractPostgresDbNameFromConfig must extract fallback literal DB name from DATABASE_URL || URL"
+  );
+  ctrl1.dispose();
+
+  // 4. Reload (brand new controller reading persisted active_project.json + patched config/dev.exs) -> PRESERVES imported_blog_dev!
+  lastPgEnsureCmd = "";
+  const ctrl2 = makeCtrl();
+  const init2 = await ctrl2.initOpfsWorkspace();
+  assert.equal(init2.project.dbEngine, "postgres");
+  assert.equal(init2.project.customDbName, "imported_blog_dev", "Reload after PG -> SQLite -> PG round-trip must preserve imported_blog_dev");
+  assert.ok(lastPgEnsureCmd.includes("TARGET_DB='imported_blog_dev'"), "Reload must start/ensure imported_blog_dev");
+  ctrl2.dispose();
+
+  // 5. If another project claims imported_blog_dev, reload MUST strip it to null
+  const collisionMetaB64 = b64(JSON.stringify({ slug: "rival_app", dbEngine: "postgres", customDbName: "imported_blog_dev" }));
+  const ctrl3 = makeCtrl(`PROJ_SLUG=rival_app\nPROJ_META=rival_app:${collisionMetaB64}\n`);
+  const init3 = await ctrl3.initOpfsWorkspace();
+  assert.equal(init3.project.customDbName, null, "Reload must clear customDbName if another project claims it");
+  ctrl3.dispose();
+});
+
+await test("20.3 Linear-time parser performance (<100ms) on crafted 490 KB parseRepoModule and 400k-newline findConfigRepoStanza inputs", () => {
+  const craftedRepo1 = "defmodule A do ".repeat(16500) + "use Ecto.Repo,a:1\n".repeat(13500);
+  const t0 = performance.now();
+  const r1 = parseRepoModule(craftedRepo1);
+  const d1 = performance.now() - t0;
+  assert.equal(r1, null, "Deeply nested / ambiguous crafted repo must return null");
+  assert.ok(d1 < 100, `parseRepoModule crafted 490 KB input took ${d1.toFixed(1)}ms (expected <100ms)`);
+
+  // Also verify under-nesting-cap (60 nested) + 13500 repeated `use Ecto.Repo` short-circuits immediately
+  const craftedRepo2 =
+    "defmodule A do ".repeat(60) + "use Ecto.Repo, otp_app: :demo, adapter: Ecto.Adapters.Postgres\n".repeat(13500);
+  const t1 = performance.now();
+  const r2 = parseRepoModule(craftedRepo2);
+  const d2 = performance.now() - t1;
+  assert.equal(r2, null, "Ambiguous multiple Ecto.Repo file must short-circuit to null");
+  assert.ok(d2 < 100, `parseRepoModule 60-nested + 13500 use input took ${d2.toFixed(1)}ms (expected <100ms)`);
+
+  // 400,000-newline leading continuation input for findConfigRepoStanza
+  const craftedCfg = "config :demo, Demo.Repo, a: 1" + "\n".repeat(400000) + "|> foo";
+  const t2 = performance.now();
+  const stanza = findConfigRepoStanza(craftedCfg, "demo", "Demo.Repo");
+  const d3 = performance.now() - t2;
+  assert.ok(stanza, "400k-newline continuation stanza must parse cleanly");
+  assert.equal(stanza.start, 0);
+  assert.equal(stanza.end, craftedCfg.length);
+  assert.ok(d3 < 100, `findConfigRepoStanza 400k-newline input took ${d3.toFixed(1)}ms (expected <100ms)`);
+});
+
+await test("20.4 Symlink containment in copy_file_atomic_safe / restore / applyTemplate (real POSIX sh) and independent post-commit metadata persist in switchDatabaseEngine", async () => {
+  // A. copy_file_atomic_safe removes pre-existing symlink at $_cp_tmp in real POSIX sh
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-sec20-sym-"));
+  try {
+    const realTmp = fs.realpathSync(tmpDir);
+    const posixEnv = makePosixShEnv(realTmp);
+    const srcRoot = path.join(realTmp, "src");
+    const dstRoot = path.join(realTmp, "dst");
+    const victimFile = path.join(realTmp, "outside_victim.txt");
+    fs.mkdirSync(srcRoot, { recursive: true });
+    fs.mkdirSync(dstRoot, { recursive: true });
+    fs.writeFileSync(path.join(srcRoot, "hello.txt"), "NEW_SAFE_CONTENT\n");
+    fs.writeFileSync(victimFile, "UNTOUCHED_VICTIM\n");
+
+    const script = `
+      set -e
+      ${WORKSPACE_SYNC_HELPERS_SH}
+      resolve_root_realpath ${JSON.stringify(srcRoot)}
+      resolve_root_realpath ${JSON.stringify(dstRoot)}
+      ln -s ${JSON.stringify(victimFile)} ${JSON.stringify(path.join(dstRoot, "hello.txt"))}".phx_tmp.$$"
+      copy_file_atomic_safe ${JSON.stringify(srcRoot)} ${JSON.stringify(dstRoot)} "hello.txt"
+    `;
+    const shRes = spawnSync("sh", ["-e", "-c", script], { encoding: "utf8", env: posixEnv });
+    assert.equal(shRes.status, 0, `copy_file_atomic_safe failed: ${shRes.stderr}`);
+    assert.equal(fs.readFileSync(victimFile, "utf8"), "UNTOUCHED_VICTIM\n", "Pre-existing symlink at $_cp_tmp must be unlinked, never followed");
+    assert.equal(fs.readFileSync(path.join(dstRoot, "hello.txt"), "utf8"), "NEW_SAFE_CONTENT\n");
+
+    // B. applyTemplate blank-sqlite script refuses symlinked priv directory in real POSIX sh
+    const wsSym = path.join(realTmp, "ws_sym");
+    const outsideTarget = path.join(realTmp, "outside_priv");
+    fs.mkdirSync(wsSym, { recursive: true });
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    fs.writeFileSync(path.join(outsideTarget, "keep.txt"), "KEEP");
+    fs.symlinkSync(outsideTarget, path.join(wsSym, "priv"));
+
+    let capturedBlankScript = "";
+    const ctrlSymTpl = createWorkspaceDbController({
+      execInVm: async (cmd) => {
+        if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
+        if (cmd.includes("_keep_tmp=\"/tmp/phx_blank_keep.$$\"")) {
+          capturedBlankScript = cmd;
+          return { code: 1, stdout: "", stderr: "stop after capture" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await assert.rejects(() => ctrlSymTpl.applyTemplate("blank-sqlite"), /stop after capture/);
+    ctrlSymTpl.dispose();
+
+    const tplShRes = spawnSync(
+      "sh",
+      ["-e", "-c", capturedBlankScript.replaceAll("/opt/phx/app", path.join(realTmp, "no_opt")).replaceAll("/workspace/app", wsSym)],
+      { encoding: "utf8", env: posixEnv }
+    );
+    assert.notEqual(tplShRes.status, 0, "applyTemplate must fail closed when $WORKSPACE_APP/priv is a symlink");
+    assert.equal(fs.readFileSync(path.join(outsideTarget, "keep.txt"), "utf8"), "KEEP");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // C. _switchDatabaseEngineInternal persists metadata independently even when post-commit file sync fails (BOTH PG and SQLite branches)
+  const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+  const baseMix = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, deps: deps()]\n  defp deps do\n    [\n      {:ecto_sql, "~> 3.12"},\n      {:ecto_sqlite3, "~> 0.27.0"},\n      {:postgrex, ">= 0.0.0"}\n    ]\n  end\nend\n`;
+  const files = {
+    "mix.exs": baseMix,
+    "lib/demo/repo.ex": `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.SQLite3\nend\n`,
+    "config/dev.exs": `import Config\n\nconfig :demo, Demo.Repo,\n  database: System.get_env("PHX_DB_PATH") || Path.expand("../demo_dev.db", __DIR__),\n  pool_size: 5\n`,
+  };
+  let persistedMetas = [];
+  const ctrlPost = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("MODE=SEEDED")) {
+        return { code: 0, stdout: "MODE=SEEDED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
+      }
+      if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+        return {
+          code: 0,
+          stdout: [
+            `MIX_EXS_B64=${b64(files["mix.exs"])}`,
+            `DEV_EXS_B64=${b64(files["config/dev.exs"])}`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(files["lib/demo/repo.ex"])}`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("base64 -d >") && cmd.includes("/workspace/app/")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d > '\/workspace\/app\/([^']+)\.phx_tmp\.[^']+' && mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+        if (m) files[m[3]] = Buffer.from(m[1], "base64").toString("utf8");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("copy_file_atomic_safe") && cmd.includes("lib/demo/repo.ex")) {
+        return { code: 1, stdout: "", stderr: "post-commit OPFS file sync error" };
+      }
+      if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+        const m = /printf '%s' '([^']+)' \| base64 -d/.exec(cmd);
+        if (m) persistedMetas.push(JSON.parse(Buffer.from(m[1], "base64").toString("utf8")));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await ctrlPost.initOpfsWorkspace();
+  persistedMetas = [];
+  await ctrlPost.switchDatabaseEngine("postgres");
+  assert.equal(ctrlPost.hasPendingSync(), true, "PG post-commit sync failure must schedule retry");
+  assert.equal(persistedMetas.at(-1)?.dbEngine, "postgres", "PG post-commit metadata must STILL persist even when file sync fails");
+
+  persistedMetas = [];
+  await ctrlPost.switchDatabaseEngine("sqlite");
+  assert.equal(ctrlPost.hasPendingSync(), true, "SQLite post-commit sync failure must schedule retry");
+  assert.equal(persistedMetas.at(-1)?.dbEngine, "sqlite", "SQLite post-commit metadata must STILL persist even when file sync fails");
+  ctrlPost.dispose();
+});
+
+// ============================================================================
+// Section 21: OG Image, Multi-Step Checklist, RNG/Secret Rotation, Plan A & Plan B
+// ============================================================================
+console.log("\n=== 21. OG Card, Preview Checklist, RNG/Secret Rotation, Plan A & Plan B ===");
+
+await test("21.1 OG image PNG 1200x630 integrity, OpenGraph meta tags, sw.js allowlist, and CORP header", () => {
+  const ogPath = path.join(ROOT, "public/og-image.png");
+  assert.ok(fs.existsSync(ogPath), "public/og-image.png must exist");
+  const ogBuf = fs.readFileSync(ogPath);
+  assert.equal(ogBuf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", "public/og-image.png must be a valid PNG");
+  const w = ogBuf.readUInt32BE(16);
+  const h = ogBuf.readUInt32BE(20);
+  assert.equal(w, 1200, `og-image.png width must be 1200, got ${w}`);
+  assert.equal(h, 630, `og-image.png height must be 630, got ${h}`);
+
+  const ideHtml = fs.readFileSync(path.join(ROOT, "public/ide.html"), "utf8");
+  const shareHtml = fs.readFileSync(path.join(ROOT, "public/share.html"), "utf8");
+  const swSrc = fs.readFileSync(path.join(ROOT, "public/sw.js"), "utf8");
+  const buildDistSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_staging_dist.mjs"), "utf8");
+
+  assert.ok(ideHtml.includes('property="og:image" content="https://phx.page/og-image.png"'));
+  assert.ok(ideHtml.includes('name="twitter:card" content="summary_large_image"'));
+  assert.ok(shareHtml.includes('property="og:image" content="https://live.phx.page/og-image.png"'));
+  assert.ok(shareHtml.includes('name="twitter:card" content="summary_large_image"'));
+  assert.ok(swSrc.includes('pathname === "/og-image.png"'));
+  assert.ok(buildDistSrc.includes('"og-image.png"'));
+  assert.ok(buildDistSrc.includes("Cross-Origin-Resource-Policy: cross-origin"));
+});
+
+await test("21.2 Multi-step preview busy checklist markup, safe DOM rendering, and structured state metadata", async () => {
+  const ideHtml = fs.readFileSync(path.join(ROOT, "public/ide.html"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
+  assert.ok(ideHtml.includes('id="preview-busy-overlay"'));
+  assert.ok(ideHtml.includes('id="preview-busy-title"'));
+  assert.ok(ideHtml.includes('id="preview-busy-steps"'));
+  assert.ok(appSrc.includes("function renderPreviewBusyChecklist("));
+  assert.ok(appSrc.includes("createCheckmarkSvgEl"));
+  assert.equal(appSrc.includes("previewBusyStepsEl.innerHTML"), false);
+
+  // Verify PG reload on SQLite preboot emits structured 3-step checklist
+  const events = [];
+  const metaJson = JSON.stringify({
+    slug: "example-task-board",
+    name: "Example Task Board",
+    template: "example-task-board",
+    dbEngine: "postgres",
+  });
+  const ctrl = createWorkspaceDbController({
+    onServerState: (state, detail, meta) => events.push({ state, detail, meta: meta || null }),
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("OPFS_MOUNTED=$OPFS_MOUNTED")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${metaJson}\n`, stderr: "" };
+      }
+      if (cmd.includes("MODE=RESTORED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=1\nCODE_CHANGED=1\nSUPERVISION_CHANGED=0\nAPP_BUILD_HIT=1\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const initRes = await ctrl.initOpfsWorkspace();
+  assert.equal(initRes.appBuildCached, true, "APP_BUILD_HIT=1 must set appBuildCached=true");
+  assert.equal(initRes.needsRecompile, false, "Plan A cache hit must skip mix compile on PG reload");
+  assert.equal(initRes.needsRestart, true, "SQLite preboot booting PG project still requires BEAM switch");
+  const step0 = events.find((e) => e.meta?.title === "Restoring PostgreSQL 17 workspace" && e.meta?.activeIndex === 0);
+  const step1 = events.find((e) => e.meta?.title === "Restoring PostgreSQL 17 workspace" && e.meta?.activeIndex === 1);
+  assert.ok(step0 && step0.meta.steps.length === 3, "Must emit 3-step PG restore checklist at step 0");
+  assert.ok(step1, "Must advance PG restore checklist to step 1 before PG start");
+  ctrl.dispose();
+});
+
+await test("21.3 reseedSessionEntropy mixes /dev/urandom, rotates default secret_key_base via Endpoint.config_change, sets chmod 600 on phx_env.sh, and rejects bad inputs", async () => {
+  const secret = "a1b2c3d4".repeat(16); // 128 hex chars
+  const entropyB64 = Buffer.alloc(64, 0x5a).toString("base64");
+  const execCmds = [];
+  const evalCodes = [];
+  const logs = [];
+  const ctrl = createWorkspaceDbController({
+    sessionSecretKeyBase: secret,
+    logVm: (m) => logs.push(String(m)),
+    execInVm: async (cmd) => {
+      execCmds.push(cmd);
+      if (cmd.includes("KERNEL_MIXED=1")) {
+        return { code: 0, stdout: "KERNEL_MIXED=1\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["mcp-session-id", "sid-sec"]]),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      evalCodes.push(body.params.arguments.code);
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { content: [{ type: "text", text: '{"ok":true,"rotated":true}' }] },
+          }),
+      };
+    },
+  });
+
+  const res = await ctrl.reseedSessionEntropy({
+    entropyB64,
+    secretKeyBase: secret,
+    seedWords: [111, 222, 333],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.kernelMixed, true);
+  assert.equal(res.beamReseeded, true);
+  assert.equal(res.secretRotated, true);
+  assert.ok(execCmds.some((c) => c.includes("> /dev/urandom") && c.includes(entropyB64)));
+  assert.ok(
+    evalCodes.some(
+      (c) =>
+        c.includes(":rand.seed(:exsss") &&
+        c.includes("DemoWeb.Endpoint.config_change([{DemoWeb.Endpoint, new_cfg}], [])") &&
+        c.includes(secret)
+    )
+  );
+  assert.equal(logs.some((l) => l.includes(secret)), false, "Session secret_key_base must NEVER be logged");
+
+  // Reject injection payloads cleanly
+  execCmds.length = 0;
+  const badRes = await ctrl.reseedSessionEntropy({
+    entropyB64: "abc'; id #",
+    secretKeyBase: 'bad"; System.cmd("id", [])',
+    skipBeam: true,
+  });
+  assert.equal(badRes.kernelMixed, false, "Malformed entropyB64 must be rejected");
+  assert.equal(execCmds.length, 0);
+
+  // Verify writePhxEnvFile exports PHX_SECRET_KEY_BASE with chmod 600
+  await ctrl.initOpfsWorkspace().catch(() => {});
+  const envWriteCmd = execCmds.find((c) => c.includes("/tmp/phx_env.sh") && c.includes("chmod 600"));
+  assert.ok(envWriteCmd, "writePhxEnvFile must apply chmod 600 on /tmp/phx_env.sh");
+  const mB64 = /printf '%s' '([^']+)' \| base64 -d/.exec(envWriteCmd);
+  assert.ok(mB64);
+  const decodedEnv = Buffer.from(mB64[1], "base64").toString("utf8");
+  assert.ok(decodedEnv.includes(`export PHX_SECRET_KEY_BASE='${secret}'`));
+  ctrl.dispose();
+});
+
+await test("21.4 Plan A compute_app_src_sha invalidation (real POSIX sh) + Plan B PG preboot hot resumeDemoRepoPg with ZERO BEAM restart", async () => {
+  // A. Real POSIX sh test for compute_app_src_sha
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-plan-a-sha-"));
+  try {
+    const realTmp = fs.realpathSync(tmpDir);
+    const posixEnv = makePosixShEnv(realTmp);
+    fs.mkdirSync(path.join(realTmp, "config"), { recursive: true });
+    fs.mkdirSync(path.join(realTmp, "lib/demo"), { recursive: true });
+    fs.writeFileSync(path.join(realTmp, "mix.exs"), "defmodule Demo.MixProject do end\n");
+    fs.writeFileSync(path.join(realTmp, "config/dev.exs"), "import Config\n");
+    fs.writeFileSync(path.join(realTmp, "lib/demo/repo.ex"), "defmodule Demo.Repo do end\n");
+
+    const runSha = (engine) => {
+      const r = spawnSync(
+        "sh",
+        ["-e", "-c", `${WORKSPACE_SYNC_HELPERS_SH}\ncompute_app_src_sha ${JSON.stringify(realTmp)} ${JSON.stringify(engine)}`],
+        { encoding: "utf8", env: posixEnv }
+      );
+      assert.equal(r.status, 0, `compute_app_src_sha failed: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+
+    const pgSha1 = runSha("postgres");
+    const pgSha2 = runSha("postgres");
+    const sqSha = runSha("sqlite");
+    assert.ok(/^[a-f0-9]{64}$/.test(pgSha1), `Expected 64-hex sha256, got ${pgSha1}`);
+    assert.equal(pgSha1, pgSha2, "compute_app_src_sha must be deterministic");
+    assert.notEqual(pgSha1, sqSha, "compute_app_src_sha must differ between postgres and sqlite engines");
+
+    fs.writeFileSync(path.join(realTmp, "lib/demo/repo.ex"), "defmodule Demo.Repo do # edited\nend\n");
+    const pgShaEdited = runSha("postgres");
+    assert.notEqual(pgSha1, pgShaEdited, "1-byte .ex edit must immediately invalidate app build cache SHA");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // B. Plan B: prebootDbEngine='postgres' hot-resumes Demo.Repo with ZERO stopPhoenixProcess()
+  const pgMeta = JSON.stringify({
+    slug: "example_task_board",
+    name: "Task Board",
+    template: "example-sqlite",
+    dbEngine: "postgres",
+  });
+  let stoppedPhoenixCalled = false;
+  let resumedPgRepo = false;
+  const ctrlPgPreboot = createWorkspaceDbController({
+    prebootDbEngine: "postgres",
+    execInVm: async (cmd) => {
+      if (cmd.includes("pkill -TERM") && cmd.includes("hx-server-loop")) {
+        stoppedPhoenixCalled = true;
+      }
+      if (cmd.includes("OPFS_MOUNTED=$OPFS_MOUNTED")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${pgMeta}\n`, stderr: "" };
+      }
+      if (cmd.includes("MODE=RESTORED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\nAPP_BUILD_HIT=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_OK")) return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    fetchImpl: async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (body.method === "initialize") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["mcp-session-id", "sid-pg"]]),
+          text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: {} }),
+        };
+      }
+      if (body.params.arguments.code.includes("Ecto.Adapters.Postgres") && body.params.arguments.code.includes("Supervisor.restart_child")) {
+        resumedPgRepo = true;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          text: async () =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { content: [{ type: "text", text: '{"ok":true,"status":"restarted"}' }] },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: '{"ok":true}' }] } }),
+      };
+    },
+  });
+
+  const pgInit = await ctrlPgPreboot.initOpfsWorkspace();
+  assert.equal(stoppedPhoenixCalled, false, "PG preboot snapshot matching PG project must NOT kill prebooted BEAM");
+  assert.equal(resumedPgRepo, true, "PG preboot snapshot must hot-resume Demo.Repo via resumeDemoRepoPg");
+  assert.equal(pgInit.dbRebound, true);
+  assert.equal(pgInit.needsRecompile, false);
+  assert.equal(pgInit.needsRestart, false);
+  ctrlPgPreboot.dispose();
+
+  // C. Plan B self-healing: PG preboot booted when OPFS actually holds SQLite project MUST stop & switch cleanly
+  let healedStopped = false;
+  const sqMeta = JSON.stringify({
+    slug: "example_task_board",
+    name: "Task Board",
+    template: "example-sqlite",
+    dbEngine: "sqlite",
+  });
+  const ctrlHeal = createWorkspaceDbController({
+    prebootDbEngine: "postgres",
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: async (cmd) => {
+      if (cmd.includes("pkill -TERM") && cmd.includes("hx-server-loop")) {
+        healedStopped = true;
+      }
+      if (cmd.includes("OPFS_MOUNTED=$OPFS_MOUNTED")) {
+        return { code: 0, stdout: `OPFS_MOUNTED=1\n${sqMeta}\n`, stderr: "" };
+      }
+      if (cmd.includes("MODE=RESTORED")) {
+        return {
+          code: 0,
+          stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=1\nCODE_CHANGED=1\nSUPERVISION_CHANGED=0\nAPP_BUILD_HIT=0\n",
+          stderr: "",
+        };
+      }
+      if (cmd.includes("PG_AVAIL=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=8192\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  const healInit = await ctrlHeal.initOpfsWorkspace();
+  assert.equal(healedStopped, true, "Stale PG preboot hint on SQLite OPFS project must stop PG BEAM and self-heal");
+  assert.equal(healInit.needsRestart, true);
+  ctrlHeal.dispose();
+});
+
+await test("21.5 Helium & Neon security/correctness hardening regressions (snap cache prefix, activeSnapCfg, KEEP_LIVE_BEAM, empty-OPFS PG heal, CORP detach, R2 upload)", async () => {
+  // 1. opfs_snap_cache.js exact 64-hex prefix eviction regex
+  const snapCacheSrc = fs.readFileSync(path.join(ROOT, "public/opfs_snap_cache.js"), "utf8");
+  assert.ok(
+    snapCacheSrc.includes("[a-f0-9]{64}\\\\.kwsnap"),
+    "opfs_snap_cache.js must match exact 64-hex SHA suffix so 4c-1g never evicts 4c-1g-pg"
+  );
+
+  // 2. app.js activeSnapCfg does NOT spread SQLite preset into PG config & resolveManifestAssetUrl validates origin/protocol
+  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
+  assert.equal(
+    appSrc.includes("{ ...preset, ...preset.postgres }"),
+    false,
+    "activeSnapCfg must NOT spread SQLite preset.rawUrl into PG preboot config"
+  );
+  assert.ok(
+    appSrc.includes("rawUrl: preset.postgres.rawUrl || undefined"),
+    "activeSnapCfg must explicitly bind preset.postgres.rawUrl"
+  );
+  assert.ok(
+    appSrc.includes('resolved.protocol !== "https:" && resolved.protocol !== "http:"') &&
+      appSrc.includes("resolved.origin !== MANIFEST_BASE_URL.origin"),
+    "resolveManifestAssetUrl must enforce http/https protocol and same/manifest origin"
+  );
+
+  // 3. workspace_db.js hardening: KEEP_LIVE_BEAM, empty-OPFS PG self-heal, umask 077, buildBlankDevExs, runExclusive, compute_app_src_sha symlink guard
+  const wsSrc = fs.readFileSync(path.join(ROOT, "public/workspace_db.js"), "utf8");
+  assert.ok(wsSrc.includes("KEEP_LIVE_BEAM=1"), "KEEP_LIVE_BEAM guard must prevent clobbering live BEAM _build");
+  assert.ok(
+    wsSrc.includes('if [ "$BOOTED_ENGINE" = "postgres" ] && [ "$ENGINE" = "sqlite" ] && [ -d /opt/phx/app ]'),
+    "Empty OPFS or temporary fallback with PG preboot must restore clean SQLite files from /opt/phx/app"
+  );
+  assert.ok(wsSrc.includes('umask 077; '), "writeGuestTextFile must enforce umask 077 on chmod 600 temp files");
+  assert.ok(wsSrc.includes("set -C;"), "writeGuestTextFile must use noclobber (set -C) on temp file creation");
+  assert.ok(
+    wsSrc.includes('runExclusive("reseedSessionEntropy"'),
+    "reseedSessionEntropy must be serialized via runExclusive"
+  );
+  assert.ok(wsSrc.includes("Ecto.Migrator.run(Demo.Repo, migrations_dir, :up, all: true)"), "resumeDemoRepoPg must run pending migrations safely");
+
+  // 4. Real POSIX sh test: compute_app_src_sha rejects symlinked root dir & symlinked mix.exs
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-sha-symlink-"));
+  try {
+    const realTmp = fs.realpathSync(tmpDir);
+    const posixEnv = makePosixShEnv(realTmp);
+    const targetDir = path.join(realTmp, "real_app");
+    const linkDir = path.join(realTmp, "link_app");
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(path.join(targetDir, "mix.exs"), "defmodule Demo.MixProject do end\n");
+    fs.symlinkSync(targetDir, linkDir);
+
+    const rDirLink = spawnSync(
+      "sh",
+      ["-c", `${WORKSPACE_SYNC_HELPERS_SH}\ncompute_app_src_sha ${JSON.stringify(linkDir)} postgres`],
+      { encoding: "utf8", env: posixEnv }
+    );
+    assert.notEqual(rDirLink.status, 0, "compute_app_src_sha must reject symlinked app root dir");
+
+    const symMixDir = path.join(realTmp, "sym_mix_app");
+    fs.mkdirSync(symMixDir, { recursive: true });
+    fs.symlinkSync(path.join(targetDir, "mix.exs"), path.join(symMixDir, "mix.exs"));
+    const rMixLink = spawnSync(
+      "sh",
+      ["-c", `${WORKSPACE_SYNC_HELPERS_SH}\ncompute_app_src_sha ${JSON.stringify(symMixDir)} postgres`],
+      { encoding: "utf8", env: posixEnv }
+    );
+    assert.notEqual(rMixLink.status, 0, "compute_app_src_sha must reject symlinked mix.exs");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 5. Cloudflare _headers CORP detach & upload_staging_r2.sh PG snapshot entries
+  const stagingBuildSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_staging_dist.mjs"), "utf8");
+  assert.ok(
+    stagingBuildSrc.includes("! Cross-Origin-Resource-Policy\n  Cross-Origin-Resource-Policy: cross-origin"),
+    "STAGING_HEADERS must detach CORP before overriding /og-image.png to cross-origin"
+  );
+  const uploadSh = fs.readFileSync(path.join(ROOT, "infra/images-worker/upload_staging_r2.sh"), "utf8");
+  assert.ok(
+    uploadSh.includes("phx-preboot-pg-4c-1g.kwsnap.zst") &&
+      uploadSh.includes("phx-preboot-pg-8c-2g.kwsnap.br") &&
+      uploadSh.includes("verifyPresetSnapshot") &&
+      uploadSh.includes("verifyCompressedArtifact"),
+    "upload_staging_r2.sh must verify all 12 PG+SQLite .kwsnap.{zst,br} & 4 .wasm.{br,gz} against rawBytes+rawSha256"
+  );
+  assert.ok(
+    appSrc.includes("Snapshot manifest is missing a valid 64-hex rawSha256 digest"),
+    "verifySnapshotSha256 must fail closed on missing/invalid rawSha256"
+  );
+  assert.ok(
+    wsSrc.includes('mktemp /tmp/phx_app_sha.XXXXXX') &&
+      wsSrc.includes('mktemp /tmp/phx_seed_list.XXXXXX') &&
+      wsSrc.includes('mktemp /tmp/phx_restore_list.XXXXXX') &&
+      wsSrc.includes('[ -L "$PROJ_DIR/.seed_complete" ]') &&
+      wsSrc.includes('[ -d "$PROJ_DIR/.opfs_deps/$_bld_name" ]'),
+    "workspace_db.js must use mktemp, protect .seed_complete symlinks, and fail closed on unverified .opfs_build app dirs"
+  );
+  assert.ok(
+    snapCacheSrc.includes("validShaSet && validShaSet.size > 0") &&
+      snapCacheSrc.includes("let evictedEarly = false;"),
+    "opfs_snap_cache.js must guard empty validShaSet and defer eviction until after commit when quota permits"
+  );
+  assert.ok(
+    wsSrc.includes("cp -a -- \"$_APP_BUILD_DIR/ebin\" \"$_stage_dir/ebin\"") &&
+      wsSrc.includes("ln -sfn ../../../../priv"),
+    "Plan A persist/restore must copy ebin/.mix (bypassing Mix priv symlink) and relink priv safely on restore"
+  );
+  assert.ok(
+    appSrc.includes("__phxPrePaintEntropyPromise") &&
+      appSrc.includes("pgPrebootShaValid"),
+    "app.js must reuse pre-paint entropy promise and require valid 64-hex rawSha256 for PG preboot"
+  );
+});
+
+await test("21.6 Tab context menu batch close (Close / Others / Right / Left / All) + overscroll-behavior-x swipe guard & location.replace", async () => {
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public/dock_layout.js"), "utf8");
+  for (const label of [
+    '"Close"',
+    '"Close Others"',
+    '"Close to the Right"',
+    '"Close to the Left"',
+    '"Close All"',
+  ]) {
+    assert.ok(dockSrc.includes(label), `dock_layout.js tab context menu must include ${label}`);
+  }
+  for (const fn of [
+    "function closeOtherPanels(",
+    "function closePanelsToRight(",
+    "function closePanelsToLeft(",
+    "function closeAllPanelsInLeaf(",
+    "function openTabContextMenu(",
+    "function closeTabContextMenu(",
+  ]) {
+    assert.ok(dockSrc.includes(fn), `dock_layout.js must implement ${fn}`);
+  }
+  assert.ok(
+    dockSrc.includes("overscroll-behavior-x: none;"),
+    "dock_layout.js .dock-tabs must set overscroll-behavior-x: none"
+  );
+
+  // Verify zero innerHTML in new tab context menu
+  const menuIdx = dockSrc.indexOf("function openTabContextMenu(");
+  const menuSlice = dockSrc.slice(menuIdx, menuIdx + 4200);
+  assert.equal(menuSlice.includes("innerHTML"), false, "openTabContextMenu must NEVER use innerHTML");
+
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public/app.css"), "utf8");
+  assert.ok(cssSrc.includes("overscroll-behavior-x: none;"), "app.css must disable horizontal overscroll navigation");
+
+  const wbSrc = fs.readFileSync(path.join(ROOT, "public/editor_workbench.js"), "utf8");
+  assert.ok(wbSrc.includes('overscrollBehaviorX: "none"'), "CodeMirror scroller must set overscrollBehaviorX: none");
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
+  assert.ok(
+    appSrc.includes("win.location.replace(resolvedUrl)") &&
+      appSrc.includes("applyGuestOverscrollGuard(previewFrame)") &&
+      appSrc.includes("applyGuestOverscrollGuard(debuggerFrame)") &&
+      appSrc.includes("overscroll-behavior-x: none !important"),
+    "app.js must use location.replace and inject overscroll-behavior-x guard into guest iframes"
+  );
+  // Zero direct previewFrame.src = or debuggerFrame.src = assignments remain outside replaceFrameUrl
+  assert.equal(/\bpreviewFrame\.src\s*=/.test(appSrc), false, "No direct previewFrame.src assignment should bypass replaceFrameUrl");
+  assert.equal(/\bdebuggerFrame\.src\s*=/.test(appSrc), false, "No direct debuggerFrame.src assignment should bypass replaceFrameUrl");
+});
+
+await test("21.7 Live Preview local URL bar, preview history, and Google Meet-style P2P guest approval waiting room", async () => {
+  // 1. Behavioral tests for public/preview_nav.js
+  const previewNav = await import(pathToFileURL(path.join(ROOT, "public/preview_nav.js")).href);
+  const {
+    normalizePreviewRouteInput,
+    formatPreviewLocalUrl,
+    extractSafePreviewPath,
+    createPreviewHistory,
+  } = previewNav;
+
+  assert.deepEqual(normalizePreviewRouteInput(""), {
+    ok: true,
+    path: "/",
+    fullUrl: "http://localhost:4000/",
+  });
+  assert.deepEqual(normalizePreviewRouteInput("/tasks?filter=high#top"), {
+    ok: true,
+    path: "/tasks?filter=high#top",
+    fullUrl: "http://localhost:4000/tasks?filter=high#top",
+  });
+  assert.deepEqual(normalizePreviewRouteInput("tasks/new"), {
+    ok: true,
+    path: "/tasks/new",
+    fullUrl: "http://localhost:4000/tasks/new",
+  });
+  assert.deepEqual(normalizePreviewRouteInput("http://localhost:4000/tasks?a=1&__vm=4007&__host=secret&_t=123#sec"), {
+    ok: true,
+    path: "/tasks?a=1#sec",
+    fullUrl: "http://localhost:4000/tasks?a=1#sec",
+  });
+  assert.deepEqual(normalizePreviewRouteInput("http://127.0.0.1:4000/users"), {
+    ok: true,
+    path: "/users",
+    fullUrl: "http://localhost:4000/users",
+  });
+  assert.deepEqual(normalizePreviewRouteInput("localhost:4000/board?tab=2"), {
+    ok: true,
+    path: "/board?tab=2",
+    fullUrl: "http://localhost:4000/board?tab=2",
+  });
+  assert.deepEqual(normalizePreviewRouteInput("127.0.0.1:4000"), {
+    ok: true,
+    path: "/",
+    fullUrl: "http://localhost:4000/",
+  });
+  assert.deepEqual(normalizePreviewRouteInput("/tasks?flag&q=a%20b"), {
+    ok: true,
+    path: "/tasks?flag&q=a%20b",
+    fullUrl: "http://localhost:4000/tasks?flag&q=a%20b",
+  });
+  assert.equal(formatPreviewLocalUrl("/tasks/42"), "http://localhost:4000/tasks/42");
+
+  // External origins, wrong ports, schemes, backslashes, control chars, dot-segment // collapse,
+  // matrix params, and ALL sw.js static shell / Tidewave paths MUST fail closed
+  for (const bad of [
+    "https://google.com",
+    "http://evil.example/tasks",
+    "https://localhost:4000/tasks",
+    "http://localhost:4000@evil.example/x",
+    "http://localhost:4000.evil.example/x",
+    "localhost:4007/debug",
+    "127.0.0.1:5432/",
+    "//evil.example/x",
+    "/.//evil.example/phish",
+    "/a/..//evil.example/phish",
+    "/a/%2e%2e//evil.example/phish",
+    "/.//localhost:8080/ide.html",
+    "localhost:4000/.//evil.example/x",
+    "javascript:alert(1)",
+    "data:text/html,<h1>hi</h1>",
+    "/tasks\\evil",
+    "/tasks\r\nX-Injected: 1",
+    "/ide.html",
+    "/ide.html/",
+    "/index.html",
+    "/share",
+    "/share/",
+    "/share.html",
+    "/terms",
+    "/terms/",
+    "/terms.html",
+    "/sw.js",
+    "/bridge.js",
+    "/p2p_host.js",
+    "/favicon.svg",
+    "/og-image.png",
+    "/preview_nav.js",
+    "/__vm/4007",
+    "/__vm;x/4007",
+    "/%5f%5fvm/4007",
+    "/%2e%2e/__vm/4007",
+    "/tidewave/mcp",
+    "/api/%74idewave/mcp",
+    "/unkernel/dist/web.mjs",
+    "/%E0%A4%A",
+  ]) {
+    const r = normalizePreviewRouteInput(bad);
+    assert.equal(r.ok, false, `normalizePreviewRouteInput MUST reject ${JSON.stringify(bad)}`);
+  }
+
+  assert.equal(
+    extractSafePreviewPath(
+      { origin: "https://staging.phx.page", href: "https://staging.phx.page/tasks?__vm=4000&__host=abc&p=2#h", pathname: "/tasks", search: "?__vm=4000&__host=abc&p=2", hash: "#h" },
+      "https://staging.phx.page"
+    ),
+    "/tasks?p=2#h"
+  );
+  assert.equal(
+    extractSafePreviewPath(
+      { origin: "https://evil.example", href: "https://evil.example/tasks", pathname: "/tasks", search: "", hash: "" },
+      "https://staging.phx.page"
+    ),
+    null
+  );
+  assert.equal(extractSafePreviewPath({ href: "about:blank" }, "https://staging.phx.page"), null);
+
+  // History stack behavior
+  const hist = createPreviewHistory("/", 4);
+  assert.equal(hist.current(), "/");
+  assert.equal(hist.canBack(), false);
+  assert.equal(hist.canForward(), false);
+  hist.push("/"); // dedup
+  assert.equal(hist.size(), 1);
+  hist.push("/a");
+  hist.push("/b");
+  assert.equal(hist.current(), "/b");
+  assert.equal(hist.canBack(), true);
+  assert.equal(hist.back(), "/a");
+  assert.equal(hist.canForward(), true);
+  hist.push("/c"); // truncates "/b"
+  assert.equal(hist.canForward(), false);
+  assert.equal(hist.current(), "/c");
+  hist.push("/d");
+  hist.push("/e"); // capped at 4: ["/a", "/c", "/d", "/e"]
+  assert.equal(hist.size(), 4);
+  assert.equal(hist.back(), "/d");
+  assert.equal(hist.forward(), "/e");
+  hist.replace("/e-canonical");
+  assert.equal(hist.current(), "/e-canonical");
+  hist.reset("/");
+  assert.equal(hist.size(), 1);
+  assert.equal(hist.current(), "/");
+
+  // 2. Behavioral test of createP2pHost approval waiting room (default "approval" mode)
+  const { createP2pHost } = await import(pathToFileURL(path.join(ROOT, "public/p2p_host.js")).href);
+  const { MAX_VIEWERS_PER_ROOM } = await import(pathToFileURL(path.join(ROOT, "public/p2p_protocol.js")).href);
+  const FAKE_SDP =
+    "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=fingerprint:sha-256 " +
+    Array.from({ length: 32 }, () => "AA").join(":") +
+    "\r\n";
+
+  const mockWsList = [];
+  class MockHostWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      mockWsList.push(this);
+      queueMicrotask(() => {
+        this.onopen?.();
+      });
+    }
+    send(raw) {
+      const msg = JSON.parse(String(raw));
+      this.sent.push(msg);
+      if (msg.type === "host-open") {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: JSON.stringify({ type: "room-ready", roomId: msg.roomId }) });
+        });
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+
+  let pcCreatedCount = 0;
+  class MockRtcPeerConnection {
+    constructor() {
+      pcCreatedCount += 1;
+      this.connectionState = "new";
+      this.iceConnectionState = "new";
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.dcs = [];
+    }
+    createDataChannel(label) {
+      const dc = { label, readyState: "connecting", send() {}, close() { this.readyState = "closed"; } };
+      this.dcs.push(dc);
+      return dc;
+    }
+    async createOffer() {
+      return { type: "offer", sdp: FAKE_SDP };
+    }
+    async createAnswer() {
+      return { type: "answer", sdp: FAKE_SDP };
+    }
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+    }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+    }
+    async addIceCandidate() {}
+    close() {
+      this.connectionState = "closed";
+    }
+  }
+
+  const stateLog = [];
+  const host = createP2pHost({
+    vm: null,
+    signalUrl: "wss://signal.test/__signal",
+    shareOrigin: "https://live.test",
+    WebSocketImpl: MockHostWs,
+    RTCPeerConnectionImpl: MockRtcPeerConnection,
+    onStateChange: (st) => stateLog.push(st),
+    onLog: () => {},
+  });
+  assert.equal(host.getState().approvalMode, "approval", "Host must default to approval waiting room mode");
+  await host.start();
+  const ws = mockWsList.at(-1);
+  assert.equal(host.getState().state, "live");
+  const openMsg = ws.sent.find((m) => m.type === "host-open");
+  assert.match(openMsg?.knockHash || "", /^[0-9a-f]{64}$/, "Host must send 64-hex zero-knowledge knockHash on host-open");
+
+  // Guest 1 joins (with real p_ prefix) -> placed in waiting room, ZERO RTCPeerConnection, shortId strips p_
+  ws.onmessage({ data: JSON.stringify({ type: "peer-joined", peerId: "p_alpha123" }) });
+  assert.equal(pcCreatedCount, 0, "Pending guest must NEVER allocate an RTCPeerConnection before approval");
+  assert.equal(host.getState().pendingPeers.length, 1);
+  assert.equal(host.getState().pendingPeers[0].peerId, "p_alpha123");
+  assert.equal(host.getState().pendingPeers[0].shortId, "ALPHA1", "shortId must strip p_ prefix");
+  assert.deepEqual(ws.sent.at(-1), {
+    type: "signal",
+    to: "p_alpha123",
+    payload: { type: "approval-pending" },
+  });
+
+  // Unapproved guest attempting to inject an answer MUST be ignored
+  ws.onmessage({
+    data: JSON.stringify({
+      type: "signal",
+      from: "p_alpha123",
+      payload: { type: "answer", sdp: FAKE_SDP },
+    }),
+  });
+  assert.equal(pcCreatedCount, 0);
+
+  // Deny Guest 1 -> approval-denied sent, removed from pendingPeers
+  assert.equal(host.denyPeer("p_alpha123"), true);
+  assert.equal(host.getState().pendingPeers.length, 0);
+  assert.deepEqual(ws.sent.at(-1), {
+    type: "signal",
+    to: "p_alpha123",
+    payload: { type: "approval-denied" },
+  });
+
+  // Guest 2 joins, then host admits -> RTCPeerConnection created and offer sent
+  ws.onmessage({ data: JSON.stringify({ type: "peer-joined", peerId: "p_beta456" }) });
+  assert.equal(host.getState().pendingPeers.length, 1);
+  assert.equal(host.admitPeer("p_beta456"), true);
+  assert.equal(host.getState().pendingPeers.length, 0);
+  assert.equal(pcCreatedCount, 1, "Admitted guest must create RTCPeerConnection");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    ws.sent.some((m) => m.type === "signal" && m.to === "p_beta456" && m.payload?.type === "offer"),
+    true,
+    "Admitted guest must receive WebRTC offer"
+  );
+
+  // Guest 3 joins and disconnects via peer-left before approval -> removed cleanly
+  ws.onmessage({ data: JSON.stringify({ type: "peer-joined", peerId: "p_gamma789" }) });
+  assert.equal(host.getState().pendingPeers.length, 1);
+  ws.onmessage({ data: JSON.stringify({ type: "peer-left", peerId: "p_gamma789" }) });
+  assert.equal(host.getState().pendingPeers.length, 0);
+
+  // Room capacity includes pendingPeers + active peers (1 active peer p_beta456 already)
+  for (let i = 0; i < MAX_VIEWERS_PER_ROOM - 1; i++) {
+    ws.onmessage({ data: JSON.stringify({ type: "peer-joined", peerId: `p_cap_${i}` }) });
+  }
+  assert.equal(host.getState().pendingPeers.length, MAX_VIEWERS_PER_ROOM - 1);
+
+  // Duplicate peer-joined for existing active peer while room is full MUST NOT send approval-denied!
+  const sentBeforeDup = ws.sent.length;
+  ws.onmessage({ data: JSON.stringify({ type: "peer-joined", peerId: "p_beta456" }) });
+  assert.equal(ws.sent.length, sentBeforeDup, "Duplicate peer-joined at capacity must be ignored without denying existing peer");
+
+  ws.onmessage({ data: JSON.stringify({ type: "peer-joined", peerId: "p_overflow" }) });
+  assert.equal(host.getState().pendingPeers.length, MAX_VIEWERS_PER_ROOM - 1);
+  assert.deepEqual(ws.sent.at(-1), {
+    type: "signal",
+    to: "p_overflow",
+    payload: { type: "approval-denied" },
+  });
+
+  // admitAllPending(expectedPeerIds) ONLY admits the snapshotted peer IDs (never newly knocking guests)
+  const snapshotSubset = ["p_cap_0", "p_cap_1"];
+  assert.equal(host.admitAllPending(snapshotSubset), 2);
+  assert.equal(host.getState().pendingPeers.length, MAX_VIEWERS_PER_ROOM - 3);
+  assert.equal(host.getState().pendingPeers.some((g) => g.peerId === "p_cap_2"), true);
+
+  // Switching to "open" mode automatically admits remaining pending peers
+  const beforeSwitchPc = pcCreatedCount;
+  host.setApprovalMode("open");
+  assert.equal(host.getState().approvalMode, "open");
+  assert.equal(host.getState().pendingPeers.length, 0);
+  assert.equal(pcCreatedCount, beforeSwitchPc + (MAX_VIEWERS_PER_ROOM - 3));
+  host.stop();
+
+  // 3. Behavioral test of createP2pViewerClient waiting_approval and denied transitions
+  const { createP2pViewerClient } = await import(pathToFileURL(path.join(ROOT, "public/share_viewer.js")).href);
+  let viewerPcCount = 0;
+  class MockViewerPc extends MockRtcPeerConnection {
+    constructor() {
+      super();
+      viewerPcCount += 1;
+    }
+  }
+  const viewerWsList = [];
+  class MockViewerWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.sent = [];
+      viewerWsList.push(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    send(raw) {
+      const msg = JSON.parse(String(raw));
+      this.sent.push(msg);
+      if (msg.type === "viewer-join") {
+        queueMicrotask(() => {
+          this.onmessage?.({ data: JSON.stringify({ type: "joined", peerId: "v_self" }) });
+        });
+      }
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+  }
+
+  const viewerStates = [];
+  const vClient = createP2pViewerClient({
+    roomId: "AbCdEfGhIjKlMnOpQrStUv",
+    secret: "0123456789abcdef0123456789abcdef",
+    signalUrl: "wss://signal.test/__signal",
+    WebSocketImpl: MockViewerWs,
+    RTCPeerConnectionImpl: MockViewerPc,
+    onStateChange: (st) => viewerStates.push(st.state),
+  });
+  const vPromise = vClient.connect().catch(() => {});
+  await new Promise((r) => setTimeout(r, 15));
+  const vWs = viewerWsList.at(-1);
+  const joinMsg = vWs.sent.find((m) => m.type === "viewer-join");
+  assert.match(joinMsg?.knockToken || "", /^[0-9a-f]{64}$/, "Viewer must send 64-hex knockToken on viewer-join");
+  assert.equal(viewerPcCount, 0, "Viewer must not eagerly allocate RTCPeerConnection on joined before offer");
+
+  // Stray candidate before offer must NOT allocate RTCPeerConnection
+  vWs.onmessage({
+    data: JSON.stringify({
+      type: "signal",
+      from: "host",
+      payload: { type: "candidate", candidate: { candidate: "candidate:1 1 udp 1 127.0.0.1 1234 typ host" } },
+    }),
+  });
+  assert.equal(viewerPcCount, 0, "Pre-offer candidate must queue without allocating RTCPeerConnection");
+
+  vWs.onmessage({ data: JSON.stringify({ type: "signal", from: "host", payload: { type: "approval-pending" } }) });
+  assert.equal(vClient.getState().state, "waiting_approval");
+  assert.equal(viewerPcCount, 0, "Waiting viewer must not allocate RTCPeerConnection");
+
+  // Repeated approval-pending must not re-emit waiting_approval
+  const stateCountAfterWait = viewerStates.length;
+  vWs.onmessage({ data: JSON.stringify({ type: "signal", from: "host", payload: { type: "approval-pending" } }) });
+  assert.equal(viewerStates.length, stateCountAfterWait, "Repeated approval-pending must be a no-op");
+
+  vWs.onmessage({ data: JSON.stringify({ type: "signal", from: "host", payload: { type: "approval-denied" } }) });
+  await vPromise;
+  assert.equal(vClient.getState().state, "denied");
+  assert.equal(viewerStates.includes("waiting_approval") && viewerStates.includes("denied"), true);
+
+  // Second viewer: waiting_approval -> host admits and sends offer -> connects & allocates RTCPeerConnection
+  const vClient2 = createP2pViewerClient({
+    roomId: "AbCdEfGhIjKlMnOpQrStUv",
+    secret: "0123456789abcdef0123456789abcdef",
+    signalUrl: "wss://signal.test/__signal",
+    WebSocketImpl: MockViewerWs,
+    RTCPeerConnectionImpl: MockViewerPc,
+  });
+  const vPromise2 = vClient2.connect().catch(() => {});
+  await new Promise((r) => setTimeout(r, 15));
+  const vWs2 = viewerWsList.at(-1);
+  vWs2.onmessage({ data: JSON.stringify({ type: "signal", from: "host", payload: { type: "approval-pending" } }) });
+  assert.equal(vClient2.getState().state, "waiting_approval");
+  vWs2.onmessage({ data: JSON.stringify({ type: "signal", from: "host", payload: { type: "offer", sdp: FAKE_SDP } }) });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(viewerPcCount, 1, "Viewer must allocate RTCPeerConnection once host sends offer");
+  assert.equal(vClient2.getState().state, "connecting");
+  assert.equal(
+    vWs2.sent.some((m) => m.type === "signal" && m.to === "host" && m.payload?.type === "answer"),
+    true,
+    "Admitted viewer must reply with SDP answer"
+  );
+  vClient2.disconnect("Done");
+  await vPromise2;
+
+  // 4. Static safety checks on sw.js, ide.html, and app.js
+  const swSrc = fs.readFileSync(path.join(ROOT, "public/sw.js"), "utf8");
+  assert.ok(swSrc.includes('pathname === "/preview_nav.js"'), "sw.js must allowlist /preview_nav.js as a static shell asset");
+  assert.ok(
+    swSrc.includes("isNestedNav &&") &&
+      swSrc.includes("isStaticShellPath(url.pathname, { failClosed: true })") &&
+      swSrc.includes("isStaticShellPath(safePathname, { failClosed: true })"),
+    "sw.js must block nested navigations and redirects to static IDE shell paths with fail-closed decode"
+  );
+  // Every static shell exact path in sw.js must be blocked by preview_nav.js
+  const swShellMatches = [...swSrc.matchAll(/pathname === "(\/[^"]+)"/g)].map((m) => m[1]);
+  assert.ok(swShellMatches.length >= 35, "Expected full static shell path list in sw.js");
+  for (const shellPath of swShellMatches) {
+    assert.equal(
+      normalizePreviewRouteInput(shellPath).ok,
+      false,
+      `preview_nav.js must stay in 100% parity with sw.js static shell path ${shellPath}`
+    );
+  }
+
+  const ideHtml = fs.readFileSync(path.join(ROOT, "public/ide.html"), "utf8");
+  for (const id of [
+    'id="preview-addr-bar"',
+    'id="preview-url-input"',
+    'id="btn-preview-copy-url"',
+    'id="btn-preview-share-start"',
+    'id="btn-preview-share-copy"',
+    'id="btn-preview-share-pending"',
+    'id="btn-preview-share-stop"',
+    'id="p2p-access-segmented"',
+    'id="p2p-pending-section"',
+    'id="p2p-knock-toast"',
+  ]) {
+    assert.ok(ideHtml.includes(id), `ide.html must include ${id}`);
+  }
+
+  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
+  assert.ok(appSrc.includes('const P2P_ACCESS_MODE_STORAGE_KEY = "phx_poc_p2p_access_mode"'), "app.js must persist guest access mode preference");
+  assert.ok(
+    appSrc.includes("const previewObservedHistories = new WeakSet()") &&
+      appSrc.includes("previewObservedHistories.has(hist)") &&
+      appSrc.includes("const P2P_PENDING_ARM_DELAY_MS = 450") &&
+      appSrc.includes("admitAllPending(snapshotIds)") &&
+      appSrc.includes('"Share (Open)"'),
+    "app.js must key observer on per-document win.history, guard pending actions with arm delay + snapshot IDs, and label open mode clearly"
+  );
+  const toastIdx = appSrc.indexOf("function makePendingGuestRow(");
+  const toastSlice = appSrc.slice(toastIdx, toastIdx + 5400);
+  assert.equal(toastSlice.includes("innerHTML"), false, "Guest approval UI and knock toast must NEVER use innerHTML");
+});
+
+console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
+if (failed > 0) process.exit(1);

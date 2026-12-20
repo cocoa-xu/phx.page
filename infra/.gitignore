@@ -1,0 +1,12 @@
+# Generated static deployment bundles (rebuilt by site/build_staging_dist.mjs & site/build_prod_dist.mjs)
+site/.dist-staging/
+site/.dist-live-staging/
+site/.dist-prod/
+site/.dist-live-prod/
+
+# Wrangler local state & build caches
+.wrangler/
+**/.wrangler/
+node_modules/
+**/node_modules/
+.DS_Store

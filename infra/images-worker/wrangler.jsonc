@@ -1,0 +1,20 @@
+{
+  // phx.page staging R2 images, Wasm kernels & preboot snapshots Worker
+  // Custom domain: images-staging.phx.page
+  // Dedicated bucket: phx-page-images
+  "name": "phx-page-images-staging",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    { "pattern": "images-staging.phx.page", "custom_domain": true }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "IMAGES_BUCKET",
+      "bucket_name": "phx-page-images"
+    }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "https://staging.phx.page,https://live-staging.phx.page"
+  }
+}

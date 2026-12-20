@@ -1,0 +1,29 @@
+{
+  // phx.page production WebRTC signaling Worker (signal.phx.page)
+  // SQLite-backed Hibernatable Durable Objects
+  "name": "phx-page-signal",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    { "pattern": "signal.phx.page", "custom_domain": true }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SIGNAL_ROOMS",
+        "class_name": "SignalRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SignalRoom"]
+    }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "https://phx.page,https://live.phx.page",
+    "HOST_ALLOWED_ORIGINS": "https://phx.page",
+    "MAX_VIEWERS_PER_ROOM": "10"
+  }
+}

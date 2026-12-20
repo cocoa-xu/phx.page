@@ -1,0 +1,29 @@
+{
+  // phx.page staging WebRTC signaling Worker (signal-staging.phx.page)
+  // SQLite-backed Hibernatable Durable Objects — compatible with Cloudflare Workers Free plan.
+  "name": "phx-page-signal-staging",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    { "pattern": "signal-staging.phx.page", "custom_domain": true }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SIGNAL_ROOMS",
+        "class_name": "SignalRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SignalRoom"]
+    }
+  ],
+  "vars": {
+    "ALLOWED_ORIGINS": "https://staging.phx.page,https://live-staging.phx.page",
+    "HOST_ALLOWED_ORIGINS": "https://staging.phx.page",
+    "MAX_VIEWERS_PER_ROOM": "10"
+  }
+}

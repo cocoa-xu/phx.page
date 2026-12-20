@@ -1,0 +1,21 @@
+{
+  // phx.page production R2 images, Wasm kernels & preboot snapshots Worker
+  // Custom domain: images.phx.page
+  // Dedicated bucket: phx-page-images (v1/ prefix ONLY)
+  "name": "phx-page-images",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    { "pattern": "images.phx.page", "custom_domain": true }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "IMAGES_BUCKET",
+      "bucket_name": "phx-page-images"
+    }
+  ],
+  "vars": {
+    "ASSET_PREFIX": "v1",
+    "ALLOWED_ORIGINS": "https://phx.page,https://live.phx.page"
+  }
+}
