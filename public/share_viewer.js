@@ -1345,17 +1345,20 @@ function bootShareViewerPage() {
   const overlayDetail = document.getElementById("overlay-detail");
   const overlayActions = document.getElementById("overlay-actions");
   const retryBtn = document.getElementById("retry-btn");
+  const copyLinkBtn = document.getElementById("copy-link-btn");
 
   function setDotClass(el, kind) {
     el.classList.remove("live", "connecting", "offline");
     el.classList.add(kind);
   }
 
-  function showOverlay(kind, title, detail, showRetry = false) {
+  function showOverlay(kind, title, detail, showRetry = false, { showCopyLink = false } = {}) {
     setDotClass(overlayDot, kind);
     overlayTitle.textContent = title;
     overlayDetail.textContent = detail;
-    overlayActions.classList.toggle("hidden", !showRetry);
+    if (retryBtn) retryBtn.classList.toggle("hidden", !showRetry);
+    if (copyLinkBtn) copyLinkBtn.classList.toggle("hidden", !showCopyLink);
+    overlayActions.classList.toggle("hidden", !showRetry && !showCopyLink);
     overlay.classList.remove("hidden");
   }
 
@@ -1383,12 +1386,16 @@ function bootShareViewerPage() {
     }
   }
 
-  // 1. Parse /s/<roomId> or ?room=<roomId> and #k=... and IMMEDIATELY strip #k= from the URL bar!
+  // 1. Parse /s/<roomId> or ?room=<roomId> and #k=...
+  // Keep #k=... intact until we confirm Service Worker support so tapping
+  // "Open in Safari / Browser" from an iOS/X in-app WebView preserves the key.
+  const initialFullShareUrl = window.location.href;
   const parsedLoc = parseShareLocation(window.location);
   const roomId = parsedLoc.roomId;
   let secret = parsedLoc.secret;
+  const hasServiceWorker = typeof navigator !== "undefined" && "serviceWorker" in navigator;
 
-  if (window.location.hash) {
+  if (hasServiceWorker && window.location.hash) {
     try {
       window.history.replaceState(null, "", window.location.pathname + window.location.search);
     } catch {}
@@ -1407,6 +1414,39 @@ function bootShareViewerPage() {
       secret = sessionStorage.getItem(secretStorageKey) || "";
     } catch {}
   }
+
+  copyLinkBtn?.addEventListener("click", async () => {
+    const shareUrlToCopy =
+      initialFullShareUrl.includes("#k=") || !secret
+        ? initialFullShareUrl
+        : `${window.location.origin}${window.location.pathname}${window.location.search}#k=${encodeURIComponent(secret)}`;
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(shareUrlToCopy);
+        copied = true;
+      }
+    } catch {}
+    if (!copied) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = shareUrlToCopy;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {}
+    }
+    if (copyLinkBtn) {
+      copyLinkBtn.textContent = copied ? "Link copied" : "Copy failed";
+      setTimeout(() => {
+        if (copyLinkBtn) copyLinkBtn.textContent = "Copy share link";
+      }, 2000);
+    }
+  });
 
   // Subtle circle-exclamation info popover (desktop hover w/ 220ms grace + mobile tap)
   let infoOpen = false;
@@ -1537,15 +1577,32 @@ function bootShareViewerPage() {
     return;
   }
 
-  // 2. Service Worker availability check (e.g. Safari on plain HTTP LAN IP)
-  if (!("serviceWorker" in navigator)) {
-    updateStatusUI("offline", "HTTPS required");
-    showOverlay(
-      "offline",
-      "Service Worker unavailable",
-      "Viewer requires HTTPS or localhost for Service Worker support. Open this share link over HTTPS or localhost.",
-      false
-    );
+  // 2. Service Worker availability check (distinguish in-app WebView vs plain HTTP)
+  if (!hasServiceWorker) {
+    const isSecure =
+      window.isSecureContext === true ||
+      window.location.protocol === "https:" ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1";
+    if (isSecure) {
+      updateStatusUI("connecting", "Open in browser");
+      showOverlay(
+        "connecting",
+        "Open in Safari or browser",
+        "This in-app browser disables Service Workers needed for peer-to-peer previews. Tap the menu button and choose Open in Browser, or copy this link into Safari or Chrome.",
+        false,
+        { showCopyLink: true }
+      );
+    } else {
+      updateStatusUI("offline", "HTTPS required");
+      showOverlay(
+        "offline",
+        "HTTPS required",
+        "Live Share needs HTTPS or localhost for Service Worker support. Open this share link over HTTPS.",
+        false,
+        { showCopyLink: true }
+      );
+    }
     return;
   }
 

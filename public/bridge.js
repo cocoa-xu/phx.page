@@ -994,6 +994,19 @@ export async function openGuestWebSocket(
 }
 
 export async function ensureServiceWorkerReady(swUrl = "/sw.js") {
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+    const isSecure =
+      typeof window !== "undefined" &&
+      (window.isSecureContext === true ||
+        window.location?.protocol === "https:" ||
+        window.location?.hostname === "localhost" ||
+        window.location?.hostname === "127.0.0.1");
+    throw new Error(
+      isSecure
+        ? "This in-app browser disables Service Workers. Open phx.page in Safari, Chrome, or Firefox."
+        : "HTTPS or localhost is required for Service Worker support."
+    );
+  }
   const reg = await navigator.serviceWorker.register(swUrl, { scope: "/" });
   reg.update().catch(() => {});
   const readyReg = (await navigator.serviceWorker.ready) || reg;
