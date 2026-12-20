@@ -4,14 +4,25 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  CLUSTER_AUTH_TIMEOUT_MS,
+  CONTROL_PLANE_RATE_MAX_FRAMES,
   DEFAULT_HOST_ALLOWED_ORIGINS,
   DEFAULT_ICE_SERVERS,
+  ENROLL_DEFAULT_TTL_MS,
+  ENROLL_MAX_TTL_MS,
+  ENROLL_MIN_TTL_MS,
+  MAX_CLUSTER_NODES,
+  MAX_MLDSA_VERIFIES_PER_WINDOW,
   MAX_PENDING_SOCKETS,
   MAX_SIGNAL_BYTES,
+  MAX_VIEWERS_PER_CLUSTER,
+  MAX_VIEWERS_PER_NODE,
+  MLDSA_RATE_WINDOW_MS,
   PENDING_ALARM_DELAY_MS,
   PENDING_SOCKET_TTL_MS,
   SIGNAL_RATE_MAX_FRAMES,
   SIGNAL_RATE_WINDOW_MS,
+  canServeWebRole,
   getHostAllowedOrigins,
   handleRoomAlarm,
   handleRoomClose,
@@ -19,6 +30,27 @@ import {
   handleRoomMessage,
   handleWorkerFetch,
 } from "../src/protocol.js";
+import {
+  selectRouteTarget,
+  verifyChallenge,
+  verifyNodeCertificate,
+  verifyViewerKeyPolicy,
+} from "../src/cluster_verify.js";
+import { ml_dsa87 } from "../../../public/vendor/pqc_core.min.mjs";
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  concatBytes,
+  generateClusterRoot,
+  generateEnrollmentSecret,
+  generateNodeIdentity,
+  jcsStringify,
+  sha512Hex,
+  signChallenge,
+  signNodeCertificate,
+  signRevocationList,
+  signRoutingPolicy,
+} from "../../../public/cluster_crypto.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -56,12 +88,20 @@ class MockWebSocket {
 }
 
 class MockDurableObjectState {
-  constructor({ keepClosedInList = false } = {}) {
+  constructor({ keepClosedInList = false, backingStore = null } = {}) {
     this.sockets = new Map(); // ws -> tags[]
     this.keepClosedInList = keepClosedInList;
     this.alarmAt = null;
     this.alarmCalls = [];
+    this._store = backingStore || new Map();
     this.storage = {
+      get: async (key) => (this._store.has(key) ? JSON.parse(JSON.stringify(this._store.get(key))) : undefined),
+      put: async (key, val) => {
+        this._store.set(key, JSON.parse(JSON.stringify(val)));
+      },
+      delete: async (key) => {
+        this._store.delete(key);
+      },
       getAlarm: async () => this.alarmAt,
       setAlarm: async (ts) => {
         this.alarmAt = ts;
@@ -92,6 +132,7 @@ function createHarness(envOverrides = {}, fetchImpl = null, opts = {}) {
   let currentNow = opts.startTime ?? 1_700_000_000_000;
   const ctx = new MockDurableObjectState({
     keepClosedInList: Boolean(opts.keepClosedInList),
+    backingStore: opts.backingStore || null,
   });
   const env = {
     ALLOWED_ORIGINS: "https://staging.phx.page,https://live-staging.phx.page",
@@ -100,10 +141,12 @@ function createHarness(envOverrides = {}, fetchImpl = null, opts = {}) {
     ...envOverrides,
   };
 
+  let lastServerWs = null;
   class Pair {
     constructor() {
       this[0] = new MockWebSocket(); // client
       this[1] = new MockWebSocket(); // server
+      lastServerWs = this[1];
     }
   }
 
@@ -133,20 +176,25 @@ function createHarness(envOverrides = {}, fetchImpl = null, opts = {}) {
 
   async function connect({
     roomId,
+    clusterId,
+    enrollId,
     role = null,
     origin = "https://staging.phx.page",
     path = "/__signal",
   }) {
     const qs = new URLSearchParams();
     if (roomId !== undefined) qs.set("room", roomId);
+    if (clusterId !== undefined) qs.set("cluster", clusterId);
+    if (enrollId !== undefined) qs.set("enroll", enrollId);
     if (role !== null) qs.set("role", role);
     const url = `https://signal-staging.phx.page${path}${qs.toString() ? `?${qs}` : ""}`;
     const headers = new Headers({ Upgrade: "websocket" });
     if (origin !== null) headers.set("Origin", origin);
+    lastServerWs = null;
     const req = new Request(url, { method: "GET", headers });
     const res = await handleWorkerFetch(req, env);
     if (res.status !== 101) return { res, serverWs: null };
-    const serverWs = Array.from(ctx.sockets.keys()).at(-1);
+    const serverWs = lastServerWs || Array.from(ctx.sockets.keys()).at(-1);
     return { res, serverWs };
   }
 
@@ -907,4 +955,1157 @@ test("zero-knowledge knockHash proof, cached room TURN, pre-admission signal gat
   const realReconnect = await h.connect({ roomId: VALID_ROOM, role: "host" });
   await h.send(realReconnect.serverWs, { type: "host-open", roomId: VALID_ROOM, knockHash, hostToken });
   assert.equal(realReconnect.serverWs.sent.at(-1).type, "room-ready");
+});
+
+// ============================================================================
+// PQC Cluster Signaling & Single-Use Enrollment Relay Tests
+// ============================================================================
+
+function computeClusterKnockPair(clusterId, viewerKey) {
+  const knockToken = sha512Hex(`phx-cluster-knock-token-v1:${clusterId}:${viewerKey}`);
+  const viewerKnockHash = sha512Hex(`phx-cluster-knock-hash-v1:${knockToken}`);
+  return { knockToken, viewerKnockHash };
+}
+
+function computeEnrollKnockPair(enrollSecret) {
+  const enrollKnockToken = sha512Hex(`phx-enroll-knock-token-v1:${enrollSecret}`);
+  const enrollKnockHash = sha512Hex(`phx-enroll-knock-hash-v1:${enrollKnockToken}`);
+  return { enrollKnockToken, enrollKnockHash };
+}
+
+function makeTestClusterFixture(now = 1_780_000_000_000) {
+  const root = generateClusterRoot(now);
+  const rootPub = base64UrlToBytes(root.rootPubKeyB64);
+  const rootSec = base64UrlToBytes(root.rootSecretKeyB64);
+  const otherRoot = generateClusterRoot(now);
+  const otherRootPub = base64UrlToBytes(otherRoot.rootPubKeyB64);
+  const otherRootSec = base64UrlToBytes(otherRoot.rootSecretKeyB64);
+
+  function createNode({ label, role, variant, revocationEpoch = 0, ttlMs = 3_600_000, issuedAt = now }) {
+    const id = generateNodeIdentity(issuedAt);
+    const pub = base64UrlToBytes(id.nodePubKeyB64);
+    const sec = base64UrlToBytes(id.nodeSecretKeyB64);
+    const cert = signNodeCertificate(rootSec, rootPub, {
+      nodePubKeyBytes: pub,
+      label,
+      role,
+      variant,
+      issuedAt,
+      notBefore: issuedAt,
+      expiresAt: issuedAt + ttlMs,
+      revocationEpoch,
+    });
+    return { ...id, pub, sec, cert };
+  }
+
+  return {
+    root,
+    rootPub,
+    rootSec,
+    otherRoot,
+    otherRootPub,
+    otherRootSec,
+    createNode,
+  };
+}
+
+function signTestViewerKeyPolicy(rootSec, rootPub, { clusterId, keyEpoch, viewerKnockHash, updatedAt }) {
+  const payload = {
+    v: 1,
+    clusterId,
+    rootPubKeyB64: bytesToBase64Url(rootPub),
+    keyEpoch,
+    viewerKnockHash,
+    updatedAt,
+  };
+  const dom = new TextEncoder().encode("phx-viewer-key-v1\0");
+  const msg = concatBytes(dom, new TextEncoder().encode(jcsStringify(payload)));
+  const sig = ml_dsa87.sign(msg, rootSec);
+  return { payload, sigB64: bytesToBase64Url(sig) };
+}
+
+async function authClusterNode(
+  h,
+  clusterId,
+  node,
+  {
+    serveWeb = false,
+    readyForWeb,
+    viewerKnockHash,
+    viewerKeyPolicy,
+    viewerKeyEpoch,
+    routingPolicy,
+    revocationList,
+    origin = "https://staging.phx.page",
+  } = {}
+) {
+  const conn = await h.connect({ clusterId, role: "node", origin });
+  assert.equal(conn.res.status, 101);
+  const challenge = conn.serverWs.sent.at(-1);
+  assert.equal(challenge.type, "cluster-challenge");
+  assert.equal(challenge.clusterId, clusterId);
+  assert.match(challenge.nonce, /^[0-9a-f]{64}$/);
+
+  const ts = h.getNow();
+  const challengeSigB64 = signChallenge(node.sec, {
+    purpose: "signal-node-auth",
+    clusterId,
+    nodeId: node.nodeId,
+    nonce: challenge.nonce,
+    ts,
+  });
+
+  await h.send(conn.serverWs, {
+    type: "cluster-node-auth",
+    cert: node.cert,
+    challengeSigB64,
+    ts,
+    serveWeb,
+    ...(readyForWeb !== undefined ? { readyForWeb } : {}),
+    ...(viewerKnockHash !== undefined ? { viewerKnockHash } : {}),
+    ...(viewerKeyPolicy !== undefined ? { viewerKeyPolicy } : {}),
+    ...(viewerKeyEpoch !== undefined ? { viewerKeyEpoch } : {}),
+    ...(routingPolicy !== undefined ? { routingPolicy } : {}),
+    ...(revocationList !== undefined ? { revocationList } : {}),
+  });
+  return { ...conn, challenge };
+}
+
+test("cluster challenge-response enforces ML-DSA-87 cert, challenge sig, expiry, clusterId, revocations, and Origin", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const h = createHarness({}, null, { startTime: T0 });
+  const clusterId = fx.root.clusterId;
+
+  // 1. Origin and query parameter validation
+  const viewerOriginNode = await h.connect({
+    clusterId,
+    role: "node",
+    origin: "https://live-staging.phx.page",
+  });
+  assert.equal(viewerOriginNode.res.status, 403);
+
+  const evilOriginViewer = await h.connect({
+    clusterId,
+    role: "viewer",
+    origin: "https://evil.example",
+  });
+  assert.equal(evilOriginViewer.res.status, 403);
+
+  const badClusterId = await h.connect({ clusterId: "NOT_VALID", role: "node" });
+  assert.equal(badClusterId.res.status, 400);
+
+  const badClusterRole = await h.connect({ clusterId, role: "host" });
+  assert.equal(badClusterRole.res.status, 400);
+
+  const missingClusterRole = await h.connect({ clusterId, role: null });
+  assert.equal(missingClusterRole.res.status, 400);
+
+  // 2. Valid control node authenticates and sets viewerKnockHash
+  const control = fx.createNode({ label: "control-1", role: "control", variant: "primary" });
+  const { viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+  const ctrlConn = await authClusterNode(h, clusterId, control, { serveWeb: false, viewerKnockHash });
+  assert.equal(h.routedRooms.at(-1), `cluster:${clusterId}`);
+
+  const ready = ctrlConn.serverWs.sent.find((m) => m.type === "cluster-node-ready");
+  assert.ok(ready, "Expected cluster-node-ready frame");
+  assert.equal(ready.clusterId, clusterId);
+  assert.equal(ready.nodeId, control.nodeId);
+  assert.deepEqual(ready.iceServers, DEFAULT_ICE_SERVERS);
+  assert.equal(ready.revocationEpoch, 0);
+  assert.equal(ready.nodes.length, 1);
+
+  const topo = ctrlConn.serverWs.sent.at(-1);
+  assert.equal(topo.type, "cluster-topology");
+  assert.equal(topo.nodes[0].nodeId, control.nodeId);
+
+  // 3. Wrong challenge signature -> auth_failed + 1008
+  const web1 = fx.createNode({ label: "web-blue-1", role: "web", variant: "blue" });
+  const badSigConn = await h.connect({ clusterId, role: "node" });
+  const badSigChal = badSigConn.serverWs.sent.at(-1);
+  const wrongNode = fx.createNode({ label: "other", role: "web", variant: "green" });
+  const forgedChallengeSig = signChallenge(wrongNode.sec, {
+    purpose: "signal-node-auth",
+    clusterId,
+    nodeId: web1.nodeId,
+    nonce: badSigChal.nonce,
+    ts: h.getNow(),
+  });
+  await h.send(badSigConn.serverWs, {
+    type: "cluster-node-auth",
+    cert: web1.cert,
+    challengeSigB64: forgedChallengeSig,
+    ts: h.getNow(),
+    serveWeb: true,
+  });
+  assert.equal(badSigConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(badSigConn.serverWs.closeCode, 1008);
+
+  // 4. Expired certificate -> auth_failed + 1008
+  const expiredNode = fx.createNode({
+    label: "expired-web",
+    role: "web",
+    variant: "blue",
+    issuedAt: T0 - 10_000,
+    ttlMs: 5_000,
+  });
+  const expiredConn = await authClusterNode(h, clusterId, expiredNode, { serveWeb: true });
+  assert.equal(expiredConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(expiredConn.serverWs.closeCode, 1008);
+
+  // 5. Wrong clusterId cert (signed by another cluster root) -> auth_failed + 1008
+  const foreignId = generateNodeIdentity(T0);
+  const foreignCert = signNodeCertificate(fx.otherRootSec, fx.otherRootPub, {
+    nodePubKeyBytes: base64UrlToBytes(foreignId.nodePubKeyB64),
+    label: "foreign-web",
+    role: "web",
+    variant: "blue",
+    issuedAt: T0,
+    expiresAt: T0 + 3_600_000,
+  });
+  const foreignNode = {
+    ...foreignId,
+    sec: base64UrlToBytes(foreignId.nodeSecretKeyB64),
+    cert: foreignCert,
+  };
+  const foreignConn = await authClusterNode(h, clusterId, foreignNode, { serveWeb: true });
+  assert.equal(foreignConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(foreignConn.serverWs.closeCode, 1008);
+
+  // 6. Non-control node attempting to overwrite viewerKnockHash -> rejected auth_failed + 1008
+  const rogueWebConn = await authClusterNode(h, clusterId, web1, {
+    serveWeb: true,
+    viewerKnockHash: "a".repeat(128),
+  });
+  assert.equal(rogueWebConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(rogueWebConn.serverWs.closeCode, 1008);
+
+  // 7. Reconnecting with same nodeId sends node_replaced, closes old socket (1000), and fails over attached viewers
+  const webConn1 = await authClusterNode(h, clusterId, web1, { serveWeb: true });
+  assert.equal(webConn1.serverWs.sent.some((m) => m.type === "cluster-node-ready"), true);
+  const { knockToken } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+  const vOnWeb1 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vOnWeb1.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: "12".repeat(32) });
+  assert.equal(vOnWeb1.serverWs.sent.at(-1).targetNodeId, web1.nodeId);
+
+  const webConn2 = await authClusterNode(h, clusterId, web1, { serveWeb: true });
+  assert.equal(webConn1.serverWs.closed, true);
+  assert.equal(webConn1.serverWs.closeCode, 1000);
+  assert.equal(webConn1.serverWs.sent.at(-1).code, "node_replaced");
+  assert.equal(vOnWeb1.serverWs.sent.at(-1).type, "cluster-host-failover");
+  assert.equal(vOnWeb1.serverWs.sent.at(-1).reason, "node-replaced");
+  assert.equal(webConn2.serverWs.sent.some((m) => m.type === "cluster-node-ready"), true);
+
+  // 8. Mid-connection certificate expiry is enforced on next message (cert_invalid + 1008)
+  const shortLived = fx.createNode({
+    label: "short-web",
+    role: "web",
+    variant: "green",
+    ttlMs: 30_000,
+  });
+  const shortConn = await authClusterNode(h, clusterId, shortLived, { serveWeb: true });
+  assert.equal(shortConn.serverWs.sent.some((m) => m.type === "cluster-node-ready"), true);
+  h.advanceTime(31_000);
+  await h.send(shortConn.serverWs, { type: "ping" });
+  assert.equal(shortConn.serverWs.sent.at(-1).code, "cert_invalid");
+  assert.equal(shortConn.serverWs.closeCode, 1008);
+});
+
+test("live revocation kicks connected nodes (1008), triggers viewer cluster-host-failover, and blocks re-auth", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const h = createHarness({}, null, { startTime: T0 });
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  const policyBlue = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 1,
+    mode: "blue-green",
+    activeVariant: "blue",
+    updatedAt: T0,
+  });
+
+  const control = fx.createNode({ label: "control-1", role: "control", variant: "primary", revocationEpoch: 2 });
+  const webBlue = fx.createNode({ label: "web-blue", role: "web", variant: "blue", revocationEpoch: 0 });
+  const webGreen = fx.createNode({ label: "web-green", role: "web", variant: "green", revocationEpoch: 2 });
+
+  const ctrlConn = await authClusterNode(h, clusterId, control, {
+    serveWeb: false,
+    viewerKnockHash,
+    routingPolicy: policyBlue,
+  });
+  const blueConn = await authClusterNode(h, clusterId, webBlue, { serveWeb: true });
+  const greenConn = await authClusterNode(h, clusterId, webGreen, { serveWeb: true });
+
+  // Attach viewer -> routed to webBlue
+  const viewer = await h.connect({
+    clusterId,
+    role: "viewer",
+    origin: "https://live-staging.phx.page",
+  });
+  await h.send(viewer.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken,
+    viewerSeedHex: "11".repeat(32),
+  });
+  const joined = viewer.serverWs.sent.at(-1);
+  assert.equal(joined.type, "cluster-joined");
+  assert.equal(joined.targetNodeId, webBlue.nodeId);
+  assert.equal(joined.variant, "blue");
+
+  // Control publishes revocation list epoch 1 revoking webBlue
+  const rev1 = signRevocationList(fx.rootSec, fx.rootPub, {
+    epoch: 1,
+    revokedNodeIds: [webBlue.nodeId],
+    updatedAt: T0 + 1000,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-revocation-update", revocationList: rev1 });
+
+  // webBlue is immediately kicked with 1008
+  assert.equal(blueConn.serverWs.closed, true);
+  assert.equal(blueConn.serverWs.closeCode, 1008);
+  assert.equal(blueConn.serverWs.sent.at(-1).code, "cert_invalid");
+
+  // Viewer attached to webBlue receives cluster-host-failover with remainingWebNodes = 1
+  const failover = viewer.serverWs.sent.at(-1);
+  assert.equal(failover.type, "cluster-host-failover");
+  assert.equal(failover.clusterId, clusterId);
+  assert.equal(failover.failedNodeId, webBlue.nodeId);
+  assert.equal(failover.reason, "node-offline");
+  assert.equal(failover.remainingWebNodes, 1);
+
+  // Surviving nodes receive full signed revocationList on revocation update topology broadcast
+  const greenTopo = greenConn.serverWs.sent.at(-1);
+  assert.equal(greenTopo.type, "cluster-topology");
+  assert.equal(greenTopo.revocationEpoch, 1);
+  assert.deepEqual(greenTopo.revocationList, rev1);
+  assert.equal(greenTopo.nodes.some((n) => n.nodeId === webBlue.nodeId), false);
+  assert.equal(greenTopo.nodes.some((n) => n.nodeId === webGreen.nodeId), true);
+
+  // Revoked webBlue cannot re-authenticate
+  const retryBlue = await authClusterNode(h, clusterId, webBlue, { serveWeb: true });
+  assert.equal(retryBlue.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(retryBlue.serverWs.closeCode, 1008);
+
+  // Rollback / replay revocation list (epoch 1 <= 1) is rejected
+  await h.send(ctrlConn.serverWs, { type: "cluster-revocation-update", revocationList: rev1 });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "revocation_rejected");
+
+  // CLAUDE-3: Cumulative revocation kicks ONLY revoked nodes; healthy unrevoked sibling nodes with older cert epoch STAY connected!
+  const unrevokedSibling = fx.createNode({ label: "sibling-worker", role: "worker", variant: "primary", revocationEpoch: 1 });
+  const siblingConn = await authClusterNode(h, clusterId, unrevokedSibling, { serveWeb: false });
+  assert.equal(siblingConn.serverWs.closed, false);
+
+  const selfRevokedNode = fx.createNode({ label: "self-rev", role: "web", variant: "canary", revocationEpoch: 1 });
+  const rev2 = signRevocationList(fx.rootSec, fx.rootPub, {
+    epoch: 2,
+    revokedNodeIds: [webBlue.nodeId, selfRevokedNode.nodeId],
+    updatedAt: T0 + 2000,
+  });
+  const selfRevConn = await authClusterNode(h, clusterId, selfRevokedNode, {
+    serveWeb: true,
+    revocationList: rev2,
+  });
+  assert.equal(selfRevConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(selfRevConn.serverWs.closeCode, 1008);
+  assert.equal(siblingConn.serverWs.closed, false, "Unrevoked sibling node must remain connected across revList epoch bump");
+  assert.equal(greenConn.serverWs.closed, false, "Healthy unrevoked web node must stay connected");
+});
+
+test("monotonic routing policy updates, viewer ZK knock, A/B sticky routing, ?variant override, reroute, failover, and strict target isolation", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const h = createHarness({}, null, { startTime: T0 });
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  const control = fx.createNode({ label: "control-1", role: "control", variant: "primary" });
+  const webBlue = fx.createNode({ label: "web-blue", role: "web", variant: "blue" });
+  const webGreen = fx.createNode({ label: "web-green", role: "web", variant: "green" });
+
+  const ctrlConn = await authClusterNode(h, clusterId, control, { serveWeb: false });
+  const blueConn = await authClusterNode(h, clusterId, webBlue, { serveWeb: true });
+  const greenConn = await authClusterNode(h, clusterId, webGreen, { serveWeb: true });
+
+  // Update viewerKnockHash via control plane (rejected from non-control web node!)
+  await h.send(blueConn.serverWs, { type: "cluster-viewer-knock-update", viewerKnockHash });
+  assert.equal(blueConn.serverWs.sent.at(-1).code, "forbidden");
+
+  await h.send(ctrlConn.serverWs, { type: "cluster-viewer-knock-update", viewerKnockHash });
+  assert.deepEqual(ctrlConn.serverWs.sent.at(-1), { type: "cluster-viewer-knock-ok" });
+
+  // 1. Viewer with invalid knockToken is rejected with unauthorized + 1008
+  const badViewer = await h.connect({
+    clusterId,
+    role: "viewer",
+    origin: "https://live-staging.phx.page",
+  });
+  await h.send(badViewer.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken: "0".repeat(128),
+    viewerSeedHex: "aa".repeat(32),
+  });
+  assert.equal(badViewer.serverWs.sent.at(-1).code, "unauthorized");
+  assert.equal(badViewer.serverWs.closeCode, 1008);
+
+  // 2. Monotonic routing policies: epoch 1 (blue-green) -> epoch 2 (ab-weighted) -> epoch 3 (manual-pin)
+  const policy1 = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 1,
+    mode: "blue-green",
+    activeVariant: "blue",
+    updatedAt: T0 + 100,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy1 });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).type, "cluster-topology");
+  assert.equal(ctrlConn.serverWs.sent.at(-1).routingPolicy.payload.policyEpoch, 1);
+
+  // Viewer joins under blue-green (active blue)
+  const vBlue = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vBlue.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken,
+    viewerSeedHex: "22".repeat(32),
+  });
+  const vBlueJoined = vBlue.serverWs.sent.at(-1);
+  assert.equal(vBlueJoined.type, "cluster-joined");
+  assert.equal(vBlueJoined.targetNodeId, webBlue.nodeId);
+  assert.equal(vBlueJoined.variant, "blue");
+
+  // Viewer with ?variant=green override routes directly to webGreen despite blue-green active=blue
+  const vOverride = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vOverride.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken,
+    viewerSeedHex: "22".repeat(32),
+    requestedVariant: "green",
+  });
+  const vOverrideJoined = vOverride.serverWs.sent.at(-1);
+  assert.equal(vOverrideJoined.type, "cluster-joined");
+  assert.equal(vOverrideJoined.targetNodeId, webGreen.nodeId);
+  assert.equal(vOverrideJoined.variant, "green");
+
+  // 3. Strict viewer target isolation & node-to-node / node-to-viewer signaling relay
+  // Viewer -> assigned node answer works
+  await h.send(vBlue.serverWs, {
+    type: "signal",
+    target: webBlue.nodeId,
+    payload: { type: "answer", sdp: "v=0-cluster-answer", extra: "stripped" },
+  });
+  assert.deepEqual(blueConn.serverWs.sent.at(-1), {
+    type: "signal",
+    from: vBlueJoined.peerId,
+    payload: { type: "answer", sdp: "v=0-cluster-answer" },
+  });
+
+  // Viewer -> another viewer blocked (forbidden_target)
+  const overrideMsgsBefore = vOverride.serverWs.sent.length;
+  await h.send(vBlue.serverWs, {
+    type: "signal",
+    target: vOverrideJoined.peerId,
+    payload: { type: "candidate", candidate: { candidate: "cand" } },
+  });
+  assert.equal(vBlue.serverWs.sent.at(-1).code, "forbidden_target");
+  assert.equal(vOverride.serverWs.sent.length, overrideMsgsBefore);
+
+  // Viewer -> non-assigned node blocked (forbidden_target)
+  const greenMsgsBefore = greenConn.serverWs.sent.length;
+  await h.send(vBlue.serverWs, {
+    type: "signal",
+    target: webGreen.nodeId,
+    payload: { type: "answer", sdp: "v=0-wrong-node" },
+  });
+  assert.equal(vBlue.serverWs.sent.at(-1).code, "forbidden_target");
+  assert.equal(greenConn.serverWs.sent.length, greenMsgsBefore);
+
+  // Node -> assigned viewer offer works
+  await h.send(blueConn.serverWs, {
+    type: "signal",
+    target: vBlueJoined.peerId,
+    payload: { type: "offer", sdp: "v=0-blue-offer" },
+  });
+  assert.deepEqual(vBlue.serverWs.sent.at(-1), {
+    type: "signal",
+    from: webBlue.nodeId,
+    payload: { type: "offer", sdp: "v=0-blue-offer" },
+  });
+
+  // Node -> non-assigned viewer blocked (forbidden_target)
+  await h.send(greenConn.serverWs, {
+    type: "signal",
+    target: vBlueJoined.peerId,
+    payload: { type: "offer", sdp: "v=0-hijack" },
+  });
+  assert.equal(greenConn.serverWs.sent.at(-1).code, "forbidden_target");
+
+  // Node -> peer node offer/answer/candidate works
+  await h.send(blueConn.serverWs, {
+    type: "signal",
+    target: webGreen.nodeId,
+    payload: { type: "offer", sdp: "v=0-mesh-offer" },
+  });
+  assert.deepEqual(greenConn.serverWs.sent.at(-1), {
+    type: "signal",
+    from: webBlue.nodeId,
+    payload: { type: "offer", sdp: "v=0-mesh-offer" },
+  });
+  await h.send(greenConn.serverWs, {
+    type: "signal",
+    target: webBlue.nodeId,
+    payload: { type: "answer", sdp: "v=0-mesh-answer" },
+  });
+  assert.deepEqual(blueConn.serverWs.sent.at(-1), {
+    type: "signal",
+    from: webGreen.nodeId,
+    payload: { type: "answer", sdp: "v=0-mesh-answer" },
+  });
+
+  // 4. Epoch 2: ab-weighted 50/50 sticky routing
+  const policy2 = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 2,
+    mode: "ab-weighted",
+    activeVariant: "blue",
+    weights: { blue: 50, green: 50 },
+    sticky: true,
+    updatedAt: T0 + 200,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy2 });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).routingPolicy.payload.mode, "ab-weighted");
+
+  const variantCounts = { blue: 0, green: 0 };
+  const firstSeedResults = new Map();
+  for (let i = 0; i < 20; i++) {
+    const seed = sha512Hex(`seed-${i}`).slice(0, 64);
+    const vc = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+    await h.send(vc.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: seed });
+    const j = vc.serverWs.sent.at(-1);
+    assert.equal(j.type, "cluster-joined");
+    variantCounts[j.variant] += 1;
+    firstSeedResults.set(seed, j.variant);
+    h.disconnect(vc.serverWs);
+  }
+  assert.ok(variantCounts.blue > 0 && variantCounts.green > 0, "A/B 50/50 must distribute across both variants");
+
+  // Sticky check: rejoining with same seed picks identical variant
+  for (const [seed, expectedVariant] of Array.from(firstSeedResults.entries()).slice(0, 5)) {
+    const vc = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+    await h.send(vc.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: seed });
+    assert.equal(vc.serverWs.sent.at(-1).variant, expectedVariant);
+    h.disconnect(vc.serverWs);
+  }
+
+  // 5. Epoch 3: manual-pin to webGreen + rollback epoch rejection + cluster-reroute-viewers
+  const policy3 = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 3,
+    mode: "manual-pin",
+    activeVariant: "green",
+    pinnedNodeId: webGreen.nodeId,
+    updatedAt: T0 + 300,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy3 });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).routingPolicy.payload.policyEpoch, 3);
+
+  // Rollback (epoch 2) and replay (epoch 3) MUST be rejected
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy2 });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "policy_rejected");
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy3 });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "policy_rejected");
+
+  // Non-control node cannot trigger cluster-reroute-viewers
+  await h.send(blueConn.serverWs, { type: "cluster-reroute-viewers" });
+  assert.equal(blueConn.serverWs.sent.at(-1).code, "forbidden");
+
+  // Control triggers cluster-reroute-viewers: vBlue (on webBlue) migrates, vOverride (already on webGreen) stays!
+  await h.send(ctrlConn.serverWs, { type: "cluster-reroute-viewers" });
+  const rerouteFrame = vBlue.serverWs.sent.at(-1);
+  assert.equal(rerouteFrame.type, "cluster-host-failover");
+  assert.equal(rerouteFrame.failedNodeId, webBlue.nodeId);
+  assert.equal(rerouteFrame.reason, "reroute");
+  assert.equal(rerouteFrame.remainingWebNodes, 2);
+  assert.equal(vOverride.serverWs.closed, false, "Viewer already on pinned node must stay connected");
+
+  // 6. Draining + Blue-Green failover on node close
+  const policy4 = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 4,
+    mode: "blue-green",
+    activeVariant: "green",
+    updatedAt: T0 + 400,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy4 });
+
+  // Close webGreen -> vOverride gets cluster-host-failover (remainingWebNodes = 1), then reconnect routes to webBlue!
+  h.disconnect(greenConn.serverWs);
+  const failFrame = vOverride.serverWs.sent.at(-1);
+  assert.equal(failFrame.type, "cluster-host-failover");
+  assert.equal(failFrame.failedNodeId, webGreen.nodeId);
+  assert.equal(failFrame.reason, "node-offline");
+  assert.equal(failFrame.remainingWebNodes, 1);
+
+  const vFailover = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vFailover.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken,
+    viewerSeedHex: "33".repeat(32),
+  });
+  assert.equal(vFailover.serverWs.sent.at(-1).type, "cluster-joined");
+  assert.equal(vFailover.serverWs.sent.at(-1).targetNodeId, webBlue.nodeId);
+
+  // Mark webBlue draining -> new viewer gets host-offline + close 1000
+  await h.send(blueConn.serverWs, { type: "cluster-node-state", draining: true });
+  const vNoNodes = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vNoNodes.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken,
+    viewerSeedHex: "44".repeat(32),
+  });
+  assert.equal(vNoNodes.serverWs.sent.at(-1).type, "host-offline");
+  assert.equal(vNoNodes.serverWs.closeCode, 1000);
+});
+
+test("single-use enrollment relay enforces Origin, knock proof, single joiner, signal relay, burn, and TTL expiry alarm", async () => {
+  const T0 = 1_780_000_000_000;
+  const { enrollId, enrollSecret } = generateEnrollmentSecret();
+  const { enrollKnockToken, enrollKnockHash } = computeEnrollKnockPair(enrollSecret);
+  const sharedBackingStore = new Map();
+  const h = createHarness({}, null, { startTime: T0, backingStore: sharedBackingStore });
+
+  // 1. Both controller and joiner enforce HOST_ALLOWED_ORIGINS (viewer origin rejected with 403)
+  const viewerOriginCtrl = await h.connect({
+    enrollId,
+    role: "controller",
+    origin: "https://live-staging.phx.page",
+  });
+  assert.equal(viewerOriginCtrl.res.status, 403);
+
+  const viewerOriginJoiner = await h.connect({
+    enrollId,
+    role: "joiner",
+    origin: "https://live-staging.phx.page",
+  });
+  assert.equal(viewerOriginJoiner.res.status, 403);
+
+  const badEnrollId = await h.connect({ enrollId: "enr_INVALID", role: "controller" });
+  assert.equal(badEnrollId.res.status, 400);
+
+  // 2. Controller opens enrollment session with ttlMs clamped into 10_000..300_000
+  const ctrl = await h.connect({ enrollId, role: "controller" });
+  assert.equal(ctrl.res.status, 101);
+  assert.equal(h.routedRooms.at(-1), `enroll:${enrollId}`);
+
+  await h.send(ctrl.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash,
+    ttlMs: 999_999, // clamped to ENROLL_MAX_TTL_MS = 300_000
+  });
+  const ready = ctrl.serverWs.sent.at(-1);
+  assert.equal(ready.type, "enroll-ready");
+  assert.equal(ready.enrollId, enrollId);
+  assert.equal(ready.expiresAt, T0 + ENROLL_MAX_TTL_MS);
+  assert.deepEqual(ready.iceServers, DEFAULT_ICE_SERVERS);
+  assert.equal(h.ctx.alarmAt, T0 + ENROLL_MAX_TTL_MS);
+
+  // 3. Joiner with wrong knock token is rejected (unauthorized + 1008)
+  const badJoiner = await h.connect({ enrollId, role: "joiner" });
+  assert.equal(badJoiner.res.status, 101);
+  await h.send(badJoiner.serverWs, {
+    type: "enroll-join",
+    enrollKnockToken: "f".repeat(128),
+  });
+  assert.equal(badJoiner.serverWs.sent.at(-1).code, "unauthorized");
+  assert.equal(badJoiner.serverWs.closeCode, 1008);
+
+  // 4. Legitimate joiner joins -> both sides notified
+  const joiner = await h.connect({ enrollId, role: "joiner" });
+  assert.equal(joiner.res.status, 101);
+  await h.send(joiner.serverWs, {
+    type: "enroll-join",
+    enrollKnockToken,
+  });
+  assert.deepEqual(joiner.serverWs.sent.at(-1), {
+    type: "enroll-joined",
+    enrollId,
+    iceServers: DEFAULT_ICE_SERVERS,
+  });
+  assert.deepEqual(ctrl.serverWs.sent.at(-1), {
+    type: "enroll-peer-joined",
+    enrollId,
+  });
+
+  // Second concurrent joiner rejected (max 1 active joiner)
+  const secondJoiner = await h.connect({ enrollId, role: "joiner" });
+  await h.send(secondJoiner.serverWs, {
+    type: "enroll-join",
+    enrollKnockToken,
+  });
+  assert.equal(secondJoiner.serverWs.sent.at(-1).code, "enroll_full");
+  assert.equal(secondJoiner.serverWs.closeCode, 1008);
+
+  // 5. Bidirectional sanitized signal relay (offer/answer/candidate)
+  await h.send(ctrl.serverWs, {
+    type: "signal",
+    payload: { type: "offer", sdp: "v=0-enroll-offer", junk: true },
+  });
+  assert.deepEqual(joiner.serverWs.sent.at(-1), {
+    type: "signal",
+    from: "controller",
+    payload: { type: "offer", sdp: "v=0-enroll-offer" },
+  });
+
+  await h.send(joiner.serverWs, {
+    type: "signal",
+    payload: { type: "answer", sdp: "v=0-enroll-answer", evil: 1 },
+  });
+  assert.deepEqual(ctrl.serverWs.sent.at(-1), {
+    type: "signal",
+    from: "joiner",
+    payload: { type: "answer", sdp: "v=0-enroll-answer" },
+  });
+
+  await h.send(joiner.serverWs, {
+    type: "signal",
+    payload: { type: "candidate", candidate: { candidate: "cand-1", sdpMid: "0", sdpMLineIndex: 0 } },
+  });
+  assert.deepEqual(ctrl.serverWs.sent.at(-1), {
+    type: "signal",
+    from: "joiner",
+    payload: { type: "candidate", candidate: { candidate: "cand-1", sdpMid: "0", sdpMLineIndex: 0 } },
+  });
+
+  // Joiner cannot burn
+  await h.send(joiner.serverWs, { type: "enroll-burn" });
+  assert.equal(joiner.serverWs.sent.at(-1).code, "unauthorized");
+
+  // 6. Controller burns enrollment -> closes both sockets cleanly (1000) and persists burned = true
+  await h.send(ctrl.serverWs, { type: "enroll-burn" });
+  assert.equal(ctrl.serverWs.closed, true);
+  assert.equal(ctrl.serverWs.closeCode, 1000);
+  assert.equal(joiner.serverWs.closed, true);
+  assert.equal(joiner.serverWs.closeCode, 1000);
+
+  // 7. Permanent rejection after burn even on a fresh DO wake (cold cache, persisted storage only)
+  const hCold = createHarness({}, null, { startTime: T0 + 5_000, backingStore: sharedBackingStore });
+  const afterBurn = await hCold.connect({ enrollId, role: "joiner" });
+  assert.equal(afterBurn.serverWs.sent.at(-1).code, "enroll_expired");
+  assert.equal(afterBurn.serverWs.closeCode, 1008);
+
+  // 8. TTL alarm test on a fresh enrollment session (clamped min TTL = 10_000)
+  const gen2 = generateEnrollmentSecret();
+  const pair2 = computeEnrollKnockPair(gen2.enrollSecret);
+  const h2 = createHarness({}, null, { startTime: T0 });
+  const ctrl2 = await h2.connect({ enrollId: gen2.enrollId, role: "controller" });
+  await h2.send(ctrl2.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: pair2.enrollKnockHash,
+    ttlMs: 1_000, // clamped to ENROLL_MIN_TTL_MS = 10_000
+  });
+  assert.equal(ctrl2.serverWs.sent.at(-1).expiresAt, T0 + ENROLL_MIN_TTL_MS);
+
+  h2.advanceTime(ENROLL_MIN_TTL_MS);
+  await h2.runAlarm();
+  assert.equal(ctrl2.serverWs.closed, true);
+  assert.equal(ctrl2.serverWs.closeCode, 1008);
+  assert.equal(ctrl2.serverWs.sent.at(-1).code, "enroll_expired");
+
+  // Reconnect after alarm expiry permanently rejected
+  const postExpiry = await h2.connect({ enrollId: gen2.enrollId, role: "controller" });
+  assert.equal(postExpiry.serverWs.sent.at(-1).code, "enroll_expired");
+  assert.equal(postExpiry.serverWs.closeCode, 1008);
+
+  // 9. CLAUDE-9: Unburned joiner disconnect sends enroll-peer-left to controller so controller resets its pc
+  const gen3 = generateEnrollmentSecret();
+  const pair3 = computeEnrollKnockPair(gen3.enrollSecret);
+  const h3 = createHarness({}, null, { startTime: T0 });
+  const ctrl3 = await h3.connect({ enrollId: gen3.enrollId, role: "controller" });
+  await h3.send(ctrl3.serverWs, { type: "enroll-open", enrollKnockHash: pair3.enrollKnockHash });
+  const join3 = await h3.connect({ enrollId: gen3.enrollId, role: "joiner" });
+  await h3.send(join3.serverWs, { type: "enroll-join", enrollKnockToken: pair3.enrollKnockToken });
+  h3.disconnect(join3.serverWs);
+  assert.equal(ctrl3.serverWs.sent.at(-1).type, "enroll-peer-left");
+  assert.equal(ctrl3.serverWs.sent.at(-1).enrollId, gen3.enrollId);
+});
+
+test("HIGH-1 role serveWeb guard, HIGH-5 pipelined auth lock, control-only updates, and per-DO ML-DSA rate limit", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const h = createHarness({}, null, { startTime: T0 });
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  assert.equal(canServeWebRole("web"), true);
+  assert.equal(canServeWebRole("control"), true);
+  assert.equal(canServeWebRole("db"), false);
+  assert.equal(canServeWebRole("worker"), false);
+
+  const control = fx.createNode({ label: "control-1", role: "control", variant: "primary" });
+  const dbNode = fx.createNode({ label: "db-1", role: "db", variant: "primary" });
+  const workerNode = fx.createNode({ label: "worker-1", role: "worker", variant: "primary" });
+  const webNode = fx.createNode({ label: "web-1", role: "web", variant: "blue" });
+
+  const ctrlConn = await authClusterNode(h, clusterId, control, { serveWeb: false, viewerKnockHash });
+  const dbConn = await authClusterNode(h, clusterId, dbNode, { serveWeb: true });
+  const workerConn = await authClusterNode(h, clusterId, workerNode, { serveWeb: true });
+
+  // HIGH-1: db and worker nodes MUST NOT become serveWeb even if they pass serveWeb: true
+  const dbTopo = dbConn.serverWs.sent.at(-1);
+  assert.equal(dbTopo.nodes.find((n) => n.nodeId === dbNode.nodeId).serveWeb, false);
+  const workerTopo = workerConn.serverWs.sent.at(-1);
+  assert.equal(workerTopo.nodes.find((n) => n.nodeId === workerNode.nodeId).serveWeb, false);
+
+  // db/worker trying cluster-node-state { serveWeb: true } gets forbidden
+  await h.send(dbConn.serverWs, { type: "cluster-node-state", serveWeb: true });
+  assert.equal(dbConn.serverWs.sent.at(-1).code, "forbidden");
+  await h.send(workerConn.serverWs, { type: "cluster-node-state", serveWeb: true });
+  assert.equal(workerConn.serverWs.sent.at(-1).code, "forbidden");
+
+  // Viewer cannot be routed to db/worker -> host-offline
+  const v0 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v0.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.equal(v0.serverWs.sent.at(-1).type, "host-offline");
+
+  // HIGH-5: Non-control web node cannot call cluster-policy-update or cluster-revocation-update
+  const webConn = await authClusterNode(h, clusterId, webNode, { serveWeb: true });
+  const policy1 = signRoutingPolicy(fx.rootSec, fx.rootPub, { policyEpoch: 1, updatedAt: T0 });
+  const rev1 = signRevocationList(fx.rootSec, fx.rootPub, { epoch: 1, revokedNodeIds: [], updatedAt: T0 });
+  await h.send(webConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy1 });
+  assert.equal(webConn.serverWs.sent.at(-1).code, "forbidden");
+  await h.send(webConn.serverWs, { type: "cluster-revocation-update", revocationList: rev1 });
+  assert.equal(webConn.serverWs.sent.at(-1).code, "forbidden");
+
+  // HIGH-5: Tampered policy signature from control node rejects AND closes 1008
+  const tamperedPolicy = {
+    payload: { ...policy1.payload, activeVariant: "green" },
+    sigB64: policy1.sigB64,
+  };
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: tamperedPolicy });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "policy_rejected");
+  assert.equal(ctrlConn.serverWs.closeCode, 1008);
+
+  // HIGH-5: Pipelined concurrent cluster-node-auth frames on the same socket reject second immediately with 1008
+  const slowStore = new Map();
+  let releaseGet;
+  const hPipe = createHarness({}, null, { startTime: T0, backingStore: slowStore });
+  const origGet = hPipe.ctx.storage.get;
+  let firstGetPaused = false;
+  hPipe.ctx.storage.get = async (k) => {
+    if (!firstGetPaused) {
+      firstGetPaused = true;
+      await new Promise((r) => { releaseGet = r; });
+    }
+    return origGet(k);
+  };
+  const pipeConn = await hPipe.connect({ clusterId, role: "node" });
+  const pipeChal = pipeConn.serverWs.sent.at(-1);
+  const pipeSig = signChallenge(webNode.sec, {
+    purpose: "signal-node-auth",
+    clusterId,
+    nodeId: webNode.nodeId,
+    nonce: pipeChal.nonce,
+    ts: T0,
+  });
+  const p1 = hPipe.send(pipeConn.serverWs, {
+    type: "cluster-node-auth",
+    cert: webNode.cert,
+    challengeSigB64: pipeSig,
+    ts: T0,
+    serveWeb: true,
+  });
+  // Second pipelined auth frame while first is awaiting storage
+  await hPipe.send(pipeConn.serverWs, {
+    type: "cluster-node-auth",
+    cert: webNode.cert,
+    challengeSigB64: pipeSig,
+    ts: T0,
+    serveWeb: true,
+  });
+  assert.equal(pipeConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(pipeConn.serverWs.closeCode, 1008);
+  releaseGet();
+  await p1;
+
+  // HIGH-5: Per-DO ML-DSA verification rate limiter (MAX_MLDSA_VERIFIES_PER_WINDOW = 20 / 10s)
+  const hRate = createHarness({}, null, { startTime: T0 });
+  let rateLimitedHit = false;
+  for (let i = 0; i < MAX_MLDSA_VERIFIES_PER_WINDOW + 5; i++) {
+    const c = await hRate.connect({ clusterId, role: "node" });
+    if (c.res.status !== 101) continue;
+    await hRate.send(c.serverWs, {
+      type: "cluster-node-auth",
+      cert: { payload: {}, sigB64: "bad" },
+      challengeSigB64: "bad",
+      ts: T0,
+    });
+    if (c.serverWs.sent.at(-1)?.code === "rate_limited") {
+      rateLimitedHit = true;
+      assert.equal(c.serverWs.closeCode, 1008);
+      break;
+    }
+  }
+  assert.equal(rateLimitedHit, true, "Per-DO ML-DSA rate limiter must trip after 20 verifies in 10s");
+
+  // Budget resets after MLDSA_RATE_WINDOW_MS
+  hRate.advanceTime(MLDSA_RATE_WINDOW_MS + 1);
+  const afterReset = await authClusterNode(hRate, clusterId, control, { serveWeb: false, viewerKnockHash });
+  assert.equal(afterReset.serverWs.sent.some((m) => m.type === "cluster-node-ready"), true);
+});
+
+test("CLAUDE-4 signed monotonic viewerKeyPolicy, viewerKeyEpoch routing gate, key rotation kick, and CLAUDE-6 readyForWeb", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const h = createHarness({}, null, { startTime: T0 });
+  const clusterId = fx.root.clusterId;
+
+  const key1 = "viewer_secret_epoch_1_0123456789abcdef";
+  const key2 = "viewer_secret_epoch_2_fedcba9876543210";
+  const kp1 = computeClusterKnockPair(clusterId, key1);
+  const kp2 = computeClusterKnockPair(clusterId, key2);
+
+  const vkp1 = signTestViewerKeyPolicy(fx.rootSec, fx.rootPub, {
+    clusterId,
+    keyEpoch: 1,
+    viewerKnockHash: kp1.viewerKnockHash,
+    updatedAt: T0,
+  });
+  const vkp2 = signTestViewerKeyPolicy(fx.rootSec, fx.rootPub, {
+    clusterId,
+    keyEpoch: 2,
+    viewerKnockHash: kp2.viewerKnockHash,
+    updatedAt: T0 + 1000,
+  });
+
+  // Direct verifyViewerKeyPolicy checks
+  assert.equal(verifyViewerKeyPolicy(vkp1, { expectedClusterId: clusterId, currentEpoch: 0 }).ok, true);
+  assert.equal(
+    verifyViewerKeyPolicy(vkp1, { expectedClusterId: clusterId, currentEpoch: 1, requireStrictlyNewer: true }).ok,
+    false
+  );
+  assert.equal(
+    verifyViewerKeyPolicy({ payload: { ...vkp1.payload, keyEpoch: 9 }, sigB64: vkp1.sigB64 }, { expectedClusterId: clusterId }).ok,
+    false
+  );
+
+  const control = fx.createNode({ label: "control-1", role: "control", variant: "primary" });
+  const web1 = fx.createNode({ label: "web-1", role: "web", variant: "blue" });
+
+  const ctrlConn = await authClusterNode(h, clusterId, control, {
+    serveWeb: false,
+    viewerKeyPolicy: vkp1,
+  });
+  assert.deepEqual(ctrlConn.serverWs.sent.find((m) => m.type === "cluster-node-ready").viewerKeyPolicy, vkp1);
+
+  // CLAUDE-6: Node connects with readyForWeb: false -> NOT routable until cluster-node-state { serveWeb: true }
+  const webConn = await authClusterNode(h, clusterId, web1, {
+    serveWeb: true,
+    readyForWeb: false,
+    viewerKeyEpoch: 1,
+  });
+  const earlyViewer = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(earlyViewer.serverWs, { type: "cluster-viewer-join", knockToken: kp1.knockToken });
+  assert.equal(earlyViewer.serverWs.sent.at(-1).type, "host-offline", "readyForWeb=false node must not receive viewers yet");
+
+  // Once P2pHost is ready, node announces serveWeb: true
+  await h.send(webConn.serverWs, { type: "cluster-node-state", serveWeb: true });
+  const v1 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v1.serverWs, { type: "cluster-viewer-join", knockToken: kp1.knockToken });
+  const v1Joined = v1.serverWs.sent.at(-1);
+  assert.equal(v1Joined.type, "cluster-joined");
+  assert.equal(v1Joined.targetNodeId, web1.nodeId);
+
+  // Compact topology check (CLAUDE-12): routine viewer join topology omits full signed policies
+  const routineTopo = ctrlConn.serverWs.sent.at(-1);
+  assert.equal(routineTopo.type, "cluster-topology");
+  assert.equal(routineTopo.viewerKeyEpoch, 1);
+  assert.equal(routineTopo.routingPolicy, undefined);
+  assert.equal(routineTopo.revocationList, undefined);
+
+  // Control rotates to signed viewerKeyPolicy epoch 2 -> kicks v1 with 1008 and notifies web1 peer-left!
+  await h.send(ctrlConn.serverWs, { type: "cluster-viewer-knock-update", viewerKeyPolicy: vkp2 });
+  assert.equal(v1.serverWs.closed, true);
+  assert.equal(v1.serverWs.closeCode, 1008);
+  assert.equal(v1.serverWs.sent.at(-1).code, "viewer_key_rotated");
+  assert.equal(webConn.serverWs.sent.some((m) => m.type === "peer-left" && m.peerId === v1Joined.peerId), true);
+  assert.equal(ctrlConn.serverWs.sent.some((m) => m.type === "cluster-viewer-knock-ok" && m.keyEpoch === 2), true);
+
+  // Rollback to epoch 1 and downgrade to unsigned viewerKnockHash are both rejected!
+  await h.send(ctrlConn.serverWs, { type: "cluster-viewer-knock-update", viewerKeyPolicy: vkp1 });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "viewer_key_rejected");
+  await h.send(ctrlConn.serverWs, { type: "cluster-viewer-knock-update", viewerKnockHash: kp1.viewerKnockHash });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "viewer_key_rejected");
+
+  // Viewer with epoch-2 key cannot route to web1 while web1 is still on viewerKeyEpoch: 1!
+  const v2StaleNode = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v2StaleNode.serverWs, { type: "cluster-viewer-join", knockToken: kp2.knockToken });
+  assert.equal(v2StaleNode.serverWs.sent.at(-1).type, "host-offline");
+
+  // web1 upgrades to viewerKeyEpoch: 2 -> epoch-2 viewer now connects cleanly (and preserves serveWeb: true!)
+  await h.send(webConn.serverWs, { type: "cluster-node-state", viewerKeyEpoch: 2 });
+  const v2Ok = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v2Ok.serverWs, { type: "cluster-viewer-join", knockToken: kp2.knockToken });
+  assert.equal(v2Ok.serverWs.sent.at(-1).type, "cluster-joined");
+  assert.equal(v2Ok.serverWs.sent.at(-1).targetNodeId, web1.nodeId);
+
+  // Reattach signaling socket for live viewer succeeds without emitting duplicate peer-joined
+  const peerJoinedCountBefore = webConn.serverWs.sent.filter((m) => m.type === "peer-joined").length;
+  const reattachWs = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(reattachWs.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken: kp2.knockToken,
+    reattach: true,
+    currentTargetNodeId: web1.nodeId,
+  });
+  assert.equal(reattachWs.serverWs.sent.at(-1).type, "cluster-reattached");
+  assert.equal(webConn.serverWs.sent.filter((m) => m.type === "peer-joined").length, peerJoinedCountBefore);
+});
+
+test("MEDIUM-1 DO alarm expired-node eviction, MEDIUM-3 storage fail-closed, CLAUDE-7 per-node viewer cap, CLAUDE-11 skew, and CLAUDE-16 reroute safety", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  // 1. CLAUDE-11: 5 min clock skew tolerance on notBefore and challenge age, zero expiry grace
+  const skewedNode = fx.createNode({ label: "skew-web", role: "web", variant: "blue", issuedAt: T0, ttlMs: 600_000 });
+  assert.equal(
+    verifyNodeCertificate(skewedNode.cert, { expectedClusterId: clusterId, now: T0 - 250_000 }).ok,
+    true,
+    "notBefore within 5 min clock skew must pass"
+  );
+  assert.equal(
+    verifyNodeCertificate(skewedNode.cert, { expectedClusterId: clusterId, now: T0 + 600_001 }).ok,
+    false,
+    "expiresAt must remain strictly zero-grace"
+  );
+  const chalSig = signChallenge(skewedNode.sec, {
+    purpose: "signal-node-auth",
+    clusterId,
+    nodeId: skewedNode.nodeId,
+    nonce: "a".repeat(64),
+    ts: T0,
+  });
+  assert.equal(
+    verifyChallenge(chalSig, skewedNode.pub, {
+      purpose: "signal-node-auth",
+      clusterId,
+      nodeId: skewedNode.nodeId,
+      nonce: "a".repeat(64),
+      ts: T0,
+      now: T0 + 250_000,
+    }).ok,
+    true,
+    "challenge within 5 min maxAgeMs must pass"
+  );
+
+  // 2. MEDIUM-1: DO alarm schedules for certExpiresAt and evicts expired node + fails over viewer
+  const h = createHarness({}, null, { startTime: T0 });
+  const control = fx.createNode({ label: "ctrl", role: "control", variant: "primary", ttlMs: 3_600_000 });
+  const shortWeb = fx.createNode({ label: "short-web", role: "web", variant: "blue", ttlMs: 25_000 });
+  const longWeb = fx.createNode({ label: "long-web", role: "web", variant: "green", ttlMs: 3_600_000 });
+
+  const ctrlConn = await authClusterNode(h, clusterId, control, { serveWeb: false, viewerKnockHash });
+  const shortConn = await authClusterNode(h, clusterId, shortWeb, { serveWeb: true });
+  await authClusterNode(h, clusterId, longWeb, { serveWeb: true });
+  assert.equal(h.ctx.alarmAt, shortWeb.cert.payload.expiresAt + 1);
+
+  const vOnShort = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vOnShort.serverWs, { type: "cluster-viewer-join", knockToken, requestedVariant: "blue" });
+  assert.equal(vOnShort.serverWs.sent.at(-1).targetNodeId, shortWeb.nodeId);
+
+  h.advanceTime(25_001);
+  const reaped = await h.runAlarm();
+  assert.equal(reaped, 1);
+  assert.equal(shortConn.serverWs.closed, true);
+  assert.equal(shortConn.serverWs.closeCode, 1008);
+  assert.equal(vOnShort.serverWs.sent.at(-1).type, "cluster-host-failover");
+  assert.equal(vOnShort.serverWs.sent.at(-1).remainingWebNodes, 1);
+
+  // 3. CLAUDE-7: MAX_VIEWERS_PER_NODE = 10 skips full node (blue1) and overflows to blue2
+  const blue1 = fx.createNode({ label: "blue-1", role: "web", variant: "blue", issuedAt: h.getNow(), ttlMs: 3_600_000 });
+  const blue2 = fx.createNode({ label: "blue-2", role: "web", variant: "blue", issuedAt: h.getNow(), ttlMs: 3_600_000 });
+  await authClusterNode(h, clusterId, blue1, { serveWeb: true });
+  const capPolicy = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 1,
+    mode: "blue-green",
+    activeVariant: "blue",
+    updatedAt: h.getNow(),
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: capPolicy });
+
+  // Fill blue1 to MAX_VIEWERS_PER_NODE (10)
+  for (let i = 0; i < MAX_VIEWERS_PER_NODE; i++) {
+    const vc = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+    await h.send(vc.serverWs, { type: "cluster-viewer-join", knockToken, requestedVariant: "blue" });
+    assert.equal(vc.serverWs.sent.at(-1).targetNodeId, blue1.nodeId);
+  }
+  // 11th viewer with only blue1 full (longWeb is green) overflows to longWeb!
+  const v11 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v11.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.equal(v11.serverWs.sent.at(-1).type, "cluster-joined");
+  assert.equal(v11.serverWs.sent.at(-1).targetNodeId, longWeb.nodeId);
+
+  // Add blue2 -> next blue-requested viewer goes to blue2 because blue1 is capped at 10
+  await authClusterNode(h, clusterId, blue2, { serveWeb: true });
+  const v12 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v12.serverWs, { type: "cluster-viewer-join", knockToken, requestedVariant: "blue" });
+  assert.equal(v12.serverWs.sent.at(-1).targetNodeId, blue2.nodeId);
+
+  // 4. CLAUDE-16: manual-pin reroute does NOT kick viewers on healthy fallback when pinned node is offline,
+  //    and reroute returns early without kicking viewers when 0 healthy web nodes exist.
+  const offlinePinId = fx.createNode({ label: "offline-pin", role: "web", variant: "blue", issuedAt: h.getNow() }).nodeId;
+  const offlinePinPolicy = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 2,
+    mode: "manual-pin",
+    activeVariant: "blue",
+    pinnedNodeId: offlinePinId,
+    updatedAt: h.getNow() + 10,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: offlinePinPolicy });
+  await h.send(ctrlConn.serverWs, { type: "cluster-reroute-viewers" });
+  assert.equal(v12.serverWs.closed, false, "Healthy viewer must NOT be kicked when manual-pin target is offline");
+
+  // CLAUDE-16: sticky=false uses fresh random seed in selectRouteTarget
+  const nonStickyPolicy = {
+    mode: "ab-weighted",
+    clusterId,
+    weights: { blue: 50, green: 50 },
+    sticky: false,
+  };
+  const seenVariants = new Set();
+  for (let i = 0; i < 40; i++) {
+    const picked = selectRouteTarget(
+      nonStickyPolicy,
+      [
+        { nodeId: blue1.nodeId, variant: "blue", viewerCount: 0 },
+        { nodeId: longWeb.nodeId, variant: "green", viewerCount: 0 },
+      ],
+      { viewerSeedHex: "fixed-seed-same-every-call" }
+    );
+    seenVariants.add(picked.variant);
+  }
+  assert.equal(seenVariants.size, 2, "sticky=false must distribute across variants even with identical viewerSeedHex");
+
+  // 5. MEDIUM-3: Storage failure fails closed (1011 / 503) WITHOUT poisoning cache!
+  const hFail = createHarness({}, null, { startTime: T0 });
+  const backingGet = hFail.ctx.storage.get;
+  let shouldFailStorage = true;
+  hFail.ctx.storage.get = async (k) => {
+    if (shouldFailStorage) throw new Error("Simulated DO storage outage");
+    return backingGet(k);
+  };
+  const failConn = await authClusterNode(hFail, clusterId, control, { serveWeb: false });
+  assert.equal(failConn.serverWs.sent.at(-1).code, "storage_error");
+  assert.equal(failConn.serverWs.closeCode, 1011);
+
+  // Once storage recovers, cache was NOT poisoned with empty state
+  shouldFailStorage = false;
+  await hFail.ctx.storage.put("clusterViewerKnockHash", viewerKnockHash);
+  const recoverConn = await authClusterNode(hFail, clusterId, control, { serveWeb: true });
+  assert.equal(recoverConn.serverWs.sent.some((m) => m.type === "cluster-node-ready"), true);
+  const recoverViewer = await hFail.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await hFail.send(recoverViewer.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.equal(recoverViewer.serverWs.sent.at(-1).type, "cluster-joined");
+
+  // Enroll storage outage returns 503 fail-closed
+  const hEnrollFail = createHarness({}, null, { startTime: T0 });
+  hEnrollFail.ctx.storage.get = async () => { throw new Error("Simulated storage outage"); };
+  const enrollGen = generateEnrollmentSecret();
+  const enrollOutageRes = await hEnrollFail.connect({ enrollId: enrollGen.enrollId, role: "controller" });
+  assert.equal(enrollOutageRes.res.status, 503);
 });

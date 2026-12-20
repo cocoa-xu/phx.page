@@ -391,6 +391,13 @@ const flyDownloadBadge = $("fly-download-badge");
 const flyLaunchCmdEl = $("fly-launch-cmd");
 const btnFlyCopyCmd = $("btn-fly-copy-cmd");
 
+const btnClusterConsole = $("btn-cluster-console");
+const clusterBtnLabel = $("cluster-btn-label");
+const clusterBtnDot = $("cluster-btn-dot");
+const clusterConsoleModal = $("cluster-console-modal");
+const clusterConsoleRoot = $("cluster-console-root");
+const clusterJoinModal = $("cluster-join-modal");
+
 let pendingExternalImport = null;
 let externalImportHandled = false;
 
@@ -4525,6 +4532,7 @@ async function teardownActiveVm({ skipOpfsFlush = false } = {}) {
     currentOpfsWorkspaceTask = Promise.resolve();
     currentOpfsInitOnlyPromise = Promise.resolve();
     p2pHostInstance?.setVm(null);
+    clusterManagerInstance?.setVm(null);
 
     if (skipOpfsFlush) {
       try { prevWdb?.dispose?.(); } catch {}
@@ -5722,6 +5730,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     previewHistory.reset("/");
     syncPreviewAddressBarUi({ forceInput: true });
     p2pHostInstance?.setVm(vm);
+    clusterManagerInstance?.setVm(vm);
     const dataDiskState = Array.isArray(nextVm.disks)
       ? nextVm.disks.find((d) => d && d.index === 2) || null
       : null;
@@ -8881,6 +8890,8 @@ function isAnyOtherModalOpen() {
       isDbResetModalOpen() ||
       isHexPickerModalOpen() ||
       isFlyGraduateModalOpen() ||
+      isClusterConsoleOpen() ||
+      isClusterJoinDialogOpen() ||
       isP2pShareModalOpen() ||
       isAiSettingsModalOpen() ||
       (mountModal && !mountModal.classList.contains("hidden")) ||
@@ -8971,6 +8982,16 @@ window.addEventListener("keydown", (ev) => {
     if (isHexPickerModalOpen()) {
       ev.preventDefault();
       closeHexPickerModal();
+      return;
+    }
+    if (isClusterJoinDialogOpen()) {
+      ev.preventDefault();
+      clusterJoinDialogInstance?.hide();
+      return;
+    }
+    if (isClusterConsoleOpen()) {
+      ev.preventDefault();
+      closeClusterConsoleModal();
       return;
     }
     if (isFlyGraduateModalOpen()) {
@@ -9909,6 +9930,28 @@ function clearAllInMemoryApiKeys() {
   syncKeyPill();
 }
 
+function hasUnlockedClusterVault() {
+  if (!clusterManagerInstance) return false;
+  try {
+    const st = clusterManagerInstance.getState();
+    const vs = st?.vaultStatus;
+    return Boolean((st?.clusters && st.clusters.length > 0) || (vs && vs.mode === "encrypted_idb" && !vs.locked));
+  } catch {
+    return false;
+  }
+}
+
+async function lockAndClearClusterVault() {
+  if (!clusterManagerInstance) return false;
+  const hadVault = hasUnlockedClusterVault();
+  try {
+    closeClusterConsoleModal();
+    clusterJoinDialogInstance?.hide();
+    await clusterManagerInstance.lockEncryptedVault();
+  } catch {}
+  return hadVault;
+}
+
 function showUntrustedImportConfirmation({ title, desc, summaryLines, onConfirm, myGen }) {
   pendingExternalImport = { onConfirm, myGen };
   untrustedImportTitle.textContent = title;
@@ -9924,13 +9967,18 @@ function showUntrustedImportConfirmation({ title, desc, summaryLines, onConfirm,
           : "An unsaved AI API key draft is currently in this tab and will be cleared before applying this import."
       );
     }
+    if (hasUnlockedClusterVault()) {
+      notes.push(
+        "Unlocked in-memory cluster keys in this tab will be locked and cleared before applying this import."
+      );
+    }
     if (activeMountInfo) {
       notes.push(
         `Mounted local folder "${activeMountInfo.name}" (${activeMountInfo.readOnly ? "RO" : "RW"}) at /mnt/local will be automatically unmounted before applying this import.`
       );
     }
     if (notes.length > 0) {
-      notes.push("Reload this tab before re-entering API keys.");
+      notes.push("Reload this tab before re-entering API keys or unlocking your cluster vault.");
       untrustedImportKeyNote.textContent = notes.join(" ");
       untrustedImportKeyNote.classList.remove("hidden");
     } else {
@@ -9964,12 +10012,19 @@ async function confirmUntrustedImport() {
   if (!pending || pending.myGen !== bootGen) return;
   const hadKeys = hasInMemoryApiKeys();
   clearAllInMemoryApiKeys();
+  const hadClusterVault = await lockAndClearClusterVault();
   stopP2pShare({ closeModal: true });
   setP2pApprovalMode("approval");
   if (hadKeys) {
     addAgentLog(
       "status",
       "Cleared in-memory AI API keys before applying untrusted import. Reload this tab before re-entering API keys."
+    );
+  }
+  if (hadClusterVault) {
+    addAgentLog(
+      "status",
+      "Locked cluster vault and cleared in-memory cluster keys before applying untrusted import."
     );
   }
   try {
@@ -10275,6 +10330,7 @@ async function importExsUrl(rawUrl, expectedGen = bootGen) {
     const text = new TextDecoder().decode(buf);
     if (expectedGen !== bootGen) return;
     const hadKeys = hasInMemoryApiKeys();
+    const hadClusterVault = await lockAndClearClusterVault();
     stopP2pShare({ closeModal: true });
     setP2pApprovalMode("approval");
     if (hadKeys) {
@@ -10282,6 +10338,12 @@ async function importExsUrl(rawUrl, expectedGen = bootGen) {
       addAgentLog(
         "status",
         "Cleared in-memory AI API keys before applying remote .exs import. Reload this tab before re-entering API keys."
+      );
+    }
+    if (hadClusterVault) {
+      addAgentLog(
+        "status",
+        "Locked cluster vault and cleared in-memory cluster keys before applying remote .exs import."
       );
     }
     if (activeMount || activeMountInfo || unmountInFlightPromise) {
@@ -11118,6 +11180,7 @@ renderP2pShareUi(p2pLastState);
 window.addEventListener("pagehide", (ev) => {
   p2pCancelGen++;
   p2pHostInstance?.stop();
+  clusterManagerInstance?.disconnectCluster();
   if (ev.persisted && (opfsLockOwned || isPersistentOpfsActive())) {
     opfsReleasedOnPagehide = true;
     bootGen++;
@@ -11284,6 +11347,158 @@ btnFlyCopyCmd?.addEventListener("click", async () => {
   }, 1800);
 });
 
+// ---- Post-Quantum Cluster Console & Node Enrollment ----
+let clusterSuitePromise = null;
+let clusterManagerInstance = null;
+let clusterConsoleInstance = null;
+let clusterJoinDialogInstance = null;
+
+function isClusterConsoleOpen() {
+  return Boolean(clusterConsoleModal && !clusterConsoleModal.classList.contains("hidden"));
+}
+
+function isClusterJoinDialogOpen() {
+  return Boolean(clusterJoinModal && !clusterJoinModal.classList.contains("hidden"));
+}
+
+function closeClusterConsoleModal() {
+  clusterConsoleInstance?.close();
+  clusterConsoleModal?.classList.add("hidden");
+}
+
+function getClusterSuite() {
+  if (!clusterSuitePromise) {
+    clusterSuitePromise = Promise.all([
+      import("/cluster_manager.js"),
+      import("/cluster_console.js"),
+      import("/p2p_host.js"),
+      import("/cluster_crypto.js"),
+    ])
+      .then(async ([mgrMod, consoleMod, hostMod, cryptoMod]) => {
+        const manager = mgrMod.createClusterManager({
+          signalUrl: P2P_SIGNAL_URL,
+          shareOrigin: P2P_SHARE_ORIGIN,
+          ideOrigin: window.location.origin,
+          createP2pHost: (opts = {}) =>
+            hostMod.createP2pHost({
+              ...opts,
+              vm,
+              getVm: () => vm,
+              signalUrl: P2P_SIGNAL_URL,
+              shareOrigin: P2P_SHARE_ORIGIN,
+            }),
+          onStateChange: (st) => {
+            clusterConsoleInstance?.updateState(st);
+          },
+          onEnrollmentApprovalRequest: () => {
+            clusterConsoleInstance?.open();
+          },
+          onStatusLog: (line) => logVm(line),
+        });
+        clusterManagerInstance = manager;
+        manager.setVm(vm);
+        await manager.init();
+
+        if (clusterConsoleModal && clusterConsoleRoot) {
+          clusterConsoleInstance = consoleMod.createClusterConsole({
+            modalEl: clusterConsoleModal,
+            rootEl: clusterConsoleRoot,
+            manager,
+            topbarBtnEl: btnClusterConsole,
+            topbarDotEl: clusterBtnDot,
+            topbarLabelEl: clusterBtnLabel,
+          });
+          clusterConsoleInstance.updateState(manager.getState());
+        }
+        return { manager, console: clusterConsoleInstance, consoleMod, cryptoMod };
+      })
+      .catch((err) => {
+        clusterSuitePromise = null;
+        throw err;
+      });
+  }
+  return clusterSuitePromise;
+}
+
+async function openClusterConsoleModal() {
+  closeAllDropdowns();
+  setMachinePopoverOpen(false);
+  try {
+    const suite = await getClusterSuite();
+    suite.console?.open();
+  } catch (err) {
+    const msg = err?.message || String(err);
+    logVm(`[cluster] Failed to open Cluster Console (${msg})`);
+  }
+}
+
+btnClusterConsole?.addEventListener("click", () => {
+  void openClusterConsoleModal();
+});
+
+async function handleStartupClusterEnrollment() {
+  let hasJoin = false;
+  try {
+    hasJoin = new URLSearchParams(window.location.search).has("join");
+  } catch {
+    return;
+  }
+  if (!hasJoin) return;
+
+  const enrollmentHref = window.location.href;
+  // Strip #ek= and join query params immediately so secrets never remain in URL or history
+  try {
+    const clean = new URL(enrollmentHref);
+    clean.searchParams.delete("join");
+    clean.searchParams.delete("role");
+    clean.searchParams.delete("variant");
+    clean.searchParams.delete("label");
+    clean.hash = "";
+    window.history.replaceState(null, "", clean.pathname + clean.search);
+  } catch {}
+
+  try {
+    const { manager, consoleMod, cryptoMod } = await getClusterSuite();
+    const parsed = cryptoMod.parseEnrollmentLocation(enrollmentHref);
+    if (!parsed) return;
+
+    if (!clusterJoinDialogInstance && clusterJoinModal) {
+      clusterJoinDialogInstance = consoleMod.createClusterJoinDialog({
+        modalEl: clusterJoinModal,
+        onOpenConsole: () => void openClusterConsoleModal(),
+      });
+    }
+
+    if (!parsed.ok) {
+      clusterJoinDialogInstance?.show({});
+      clusterJoinDialogInstance?.setError(parsed.error || "Invalid enrollment link");
+      return;
+    }
+
+    clusterJoinDialogInstance?.show({
+      clusterId: parsed.clusterId,
+      role: parsed.role,
+      variant: parsed.variant,
+      label: parsed.label,
+    });
+
+    await manager.joinViaEnrollmentUrl(enrollmentHref, {
+      autoConnect: true,
+      onStatus: ({ detail }) => {
+        if (detail) clusterJoinDialogInstance?.setStatus(detail);
+      },
+      onSasReady: (sasCode) => {
+        clusterJoinDialogInstance?.setSasCode(sasCode);
+      },
+    });
+    clusterJoinDialogInstance?.setSuccess("Approved and connected as a live cluster node");
+  } catch (err) {
+    const msg = err?.message || String(err);
+    clusterJoinDialogInstance?.setError(msg);
+    logVm(`[cluster] Enrollment failed (${msg})`);
+  }
+}
+
 const exportDropdown = createDropdown($("export-dropdown"), {
   value: "",
   staticLabel: "Share",
@@ -11294,6 +11509,7 @@ const exportDropdown = createDropdown($("export-dropdown"), {
   onOpen: () => setMachinePopoverOpen(false),
   options: [
     { value: "p2p", label: "Share Live Preview (P2P)", sub: "Live WebRTC link & QR from this tab" },
+    { value: "cluster", label: "Cluster Console (PQC)", sub: "Multi-tab Blue/Green, A/B, and node enrollment" },
     { divider: true },
     { value: "repro", label: "Share Bug Repro Link", sub: "Compressed URL hash, zero server" },
     { value: "exs", label: "Export Single-File .exs", sub: "PhoenixPlayground runnable script" },
@@ -11304,6 +11520,7 @@ const exportDropdown = createDropdown($("export-dropdown"), {
   ],
   onChange: (act) => {
     if (act === "p2p") void openP2pShareModal({ autoStart: true });
+    else if (act === "cluster") void openClusterConsoleModal();
     else if (act === "repro") copyReproLink().catch((err) => addAgentLog("error", err.message));
     else if (act === "exs") exportPlaygroundExs().catch((err) => addAgentLog("error", err.message));
     else if (act === "zip") exportFullZip().catch((err) => addAgentLog("error", err.message));
@@ -11383,6 +11600,7 @@ document.addEventListener("visibilitychange", () => {
 // ---- Startup (Q3: Parallel SW bridge + preloaded manifest.json + versioned streaming Wasm compile) ----
 async function init() {
   initOpfsHandoffListener();
+  void handleStartupClusterEnrollment();
   renderShortcutsGrid();
   syncStorageBadge();
   syncKeyPill();

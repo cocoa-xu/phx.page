@@ -36,11 +36,25 @@ import {
   toUint8Array,
 } from "./p2p_protocol.js";
 
+import {
+  CLUSTER_ID_RE,
+  VALID_VARIANTS,
+  parseClusterShareLocation,
+  sha512Hex,
+} from "./cluster_crypto.js";
+
 const SW_CLAIM_TIMEOUT_MS = 1500;
 const SW_CLAIM_RELOAD_KEY = "phx_share_sw_claim_reload_ts";
 const SW_CLAIM_RELOAD_WINDOW_MS = 10000;
 const CONNECT_TIMEOUT_MS = 20000;
 const APPROVAL_WAIT_TIMEOUT_MS = 5 * 60 * 1000;
+const CLUSTER_SIGNAL_KEEPALIVE_MS = 25000;
+const CLUSTER_FAILOVER_RECONNECT_MS = 250;
+const CLUSTER_FAILOVER_ZERO_NODES_MS = 2000;
+const CLUSTER_FAILOVER_WINDOW_MS = 90000;
+const CLUSTER_FAILOVER_MAX_ATTEMPTS = 6;
+const CLUSTER_SIGNAL_RECONNECT_MS = 1000;
+const CLUSTER_SIGNAL_RECONNECT_MAX_ATTEMPTS = 5;
 const HTTP_TIMEOUT_MS = 30000;
 const STATS_POLL_MS = 2000;
 const ETAG_CACHE_MAX_ENTRIES = 64;
@@ -104,6 +118,80 @@ function defaultSignalUrl() {
   }
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   return `${proto}//${window.location.host}/__signal`;
+}
+
+export function buildClusterSignalWsUrl(baseUrl, { clusterId, role = "viewer" } = {}) {
+  if (typeof baseUrl !== "string" || !baseUrl.trim()) {
+    throw new Error("Invalid signaling URL");
+  }
+  const baseHref =
+    typeof globalThis.location !== "undefined" && typeof globalThis.location?.href === "string"
+      ? globalThis.location.href
+      : undefined;
+  const u = new URL(baseUrl.trim(), baseHref);
+  if (u.protocol === "http:") u.protocol = "ws:";
+  else if (u.protocol === "https:") u.protocol = "wss:";
+  else if (u.protocol !== "ws:" && u.protocol !== "wss:") {
+    throw new Error(`Unsupported signaling URL protocol (${u.protocol})`);
+  }
+  u.searchParams.delete("room");
+  u.searchParams.delete("enroll");
+  if (typeof clusterId === "string" && clusterId) {
+    u.searchParams.set("cluster", clusterId);
+  }
+  if (typeof role === "string" && role) {
+    u.searchParams.set("role", role);
+  }
+  return u.toString();
+}
+
+export function computeClusterViewerKnockToken(clusterId, viewerKey) {
+  if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
+    throw new Error("Invalid cluster ID");
+  }
+  if (typeof viewerKey !== "string" || viewerKey.length < 16) {
+    throw new Error("Invalid viewer key");
+  }
+  return sha512Hex(`phx-cluster-knock-token-v1:${clusterId}:${viewerKey}`);
+}
+
+export function getOrCreateClusterViewerSeed(clusterId, storage = null) {
+  const key = clusterId ? `phx_cluster_seed_${clusterId}` : null;
+  const stores = [];
+  if (storage) {
+    stores.push(storage);
+  } else if (typeof window !== "undefined") {
+    try {
+      if (window.localStorage) stores.push(window.localStorage);
+    } catch {}
+    try {
+      if (window.sessionStorage) stores.push(window.sessionStorage);
+    } catch {}
+  }
+  if (key) {
+    for (const store of stores) {
+      try {
+        const existing = store.getItem(key);
+        if (typeof existing === "string" && /^[0-9a-f]{64}$/.test(existing)) {
+          // Promote seed to primary store if found only in fallback store
+          if (stores[0] && stores[0] !== store) {
+            try { stores[0].setItem(key, existing); } catch {}
+          }
+          return existing;
+        }
+      } catch {}
+    }
+  }
+  const fresh = randomHex(32);
+  if (key) {
+    for (const store of stores) {
+      try {
+        store.setItem(key, fresh);
+        break;
+      } catch {}
+    }
+  }
+  return fresh;
 }
 
 export function parseShareLocation(loc) {
@@ -186,19 +274,36 @@ class EtagCache {
 }
 
 export function createP2pViewerClient({
-  roomId,
+  mode: connectionMode = "room",
+  clusterId = null,
+  roomId = null,
   secret,
+  requestedVariant = null,
+  viewerSeedHex = null,
   signalUrl = null,
   iceServers = null,
   onStateChange = null,
   onStats = null,
+  onClusterTarget = null,
+  onClusterFailover = null,
   WebSocketImpl = null,
   RTCPeerConnectionImpl = null,
   connectTimeoutMs = CONNECT_TIMEOUT_MS,
+  failoverReconnectDelayMs = CLUSTER_FAILOVER_RECONNECT_MS,
+  failoverZeroNodesDelayMs = CLUSTER_FAILOVER_ZERO_NODES_MS,
+  signalReconnectDelayMs = CLUSTER_SIGNAL_RECONNECT_MS,
   storage = null,
 } = {}) {
   const WsCtor = WebSocketImpl || globalThis.WebSocket;
   const PcCtor = RTCPeerConnectionImpl || globalThis.RTCPeerConnection;
+  const isClusterMode = connectionMode === "cluster" || Boolean(clusterId && !roomId);
+  const effectiveRoomId = isClusterMode ? String(clusterId || roomId || "") : String(roomId || "");
+  const resolvedRequestedVariant =
+    isClusterMode &&
+    typeof requestedVariant === "string" &&
+    VALID_VARIANTS.includes(requestedVariant.trim().toLowerCase())
+      ? requestedVariant.trim().toLowerCase()
+      : null;
   const baseIceServers = mergeIceServers(iceServers, DEFAULT_ICE_SERVERS);
   let activeIceServers = baseIceServers;
 
@@ -206,6 +311,10 @@ export function createP2pViewerClient({
   let error = null;
   let mode = null;
   let rttMs = null;
+  let activeTargetNodeId = null;
+  let activeVariant = null;
+  let activeNodeLabel = null;
+  let resolvedSeedHex = null;
 
   let signalWs = null;
   let pc = null;
@@ -224,6 +333,14 @@ export function createP2pViewerClient({
   let statsTimer = null;
   let connectTimer = null;
   let signalSettleTimer = null;
+  let signalKeepaliveTimer = null;
+  let signalBgReconnectTimer = null;
+  let signalBgReconnectAttempts = 0;
+  let failoverTimer = null;
+  let failoverInProgress = false;
+  let failoverAttempts = 0;
+  let failoverWindowStart = 0;
+  let approvalDeniedFailoverUsed = false;
   let connectResolve = null;
   let connectReject = null;
 
@@ -239,8 +356,37 @@ export function createP2pViewerClient({
     }
   }
 
+  function clearSignalKeepalive() {
+    if (signalKeepaliveTimer) {
+      clearInterval(signalKeepaliveTimer);
+      signalKeepaliveTimer = null;
+    }
+  }
+
+  function clearFailoverTimer() {
+    if (failoverTimer) {
+      clearTimeout(failoverTimer);
+      failoverTimer = null;
+    }
+  }
+
+  function clearSignalBgReconnect() {
+    if (signalBgReconnectTimer) {
+      clearTimeout(signalBgReconnectTimer);
+      signalBgReconnectTimer = null;
+    }
+  }
+
   function getState() {
-    return { state, mode, rttMs, error };
+    return {
+      state,
+      mode,
+      rttMs,
+      error,
+      targetNodeId: activeTargetNodeId,
+      variant: activeVariant,
+      nodeLabel: activeNodeLabel,
+    };
   }
 
   function setState(nextState, nextError = null) {
@@ -269,15 +415,52 @@ export function createP2pViewerClient({
     }
   }
 
+  function sendPeerSignal(payload) {
+    if (isClusterMode) {
+      if (!activeTargetNodeId) return false;
+      return sendSignal({
+        type: "signal",
+        target: activeTargetNodeId,
+        payload,
+      });
+    }
+    return sendSignal({
+      type: "signal",
+      to: "host",
+      payload,
+    });
+  }
+
+  function startClusterSignalKeepalive() {
+    clearSignalKeepalive();
+    signalKeepaliveTimer = setInterval(() => {
+      if (closed || !signalWs || signalWs.readyState !== 1) {
+        clearSignalKeepalive();
+        return;
+      }
+      sendSignal({ type: "ping" });
+    }, CLUSTER_SIGNAL_KEEPALIVE_MS);
+    signalKeepaliveTimer.unref?.();
+  }
+
   function maybeMarkLive() {
     if (closed || !authenticated) return;
     if (!httpDc || httpDc.readyState !== "open") return;
     clearConnectTimer();
+    failoverInProgress = false;
+    failoverAttempts = 0;
+    approvalDeniedFailoverUsed = false;
+    signalBgReconnectAttempts = 0;
     if (state !== "live") {
       setState("live", null);
       startStatsPolling();
     }
-    if (signalWs && !signalSettleTimer) {
+    if (isClusterMode) {
+      // Keep cluster signaling WS alive so the viewer stays counted and receives failover/reroute signals.
+      if (signalWs && !signalKeepaliveTimer) {
+        startClusterSignalKeepalive();
+      }
+    } else if (signalWs && !signalSettleTimer) {
       // Allow a brief window for late trickle-ICE candidates, then release the DO signaling slot.
       signalSettleTimer = setTimeout(() => {
         signalSettleTimer = null;
@@ -312,17 +495,10 @@ export function createP2pViewerClient({
     activeWsCleanups.clear();
   }
 
-  function teardown(nextState, reason, { authFailed = false } = {}) {
-    if (closed) return;
-    closed = true;
-    sessionEpoch += 1;
-    authenticated = false;
-    pendingAuth = null;
-    offerReceived = false;
+  function detachAttemptResources() {
     clearConnectTimer();
-    if (authFailed) {
-      clearRoomSecretStorage(roomId, storage);
-    }
+    clearSignalKeepalive();
+    clearSignalBgReconnect();
     if (statsTimer) {
       clearInterval(statsTimer);
       statsTimer = null;
@@ -331,16 +507,57 @@ export function createP2pViewerClient({
       clearTimeout(signalSettleTimer);
       signalSettleTimer = null;
     }
-    failAllPending(reason || "Connection closed");
-
-    try { ctrlDc?.close(); } catch {}
-    try { httpDc?.close(); } catch {}
-    try { pc?.close(); } catch {}
-    try { signalWs?.close(); } catch {}
+    if (ctrlDc) {
+      ctrlDc.onopen = null;
+      ctrlDc.onmessage = null;
+      ctrlDc.onclose = null;
+      try { ctrlDc.close(); } catch {}
+    }
+    if (httpDc) {
+      httpDc.onopen = null;
+      httpDc.onmessage = null;
+      httpDc.onclose = null;
+      try { httpDc.close(); } catch {}
+    }
+    if (pc) {
+      pc.onicecandidate = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.ondatachannel = null;
+      try { pc.close(); } catch {}
+    }
+    if (signalWs) {
+      signalWs.onopen = null;
+      signalWs.onmessage = null;
+      signalWs.onerror = null;
+      signalWs.onclose = null;
+      try { signalWs.close(); } catch {}
+    }
     ctrlDc = null;
     httpDc = null;
     pc = null;
     signalWs = null;
+    authenticated = false;
+    pendingAuth = null;
+    offerReceived = false;
+    remoteDescSet = false;
+    pendingCandidates.length = 0;
+    ctrlReassemblers.clear();
+    activeTargetNodeId = null;
+    activeIceServers = baseIceServers;
+  }
+
+  function teardown(nextState, reason, { authFailed = false } = {}) {
+    if (closed) return;
+    closed = true;
+    failoverInProgress = false;
+    sessionEpoch += 1;
+    clearFailoverTimer();
+    if (authFailed) {
+      clearRoomSecretStorage(effectiveRoomId, storage);
+    }
+    detachAttemptResources();
+    failAllPending(reason || "Connection closed");
 
     setState(nextState, reason || null);
     if (connectReject) {
@@ -471,7 +688,7 @@ export function createP2pViewerClient({
       const viewerNonce = randomHex(32);
       pendingAuth = { hostNonce, viewerNonce, hostDtlsFp, viewerDtlsFp };
       const viewerProof = await computeAuthProof(secret, {
-        roomId,
+        roomId: effectiveRoomId,
         hostNonce,
         viewerNonce,
         hostDtlsFp,
@@ -521,7 +738,7 @@ export function createP2pViewerClient({
         (await verifyAuthProof(
           secret,
           {
-            roomId,
+            roomId: effectiveRoomId,
             hostNonce: authCtx.hostNonce,
             viewerNonce: authCtx.viewerNonce,
             hostDtlsFp: authCtx.hostDtlsFp,
@@ -684,11 +901,7 @@ export function createP2pViewerClient({
     createdPc.onicecandidate = (ev) => {
       if (closed || myEpoch !== sessionEpoch || pc !== createdPc || !ev || !ev.candidate) return;
       const cand = typeof ev.candidate.toJSON === "function" ? ev.candidate.toJSON() : ev.candidate;
-      sendSignal({
-        type: "signal",
-        to: "host",
-        payload: { type: "candidate", candidate: cand },
-      });
+      sendPeerSignal({ type: "candidate", candidate: cand });
     };
 
     createdPc.oniceconnectionstatechange = () => {
@@ -699,7 +912,11 @@ export function createP2pViewerClient({
       } else if (st === "connected" || st === "completed") {
         if (authenticated && state === "reconnecting") setState("live", null);
       } else if (st === "failed" || st === "closed") {
-        teardown("offline", "Peer connection lost");
+        if (isClusterMode && !failoverInProgress) {
+          triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "node-offline" });
+        } else {
+          teardown("offline", "Peer connection lost");
+        }
       }
     };
 
@@ -707,7 +924,11 @@ export function createP2pViewerClient({
       if (closed || myEpoch !== sessionEpoch || pc !== createdPc) return;
       const st = createdPc.connectionState;
       if (st === "failed" || st === "closed") {
-        teardown("offline", "Host connection closed");
+        if (isClusterMode && !failoverInProgress) {
+          triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "node-offline" });
+        } else {
+          teardown("offline", "Host connection closed");
+        }
       }
     };
 
@@ -731,7 +952,11 @@ export function createP2pViewerClient({
         };
         dc.onclose = () => {
           if (!closed && myEpoch === sessionEpoch && ctrlDc === dc) {
-            teardown("offline", "Host disconnected");
+            if (isClusterMode && authenticated && !failoverInProgress) {
+              triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "node-offline" });
+            } else {
+              teardown("offline", "Host disconnected");
+            }
           }
         };
         return;
@@ -753,7 +978,11 @@ export function createP2pViewerClient({
         };
         dc.onclose = () => {
           if (!closed && myEpoch === sessionEpoch && httpDc === dc) {
-            teardown("offline", "Host HTTP channel closed");
+            if (isClusterMode && authenticated && !failoverInProgress) {
+              triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "node-offline" });
+            } else {
+              teardown("offline", "Host HTTP channel closed");
+            }
           }
         };
         if (dc.readyState === "open") maybeMarkLive();
@@ -781,6 +1010,11 @@ export function createP2pViewerClient({
     }
     if (payload.type === "approval-denied") {
       if (authenticated) return;
+      if (isClusterMode && !approvalDeniedFailoverUsed) {
+        approvalDeniedFailoverUsed = true;
+        triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "approval-denied" });
+        return;
+      }
       teardown("denied", "The host declined this join request");
       return;
     }
@@ -802,7 +1036,11 @@ export function createP2pViewerClient({
         connectTimer = setTimeout(() => {
           connectTimer = null;
           if (!closed && myEpoch === sessionEpoch && state !== "live") {
-            teardown("offline", "Timed out connecting to host");
+            if (isClusterMode) {
+              triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "timeout" });
+            } else {
+              teardown("offline", "Timed out connecting to host");
+            }
           }
         }, connectTimeoutMs);
       }
@@ -833,57 +1071,421 @@ export function createP2pViewerClient({
       if (closed || myEpoch !== sessionEpoch || !pc) return;
       await pc.setLocalDescription(answer);
       if (closed || myEpoch !== sessionEpoch || !pc) return;
-      sendSignal({
-        type: "signal",
-        to: "host",
-        payload: { type: "answer", sdp: pc.localDescription?.sdp || answer.sdp },
-      });
+      sendPeerSignal({ type: "answer", sdp: pc.localDescription?.sdp || answer.sdp });
     } catch (err) {
       if (closed || myEpoch !== sessionEpoch) return;
       teardown("error", `WebRTC negotiation failed (${err?.message || err})`);
     }
   }
 
+  function computeClusterFailoverDelay(attempt, reason, remainingWebNodes) {
+    const normalBase =
+      Number.isFinite(failoverReconnectDelayMs) && failoverReconnectDelayMs >= 0
+        ? failoverReconnectDelayMs
+        : CLUSTER_FAILOVER_RECONNECT_MS;
+    const zeroBase =
+      Number.isFinite(failoverZeroNodesDelayMs) && failoverZeroNodesDelayMs >= 0
+        ? failoverZeroNodesDelayMs
+        : CLUSTER_FAILOVER_ZERO_NODES_MS;
+    const isZeroPool =
+      remainingWebNodes === 0 || reason === "host-offline" || reason === "timeout";
+    const base = isZeroPool ? Math.max(normalBase, zeroBase) : normalBase;
+    const cap = isZeroPool ? Math.max(base * 4, 8000) : Math.max(base * 16, 4000);
+    return Math.min(cap, Math.round(base * Math.pow(2, Math.max(0, attempt - 1))));
+  }
+
+  function triggerClusterFailover({ failedNodeId = null, reason = "node-offline", remainingWebNodes = null } = {}) {
+    if (!isClusterMode || closed) return;
+    const nowMs = Date.now();
+    if (!failoverWindowStart || nowMs - failoverWindowStart > CLUSTER_FAILOVER_WINDOW_MS) {
+      failoverWindowStart = nowMs;
+      failoverAttempts = 1;
+    } else {
+      failoverAttempts += 1;
+    }
+    if (failoverAttempts > CLUSTER_FAILOVER_MAX_ATTEMPTS) {
+      teardown("offline", "Unable to reach a healthy cluster node");
+      return;
+    }
+
+    failoverInProgress = true;
+    clearFailoverTimer();
+    sessionEpoch += 1;
+    const failoverEpoch = sessionEpoch;
+    detachAttemptResources();
+    etagCache.clear();
+    failAllPending("Reconnecting to healthy node...");
+    setState("reconnecting", "Reconnecting to healthy node...");
+    try {
+      onClusterFailover?.({ failedNodeId, reason, remainingWebNodes });
+    } catch {}
+
+    const delay = computeClusterFailoverDelay(failoverAttempts, reason, remainingWebNodes);
+    failoverTimer = setTimeout(() => {
+      failoverTimer = null;
+      if (closed || failoverEpoch !== sessionEpoch) return;
+      openSignalingAttempt(failoverEpoch, { preserveState: true });
+    }, delay);
+    failoverTimer.unref?.();
+  }
+
+  function scheduleClusterSignalReattach(myEpoch) {
+    if (!isClusterMode || closed || !authenticated || myEpoch !== sessionEpoch) return;
+    if (signalBgReconnectTimer) return;
+    if (signalBgReconnectAttempts >= CLUSTER_SIGNAL_RECONNECT_MAX_ATTEMPTS) return;
+    signalBgReconnectAttempts += 1;
+    const base =
+      Number.isFinite(signalReconnectDelayMs) && signalReconnectDelayMs >= 0
+        ? signalReconnectDelayMs
+        : CLUSTER_SIGNAL_RECONNECT_MS;
+    const delay = Math.min(8000, Math.round(base * Math.pow(2, signalBgReconnectAttempts - 1)));
+    signalBgReconnectTimer = setTimeout(() => {
+      signalBgReconnectTimer = null;
+      if (closed || !authenticated || myEpoch !== sessionEpoch || !activeTargetNodeId) return;
+      openClusterSignalReattach(myEpoch);
+    }, delay);
+    signalBgReconnectTimer.unref?.();
+  }
+
+  function openClusterSignalReattach(myEpoch) {
+    if (!isClusterMode || closed || !authenticated || myEpoch !== sessionEpoch || !activeTargetNodeId) return;
+    let targetSignalUrl;
+    try {
+      targetSignalUrl = buildClusterSignalWsUrl(signalUrl || defaultSignalUrl(), {
+        clusterId: effectiveRoomId,
+        role: "viewer",
+      });
+    } catch {
+      return;
+    }
+
+    let ws;
+    try {
+      ws = new WsCtor(targetSignalUrl);
+    } catch {
+      scheduleClusterSignalReattach(myEpoch);
+      return;
+    }
+    signalWs = ws;
+
+    ws.onopen = () => {
+      if (closed || !authenticated || myEpoch !== sessionEpoch || signalWs !== ws) {
+        try { ws.close(); } catch {}
+        return;
+      }
+      try {
+        const knockToken = computeClusterViewerKnockToken(effectiveRoomId, secret);
+        sendSignal({
+          type: "cluster-viewer-join",
+          knockToken,
+          viewerSeedHex: resolvedSeedHex,
+          reattach: true,
+          currentTargetNodeId: activeTargetNodeId,
+          ...(resolvedRequestedVariant ? { requestedVariant: resolvedRequestedVariant } : {}),
+        });
+      } catch {}
+    };
+
+    ws.onmessage = (ev) => {
+      if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
+      let msg;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
+
+      if (msg.type === "cluster-reattached") {
+        signalBgReconnectAttempts = 0;
+        startClusterSignalKeepalive();
+        return;
+      }
+      if (msg.type === "cluster-host-failover") {
+        if (msg.failedNodeId && activeTargetNodeId && msg.failedNodeId !== activeTargetNodeId) return;
+        triggerClusterFailover({
+          failedNodeId: msg.failedNodeId || activeTargetNodeId,
+          reason: msg.reason || "node-offline",
+          remainingWebNodes: typeof msg.remainingWebNodes === "number" ? msg.remainingWebNodes : null,
+        });
+        return;
+      }
+      if (msg.type === "error") {
+        if (msg.code === "viewer_key_rotated" || msg.code === "unauthorized") {
+          teardown("error", msg.message || "Viewer access revoked", { authFailed: true });
+        }
+      }
+    };
+
+    ws.onerror = () => {};
+
+    ws.onclose = (ev) => {
+      if (myEpoch !== sessionEpoch || signalWs !== ws) return;
+      signalWs = null;
+      clearSignalKeepalive();
+      if (closed || !authenticated) return;
+      if (ev?.code === 1008) {
+        teardown("error", ev.reason || "Viewer access revoked", { authFailed: true });
+        return;
+      }
+      scheduleClusterSignalReattach(myEpoch);
+    };
+  }
+
+  function openSignalingAttempt(myEpoch, { preserveState = false } = {}) {
+    if (closed || myEpoch !== sessionEpoch) return;
+    if (!preserveState) {
+      setState("connecting", null);
+    }
+
+    let targetSignalUrl;
+    try {
+      targetSignalUrl = isClusterMode
+        ? buildClusterSignalWsUrl(signalUrl || defaultSignalUrl(), {
+            clusterId: effectiveRoomId,
+            role: "viewer",
+          })
+        : buildSignalWsUrl(signalUrl || defaultSignalUrl(), {
+            roomId: effectiveRoomId,
+            role: "viewer",
+          });
+    } catch (err) {
+      const msg = err?.message || "Invalid signaling URL";
+      teardown("error", msg);
+      return;
+    }
+
+    if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
+      clearConnectTimer();
+      connectTimer = setTimeout(() => {
+        connectTimer = null;
+        if (!closed && myEpoch === sessionEpoch && state !== "live") {
+          if (isClusterMode) {
+            triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "timeout" });
+          } else {
+            teardown("offline", "Timed out connecting to host");
+          }
+        }
+      }, connectTimeoutMs);
+    }
+
+    let ws;
+    try {
+      ws = new WsCtor(targetSignalUrl);
+    } catch (err) {
+      teardown("error", `Unable to open signaling socket (${err?.message || err})`);
+      return;
+    }
+    signalWs = ws;
+
+    ws.onopen = () => {
+      if (closed || myEpoch !== sessionEpoch || signalWs !== ws) {
+        try { ws.close(); } catch {}
+        return;
+      }
+      void (async () => {
+        try {
+          if (isClusterMode) {
+            const knockToken = computeClusterViewerKnockToken(effectiveRoomId, secret);
+            if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
+            sendSignal({
+              type: "cluster-viewer-join",
+              knockToken,
+              viewerSeedHex: resolvedSeedHex,
+              ...(resolvedRequestedVariant ? { requestedVariant: resolvedRequestedVariant } : {}),
+            });
+          } else {
+            const knockToken = await computeKnockToken(secret, effectiveRoomId);
+            if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
+            sendSignal({ type: "viewer-join", roomId: effectiveRoomId, knockToken });
+          }
+        } catch (err) {
+          if (!closed && myEpoch === sessionEpoch) {
+            teardown("error", `Failed to prepare join request (${err?.message || err})`);
+          }
+        }
+      })();
+    };
+
+    ws.onmessage = (ev) => {
+      if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
+      let msg;
+      try {
+        msg = JSON.parse(String(ev.data));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
+
+      if (isClusterMode) {
+        if (msg.type === "cluster-joined") {
+          if (typeof msg.targetNodeId === "string" && msg.targetNodeId) {
+            activeTargetNodeId = msg.targetNodeId;
+            activeVariant = typeof msg.variant === "string" ? msg.variant : null;
+            activeNodeLabel = typeof msg.label === "string" ? msg.label : null;
+          }
+          if (msg.iceServers) {
+            activeIceServers = mergeIceServers(msg.iceServers, baseIceServers);
+          }
+          try {
+            onClusterTarget?.({
+              targetNodeId: activeTargetNodeId,
+              variant: activeVariant,
+              label: activeNodeLabel,
+              peerId: msg.peerId || null,
+            });
+          } catch {}
+          return;
+        }
+
+        if (msg.type === "cluster-host-failover") {
+          if (msg.failedNodeId && activeTargetNodeId && msg.failedNodeId !== activeTargetNodeId) {
+            return;
+          }
+          triggerClusterFailover({
+            failedNodeId: msg.failedNodeId || activeTargetNodeId,
+            reason: msg.reason || "node-offline",
+            remainingWebNodes: typeof msg.remainingWebNodes === "number" ? msg.remainingWebNodes : null,
+          });
+          return;
+        }
+
+        if (msg.type === "signal" && activeTargetNodeId && msg.from === activeTargetNodeId) {
+          if (msg.iceServers && !pc) {
+            activeIceServers = mergeIceServers(msg.iceServers, activeIceServers);
+          }
+          void handleIncomingSignal(msg.payload, myEpoch);
+          return;
+        }
+
+        if (msg.type === "host-offline") {
+          if (!authenticated && !closed) {
+            triggerClusterFailover({
+              failedNodeId: activeTargetNodeId,
+              reason: "host-offline",
+              remainingWebNodes: 0,
+            });
+          }
+          return;
+        }
+
+        if (msg.type === "error") {
+          if (msg.code === "viewer_key_rotated" || msg.code === "unauthorized") {
+            teardown("error", msg.message || "Viewer access revoked", { authFailed: true });
+            return;
+          }
+          if (!authenticated && !closed) {
+            const isOffline = msg.code === "room_not_found";
+            if (isOffline) {
+              triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "host-offline", remainingWebNodes: 0 });
+            } else {
+              teardown("error", msg.message || msg.code || "Signaling error");
+            }
+          }
+          return;
+        }
+        return;
+      }
+
+      if (msg.type === "joined") {
+        if (msg.iceServers) {
+          activeIceServers = mergeIceServers(msg.iceServers, baseIceServers);
+        }
+        return;
+      }
+
+      if (msg.type === "signal" && msg.from === "host") {
+        if (msg.iceServers && !pc) {
+          activeIceServers = mergeIceServers(msg.iceServers, activeIceServers);
+        }
+        void handleIncomingSignal(msg.payload, myEpoch);
+        return;
+      }
+
+      if (msg.type === "host-offline") {
+        if (!authenticated && !closed) {
+          teardown("offline", "Host tab closed or stopped sharing");
+        }
+        return;
+      }
+
+      if (msg.type === "error") {
+        if (!authenticated && !closed) {
+          const isOffline = msg.code === "room_not_found";
+          teardown(isOffline ? "offline" : "error", msg.message || msg.code || "Signaling error");
+        }
+        return;
+      }
+    };
+
+    ws.onerror = () => {
+      if (myEpoch !== sessionEpoch || signalWs !== ws) return;
+      if (!authenticated && !closed) {
+        if (isClusterMode) {
+          triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "signal-error" });
+        } else {
+          teardown("error", "Unable to reach signaling server");
+        }
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (myEpoch !== sessionEpoch || signalWs !== ws) return;
+      signalWs = null;
+      clearSignalKeepalive();
+      if (closed) return;
+      if (isClusterMode) {
+        if (ev?.code === 1008) {
+          teardown("error", ev.reason || "Viewer access revoked", { authFailed: true });
+          return;
+        }
+        if (authenticated) {
+          // Keep live WebRTC tunnel active and reconnect signaling in the background for failover/reroute/rotation.
+          scheduleClusterSignalReattach(myEpoch);
+          return;
+        }
+        triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "signal-closed" });
+        return;
+      }
+      // Once WebRTC P2P is authenticated & live, signaling WS closing does NOT kill the P2P tunnel!
+      if (!authenticated) {
+        teardown("offline", "Disconnected from signaling server");
+      }
+    };
+  }
+
   function connect() {
-    if (!ROOM_ID_RE.test(String(roomId || ""))) {
+    if (isClusterMode) {
+      if (!CLUSTER_ID_RE.test(effectiveRoomId)) {
+        const err = new Error("Invalid cluster ID");
+        setState("error", err.message);
+        return Promise.reject(err);
+      }
+      resolvedSeedHex =
+        typeof viewerSeedHex === "string" && /^[0-9a-fA-F]{16,128}$/.test(viewerSeedHex.trim())
+          ? viewerSeedHex.trim().toLowerCase()
+          : getOrCreateClusterViewerSeed(effectiveRoomId, storage);
+    } else if (!ROOM_ID_RE.test(effectiveRoomId)) {
       const err = new Error("Invalid share room ID");
       setState("error", err.message);
       return Promise.reject(err);
     }
     if (typeof secret !== "string" || secret.length < 16) {
-      clearRoomSecretStorage(roomId, storage);
+      clearRoomSecretStorage(effectiveRoomId, storage);
       const err = new Error("Missing or invalid share secret");
       setState("error", err.message);
       return Promise.reject(err);
     }
 
-    // Detach handlers and tear down any prior in-flight/live session cleanly before starting a fresh epoch
-    if (ctrlDc) {
-      ctrlDc.onopen = null;
-      ctrlDc.onmessage = null;
-      ctrlDc.onclose = null;
-      try { ctrlDc.close(); } catch {}
-    }
-    if (httpDc) {
-      httpDc.onopen = null;
-      httpDc.onmessage = null;
-      httpDc.onclose = null;
-      try { httpDc.close(); } catch {}
-    }
-    if (pc) {
-      pc.onicecandidate = null;
-      pc.oniceconnectionstatechange = null;
-      pc.onconnectionstatechange = null;
-      pc.ondatachannel = null;
-      try { pc.close(); } catch {}
-    }
-    if (signalWs) {
-      signalWs.onopen = null;
-      signalWs.onmessage = null;
-      signalWs.onerror = null;
-      signalWs.onclose = null;
-      try { signalWs.close(); } catch {}
-    }
+    clearFailoverTimer();
+    clearSignalBgReconnect();
+    failoverInProgress = false;
+    failoverAttempts = 0;
+    failoverWindowStart = 0;
+    signalBgReconnectAttempts = 0;
+    approvalDeniedFailoverUsed = false;
+    detachAttemptResources();
+
     if (connectReject) {
       const prevRej = connectReject;
       connectResolve = null;
@@ -894,127 +1496,13 @@ export function createP2pViewerClient({
     sessionEpoch += 1;
     const myEpoch = sessionEpoch;
     closed = false;
-    authenticated = false;
-    pendingAuth = null;
-    offerReceived = false;
-    remoteDescSet = false;
-    pendingCandidates.length = 0;
-    clearConnectTimer();
-    pc = null;
-    ctrlDc = null;
-    httpDc = null;
-    signalWs = null;
-    activeIceServers = baseIceServers;
-    setState("connecting", null);
-
-    let targetSignalUrl;
-    try {
-      targetSignalUrl = buildSignalWsUrl(signalUrl || defaultSignalUrl(), {
-        roomId,
-        role: "viewer",
-      });
-    } catch (err) {
-      const msg = err?.message || "Invalid signaling URL";
-      teardown("error", msg);
-      return Promise.reject(new Error(msg));
-    }
+    activeVariant = null;
+    activeNodeLabel = null;
 
     return new Promise((resolve, reject) => {
       connectResolve = resolve;
       connectReject = reject;
-
-      if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
-        connectTimer = setTimeout(() => {
-          connectTimer = null;
-          if (!closed && myEpoch === sessionEpoch && state !== "live") {
-            teardown("offline", "Timed out connecting to host");
-          }
-        }, connectTimeoutMs);
-      }
-
-      let ws;
-      try {
-        ws = new WsCtor(targetSignalUrl);
-      } catch (err) {
-        teardown("error", `Unable to open signaling socket (${err?.message || err})`);
-        return;
-      }
-      signalWs = ws;
-
-      ws.onopen = () => {
-        if (closed || myEpoch !== sessionEpoch || signalWs !== ws) {
-          try { ws.close(); } catch {}
-          return;
-        }
-        void (async () => {
-          try {
-            const knockToken = await computeKnockToken(secret, roomId);
-            if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
-            sendSignal({ type: "viewer-join", roomId, knockToken });
-          } catch (err) {
-            if (!closed && myEpoch === sessionEpoch) {
-              teardown("error", `Failed to prepare join request (${err?.message || err})`);
-            }
-          }
-        })();
-      };
-
-      ws.onmessage = (ev) => {
-        if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
-        let msg;
-        try {
-          msg = JSON.parse(String(ev.data));
-        } catch {
-          return;
-        }
-        if (!msg || typeof msg !== "object") return;
-
-        if (msg.type === "joined") {
-          if (msg.iceServers) {
-            activeIceServers = mergeIceServers(msg.iceServers, baseIceServers);
-          }
-          return;
-        }
-
-        if (msg.type === "signal" && msg.from === "host") {
-          if (msg.iceServers && !pc) {
-            activeIceServers = mergeIceServers(msg.iceServers, activeIceServers);
-          }
-          void handleIncomingSignal(msg.payload, myEpoch);
-          return;
-        }
-
-        if (msg.type === "host-offline") {
-          if (!authenticated && !closed) {
-            teardown("offline", "Host tab closed or stopped sharing");
-          }
-          return;
-        }
-
-        if (msg.type === "error") {
-          if (!authenticated && !closed) {
-            const isOffline = msg.code === "room_not_found";
-            teardown(isOffline ? "offline" : "error", msg.message || msg.code || "Signaling error");
-          }
-          return;
-        }
-      };
-
-      ws.onerror = () => {
-        if (myEpoch !== sessionEpoch || signalWs !== ws) return;
-        if (!authenticated && !closed) {
-          teardown("error", "Unable to reach signaling server");
-        }
-      };
-
-      ws.onclose = () => {
-        if (myEpoch !== sessionEpoch || signalWs !== ws) return;
-        signalWs = null;
-        // Once WebRTC P2P is authenticated & live, signaling WS closing does NOT kill the P2P tunnel!
-        if (!authenticated && !closed) {
-          teardown("offline", "Disconnected from signaling server");
-        }
-      };
+      openSignalingAttempt(myEpoch);
     });
   }
 
@@ -1330,6 +1818,7 @@ function bootShareViewerPage() {
   const hairlineBar = document.getElementById("hairline-bar");
   const statusDot = document.getElementById("status-dot");
   const statusText = document.getElementById("status-text");
+  const clusterNodeBadge = document.getElementById("cluster-node-badge");
   const modeBadge = document.getElementById("mode-badge");
   const rttBadge = document.getElementById("rtt-badge");
   const reloadBtn = document.getElementById("reload-btn");
@@ -1386,13 +1875,35 @@ function bootShareViewerPage() {
     }
   }
 
-  // 1. Parse /s/<roomId> or ?room=<roomId> and #k=...
+  function updateClusterBadge(variant, nodeLabel) {
+    if (!clusterNodeBadge) return;
+    clusterNodeBadge.classList.remove("variant-blue", "variant-green", "variant-canary", "variant-primary");
+    if (!variant && !nodeLabel) {
+      clusterNodeBadge.textContent = "";
+      clusterNodeBadge.classList.add("hidden");
+      return;
+    }
+    const cleanVariant = typeof variant === "string" && VALID_VARIANTS.includes(variant) ? variant : "";
+    const cleanLabel = typeof nodeLabel === "string" ? nodeLabel.trim() : "";
+    if (cleanVariant) {
+      clusterNodeBadge.classList.add(`variant-${cleanVariant}`);
+    }
+    clusterNodeBadge.textContent = cleanLabel || cleanVariant;
+    clusterNodeBadge.title =
+      cleanLabel && cleanVariant ? `${cleanLabel} (${cleanVariant})` : cleanLabel || cleanVariant;
+    clusterNodeBadge.classList.remove("hidden");
+  }
+
+  // 1. Parse /c/<clusterId>, <clusterId>.<host>, /s/<roomId>, or query params and #k=...
   // Keep #k=... intact until we confirm Service Worker support so tapping
   // "Open in Safari / Browser" from an iOS/X in-app WebView preserves the key.
   const initialFullShareUrl = window.location.href;
-  const parsedLoc = parseShareLocation(window.location);
-  const roomId = parsedLoc.roomId;
-  let secret = parsedLoc.secret;
+  const parsedLoc = parseClusterShareLocation(window.location);
+  const isClusterMode = parsedLoc.mode === "cluster";
+  const clusterId = isClusterMode ? parsedLoc.clusterId : "";
+  const roomId = isClusterMode ? clusterId : parsedLoc.roomId;
+  const requestedVariant = isClusterMode ? parsedLoc.requestedVariant : null;
+  let secret = parsedLoc.viewerKey;
   const hasServiceWorker = typeof navigator !== "undefined" && "serviceWorker" in navigator;
 
   if (hasServiceWorker && window.location.hash) {
@@ -1414,6 +1925,7 @@ function bootShareViewerPage() {
       secret = sessionStorage.getItem(secretStorageKey) || "";
     } catch {}
   }
+  const clusterViewerSeedHex = isClusterMode ? getOrCreateClusterViewerSeed(clusterId) : null;
 
   copyLinkBtn?.addEventListener("click", async () => {
     const shareUrlToCopy =
@@ -1560,9 +2072,19 @@ function bootShareViewerPage() {
     floatingPill?.classList.add("hidden");
   });
 
-  if (!roomId || !ROOM_ID_RE.test(roomId)) {
+  const validIdentifier = isClusterMode
+    ? Boolean(clusterId && CLUSTER_ID_RE.test(clusterId))
+    : Boolean(roomId && ROOM_ID_RE.test(roomId));
+  if (!validIdentifier) {
     updateStatusUI("offline", "Invalid link");
-    showOverlay("offline", "Invalid share link", "This Live Share URL is missing a valid room identifier.", false);
+    showOverlay(
+      "offline",
+      "Invalid share link",
+      isClusterMode
+        ? "This cluster share URL is missing a valid cluster identifier."
+        : "This Live Share URL is missing a valid room identifier.",
+      false
+    );
     return;
   }
 
@@ -1615,11 +2137,47 @@ function bootShareViewerPage() {
 
   let activeClient = null;
   let frameBooted = false;
+  let pendingFailoverReloadPath = null;
   let swPingTimer = null;
 
-  function loadPreviewFrame() {
+  function captureCurrentFramePath() {
+    try {
+      const loc = viewerFrame?.contentWindow?.location;
+      if (loc && loc.origin === window.location.origin) {
+        const pathname = loc.pathname || "/";
+        const sp = new URLSearchParams(loc.search || "");
+        sp.delete("__vm");
+        sp.delete("__host");
+        const qs = sp.toString();
+        const hash = loc.hash || "";
+        return `${pathname}${qs ? `?${qs}` : ""}${hash}`;
+      }
+    } catch {}
+    return "/";
+  }
+
+  function loadPreviewFrame(pathWithQueryAndHash = "/", { forceReload = false } = {}) {
     if (!viewerFrame) return;
-    viewerFrame.src = `/?__vm=${SHARE_TARGET_PORT}&__host=${encodeURIComponent(viewerHostToken)}`;
+    let nextSrc = `/?__vm=${SHARE_TARGET_PORT}&__host=${encodeURIComponent(viewerHostToken)}`;
+    try {
+      const u = new URL(pathWithQueryAndHash || "/", window.location.origin);
+      u.searchParams.set("__vm", String(SHARE_TARGET_PORT));
+      u.searchParams.set("__host", viewerHostToken);
+      nextSrc = `${u.pathname}${u.search}${u.hash}`;
+    } catch {}
+
+    if (forceReload) {
+      try {
+        const curLoc = viewerFrame.contentWindow?.location;
+        const curRel = curLoc ? `${curLoc.pathname}${curLoc.search}${curLoc.hash}` : "";
+        if (curLoc && curRel === nextSrc) {
+          curLoc.reload();
+          frameBooted = true;
+          return;
+        }
+      } catch {}
+    }
+    viewerFrame.src = nextSrc;
     frameBooted = true;
   }
 
@@ -1780,6 +2338,9 @@ function bootShareViewerPage() {
   function hideLiveStatsBadges() {
     modeBadge?.classList.add("hidden");
     rttBadge?.classList.add("hidden");
+    if (!isClusterMode) {
+      updateClusterBadge(null, null);
+    }
   }
 
   function connectTunnel() {
@@ -1790,15 +2351,39 @@ function bootShareViewerPage() {
       oldClient.disconnect("Reconnecting");
     }
     frameBooted = false;
+    pendingFailoverReloadPath = null;
     resetShareTitle();
     hideLiveStatsBadges();
+    updateClusterBadge(null, null);
 
     updateStatusUI("connecting", "Connecting");
     showOverlay("connecting", "Connecting to Live Share", "Negotiating encrypted WebRTC DataChannel with host", false);
 
     const client = createP2pViewerClient({
-      roomId,
+      mode: isClusterMode ? "cluster" : "room",
+      clusterId: isClusterMode ? clusterId : null,
+      roomId: isClusterMode ? null : roomId,
       secret,
+      requestedVariant,
+      viewerSeedHex: clusterViewerSeedHex,
+      onClusterTarget: ({ variant, label }) => {
+        if (activeClient !== client) return;
+        updateClusterBadge(variant, label);
+      },
+      onClusterFailover: () => {
+        if (activeClient !== client) return;
+        if (frameBooted && pendingFailoverReloadPath === null) {
+          pendingFailoverReloadPath = captureCurrentFramePath();
+        }
+        updateClusterBadge(null, null);
+        updateStatusUI("connecting", "Reconnecting to healthy node...");
+        showOverlay(
+          "connecting",
+          "Reconnecting to healthy node...",
+          "Switching to a healthy cluster web node",
+          false
+        );
+      },
       onStateChange: (st) => {
         if (activeClient !== client) return;
         if (st.state !== "live") hideLiveStatsBadges();
@@ -1817,14 +2402,35 @@ function bootShareViewerPage() {
           updateStatusUI("connecting", "Authenticating");
           showOverlay("connecting", "Authenticating tunnel", "Verifying HMAC-SHA256 shared secret with host", false);
         } else if (st.state === "live") {
-          updateStatusUI("live", "Live");
+          const liveLabel = isClusterMode && st.variant ? `Live (${st.variant})` : "Live";
+          updateStatusUI("live", liveLabel);
+          if (isClusterMode) {
+            updateClusterBadge(st.variant, st.nodeLabel);
+          }
           hideOverlay();
-          if (!frameBooted) loadPreviewFrame();
+          if (!frameBooted) {
+            loadPreviewFrame("/");
+          } else if (pendingFailoverReloadPath !== null) {
+            const targetPath = pendingFailoverReloadPath;
+            pendingFailoverReloadPath = null;
+            loadPreviewFrame(targetPath, { forceReload: true });
+          }
         } else if (st.state === "reconnecting") {
           resetShareTitle();
-          updateStatusUI("connecting", "Reconnecting");
+          if (isClusterMode) {
+            updateStatusUI("connecting", st.error || "Reconnecting to healthy node...");
+            showOverlay(
+              "connecting",
+              st.error || "Reconnecting to healthy node...",
+              "Switching to a healthy cluster web node",
+              false
+            );
+          } else {
+            updateStatusUI("connecting", "Reconnecting");
+          }
         } else if (st.state === "denied") {
           resetShareTitle();
+          updateClusterBadge(null, null);
           updateStatusUI("offline", "Declined");
           showOverlay(
             "offline",
@@ -1845,15 +2451,20 @@ function bootShareViewerPage() {
           }
         } else if (st.state === "offline") {
           resetShareTitle();
-          updateStatusUI("offline", "Host offline");
+          updateClusterBadge(null, null);
+          updateStatusUI("offline", isClusterMode ? "Cluster offline" : "Host offline");
           showOverlay(
             "offline",
-            "Host went offline",
-            st.error || "Host tab closed or stopped sharing",
+            isClusterMode ? "Cluster nodes offline" : "Host went offline",
+            st.error ||
+              (isClusterMode
+                ? "No healthy web nodes are currently online"
+                : "Host tab closed or stopped sharing"),
             true
           );
         } else if (st.state === "error") {
           resetShareTitle();
+          updateClusterBadge(null, null);
           updateStatusUI("offline", "Error");
           showOverlay(
             "offline",

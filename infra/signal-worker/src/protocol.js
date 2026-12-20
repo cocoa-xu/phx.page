@@ -13,8 +13,36 @@
 //   - Optional Cloudflare Calls TURN: TURN_TOKEN_ID + TURN_API_TOKEN secrets
 // ============================================================================
 
+import {
+  CLUSTER_ID_RE,
+  ENROLL_ID_RE,
+  NODE_ID_RE,
+  SHA512_HEX_RE,
+  VALID_VARIANTS,
+  selectRouteTarget,
+  sha512Hex,
+  verifyChallenge,
+  verifyNodeCertificate,
+  verifyRevocationList,
+  verifyRoutingPolicy,
+  verifyViewerKeyPolicy,
+} from "./cluster_verify.js";
+
+export { CLUSTER_ID_RE, ENROLL_ID_RE, NODE_ID_RE, SHA512_HEX_RE };
+
 export const MAX_SIGNAL_BYTES = 64 * 1024;
 export const DEFAULT_MAX_VIEWERS_PER_ROOM = 10;
+export const MAX_VIEWERS_PER_NODE = DEFAULT_MAX_VIEWERS_PER_ROOM;
+export const MAX_CLUSTER_NODES = 16;
+export const MAX_VIEWERS_PER_CLUSTER = 40;
+export const MAX_CLUSTER_PENDING_SOCKETS = 24;
+export const CLUSTER_AUTH_TIMEOUT_MS = 10_000;
+export const MAX_MLDSA_VERIFIES_PER_WINDOW = 20;
+export const MLDSA_RATE_WINDOW_MS = 10_000;
+export const CONTROL_PLANE_RATE_MAX_FRAMES = 10;
+export const ENROLL_MIN_TTL_MS = 10_000;
+export const ENROLL_MAX_TTL_MS = 300_000;
+export const ENROLL_DEFAULT_TTL_MS = 300_000;
 export const MAX_PENDING_SOCKETS = 4;
 export const PENDING_SOCKET_TTL_MS = 5_000;
 export const PENDING_ALARM_DELAY_MS = 10_000;
@@ -25,11 +53,19 @@ export const ROOM_JOIN_RATE_MAX = 25;
 export const TURN_CACHE_TTL_MS = 15 * 60 * 1000;
 export const ROOM_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+const VIEWER_SEED_HEX_RE = /^[0-9a-fA-F]{16,128}$/;
 export const ALLOWED_SIGNAL_PAYLOAD_TYPES = new Set(["offer", "answer", "candidate"]);
 export const HOST_ONLY_SIGNAL_PAYLOAD_TYPES = new Set(["approval-pending", "approval-denied"]);
 
+export function canServeWebRole(role) {
+  return role === "web" || role === "control";
+}
+
 const roomTurnCache = new WeakMap(); // ctx -> { iceServers, expiresAt, inFlight }
 const roomHostAuthCache = new WeakMap(); // ctx -> hostAuthHash (64-hex, bound on first host-open)
+const clusterStateCache = new WeakMap(); // ctx -> { loaded, revocationList, revokedSet, routingPolicy, viewerKeyPolicy, viewerKnockHash }
+const clusterMldsaRateCache = new WeakMap(); // ctx -> { windowStart, count }
+const enrollStateCache = new WeakMap(); // ctx -> { loaded, burned, enrollKnockHash, expiresAt }
 
 export const DEFAULT_ALLOWED_ORIGINS = [
   "https://staging.phx.page",
@@ -156,10 +192,199 @@ function sanitizeSignalPayload(role, payload) {
   return null;
 }
 
+function sanitizePeerSignalPayload(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
+  const type = payload.type;
+  if (type === "offer" || type === "answer") {
+    if (typeof payload.sdp !== "string" || payload.sdp.length === 0 || payload.sdp.length > 60 * 1024) {
+      return null;
+    }
+    return { kind: "standard", payload: { type, sdp: payload.sdp } };
+  }
+  if (type === "candidate") {
+    return sanitizeSignalPayload("viewer", payload);
+  }
+  return null;
+}
+
 function generatePeerId() {
   const buf = new Uint8Array(12);
   crypto.getRandomValues(buf);
   return `p_${bytesToBase64Url(buf)}`;
+}
+
+function generateRandomHex(byteLen = 32) {
+  const buf = new Uint8Array(byteLen);
+  crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+function consumeMldsaVerifyBudget(ctx, now, cost = 1) {
+  let bucket = clusterMldsaRateCache.get(ctx);
+  if (!bucket || now - bucket.windowStart >= MLDSA_RATE_WINDOW_MS) {
+    bucket = { windowStart: now, count: 0 };
+  }
+  if (bucket.count + cost > MAX_MLDSA_VERIFIES_PER_WINDOW) {
+    clusterMldsaRateCache.set(ctx, bucket);
+    return false;
+  }
+  bucket.count += cost;
+  clusterMldsaRateCache.set(ctx, bucket);
+  return true;
+}
+
+function rebuildClusterRevokedSet(state) {
+  state.revokedSet = new Set(
+    Array.isArray(state?.revocationList?.payload?.revokedNodeIds)
+      ? state.revocationList.payload.revokedNodeIds
+      : []
+  );
+  return state.revokedSet;
+}
+
+function createEmptyClusterState() {
+  return {
+    loaded: true,
+    revocationList: null,
+    revokedSet: new Set(),
+    routingPolicy: null,
+    viewerKeyPolicy: null,
+    viewerKnockHash: null,
+  };
+}
+
+async function loadClusterState(ctx) {
+  const cached = clusterStateCache.get(ctx);
+  if (cached && cached.loaded) return cached;
+  const state = createEmptyClusterState();
+  if (typeof ctx?.storage?.get === "function") {
+    // Propagate storage errors so callers fail closed without poisoning clusterStateCache.
+    const [revList, policy, viewerKeyPolicy, knockHash] = await Promise.all([
+      ctx.storage.get("clusterRevocationList"),
+      ctx.storage.get("clusterRoutingPolicy"),
+      ctx.storage.get("clusterViewerKeyPolicy"),
+      ctx.storage.get("clusterViewerKnockHash"),
+    ]);
+    if (revList && typeof revList === "object") state.revocationList = revList;
+    if (policy && typeof policy === "object") state.routingPolicy = policy;
+    if (viewerKeyPolicy && typeof viewerKeyPolicy === "object") {
+      state.viewerKeyPolicy = viewerKeyPolicy;
+    }
+    if (typeof knockHash === "string" && SHA512_HEX_RE.test(knockHash)) {
+      state.viewerKnockHash = knockHash;
+    }
+    if (
+      state.viewerKeyPolicy?.payload?.viewerKnockHash &&
+      SHA512_HEX_RE.test(state.viewerKeyPolicy.payload.viewerKnockHash)
+    ) {
+      state.viewerKnockHash = state.viewerKeyPolicy.payload.viewerKnockHash;
+    }
+    rebuildClusterRevokedSet(state);
+  }
+  clusterStateCache.set(ctx, state);
+  return state;
+}
+
+async function persistClusterField(ctx, state, storageKey, fieldName, value) {
+  // Persist durably FIRST; propagate errors without mutating in-memory cache on failure.
+  if (typeof ctx?.storage?.put === "function") {
+    await ctx.storage.put(storageKey, value);
+  }
+  state[fieldName] = value;
+  if (fieldName === "revocationList") {
+    rebuildClusterRevokedSet(state);
+  }
+  clusterStateCache.set(ctx, state);
+}
+
+function getRevocationInfo(state) {
+  const revEpoch =
+    Number.isSafeInteger(state?.revocationList?.payload?.epoch) && state.revocationList.payload.epoch >= 0
+      ? state.revocationList.payload.epoch
+      : 0;
+  const revokedSet =
+    state?.revokedSet instanceof Set
+      ? state.revokedSet
+      : new Set(
+          Array.isArray(state?.revocationList?.payload?.revokedNodeIds)
+            ? state.revocationList.payload.revokedNodeIds
+            : []
+        );
+  return { revEpoch, revokedSet };
+}
+
+function getPolicyEpoch(state) {
+  return Number.isSafeInteger(state?.routingPolicy?.payload?.policyEpoch) &&
+    state.routingPolicy.payload.policyEpoch >= 0
+    ? state.routingPolicy.payload.policyEpoch
+    : 0;
+}
+
+function getViewerKeyEpoch(state) {
+  return Number.isSafeInteger(state?.viewerKeyPolicy?.payload?.keyEpoch) &&
+    state.viewerKeyPolicy.payload.keyEpoch >= 1
+    ? state.viewerKeyPolicy.payload.keyEpoch
+    : 0;
+}
+
+function getEffectiveViewerKnockHash(state) {
+  if (
+    typeof state?.viewerKeyPolicy?.payload?.viewerKnockHash === "string" &&
+    SHA512_HEX_RE.test(state.viewerKeyPolicy.payload.viewerKnockHash)
+  ) {
+    return state.viewerKeyPolicy.payload.viewerKnockHash;
+  }
+  if (typeof state?.viewerKnockHash === "string" && SHA512_HEX_RE.test(state.viewerKnockHash)) {
+    return state.viewerKnockHash;
+  }
+  return null;
+}
+
+async function loadEnrollState(ctx) {
+  const cached = enrollStateCache.get(ctx);
+  if (cached && cached.loaded) return cached;
+  const state = {
+    loaded: true,
+    burned: false,
+    enrollKnockHash: null,
+    expiresAt: null,
+  };
+  if (typeof ctx?.storage?.get === "function") {
+    // Propagate storage errors so callers fail closed without poisoning enrollStateCache.
+    const stored = await ctx.storage.get("enrollState");
+    if (stored && typeof stored === "object") {
+      state.burned = Boolean(stored.burned);
+      state.enrollKnockHash =
+        typeof stored.enrollKnockHash === "string" && SHA512_HEX_RE.test(stored.enrollKnockHash)
+          ? stored.enrollKnockHash
+          : null;
+      state.expiresAt =
+        Number.isSafeInteger(stored.expiresAt) && stored.expiresAt > 0 ? stored.expiresAt : null;
+    }
+  }
+  enrollStateCache.set(ctx, state);
+  return state;
+}
+
+async function saveEnrollState(ctx, state) {
+  const persisted = {
+    burned: Boolean(state.burned),
+    enrollKnockHash: state.enrollKnockHash || null,
+    expiresAt: state.expiresAt || null,
+  };
+  if (typeof ctx?.storage?.put === "function") {
+    await ctx.storage.put("enrollState", persisted);
+  }
+  const next = { loaded: true, ...persisted };
+  enrollStateCache.set(ctx, next);
+  return next;
+}
+
+function isEnrollExpiredOrBurned(enrollState, now) {
+  return Boolean(
+    enrollState?.burned === true ||
+      (typeof enrollState?.expiresAt === "number" && now > enrollState.expiresAt)
+  );
 }
 
 function safeJsonSend(ws, obj) {
@@ -191,6 +416,354 @@ function writeAttachment(ws, att) {
   } catch {}
 }
 
+function getClusterNodeSockets(ctx, excludeWs = null) {
+  const nodes = [];
+  for (const ws of getAllActiveSockets(ctx, excludeWs)) {
+    const att = readAttachment(ws);
+    if (att && !att.closed && att.mode === "cluster" && att.role === "node" && att.nodeId) {
+      nodes.push(ws);
+    }
+  }
+  return nodes;
+}
+
+function getClusterViewerSockets(ctx, excludeWs = null) {
+  const viewers = [];
+  for (const ws of getAllActiveSockets(ctx, excludeWs)) {
+    const att = readAttachment(ws);
+    if (att && !att.closed && att.mode === "cluster" && att.role === "viewer" && att.peerId) {
+      viewers.push(ws);
+    }
+  }
+  return viewers;
+}
+
+function isClusterNodeCertCurrentlyValid(att, revokedSet, now) {
+  return Boolean(
+    att &&
+      !att.closed &&
+      att.mode === "cluster" &&
+      att.role === "node" &&
+      typeof att.nodeId === "string" &&
+      NODE_ID_RE.test(att.nodeId) &&
+      typeof att.certExpiresAt === "number" &&
+      now <= att.certExpiresAt &&
+      !revokedSet.has(att.nodeId)
+  );
+}
+
+function findClusterNodeById(ctx, nodeId, excludeWs = null) {
+  if (typeof nodeId !== "string" || !NODE_ID_RE.test(nodeId)) return null;
+  for (const ws of getClusterNodeSockets(ctx, excludeWs)) {
+    const att = readAttachment(ws);
+    if (att && att.nodeId === nodeId) {
+      return ws;
+    }
+  }
+  return null;
+}
+
+function findClusterViewerByPeerId(ctx, peerId, excludeWs = null) {
+  if (typeof peerId !== "string" || !peerId) return null;
+  for (const ws of getClusterViewerSockets(ctx, excludeWs)) {
+    const att = readAttachment(ws);
+    if (att && att.peerId === peerId) {
+      return ws;
+    }
+  }
+  return null;
+}
+
+function computeClusterViewerCounts(ctx, excludeViewerWs = null) {
+  const counts = new Map();
+  for (const vws of getClusterViewerSockets(ctx, excludeViewerWs)) {
+    const vAtt = readAttachment(vws);
+    if (vAtt?.targetNodeId) {
+      counts.set(vAtt.targetNodeId, (counts.get(vAtt.targetNodeId) || 0) + 1);
+    }
+  }
+  return counts;
+}
+
+function buildClusterNodesList(ctx, state, now, excludeWs = null) {
+  const { revokedSet } = getRevocationInfo(state);
+  const viewerCounts = computeClusterViewerCounts(ctx);
+  const nodes = [];
+  for (const nws of getClusterNodeSockets(ctx, excludeWs)) {
+    const att = readAttachment(nws);
+    if (!isClusterNodeCertCurrentlyValid(att, revokedSet, now)) continue;
+    nodes.push({
+      nodeId: att.nodeId,
+      label: att.label,
+      role: att.nodeRole,
+      variant: att.variant,
+      serveWeb: canServeWebRole(att.nodeRole) && Boolean(att.serveWeb),
+      draining: Boolean(att.draining),
+      viewerKeyEpoch: Number.isSafeInteger(att.viewerKeyEpoch) ? att.viewerKeyEpoch : 0,
+      viewerCount: viewerCounts.get(att.nodeId) || 0,
+      connectedAt: att.connectedAt,
+    });
+  }
+  nodes.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0));
+  return nodes;
+}
+
+function getHealthyClusterWebNodes(
+  ctx,
+  state,
+  now,
+  excludeWs = null,
+  { includeViewerCounts = true, enforcePerNodeCap = true } = {}
+) {
+  const { revokedSet } = getRevocationInfo(state);
+  const activeKeyEpoch = getViewerKeyEpoch(state);
+  const viewerCounts = includeViewerCounts ? computeClusterViewerCounts(ctx) : null;
+  const out = [];
+  for (const nws of getClusterNodeSockets(ctx, excludeWs)) {
+    const att = readAttachment(nws);
+    if (!isClusterNodeCertCurrentlyValid(att, revokedSet, now)) continue;
+    if (!canServeWebRole(att.nodeRole) || !att.serveWeb || att.draining) continue;
+    if (activeKeyEpoch >= 1 && (att.viewerKeyEpoch || 0) !== activeKeyEpoch) continue;
+    const count = viewerCounts ? viewerCounts.get(att.nodeId) || 0 : 0;
+    if (enforcePerNodeCap && count >= MAX_VIEWERS_PER_NODE) continue;
+    // Omit `role` property so control nodes with serveWeb=true remain routable by selectRouteTarget.
+    out.push({
+      nodeId: att.nodeId,
+      label: att.label,
+      nodeRole: att.nodeRole,
+      variant: att.variant,
+      healthy: true,
+      viewerCount: count,
+    });
+  }
+  out.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0));
+  return out;
+}
+
+function broadcastClusterTopology(
+  ctx,
+  clusterId,
+  state,
+  now,
+  excludeWs = null,
+  { includeFullPolicies = false } = {}
+) {
+  const { revEpoch, revokedSet } = getRevocationInfo(state);
+  const nodes = buildClusterNodesList(ctx, state, now, excludeWs);
+  const frame = includeFullPolicies
+    ? {
+        type: "cluster-topology",
+        clusterId,
+        nodes,
+        routingPolicy: state?.routingPolicy || null,
+        revocationList: state?.revocationList || null,
+        viewerKeyPolicy: state?.viewerKeyPolicy || null,
+        policyEpoch: getPolicyEpoch(state),
+        revocationEpoch: revEpoch,
+        viewerKeyEpoch: getViewerKeyEpoch(state),
+      }
+    : {
+        type: "cluster-topology",
+        clusterId,
+        nodes,
+        policyEpoch: getPolicyEpoch(state),
+        revocationEpoch: revEpoch,
+        viewerKeyEpoch: getViewerKeyEpoch(state),
+      };
+  const serialized = JSON.stringify(frame);
+  for (const nws of getClusterNodeSockets(ctx, excludeWs)) {
+    const att = readAttachment(nws);
+    if (!isClusterNodeCertCurrentlyValid(att, revokedSet, now)) continue;
+    try {
+      nws.send(serialized);
+    } catch {}
+  }
+}
+
+function kickAllClusterViewersOnKeyRotation(ctx, excludeViewerWs = null) {
+  let kicked = 0;
+  for (const vws of getClusterViewerSockets(ctx, excludeViewerWs)) {
+    const vAtt = readAttachment(vws);
+    if (!vAtt || vAtt.closed) continue;
+    const prevTargetId = vAtt.targetNodeId;
+    const prevPeerId = vAtt.peerId;
+    writeAttachment(vws, {
+      ...vAtt,
+      role: null,
+      peerId: null,
+      targetNodeId: null,
+      closed: true,
+    });
+    safeJsonSend(vws, {
+      type: "error",
+      code: "viewer_key_rotated",
+      message: "Viewer access key rotated",
+    });
+    safeClose(vws, 1008, "Viewer access key rotated");
+    if (prevTargetId && prevPeerId) {
+      const nodeWs = findClusterNodeById(ctx, prevTargetId);
+      if (nodeWs) {
+        safeJsonSend(nodeWs, { type: "peer-left", peerId: prevPeerId });
+      }
+    }
+    kicked += 1;
+  }
+  return kicked;
+}
+
+function getEarliestClusterCertExpiry(ctx) {
+  let earliest = null;
+  for (const nws of getClusterNodeSockets(ctx)) {
+    const att = readAttachment(nws);
+    if (att && !att.closed && typeof att.certExpiresAt === "number" && att.certExpiresAt > 0) {
+      if (earliest === null || att.certExpiresAt < earliest) {
+        earliest = att.certExpiresAt;
+      }
+    }
+  }
+  return earliest;
+}
+
+async function scheduleClusterAlarmIfNeeded(ctx, now) {
+  if (typeof ctx?.storage?.setAlarm !== "function") return;
+  let desired = null;
+  for (const ws of getPendingSockets(ctx)) {
+    const att = readAttachment(ws);
+    if (!att || att.closed) continue;
+    const connectedAt = typeof att.connectedAt === "number" ? att.connectedAt : now;
+    const ttl = att.mode === "cluster" ? CLUSTER_AUTH_TIMEOUT_MS : PENDING_SOCKET_TTL_MS;
+    const exp = connectedAt + ttl + 100;
+    if (desired === null || exp < desired) desired = exp;
+  }
+  const earliestCert = getEarliestClusterCertExpiry(ctx);
+  if (earliestCert !== null) {
+    const certAlarm = earliestCert + 1;
+    if (desired === null || certAlarm < desired) desired = certAlarm;
+  }
+  if (desired === null) return;
+  const targetAlarm = Math.max(now + 1_000, desired);
+  try {
+    const existing =
+      typeof ctx.storage.getAlarm === "function" ? await ctx.storage.getAlarm() : null;
+    if (!existing || existing <= now || targetAlarm !== existing) {
+      await ctx.storage.setAlarm(targetAlarm);
+    }
+  } catch {}
+}
+
+function failoverViewersForNode(ctx, clusterId, failedNodeId, reason, state, now, excludeNodeWs = null) {
+  const remainingWebNodes = getHealthyClusterWebNodes(ctx, state, now, excludeNodeWs).length;
+  const affected = [];
+  for (const vws of getClusterViewerSockets(ctx)) {
+    const vAtt = readAttachment(vws);
+    if (vAtt && vAtt.targetNodeId === failedNodeId) {
+      affected.push({ ws: vws, att: vAtt });
+    }
+  }
+  for (const { ws: vws, att: vAtt } of affected) {
+    writeAttachment(vws, {
+      ...vAtt,
+      role: null,
+      peerId: null,
+      targetNodeId: null,
+      closed: true,
+    });
+    safeJsonSend(vws, {
+      type: "cluster-host-failover",
+      clusterId,
+      failedNodeId,
+      reason,
+      remainingWebNodes,
+    });
+    safeClose(vws, 1000, "Cluster host failover");
+  }
+  return affected.length;
+}
+
+function kickRevokedOrExpiredClusterNodes(ctx, clusterId, state, now, excludeWs = null) {
+  const { revokedSet } = getRevocationInfo(state);
+  const kickedNodeIds = [];
+  for (const nws of getClusterNodeSockets(ctx, excludeWs)) {
+    const nAtt = readAttachment(nws);
+    if (!nAtt || nAtt.closed) continue;
+    if (!isClusterNodeCertCurrentlyValid(nAtt, revokedSet, now)) {
+      const kickedId = nAtt.nodeId;
+      writeAttachment(nws, {
+        ...nAtt,
+        role: null,
+        nodeId: null,
+        closed: true,
+      });
+      safeJsonSend(nws, {
+        type: "error",
+        code: "cert_invalid",
+        message: "Node certificate expired or revoked",
+      });
+      safeClose(nws, 1008, "Node certificate expired or revoked");
+      kickedNodeIds.push(kickedId);
+    }
+  }
+  for (const kickedId of kickedNodeIds) {
+    failoverViewersForNode(ctx, clusterId, kickedId, "node-offline", state, now, excludeWs);
+  }
+  return kickedNodeIds;
+}
+
+function findEnrollSocketByRole(ctx, role, excludeWs = null) {
+  for (const ws of getAllActiveSockets(ctx, excludeWs)) {
+    const att = readAttachment(ws);
+    if (att && !att.closed && att.mode === "enroll" && att.role === role) {
+      return ws;
+    }
+  }
+  return null;
+}
+
+function closeAllEnrollSockets(ctx, code, reason, errorFrame = null) {
+  let closedCount = 0;
+  for (const ws of getAllActiveSockets(ctx)) {
+    const att = readAttachment(ws);
+    if (!att || att.closed) continue;
+    writeAttachment(ws, { ...att, role: null, closed: true });
+    if (errorFrame) {
+      safeJsonSend(ws, errorFrame);
+    }
+    safeClose(ws, code, reason);
+    closedCount += 1;
+  }
+  return closedCount;
+}
+
+function handleClusterDisconnectSync(ctx, ws, prevAtt, state, now) {
+  if (prevAtt.role === "node" && prevAtt.nodeId) {
+    failoverViewersForNode(ctx, prevAtt.clusterId, prevAtt.nodeId, "node-offline", state, now, ws);
+    broadcastClusterTopology(ctx, prevAtt.clusterId, state, now, ws);
+  } else if (prevAtt.role === "viewer" && prevAtt.peerId) {
+    if (prevAtt.targetNodeId) {
+      const targetWs = findClusterNodeById(ctx, prevAtt.targetNodeId, ws);
+      if (targetWs) {
+        safeJsonSend(targetWs, { type: "peer-left", peerId: prevAtt.peerId });
+      }
+    }
+    broadcastClusterTopology(ctx, prevAtt.clusterId, state, now, ws);
+  }
+}
+
+function handleEnrollDisconnect(ctx, ws, prevAtt) {
+  if (enrollStateCache.get(ctx)?.burned) return;
+  if (prevAtt.role === "controller" || prevAtt.role === "joiner") {
+    const otherRole = prevAtt.role === "controller" ? "joiner" : "controller";
+    const otherWs = findEnrollSocketByRole(ctx, otherRole, ws);
+    if (otherWs) {
+      safeJsonSend(otherWs, {
+        type: "enroll-peer-left",
+        enrollId: prevAtt.enrollId,
+        from: prevAtt.role,
+      });
+    }
+  }
+}
+
 function notifyPeerDisconnected(ctx, ws, role, peerId, hostTeardownReason = "Host offline") {
   if (role === "host") {
     roomTurnCache.delete(ctx);
@@ -206,13 +779,36 @@ function notifyPeerDisconnected(ctx, ws, role, peerId, hostTeardownReason = "Hos
   }
 }
 
-function markClosedAndClose(ctx, ws, code = 1000, reason = "", { notify = true } = {}) {
+function markClosedAndClose(ctx, ws, code = 1000, reason = "", { notify = true, now = Date.now() } = {}) {
   const att = readAttachment(ws);
   if (att && !att.closed) {
-    const { role, peerId } = att;
-    writeAttachment(ws, { ...att, role: null, peerId: null, closed: true });
+    writeAttachment(ws, {
+      ...att,
+      role: null,
+      peerId: null,
+      nodeId: null,
+      targetNodeId: null,
+      closed: true,
+    });
     if (notify) {
-      notifyPeerDisconnected(ctx, ws, role, peerId, reason || "Host disconnected");
+      if (att.mode === "cluster") {
+        const cached = clusterStateCache.get(ctx);
+        if (cached && cached.loaded) {
+          handleClusterDisconnectSync(ctx, ws, att, cached, now);
+        } else if (typeof ctx?.storage?.get === "function") {
+          void loadClusterState(ctx)
+            .then((state) => {
+              handleClusterDisconnectSync(ctx, ws, att, state, now);
+            })
+            .catch(() => {});
+        } else {
+          handleClusterDisconnectSync(ctx, ws, att, createEmptyClusterState(), now);
+        }
+      } else if (att.mode === "enroll") {
+        handleEnrollDisconnect(ctx, ws, att);
+      } else {
+        notifyPeerDisconnected(ctx, ws, att.role, att.peerId, reason || "Host disconnected");
+      }
     }
   }
   safeClose(ws, code, reason);
@@ -243,6 +839,7 @@ function getPendingSockets(ctx, excludeWs = null) {
 export function evictStalePendingSockets(ctx, now = Date.now()) {
   let evicted = 0;
   let oldestRemaining = null;
+  let nextExpiryAt = null;
   for (const ws of getAllActiveSockets(ctx)) {
     const att = readAttachment(ws);
     if (!att) {
@@ -252,26 +849,88 @@ export function evictStalePendingSockets(ctx, now = Date.now()) {
     }
     if (att.role !== null) continue;
     const connectedAt = typeof att.connectedAt === "number" ? att.connectedAt : 0;
-    if (now - connectedAt > PENDING_SOCKET_TTL_MS) {
-      writeAttachment(ws, { ...att, role: null, peerId: null, closed: true });
+    const ttlMs = att.mode === "cluster" ? CLUSTER_AUTH_TIMEOUT_MS : PENDING_SOCKET_TTL_MS;
+    if (now - connectedAt > ttlMs) {
+      writeAttachment(ws, { ...att, role: null, peerId: null, nodeId: null, closed: true });
       safeClose(ws, 1008, "Registration timeout");
       evicted += 1;
-    } else if (oldestRemaining === null || connectedAt < oldestRemaining) {
-      oldestRemaining = connectedAt;
+    } else {
+      if (oldestRemaining === null || connectedAt < oldestRemaining) {
+        oldestRemaining = connectedAt;
+      }
+      const exp = connectedAt + ttlMs + 100;
+      if (nextExpiryAt === null || exp < nextExpiryAt) {
+        nextExpiryAt = exp;
+      }
     }
   }
-  return { evicted, oldestRemaining };
+  return { evicted, oldestRemaining, nextExpiryAt };
 }
 
 export async function handleRoomAlarm(ctx, now = Date.now()) {
-  const { evicted, oldestRemaining } = evictStalePendingSockets(ctx, now);
-  if (oldestRemaining !== null && typeof ctx?.storage?.setAlarm === "function") {
-    const nextAlarm = Math.max(now + 1_000, oldestRemaining + PENDING_SOCKET_TTL_MS + 100);
+  // 1. Check enrollment TTL expiration first (persisted in DO storage)
+  let enrollState = enrollStateCache.get(ctx) || null;
+  if (!enrollState && typeof ctx?.storage?.get === "function") {
+    const stored = await ctx.storage.get("enrollState");
+    if (stored && typeof stored === "object") {
+      enrollState = {
+        loaded: true,
+        burned: Boolean(stored.burned),
+        enrollKnockHash: stored.enrollKnockHash || null,
+        expiresAt:
+          Number.isSafeInteger(stored.expiresAt) && stored.expiresAt > 0 ? stored.expiresAt : null,
+      };
+      enrollStateCache.set(ctx, enrollState);
+    }
+  }
+
+  if (enrollState && !enrollState.burned && typeof enrollState.expiresAt === "number" && now >= enrollState.expiresAt) {
+    await saveEnrollState(ctx, { ...enrollState, burned: true });
+    return closeAllEnrollSockets(ctx, 1008, "Enrollment expired", {
+      type: "error",
+      code: "enroll_expired",
+      message: "Enrollment link expired or already used",
+    });
+  }
+
+  // 2. Evict stale pending sockets
+  const { evicted, oldestRemaining, nextExpiryAt } = evictStalePendingSockets(ctx, now);
+
+  // 3. Reap expired or revoked authenticated cluster nodes and broadcast updated topology
+  let kickedClusterCount = 0;
+  const clusterNodes = getClusterNodeSockets(ctx);
+  if (clusterNodes.length > 0) {
+    const firstAtt = readAttachment(clusterNodes[0]);
+    const clusterId = firstAtt?.clusterId || null;
+    if (clusterId) {
+      const state = await loadClusterState(ctx);
+      const kickedIds = kickRevokedOrExpiredClusterNodes(ctx, clusterId, state, now);
+      kickedClusterCount = kickedIds.length;
+      if (kickedClusterCount > 0) {
+        broadcastClusterTopology(ctx, clusterId, state, now);
+      }
+    }
+  }
+
+  // 4. Reschedule next alarm for earliest of pending timeout, enroll TTL, or active cluster cert expiry
+  let nextAlarm = null;
+  if (oldestRemaining !== null) {
+    nextAlarm = Math.max(now + 1_000, nextExpiryAt ?? oldestRemaining + PENDING_SOCKET_TTL_MS + 100);
+  }
+  if (enrollState && !enrollState.burned && typeof enrollState.expiresAt === "number" && enrollState.expiresAt > now) {
+    nextAlarm = nextAlarm === null ? enrollState.expiresAt : Math.min(nextAlarm, enrollState.expiresAt);
+  }
+  const earliestCert = getEarliestClusterCertExpiry(ctx);
+  if (earliestCert !== null) {
+    const certAlarm = Math.max(now + 1_000, earliestCert + 1);
+    nextAlarm = nextAlarm === null ? certAlarm : Math.min(nextAlarm, certAlarm);
+  }
+  if (nextAlarm !== null && typeof ctx?.storage?.setAlarm === "function") {
     try {
       await ctx.storage.setAlarm(nextAlarm);
     } catch {}
   }
-  return evicted;
+  return evicted + kickedClusterCount;
 }
 
 function findHostSocket(ctx, excludeWs = null) {
@@ -410,6 +1069,156 @@ function teardownViewers(ctx, reason, excludeWs = null) {
   }
 }
 
+const roomClockCache = new WeakMap(); // ctx -> nowFn (only when custom deps.now is injected in tests)
+
+function resolveCtxNow(ctx, deps = null) {
+  if (typeof deps?.now === "function") {
+    roomClockCache.set(ctx, deps.now);
+    return deps.now();
+  }
+  const cached = roomClockCache.get(ctx);
+  if (typeof cached === "function") {
+    return cached();
+  }
+  return Date.now();
+}
+
+function parseSignalRoute(url, env, origin, baseHeaders = { "X-Robots-Tag": "noindex, nofollow" }) {
+  const hasRoom = url.searchParams.has("room");
+  const hasCluster = url.searchParams.has("cluster");
+  const hasEnroll = url.searchParams.has("enroll");
+  const modeCount = (hasRoom ? 1 : 0) + (hasCluster ? 1 : 0) + (hasEnroll ? 1 : 0);
+
+  if (modeCount > 1) {
+    return {
+      ok: false,
+      response: new Response("Conflicting signaling query parameters", {
+        status: 400,
+        headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      }),
+    };
+  }
+
+  if (hasCluster) {
+    const clusterId = (url.searchParams.get("cluster") || "").trim();
+    if (!CLUSTER_ID_RE.test(clusterId)) {
+      return {
+        ok: false,
+        response: new Response("Invalid cluster query parameter", {
+          status: 400,
+          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+        }),
+      };
+    }
+    const rawRole = url.searchParams.get("role");
+    const role = rawRole === null ? "" : rawRole.trim().toLowerCase();
+    if (role !== "node" && role !== "viewer") {
+      return {
+        ok: false,
+        response: new Response("Invalid cluster role query parameter", {
+          status: 400,
+          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+        }),
+      };
+    }
+    if (role === "node") {
+      const hostAllowedOrigins = getHostAllowedOrigins(env);
+      if (!hostAllowedOrigins.has(origin)) {
+        return {
+          ok: false,
+          response: new Response("Forbidden host origin", {
+            status: 403,
+            headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+          }),
+        };
+      }
+    }
+    return { ok: true, mode: "cluster", clusterId, role, doName: `cluster:${clusterId}` };
+  }
+
+  if (hasEnroll) {
+    const enrollId = (url.searchParams.get("enroll") || "").trim();
+    if (!ENROLL_ID_RE.test(enrollId)) {
+      return {
+        ok: false,
+        response: new Response("Invalid enroll query parameter", {
+          status: 400,
+          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+        }),
+      };
+    }
+    const rawRole = url.searchParams.get("role");
+    const role = rawRole === null ? "" : rawRole.trim().toLowerCase();
+    if (role !== "controller" && role !== "joiner") {
+      return {
+        ok: false,
+        response: new Response("Invalid enroll role query parameter", {
+          status: 400,
+          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+        }),
+      };
+    }
+    const hostAllowedOrigins = getHostAllowedOrigins(env);
+    if (!hostAllowedOrigins.has(origin)) {
+      return {
+        ok: false,
+        response: new Response("Forbidden host origin", {
+          status: 403,
+          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+        }),
+      };
+    }
+    return { ok: true, mode: "enroll", enrollId, role, doName: `enroll:${enrollId}` };
+  }
+
+  const roomId = (url.searchParams.get("room") || "").trim();
+  if (!ROOM_ID_RE.test(roomId)) {
+    return {
+      ok: false,
+      response: new Response("Missing or invalid room query parameter", {
+        status: 400,
+        headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      }),
+    };
+  }
+
+  const rawRole = url.searchParams.get("role");
+  const roleHint = rawRole === null || rawRole === "" ? null : rawRole.trim().toLowerCase();
+  if (roleHint !== null && roleHint !== "host" && roleHint !== "viewer") {
+    return {
+      ok: false,
+      response: new Response("Invalid role query parameter", {
+        status: 400,
+        headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      }),
+    };
+  }
+  if (roleHint === "host") {
+    const hostAllowedOrigins = getHostAllowedOrigins(env);
+    if (!hostAllowedOrigins.has(origin)) {
+      return {
+        ok: false,
+        response: new Response("Forbidden host origin", {
+          status: 403,
+          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+        }),
+      };
+    }
+  }
+  return { ok: true, mode: "room", roomId, roleHint, doName: roomId };
+}
+
+async function schedulePendingAlarmIfNeeded(ctx, now, delayMs) {
+  if (typeof ctx?.storage?.setAlarm !== "function") return;
+  try {
+    const existing =
+      typeof ctx.storage.getAlarm === "function" ? await ctx.storage.getAlarm() : null;
+    if (!existing || existing <= now) {
+      await ctx.storage.setAlarm(now + delayMs);
+    }
+  } catch {}
+}
+
 export async function handleRoomFetch(ctx, env, request, deps = {}) {
   const WebSocketPairImpl = deps.WebSocketPair || globalThis.WebSocketPair;
   const createUpgradeResponse =
@@ -431,14 +1240,6 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
   }
 
   const url = new URL(request.url);
-  const roomId = (url.searchParams.get("room") || "").trim();
-  if (!ROOM_ID_RE.test(roomId)) {
-    return new Response("Invalid room parameter", {
-      status: 400,
-      headers: { "X-Robots-Tag": "noindex, nofollow" },
-    });
-  }
-
   const allowedOrigins = parseCsvSet(env?.ALLOWED_ORIGINS, DEFAULT_ALLOWED_ORIGINS);
   const origin = (request.headers.get("Origin") || "").trim().toLowerCase();
   if (!origin || !allowedOrigins.has(origin)) {
@@ -448,25 +1249,153 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
     });
   }
 
-  const rawRole = url.searchParams.get("role");
-  const roleHint = rawRole === null || rawRole === "" ? null : rawRole.trim().toLowerCase();
-  if (roleHint !== null && roleHint !== "host" && roleHint !== "viewer") {
-    return new Response("Invalid role parameter", {
-      status: 400,
-      headers: { "X-Robots-Tag": "noindex, nofollow" },
-    });
+  const route = parseSignalRoute(url, env, origin);
+  if (!route.ok) {
+    return route.response;
   }
-  if (roleHint === "host") {
-    const hostAllowedOrigins = getHostAllowedOrigins(env);
-    if (!hostAllowedOrigins.has(origin)) {
-      return new Response("Forbidden host origin", {
-        status: 403,
+
+  const now = resolveCtxNow(ctx, deps);
+
+  // ---- Cluster Room DO (mode: "cluster") ----
+  if (route.mode === "cluster") {
+    const { clusterId, role } = route;
+    let pending = getPendingSockets(ctx);
+    if (pending.length >= MAX_CLUSTER_PENDING_SOCKETS) {
+      evictStalePendingSockets(ctx, now);
+      pending = getPendingSockets(ctx);
+      const nodePending = pending.filter((s) => readAttachment(s)?.pendingRole === "node").length;
+      const reserveForNode = role === "node" && nodePending < 4;
+      if (pending.length >= MAX_CLUSTER_PENDING_SOCKETS && !reserveForNode) {
+        return new Response("Too many pending connections", {
+          status: 429,
+          headers: { "X-Robots-Tag": "noindex, nofollow" },
+        });
+      }
+    }
+
+    let openSockets = getAllActiveSockets(ctx);
+    const maxOpenCluster = MAX_CLUSTER_NODES + MAX_VIEWERS_PER_CLUSTER + 16;
+    if (openSockets.length >= maxOpenCluster) {
+      evictStalePendingSockets(ctx, now);
+      openSockets = getAllActiveSockets(ctx);
+      if (openSockets.length >= maxOpenCluster) {
+        return new Response("Cluster connection limit reached", {
+          status: 429,
+          headers: { "X-Robots-Tag": "noindex, nofollow" },
+        });
+      }
+    }
+
+    const pair = new WebSocketPairImpl();
+    const [client, server] = Object.values(pair);
+
+    ctx.acceptWebSocket(server, ["cluster", `pending:${role}`]);
+    if (role === "node") {
+      const nonce = generateRandomHex(32);
+      writeAttachment(server, {
+        mode: "cluster",
+        role: null,
+        pendingRole: "node",
+        clusterId,
+        origin,
+        challengeNonce: nonce,
+        connectedAt: now,
+        closed: false,
+        signalWindowStart: 0,
+        signalCount: 0,
+      });
+      safeJsonSend(server, { type: "cluster-challenge", clusterId, nonce });
+    } else {
+      writeAttachment(server, {
+        mode: "cluster",
+        role: null,
+        pendingRole: "viewer",
+        clusterId,
+        origin,
+        connectedAt: now,
+        closed: false,
+        signalWindowStart: 0,
+        signalCount: 0,
+      });
+    }
+
+    await scheduleClusterAlarmIfNeeded(ctx, now);
+    return createUpgradeResponse(client);
+  }
+
+  // ---- Single-Use Enrollment Relay DO (mode: "enroll") ----
+  if (route.mode === "enroll") {
+    const { enrollId, role } = route;
+    let enrollState;
+    try {
+      enrollState = await loadEnrollState(ctx);
+      if (isEnrollExpiredOrBurned(enrollState, now)) {
+        if (!enrollState.burned) {
+          await saveEnrollState(ctx, { ...enrollState, burned: true });
+        }
+        const pair = new WebSocketPairImpl();
+        const [client, server] = Object.values(pair);
+        ctx.acceptWebSocket(server, ["enroll", "rejected"]);
+        writeAttachment(server, {
+          mode: "enroll",
+          role: null,
+          pendingRole: role,
+          enrollId,
+          origin,
+          connectedAt: now,
+          closed: true,
+          signalWindowStart: 0,
+          signalCount: 0,
+        });
+        safeJsonSend(server, {
+          type: "error",
+          code: "enroll_expired",
+          message: "Enrollment link expired or already used",
+        });
+        safeClose(server, 1008, "Enrollment expired");
+        return createUpgradeResponse(client);
+      }
+    } catch {
+      return new Response("Enrollment state unavailable", {
+        status: 503,
         headers: { "X-Robots-Tag": "noindex, nofollow" },
       });
     }
+
+    let openSockets = getAllActiveSockets(ctx);
+    if (openSockets.length >= 6) {
+      evictStalePendingSockets(ctx, now);
+      openSockets = getAllActiveSockets(ctx);
+      if (openSockets.length >= 6) {
+        return new Response("Enrollment connection limit reached", {
+          status: 429,
+          headers: { "X-Robots-Tag": "noindex, nofollow" },
+        });
+      }
+    }
+
+    const pair = new WebSocketPairImpl();
+    const [client, server] = Object.values(pair);
+
+    ctx.acceptWebSocket(server, ["enroll", `pending:${role}`]);
+    writeAttachment(server, {
+      mode: "enroll",
+      role: null,
+      pendingRole: role,
+      enrollId,
+      origin,
+      connectedAt: now,
+      closed: false,
+      signalWindowStart: 0,
+      signalCount: 0,
+    });
+
+    await schedulePendingAlarmIfNeeded(ctx, now, PENDING_ALARM_DELAY_MS);
+    return createUpgradeResponse(client);
   }
 
-  const now = typeof deps.now === "function" ? deps.now() : Date.now();
+  // ---- Legacy Single-Host Share Room DO (mode: "room") ----
+  const { roomId, roleHint } = route;
   const maxViewers = parseIntEnv(env?.MAX_VIEWERS_PER_ROOM, DEFAULT_MAX_VIEWERS_PER_ROOM, 1, 32);
 
   // Cap unregistered (role === null) sockets separately (max 4), evicting stale (>5s) pending
@@ -516,22 +1445,1427 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
     signalCount: 0,
   });
 
-  if (typeof ctx?.storage?.setAlarm === "function") {
-    try {
-      const existing =
-        typeof ctx.storage.getAlarm === "function" ? await ctx.storage.getAlarm() : null;
-      if (!existing || existing <= now) {
-        await ctx.storage.setAlarm(now + PENDING_ALARM_DELAY_MS);
-      }
-    } catch {}
+  await schedulePendingAlarmIfNeeded(ctx, now, PENDING_ALARM_DELAY_MS);
+  return createUpgradeResponse(client);
+}
+
+async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, checkSocketRateLimit }) {
+  const { type } = msg;
+  const clusterId = att.clusterId;
+
+  function checkControlPlaneRateLimit() {
+    const cur = readAttachment(ws) || att;
+    const prevStart =
+      typeof cur.controlWindowStart === "number" && cur.controlWindowStart > 0
+        ? cur.controlWindowStart
+        : 0;
+    let nextStart = prevStart;
+    let nextCount = typeof cur.controlCount === "number" ? cur.controlCount : 0;
+    if (!nextStart || now - nextStart >= SIGNAL_RATE_WINDOW_MS) {
+      nextStart = now;
+      nextCount = 1;
+    } else {
+      nextCount += 1;
+    }
+    if (nextCount > CONTROL_PLANE_RATE_MAX_FRAMES) {
+      writeAttachment(ws, {
+        ...cur,
+        controlWindowStart: nextStart,
+        controlCount: nextCount,
+      });
+      safeJsonSend(ws, {
+        type: "error",
+        code: "rate_limited",
+        message: "Control plane rate limit exceeded",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Control plane rate limit exceeded", { now });
+      return false;
+    }
+    writeAttachment(ws, {
+      ...cur,
+      controlWindowStart: nextStart,
+      controlCount: nextCount,
+    });
+    return true;
   }
 
-  return createUpgradeResponse(client);
+  function requireMldsaBudget() {
+    if (!consumeMldsaVerifyBudget(ctx, now, 1)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "rate_limited",
+        message: "Too many verification attempts",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Too many verification attempts", { now });
+      return false;
+    }
+    return true;
+  }
+
+  // On EVERY message from an authenticated cluster node, re-verify certificate expiry and revocations.
+  if (att.role === "node") {
+    const state = await loadClusterState(ctx);
+    const curAtt = readAttachment(ws);
+    if (!curAtt || curAtt.closed || curAtt.role !== "node") return;
+    const { revEpoch, revokedSet } = getRevocationInfo(state);
+    if (!isClusterNodeCertCurrentlyValid(curAtt, revokedSet, now)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "cert_invalid",
+        message: "Node certificate expired or revoked",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Node certificate expired or revoked", { now });
+      return;
+    }
+
+    if (type === "ping") {
+      if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+      safeJsonSend(ws, { type: "pong" });
+      return;
+    }
+
+    if (type === "cluster-policy-update") {
+      if (curAtt.nodeRole !== "control") {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "forbidden",
+          message: "Only control nodes can update routing policy",
+        });
+        return;
+      }
+      if (!checkControlPlaneRateLimit()) return;
+      if (!requireMldsaBudget()) return;
+      const policyEpoch = getPolicyEpoch(state);
+      const res = verifyRoutingPolicy(msg.routingPolicy, {
+        expectedClusterId: clusterId,
+        currentEpoch: policyEpoch,
+        requireStrictlyNewer: true,
+      });
+      if (!res.ok) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "policy_rejected",
+          message: res.error,
+        });
+        if (res.error !== "Routing policy epoch rollback rejected") {
+          markClosedAndClose(ctx, ws, 1008, "Invalid routing policy signature", { now });
+        }
+        return;
+      }
+      await persistClusterField(ctx, state, "clusterRoutingPolicy", "routingPolicy", msg.routingPolicy);
+      broadcastClusterTopology(ctx, clusterId, state, now, null, { includeFullPolicies: true });
+      return;
+    }
+
+    if (type === "cluster-revocation-update") {
+      if (curAtt.nodeRole !== "control") {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "forbidden",
+          message: "Only control nodes can update revocation list",
+        });
+        return;
+      }
+      if (!checkControlPlaneRateLimit()) return;
+      if (!requireMldsaBudget()) return;
+      const res = verifyRevocationList(msg.revocationList, {
+        expectedClusterId: clusterId,
+        currentEpoch: revEpoch,
+        requireStrictlyNewer: true,
+      });
+      if (!res.ok) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "revocation_rejected",
+          message: res.error,
+        });
+        if (res.error !== "Revocation list epoch rollback rejected") {
+          markClosedAndClose(ctx, ws, 1008, "Invalid revocation list signature", { now });
+        }
+        return;
+      }
+      await persistClusterField(ctx, state, "clusterRevocationList", "revocationList", msg.revocationList);
+      kickRevokedOrExpiredClusterNodes(ctx, clusterId, state, now);
+      broadcastClusterTopology(ctx, clusterId, state, now, null, { includeFullPolicies: true });
+      return;
+    }
+
+    if (type === "cluster-viewer-knock-update") {
+      if (curAtt.nodeRole !== "control") {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "forbidden",
+          message: "Only control nodes can update viewer knock hash",
+        });
+        return;
+      }
+      if (!checkControlPlaneRateLimit()) return;
+      const currentKeyEpoch = getViewerKeyEpoch(state);
+
+      if (msg.viewerKeyPolicy !== undefined && msg.viewerKeyPolicy !== null) {
+        if (!requireMldsaBudget()) return;
+        const vkRes = verifyViewerKeyPolicy(msg.viewerKeyPolicy, {
+          expectedClusterId: clusterId,
+          currentEpoch: currentKeyEpoch,
+          requireStrictlyNewer: true,
+        });
+        if (!vkRes.ok) {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "viewer_key_rejected",
+            message: vkRes.error,
+          });
+          if (vkRes.error !== "Viewer key policy epoch rollback rejected") {
+            markClosedAndClose(ctx, ws, 1008, "Invalid viewer key policy signature", { now });
+          }
+          return;
+        }
+        const prevHash = getEffectiveViewerKnockHash(state);
+        await persistClusterField(
+          ctx,
+          state,
+          "clusterViewerKeyPolicy",
+          "viewerKeyPolicy",
+          msg.viewerKeyPolicy
+        );
+        await persistClusterField(
+          ctx,
+          state,
+          "clusterViewerKnockHash",
+          "viewerKnockHash",
+          vkRes.payload.viewerKnockHash
+        );
+        if (prevHash && prevHash !== vkRes.payload.viewerKnockHash) {
+          kickAllClusterViewersOnKeyRotation(ctx);
+        } else if (currentKeyEpoch >= 1) {
+          kickAllClusterViewersOnKeyRotation(ctx);
+        }
+        safeJsonSend(ws, { type: "cluster-viewer-knock-ok", keyEpoch: vkRes.payload.keyEpoch });
+        broadcastClusterTopology(ctx, clusterId, state, now, null, { includeFullPolicies: true });
+        return;
+      }
+
+      if (state.viewerKeyPolicy !== null) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "viewer_key_rejected",
+          message: "Signed viewerKeyPolicy is required",
+        });
+        return;
+      }
+      if (typeof msg.viewerKnockHash !== "string" || !SHA512_HEX_RE.test(msg.viewerKnockHash)) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "invalid_knock_hash",
+          message: "Invalid viewer knock hash",
+        });
+        return;
+      }
+      const prevHash = getEffectiveViewerKnockHash(state);
+      await persistClusterField(ctx, state, "clusterViewerKnockHash", "viewerKnockHash", msg.viewerKnockHash);
+      if (prevHash && prevHash !== msg.viewerKnockHash) {
+        const kicked = kickAllClusterViewersOnKeyRotation(ctx);
+        if (kicked > 0) {
+          broadcastClusterTopology(ctx, clusterId, state, now);
+        }
+      }
+      safeJsonSend(ws, { type: "cluster-viewer-knock-ok" });
+      return;
+    }
+
+    if (type === "cluster-node-state") {
+      if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+      if (msg.serveWeb === true && !canServeWebRole(curAtt.nodeRole)) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "forbidden",
+          message: "Only web and control nodes can serve web traffic",
+        });
+        return;
+      }
+      const latestAtt = readAttachment(ws) || curAtt;
+      const nextServeWeb =
+        typeof msg.serveWeb === "boolean"
+          ? canServeWebRole(curAtt.nodeRole) && msg.serveWeb
+          : canServeWebRole(curAtt.nodeRole) && Boolean(latestAtt.serveWeb);
+      const nextDraining =
+        typeof msg.draining === "boolean" ? msg.draining : Boolean(latestAtt.draining);
+      const nextViewerKeyEpoch =
+        Number.isSafeInteger(msg.viewerKeyEpoch) && msg.viewerKeyEpoch >= 1
+          ? msg.viewerKeyEpoch
+          : Number.isSafeInteger(latestAtt.viewerKeyEpoch)
+            ? latestAtt.viewerKeyEpoch
+            : 0;
+      writeAttachment(ws, {
+        ...latestAtt,
+        draining: nextDraining,
+        serveWeb: nextServeWeb,
+        viewerKeyEpoch: nextViewerKeyEpoch,
+      });
+      broadcastClusterTopology(ctx, clusterId, state, now);
+      return;
+    }
+
+    if (type === "cluster-reroute-viewers") {
+      if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+      if (curAtt.nodeRole !== "control") {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "forbidden",
+          message: "Only control nodes can reroute viewers",
+        });
+        return;
+      }
+      const healthyWebNodes = getHealthyClusterWebNodes(ctx, state, now, null, {
+        includeViewerCounts: false,
+        enforcePerNodeCap: false,
+      });
+      const remainingWebNodes = healthyWebNodes.length;
+      if (remainingWebNodes === 0) {
+        return;
+      }
+      const healthyById = new Map(healthyWebNodes.map((n) => [n.nodeId, n]));
+      const policyMode = state.routingPolicy?.payload?.mode || null;
+      const pinnedNodeId =
+        policyMode === "manual-pin" ? state.routingPolicy?.payload?.pinnedNodeId || null : null;
+      const pinnedHealthy = Boolean(pinnedNodeId && healthyById.has(pinnedNodeId));
+
+      let reroutedCount = 0;
+      for (const vws of getClusterViewerSockets(ctx)) {
+        const vAtt = readAttachment(vws);
+        if (!vAtt || vAtt.closed || !vAtt.targetNodeId) continue;
+
+        const currentNode = healthyById.get(vAtt.targetNodeId) || null;
+        let needsReroute = false;
+
+        if (!currentNode) {
+          needsReroute = true;
+        } else if (policyMode === "manual-pin") {
+          // Only reroute in manual-pin mode if the pinned node is healthy and viewer is not on it.
+          needsReroute = pinnedHealthy && vAtt.targetNodeId !== pinnedNodeId;
+        } else {
+          const desired = selectRouteTarget(state.routingPolicy, healthyWebNodes, {
+            viewerSeedHex: vAtt.viewerSeedHex || "",
+            requestedVariant: vAtt.requestedVariant || null,
+          });
+          if (desired) {
+            needsReroute = currentNode.variant !== desired.variant;
+          }
+        }
+
+        if (!needsReroute) continue;
+
+        const prevTargetId = vAtt.targetNodeId;
+        const prevPeerId = vAtt.peerId;
+        writeAttachment(vws, {
+          ...vAtt,
+          role: null,
+          peerId: null,
+          targetNodeId: null,
+          closed: true,
+        });
+        safeJsonSend(vws, {
+          type: "cluster-host-failover",
+          clusterId,
+          failedNodeId: prevTargetId,
+          reason: "reroute",
+          remainingWebNodes,
+        });
+        safeClose(vws, 1000, "Cluster viewer reroute");
+
+        const prevNodeWs = findClusterNodeById(ctx, prevTargetId);
+        if (prevNodeWs && prevPeerId) {
+          safeJsonSend(prevNodeWs, { type: "peer-left", peerId: prevPeerId });
+        }
+        reroutedCount += 1;
+      }
+
+      if (reroutedCount > 0) {
+        broadcastClusterTopology(ctx, clusterId, state, now);
+      }
+      return;
+    }
+
+    if (type === "signal") {
+      const nodeRateLimit = SIGNAL_RATE_MAX_FRAMES * (MAX_VIEWERS_PER_CLUSTER + MAX_CLUSTER_NODES);
+      if (!checkSocketRateLimit(nodeRateLimit)) return;
+      const target = typeof msg.target === "string" ? msg.target : typeof msg.to === "string" ? msg.to : "";
+
+      if (target.startsWith("p_")) {
+        const targetViewer = findClusterViewerByPeerId(ctx, target, ws);
+        if (!targetViewer) {
+          safeJsonSend(ws, { type: "error", code: "peer_not_found", message: "Target viewer not found" });
+          return;
+        }
+        const vAtt = readAttachment(targetViewer);
+        if (!vAtt || vAtt.targetNodeId !== curAtt.nodeId) {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "forbidden_target",
+            message: "Viewer is not assigned to this cluster node",
+          });
+          return;
+        }
+        const sanitized = sanitizeSignalPayload("host", msg.payload);
+        if (!sanitized) {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "invalid_signal_payload",
+            message: "Signal payload must be a valid offer or candidate",
+          });
+          return;
+        }
+        safeJsonSend(targetViewer, {
+          type: "signal",
+          from: curAtt.nodeId,
+          payload: sanitized.payload,
+        });
+        if (sanitized.kind === "approval" && sanitized.payload.type === "approval-denied") {
+          markClosedAndClose(ctx, targetViewer, 1000, "Join request declined", { notify: false, now });
+          broadcastClusterTopology(ctx, clusterId, state, now);
+        }
+        return;
+      }
+
+      if (NODE_ID_RE.test(target)) {
+        if (target === curAtt.nodeId) {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "forbidden_target",
+            message: "Node cannot signal itself",
+          });
+          return;
+        }
+        const targetNodeWs = findClusterNodeById(ctx, target, ws);
+        const targetAtt = targetNodeWs ? readAttachment(targetNodeWs) : null;
+        if (!targetNodeWs || !isClusterNodeCertCurrentlyValid(targetAtt, revokedSet, now)) {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "peer_not_found",
+            message: "Target cluster node not found",
+          });
+          return;
+        }
+        const sanitized = sanitizePeerSignalPayload(msg.payload);
+        if (!sanitized) {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "invalid_signal_payload",
+            message: "Signal payload must be a valid offer, answer, or candidate",
+          });
+          return;
+        }
+        safeJsonSend(targetNodeWs, {
+          type: "signal",
+          from: curAtt.nodeId,
+          payload: sanitized.payload,
+        });
+        return;
+      }
+
+      safeJsonSend(ws, {
+        type: "error",
+        code: "forbidden_target",
+        message: "Invalid cluster signal target",
+      });
+      return;
+    }
+
+    if (type === "cluster-node-auth" || type === "cluster-viewer-join") {
+      safeJsonSend(ws, { type: "error", code: "already_registered", message: "Socket already bound" });
+      markClosedAndClose(ctx, ws, 1008, "Already registered", { now });
+      return;
+    }
+
+    if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+    safeJsonSend(ws, {
+      type: "error",
+      code: "unknown_type",
+      message: "Unsupported cluster signaling message type",
+    });
+    return;
+  }
+
+  // ---- Authenticated Cluster Viewer ----
+  if (att.role === "viewer") {
+    if (type === "ping") {
+      if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+      safeJsonSend(ws, { type: "pong" });
+      return;
+    }
+
+    if (type === "signal") {
+      if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+      const target = typeof msg.target === "string" ? msg.target : typeof msg.to === "string" ? msg.to : "";
+      if (!att.targetNodeId || target !== att.targetNodeId) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "forbidden_target",
+          message: "Viewers can only signal their assigned cluster node",
+        });
+        return;
+      }
+      const sanitized = sanitizeSignalPayload("viewer", msg.payload);
+      if (!sanitized) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "invalid_signal_payload",
+          message: "Signal payload must be a valid answer or candidate",
+        });
+        return;
+      }
+      const state = await loadClusterState(ctx);
+      const { revokedSet } = getRevocationInfo(state);
+      const targetNodeWs = findClusterNodeById(ctx, att.targetNodeId, ws);
+      const targetAtt = targetNodeWs ? readAttachment(targetNodeWs) : null;
+      if (!targetNodeWs || !isClusterNodeCertCurrentlyValid(targetAtt, revokedSet, now)) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "peer_not_found",
+          message: "Assigned cluster node is offline",
+        });
+        return;
+      }
+      safeJsonSend(targetNodeWs, {
+        type: "signal",
+        from: att.peerId,
+        payload: sanitized.payload,
+      });
+      return;
+    }
+
+    if (
+      type === "cluster-policy-update" ||
+      type === "cluster-revocation-update" ||
+      type === "cluster-viewer-knock-update" ||
+      type === "cluster-node-state" ||
+      type === "cluster-reroute-viewers"
+    ) {
+      if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Viewers cannot invoke cluster control operations",
+      });
+      return;
+    }
+
+    if (type === "cluster-node-auth" || type === "cluster-viewer-join") {
+      safeJsonSend(ws, { type: "error", code: "already_registered", message: "Socket already bound" });
+      markClosedAndClose(ctx, ws, 1008, "Already registered", { now });
+      return;
+    }
+
+    if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+    safeJsonSend(ws, {
+      type: "error",
+      code: "unknown_type",
+      message: "Unsupported cluster signaling message type",
+    });
+    return;
+  }
+
+  // ---- Pending (Unauthenticated) Cluster Socket ----
+  if (type === "ping") {
+    if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+    safeJsonSend(ws, { type: "pong" });
+    return;
+  }
+
+  if (type === "cluster-node-auth") {
+    if (att.pendingRole !== "node") {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "role_mismatch",
+        message: "Socket role query parameter does not allow node authentication",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Role mismatch", { now });
+      return;
+    }
+    // Synchronously lock out concurrent pipelined cluster-node-auth frames and burn challengeNonce BEFORE any await.
+    if (att.authenticating || typeof att.challengeNonce !== "string" || !att.challengeNonce) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "auth_failed",
+        message: "Authentication already in progress or challenge already consumed",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Duplicate authentication attempt", { now });
+      return;
+    }
+    const challengeNonce = att.challengeNonce;
+    writeAttachment(ws, {
+      ...att,
+      authenticating: true,
+      challengeNonce: null,
+    });
+
+    const hostAllowedOrigins = getHostAllowedOrigins(env);
+    const socketOrigin = typeof att.origin === "string" ? att.origin.trim().toLowerCase() : "";
+    if (!socketOrigin || !hostAllowedOrigins.has(socketOrigin)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "forbidden_origin",
+        message: "Origin is not allowed to connect as a cluster node",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Forbidden host origin", { now });
+      return;
+    }
+    if (typeof att.connectedAt === "number" && now - att.connectedAt > CLUSTER_AUTH_TIMEOUT_MS) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "auth_failed",
+        message: "Node authentication challenge timed out",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Authentication timeout", { now });
+      return;
+    }
+
+    const state = await loadClusterState(ctx);
+    const postLoadAtt = readAttachment(ws);
+    if (!postLoadAtt || postLoadAtt.closed || postLoadAtt.role !== null) return;
+
+    let { revEpoch, revokedSet } = getRevocationInfo(state);
+    let policyEpoch = getPolicyEpoch(state);
+    let viewerKeyEpoch = getViewerKeyEpoch(state);
+    let policyOrRevUpdated = false;
+
+    if (!requireMldsaBudget()) return;
+    // Cumulative revocation check: enforce revokedNodeIds and expiry (minEpoch: 0 keeps unrevoked peers alive).
+    const certRes = verifyNodeCertificate(msg.cert, {
+      expectedClusterId: clusterId,
+      now,
+      minEpoch: 0,
+      revokedNodeIds: revokedSet,
+    });
+    if (!certRes.ok) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "auth_failed",
+        message: certRes.error,
+      });
+      markClosedAndClose(ctx, ws, 1008, "Authentication failed", { now });
+      return;
+    }
+
+    if (!requireMldsaBudget()) return;
+    const chalRes = verifyChallenge(msg.challengeSigB64, certRes.nodePubKey, {
+      purpose: "signal-node-auth",
+      clusterId,
+      nodeId: certRes.payload.nodeId,
+      nonce: challengeNonce,
+      ts: msg.ts,
+      now,
+    });
+    if (!chalRes.ok) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "auth_failed",
+        message: chalRes.error,
+      });
+      markClosedAndClose(ctx, ws, 1008, "Authentication failed", { now });
+      return;
+    }
+
+    // Optional revocation list update
+    let kickedDuringAuth = [];
+    if (msg.revocationList !== undefined && msg.revocationList !== null) {
+      if (!requireMldsaBudget()) return;
+      const revRes = verifyRevocationList(msg.revocationList, {
+        expectedClusterId: clusterId,
+        currentEpoch: revEpoch,
+      });
+      if (!revRes.ok) {
+        if (revRes.error !== "Revocation list epoch rollback rejected") {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "auth_failed",
+            message: revRes.error,
+          });
+          markClosedAndClose(ctx, ws, 1008, "Authentication failed", { now });
+          return;
+        }
+      } else if (state.revocationList === null || revRes.payload.epoch > revEpoch) {
+        await persistClusterField(ctx, state, "clusterRevocationList", "revocationList", msg.revocationList);
+        ({ revEpoch, revokedSet } = getRevocationInfo(state));
+        policyOrRevUpdated = true;
+        kickedDuringAuth = kickRevokedOrExpiredClusterNodes(ctx, clusterId, state, now, ws);
+
+        // Re-check authenticating node's own certificate against the newly persisted revocation list
+        if (revokedSet.has(certRes.payload.nodeId)) {
+          if (kickedDuringAuth.length > 0) {
+            broadcastClusterTopology(ctx, clusterId, state, now, ws, { includeFullPolicies: true });
+          }
+          safeJsonSend(ws, {
+            type: "error",
+            code: "auth_failed",
+            message: "Node certificate revoked by updated revocation list",
+          });
+          markClosedAndClose(ctx, ws, 1008, "Certificate revoked", { now });
+          return;
+        }
+      }
+    }
+
+    // Optional routing policy update
+    if (msg.routingPolicy !== undefined && msg.routingPolicy !== null) {
+      if (!requireMldsaBudget()) return;
+      const polRes = verifyRoutingPolicy(msg.routingPolicy, {
+        expectedClusterId: clusterId,
+        currentEpoch: policyEpoch,
+      });
+      if (!polRes.ok) {
+        if (polRes.error !== "Routing policy epoch rollback rejected") {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "auth_failed",
+            message: polRes.error,
+          });
+          markClosedAndClose(ctx, ws, 1008, "Authentication failed", { now });
+          return;
+        }
+      } else if (state.routingPolicy === null || polRes.payload.policyEpoch > policyEpoch) {
+        await persistClusterField(ctx, state, "clusterRoutingPolicy", "routingPolicy", msg.routingPolicy);
+        policyEpoch = getPolicyEpoch(state);
+        policyOrRevUpdated = true;
+      }
+    }
+
+    // Optional signed viewerKeyPolicy update (preferred, monotonic keyEpoch)
+    if (msg.viewerKeyPolicy !== undefined && msg.viewerKeyPolicy !== null) {
+      if (!requireMldsaBudget()) return;
+      const vkRes = verifyViewerKeyPolicy(msg.viewerKeyPolicy, {
+        expectedClusterId: clusterId,
+        currentEpoch: viewerKeyEpoch,
+      });
+      if (!vkRes.ok) {
+        if (vkRes.error !== "Viewer key policy epoch rollback rejected") {
+          safeJsonSend(ws, {
+            type: "error",
+            code: "auth_failed",
+            message: vkRes.error,
+          });
+          markClosedAndClose(ctx, ws, 1008, "Authentication failed", { now });
+          return;
+        }
+      } else if (vkRes.payload.keyEpoch > viewerKeyEpoch) {
+        const prevHash = getEffectiveViewerKnockHash(state);
+        await persistClusterField(
+          ctx,
+          state,
+          "clusterViewerKeyPolicy",
+          "viewerKeyPolicy",
+          msg.viewerKeyPolicy
+        );
+        await persistClusterField(
+          ctx,
+          state,
+          "clusterViewerKnockHash",
+          "viewerKnockHash",
+          vkRes.payload.viewerKnockHash
+        );
+        viewerKeyEpoch = getViewerKeyEpoch(state);
+        policyOrRevUpdated = true;
+        if (prevHash && prevHash !== vkRes.payload.viewerKnockHash) {
+          kickAllClusterViewersOnKeyRotation(ctx);
+        }
+      }
+    } else if (msg.viewerKnockHash !== undefined && msg.viewerKnockHash !== null) {
+      // Legacy unsigned viewerKnockHash fallback: ONLY allowed for control role when no signed viewerKeyPolicy exists.
+      if (certRes.payload.role !== "control") {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "auth_failed",
+          message: "Only control nodes can configure viewer knock hash",
+        });
+        markClosedAndClose(ctx, ws, 1008, "Forbidden viewer knock update", { now });
+        return;
+      }
+      if (typeof msg.viewerKnockHash !== "string" || !SHA512_HEX_RE.test(msg.viewerKnockHash)) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "auth_failed",
+          message: "Invalid viewer knock hash",
+        });
+        markClosedAndClose(ctx, ws, 1008, "Invalid viewer knock hash", { now });
+        return;
+      }
+      if (state.viewerKeyPolicy === null) {
+        const prevHash = getEffectiveViewerKnockHash(state);
+        await persistClusterField(ctx, state, "clusterViewerKnockHash", "viewerKnockHash", msg.viewerKnockHash);
+        if (prevHash && prevHash !== msg.viewerKnockHash) {
+          kickAllClusterViewersOnKeyRotation(ctx);
+        }
+      }
+    }
+
+    // Reap expired or revoked nodes BEFORE checking MAX_CLUSTER_NODES so expired sockets never lock out new nodes.
+    kickRevokedOrExpiredClusterNodes(ctx, clusterId, state, now, ws);
+
+    // If same nodeId is already connected, signal node_replaced, close old socket cleanly (1000), and failover its viewers.
+    const existingSameNode = findClusterNodeById(ctx, certRes.payload.nodeId, ws);
+    if (existingSameNode) {
+      const oldAtt = readAttachment(existingSameNode);
+      if (oldAtt) {
+        writeAttachment(existingSameNode, {
+          ...oldAtt,
+          role: null,
+          nodeId: null,
+          closed: true,
+        });
+      }
+      safeJsonSend(existingSameNode, {
+        type: "error",
+        code: "node_replaced",
+        message: "Replaced by newer connection for this node",
+      });
+      safeClose(existingSameNode, 1000, "Replaced by newer connection for this node");
+      failoverViewersForNode(ctx, clusterId, certRes.payload.nodeId, "node-replaced", state, now, existingSameNode);
+    }
+
+    const activeNodes = getClusterNodeSockets(ctx, ws);
+    if (activeNodes.length >= MAX_CLUSTER_NODES) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "cluster_full",
+        message: "Cluster has reached its maximum node limit",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Cluster full", { now });
+      return;
+    }
+
+    const wantServeWeb = canServeWebRole(certRes.payload.role) && Boolean(msg.serveWeb);
+    const nodeViewerKeyEpoch =
+      Number.isSafeInteger(msg.viewerKeyEpoch) && msg.viewerKeyEpoch >= 1
+        ? msg.viewerKeyEpoch
+        : Number.isSafeInteger(msg.viewerKeyPolicy?.payload?.keyEpoch) &&
+            msg.viewerKeyPolicy.payload.keyEpoch >= 1
+          ? msg.viewerKeyPolicy.payload.keyEpoch
+          : 0;
+
+    // Bind authenticated node synchronously with serveWeb: false BEFORE awaiting TURN credentials
+    // so early viewers are never routed to a node before cluster-node-ready has been sent.
+    writeAttachment(ws, {
+      ...(readAttachment(ws) || postLoadAtt),
+      mode: "cluster",
+      role: "node",
+      pendingRole: null,
+      authenticating: false,
+      challengeNonce: null,
+      nodeId: certRes.payload.nodeId,
+      label: certRes.payload.label,
+      nodeRole: certRes.payload.role,
+      variant: certRes.payload.variant,
+      serveWeb: false,
+      draining: false,
+      viewerKeyEpoch: nodeViewerKeyEpoch,
+      certExpiresAt: certRes.payload.expiresAt,
+      certRevocationEpoch: certRes.payload.revocationEpoch,
+      viewerCount: 0,
+      connectedAt: postLoadAtt.connectedAt ?? now,
+      registeredAt: now,
+      closed: false,
+    });
+
+    const iceServers = await getCachedRoomIceServers(ctx, env, fetchImpl, now);
+    const latestAtt = readAttachment(ws);
+    if (!latestAtt || latestAtt.closed || latestAtt.role !== "node") return;
+    const latestRev = getRevocationInfo(state);
+    if (!isClusterNodeCertCurrentlyValid(latestAtt, latestRev.revokedSet, now)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "cert_invalid",
+        message: "Node certificate expired or revoked",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Node certificate expired or revoked", { now });
+      return;
+    }
+
+    const activateServeWebNow = wantServeWeb && msg.readyForWeb !== false;
+    const readyNodes = buildClusterNodesList(ctx, state, now).map((n) =>
+      n.nodeId === certRes.payload.nodeId && activateServeWebNow ? { ...n, serveWeb: true } : n
+    );
+    safeJsonSend(ws, {
+      type: "cluster-node-ready",
+      clusterId,
+      nodeId: certRes.payload.nodeId,
+      iceServers,
+      routingPolicy: state.routingPolicy || null,
+      revocationList: state.revocationList || null,
+      revocationEpoch: latestRev.revEpoch,
+      viewerKeyPolicy: state.viewerKeyPolicy || null,
+      viewerKeyEpoch: getViewerKeyEpoch(state),
+      nodes: readyNodes,
+    });
+
+    // Activate serveWeb ONLY AFTER cluster-node-ready is sent (or stay false until cluster-node-state { serveWeb: true }).
+    if (activateServeWebNow) {
+      writeAttachment(ws, {
+        ...(readAttachment(ws) || latestAtt),
+        serveWeb: true,
+      });
+    }
+
+    await scheduleClusterAlarmIfNeeded(ctx, now);
+    broadcastClusterTopology(ctx, clusterId, state, now, null, {
+      includeFullPolicies: policyOrRevUpdated,
+    });
+    return;
+  }
+
+  if (type === "cluster-viewer-join") {
+    if (att.pendingRole !== "viewer") {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "role_mismatch",
+        message: "Socket role query parameter does not allow viewer join",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Role mismatch", { now });
+      return;
+    }
+    if (typeof att.connectedAt === "number" && now - att.connectedAt > CLUSTER_AUTH_TIMEOUT_MS) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "auth_failed",
+        message: "Viewer join timed out",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Join timeout", { now });
+      return;
+    }
+
+    const state = await loadClusterState(ctx);
+    const postLoadAtt = readAttachment(ws);
+    if (!postLoadAtt || postLoadAtt.closed || postLoadAtt.role !== null) return;
+
+    // 1. Verify zero-knowledge viewer knock proof FIRST before slot/TURN/node inspection
+    const effectiveKnockHash = getEffectiveViewerKnockHash(state);
+    if (typeof effectiveKnockHash !== "string" || !SHA512_HEX_RE.test(effectiveKnockHash)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Cluster viewer access is not configured",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Viewer access not configured", { now });
+      return;
+    }
+    const knockToken = typeof msg.knockToken === "string" ? msg.knockToken : "";
+    if (!SHA512_HEX_RE.test(knockToken)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Missing or invalid cluster knock proof",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Invalid knock proof", { now });
+      return;
+    }
+    const computedKnockHash = sha512Hex(`phx-cluster-knock-hash-v1:${knockToken}`);
+    if (!constantTimeEqualHex(computedKnockHash, effectiveKnockHash)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Invalid cluster knock proof",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Invalid knock proof", { now });
+      return;
+    }
+
+    const viewerSeedHex =
+      typeof msg.viewerSeedHex === "string" && VIEWER_SEED_HEX_RE.test(msg.viewerSeedHex.trim())
+        ? msg.viewerSeedHex.trim().toLowerCase()
+        : generateRandomHex(32);
+    const rawReqVariant =
+      typeof msg.requestedVariant === "string" ? msg.requestedVariant.trim().toLowerCase() : "";
+    const requestedVariant = VALID_VARIANTS.includes(rawReqVariant) ? rawReqVariant : null;
+
+    // Background signaling WS reattach for an already-live P2P viewer (no duplicate peer-joined / offer).
+    // Allow reattaching to a draining node so existing live viewers stay connected during graceful drain.
+    if (
+      msg.reattach === true &&
+      typeof msg.currentTargetNodeId === "string" &&
+      NODE_ID_RE.test(msg.currentTargetNodeId)
+    ) {
+      const { revokedSet } = getRevocationInfo(state);
+      const activeKeyEpoch = getViewerKeyEpoch(state);
+      const targetWs = findClusterNodeById(ctx, msg.currentTargetNodeId, ws);
+      const targetAtt = targetWs ? readAttachment(targetWs) : null;
+      const targetValid =
+        Boolean(targetWs && targetAtt) &&
+        isClusterNodeCertCurrentlyValid(targetAtt, revokedSet, now) &&
+        canServeWebRole(targetAtt.nodeRole) &&
+        Boolean(targetAtt.serveWeb) &&
+        (activeKeyEpoch === 0 || (targetAtt.viewerKeyEpoch || 0) === activeKeyEpoch);
+      const currentTarget = targetValid
+        ? {
+            nodeId: targetAtt.nodeId,
+            variant: targetAtt.variant,
+            label: targetAtt.label,
+          }
+        : null;
+      if (!currentTarget) {
+        const remainingWebNodes = getHealthyClusterWebNodes(ctx, state, now).length;
+        writeAttachment(ws, { ...postLoadAtt, role: null, peerId: null, targetNodeId: null, closed: true });
+        safeJsonSend(ws, {
+          type: "cluster-host-failover",
+          clusterId,
+          failedNodeId: msg.currentTargetNodeId,
+          reason: "node-offline",
+          remainingWebNodes,
+        });
+        safeClose(ws, 1000, "Cluster host failover");
+        return;
+      }
+
+      const activeViewers = getClusterViewerSockets(ctx, ws);
+      if (activeViewers.length >= MAX_VIEWERS_PER_CLUSTER) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "room_full",
+          message: "Cluster has reached its maximum viewer limit",
+        });
+        markClosedAndClose(ctx, ws, 1008, "Cluster full", { now });
+        return;
+      }
+
+      const usedPeerIds = new Set(
+        activeViewers.map((s) => readAttachment(s)?.peerId).filter(Boolean)
+      );
+      let peerId = generatePeerId();
+      while (usedPeerIds.has(peerId)) {
+        peerId = generatePeerId();
+      }
+
+      writeAttachment(ws, {
+        ...(readAttachment(ws) || postLoadAtt),
+        mode: "cluster",
+        role: "viewer",
+        pendingRole: null,
+        clusterId,
+        peerId,
+        targetNodeId: currentTarget.nodeId,
+        variant: currentTarget.variant,
+        label: currentTarget.label,
+        viewerSeedHex,
+        requestedVariant,
+        registeredAt: now,
+        closed: false,
+      });
+      safeJsonSend(ws, {
+        type: "cluster-reattached",
+        peerId,
+        clusterId,
+        targetNodeId: currentTarget.nodeId,
+        variant: currentTarget.variant,
+        label: currentTarget.label,
+      });
+      broadcastClusterTopology(ctx, clusterId, state, now);
+      return;
+    }
+
+    // 2. Gather healthy web nodes (enforcing role, active viewerKeyEpoch, and MAX_VIEWERS_PER_NODE cap)
+    const healthyWebNodes = getHealthyClusterWebNodes(ctx, state, now);
+    if (healthyWebNodes.length === 0) {
+      safeJsonSend(ws, {
+        type: "host-offline",
+        clusterId,
+        reason: "No healthy web nodes available",
+      });
+      markClosedAndClose(ctx, ws, 1000, "No healthy web nodes available", { notify: false, now });
+      return;
+    }
+
+    // 3. Enforce MAX_VIEWERS_PER_CLUSTER
+    const activeViewers = getClusterViewerSockets(ctx, ws);
+    if (activeViewers.length >= MAX_VIEWERS_PER_CLUSTER) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "room_full",
+        message: "Cluster has reached its maximum viewer limit",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Cluster full", { now });
+      return;
+    }
+
+    const chosen = selectRouteTarget(state.routingPolicy, healthyWebNodes, {
+      viewerSeedHex,
+      requestedVariant,
+      maxViewersPerNode: MAX_VIEWERS_PER_NODE,
+    });
+    if (!chosen) {
+      safeJsonSend(ws, {
+        type: "host-offline",
+        clusterId,
+        reason: "No healthy web nodes available",
+      });
+      markClosedAndClose(ctx, ws, 1000, "No healthy web nodes available", { notify: false, now });
+      return;
+    }
+
+    const targetNodeWs = findClusterNodeById(ctx, chosen.nodeId, ws);
+    if (!targetNodeWs) {
+      safeJsonSend(ws, {
+        type: "host-offline",
+        clusterId,
+        reason: "No healthy web nodes available",
+      });
+      markClosedAndClose(ctx, ws, 1000, "No healthy web nodes available", { notify: false, now });
+      return;
+    }
+
+    const usedPeerIds = new Set(
+      activeViewers.map((s) => readAttachment(s)?.peerId).filter(Boolean)
+    );
+    let peerId = generatePeerId();
+    while (usedPeerIds.has(peerId)) {
+      peerId = generatePeerId();
+    }
+
+    // Bind viewer synchronously before awaiting ICE servers
+    writeAttachment(ws, {
+      ...(readAttachment(ws) || postLoadAtt),
+      mode: "cluster",
+      role: "viewer",
+      pendingRole: null,
+      clusterId,
+      peerId,
+      targetNodeId: chosen.nodeId,
+      variant: chosen.variant,
+      label: chosen.label,
+      viewerSeedHex,
+      requestedVariant,
+      registeredAt: now,
+      closed: false,
+    });
+
+    const iceServers = await getCachedRoomIceServers(ctx, env, fetchImpl, now);
+    const postIceAtt = readAttachment(ws);
+    if (!postIceAtt || postIceAtt.closed || postIceAtt.role !== "viewer") return;
+
+    const latestRev = getRevocationInfo(state);
+    const liveTargetWs = findClusterNodeById(ctx, chosen.nodeId, ws);
+    const liveTargetAtt = liveTargetWs ? readAttachment(liveTargetWs) : null;
+    if (!liveTargetWs || !isClusterNodeCertCurrentlyValid(liveTargetAtt, latestRev.revokedSet, now)) {
+      const remainingWebNodes = getHealthyClusterWebNodes(ctx, state, now).length;
+      writeAttachment(ws, { ...postIceAtt, role: null, peerId: null, targetNodeId: null, closed: true });
+      safeJsonSend(ws, {
+        type: "cluster-host-failover",
+        clusterId,
+        failedNodeId: chosen.nodeId,
+        reason: "node-offline",
+        remainingWebNodes,
+      });
+      safeClose(ws, 1000, "Cluster host failover");
+      return;
+    }
+
+    safeJsonSend(ws, {
+      type: "cluster-joined",
+      peerId,
+      clusterId,
+      targetNodeId: chosen.nodeId,
+      variant: chosen.variant,
+      label: chosen.label,
+      iceServers,
+    });
+    safeJsonSend(liveTargetWs, {
+      type: "peer-joined",
+      peerId,
+      clusterId,
+      variant: chosen.variant,
+    });
+    broadcastClusterTopology(ctx, clusterId, state, now);
+    return;
+  }
+
+  if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+  safeJsonSend(ws, {
+    type: "error",
+    code: "not_in_room",
+    message: "Authenticate before sending cluster messages",
+  });
+}
+
+async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, checkSocketRateLimit }) {
+  const { type } = msg;
+  const enrollId = att.enrollId;
+  const enrollState = await loadEnrollState(ctx);
+  const curAtt = readAttachment(ws);
+  if (!curAtt || curAtt.closed) return;
+
+  if (isEnrollExpiredOrBurned(enrollState, now)) {
+    if (!enrollState.burned) {
+      await saveEnrollState(ctx, { ...enrollState, burned: true });
+    }
+    const errFrame = {
+      type: "error",
+      code: "enroll_expired",
+      message: "Enrollment link expired or already used",
+    };
+    safeJsonSend(ws, errFrame);
+    markClosedAndClose(ctx, ws, 1008, "Enrollment expired", { notify: false, now });
+    closeAllEnrollSockets(ctx, 1008, "Enrollment expired", errFrame);
+    return;
+  }
+
+  if (type === "ping") {
+    if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+    safeJsonSend(ws, { type: "pong" });
+    return;
+  }
+
+  if (type === "enroll-open") {
+    if (curAtt.role !== null) {
+      safeJsonSend(ws, { type: "error", code: "already_registered", message: "Socket already bound" });
+      markClosedAndClose(ctx, ws, 1008, "Already registered", { now });
+      return;
+    }
+    if (curAtt.pendingRole !== "controller") {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "role_mismatch",
+        message: "Socket role query parameter does not allow enroll-open",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Role mismatch", { now });
+      return;
+    }
+    const hostAllowedOrigins = getHostAllowedOrigins(env);
+    const socketOrigin = typeof curAtt.origin === "string" ? curAtt.origin.trim().toLowerCase() : "";
+    if (!socketOrigin || !hostAllowedOrigins.has(socketOrigin)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "forbidden_origin",
+        message: "Origin is not allowed to open an enrollment session",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Forbidden host origin", { now });
+      return;
+    }
+    if (findEnrollSocketByRole(ctx, "controller", ws) || enrollState.enrollKnockHash) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "enroll_exists",
+        message: "Enrollment session already initialized",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Enrollment exists", { now });
+      return;
+    }
+    if (typeof msg.enrollKnockHash !== "string" || !SHA512_HEX_RE.test(msg.enrollKnockHash)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "invalid_knock_hash",
+        message: "Invalid enrollment knock hash",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Invalid knock hash", { now });
+      return;
+    }
+
+    const rawTtl =
+      msg.ttlMs === undefined || msg.ttlMs === null ? ENROLL_DEFAULT_TTL_MS : Number(msg.ttlMs);
+    const clampedTtl = Number.isFinite(rawTtl)
+      ? Math.max(ENROLL_MIN_TTL_MS, Math.min(ENROLL_MAX_TTL_MS, Math.floor(rawTtl)))
+      : ENROLL_DEFAULT_TTL_MS;
+    const expiresAt = now + clampedTtl;
+
+    // Bind controller synchronously before awaiting storage and ICE servers
+    writeAttachment(ws, {
+      ...curAtt,
+      mode: "enroll",
+      role: "controller",
+      pendingRole: null,
+      registeredAt: now,
+    });
+
+    await saveEnrollState(ctx, {
+      burned: false,
+      enrollKnockHash: msg.enrollKnockHash,
+      expiresAt,
+    });
+    if (typeof ctx?.storage?.setAlarm === "function") {
+      try {
+        await ctx.storage.setAlarm(expiresAt);
+      } catch {}
+    }
+
+    const iceServers = await getCachedRoomIceServers(ctx, env, fetchImpl, now);
+    const postAtt = readAttachment(ws);
+    if (!postAtt || postAtt.closed || postAtt.role !== "controller") return;
+    const latestEnroll = await loadEnrollState(ctx);
+    if (isEnrollExpiredOrBurned(latestEnroll, now)) return;
+
+    safeJsonSend(ws, {
+      type: "enroll-ready",
+      enrollId,
+      expiresAt,
+      iceServers,
+    });
+    return;
+  }
+
+  if (type === "enroll-join") {
+    if (curAtt.role !== null) {
+      safeJsonSend(ws, { type: "error", code: "already_registered", message: "Socket already bound" });
+      markClosedAndClose(ctx, ws, 1008, "Already registered", { now });
+      return;
+    }
+    if (curAtt.pendingRole !== "joiner") {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "role_mismatch",
+        message: "Socket role query parameter does not allow enroll-join",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Role mismatch", { now });
+      return;
+    }
+    const hostAllowedOrigins = getHostAllowedOrigins(env);
+    const socketOrigin = typeof curAtt.origin === "string" ? curAtt.origin.trim().toLowerCase() : "";
+    if (!socketOrigin || !hostAllowedOrigins.has(socketOrigin)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "forbidden_origin",
+        message: "Origin is not allowed to join an enrollment session",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Forbidden host origin", { now });
+      return;
+    }
+    const controllerWs = findEnrollSocketByRole(ctx, "controller", ws);
+    if (!controllerWs || !enrollState.enrollKnockHash) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "enroll_not_found",
+        message: "Enrollment session is not open",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Enrollment not found", { now });
+      return;
+    }
+    const knockToken = typeof msg.enrollKnockToken === "string" ? msg.enrollKnockToken : "";
+    if (!SHA512_HEX_RE.test(knockToken)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Missing or invalid enrollment knock proof",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Invalid enrollment knock proof", { now });
+      return;
+    }
+    const computedHash = sha512Hex(`phx-enroll-knock-hash-v1:${knockToken}`);
+    if (!constantTimeEqualHex(computedHash, enrollState.enrollKnockHash)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Invalid enrollment knock proof",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Invalid enrollment knock proof", { now });
+      return;
+    }
+    if (findEnrollSocketByRole(ctx, "joiner", ws)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "enroll_full",
+        message: "Enrollment session already has an active joiner",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Enrollment full", { now });
+      return;
+    }
+
+    writeAttachment(ws, {
+      ...curAtt,
+      mode: "enroll",
+      role: "joiner",
+      pendingRole: null,
+      registeredAt: now,
+    });
+
+    const iceServers = await getCachedRoomIceServers(ctx, env, fetchImpl, now);
+    const postAtt = readAttachment(ws);
+    if (!postAtt || postAtt.closed || postAtt.role !== "joiner") return;
+    const liveController = findEnrollSocketByRole(ctx, "controller", ws);
+    const latestEnroll = await loadEnrollState(ctx);
+    if (!liveController || isEnrollExpiredOrBurned(latestEnroll, now)) {
+      markClosedAndClose(ctx, ws, 1008, "Enrollment closed", { notify: false, now });
+      return;
+    }
+
+    safeJsonSend(ws, {
+      type: "enroll-joined",
+      enrollId,
+      iceServers,
+    });
+    safeJsonSend(liveController, {
+      type: "enroll-peer-joined",
+      enrollId,
+    });
+    return;
+  }
+
+  if (type === "enroll-burn") {
+    if (curAtt.role !== "controller") {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Only enrollment controller can burn this session",
+      });
+      return;
+    }
+    await saveEnrollState(ctx, { ...enrollState, burned: true });
+    closeAllEnrollSockets(ctx, 1000, "Enrollment completed");
+    return;
+  }
+
+  if (type === "signal") {
+    if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+    if (curAtt.role !== "controller" && curAtt.role !== "joiner") {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "not_in_room",
+        message: "Complete enrollment handshake first",
+      });
+      return;
+    }
+    const otherRole = curAtt.role === "controller" ? "joiner" : "controller";
+    const explicitTarget =
+      typeof msg.target === "string" ? msg.target : typeof msg.to === "string" ? msg.to : null;
+    if (explicitTarget !== null && explicitTarget !== "" && explicitTarget !== otherRole) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "forbidden_target",
+        message: "Enrollment signal target must be the paired peer",
+      });
+      return;
+    }
+    const sanitized = sanitizePeerSignalPayload(msg.payload);
+    if (!sanitized) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "invalid_signal_payload",
+        message: "Signal payload must be a valid offer, answer, or candidate",
+      });
+      return;
+    }
+    const otherWs = findEnrollSocketByRole(ctx, otherRole, ws);
+    if (!otherWs) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "peer_not_found",
+        message: "Enrollment peer is not connected",
+      });
+      return;
+    }
+    safeJsonSend(otherWs, {
+      type: "signal",
+      from: curAtt.role,
+      payload: sanitized.payload,
+    });
+    return;
+  }
+
+  if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
+  safeJsonSend(ws, {
+    type: "error",
+    code: "unknown_type",
+    message: "Unsupported enrollment signaling message type",
+  });
 }
 
 export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
   const fetchImpl = deps.fetch || globalThis.fetch;
-  const now = typeof deps.now === "function" ? deps.now() : Date.now();
+  const now = resolveCtxNow(ctx, deps);
 
   if (typeof message !== "string") {
     safeJsonSend(ws, {
@@ -539,7 +2873,7 @@ export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
       code: "invalid_message",
       message: "Binary signaling frames unsupported",
     });
-    markClosedAndClose(ctx, ws, 1003, "Binary signaling frames unsupported");
+    markClosedAndClose(ctx, ws, 1003, "Binary signaling frames unsupported", { now });
     return;
   }
 
@@ -549,7 +2883,7 @@ export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
       code: "message_too_big",
       message: "Signaling message exceeds 64 KiB limit",
     });
-    markClosedAndClose(ctx, ws, 1009, "Message too big");
+    markClosedAndClose(ctx, ws, 1009, "Message too big", { now });
     return;
   }
 
@@ -558,13 +2892,13 @@ export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
     msg = JSON.parse(message);
   } catch {
     safeJsonSend(ws, { type: "error", code: "invalid_json", message: "Invalid JSON message" });
-    markClosedAndClose(ctx, ws, 1003, "Invalid JSON");
+    markClosedAndClose(ctx, ws, 1003, "Invalid JSON", { now });
     return;
   }
 
   if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
     safeJsonSend(ws, { type: "error", code: "invalid_message", message: "Expected JSON object" });
-    markClosedAndClose(ctx, ws, 1008, "Invalid message");
+    markClosedAndClose(ctx, ws, 1008, "Invalid message", { now });
     return;
   }
 
@@ -593,19 +2927,15 @@ export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
     if (nextCount > rateLimit) {
       writeAttachment(ws, {
         ...curAtt,
-        role: null,
-        peerId: null,
-        closed: true,
         signalWindowStart: nextWindowStart,
         signalCount: nextCount,
       });
-      notifyPeerDisconnected(ctx, ws, curAtt.role, curAtt.peerId, "Host disconnected");
       safeJsonSend(ws, {
         type: "error",
         code: "rate_limited",
         message: "Signal rate limit exceeded",
       });
-      safeClose(ws, 1008, "Signal rate limit exceeded");
+      markClosedAndClose(ctx, ws, 1008, "Signal rate limit exceeded", { now });
       return false;
     }
     writeAttachment(ws, {
@@ -614,6 +2944,34 @@ export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
       signalCount: nextCount,
     });
     return true;
+  }
+
+  if (att.mode === "cluster") {
+    try {
+      await handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, checkSocketRateLimit });
+    } catch {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "storage_error",
+        message: "Cluster state unavailable",
+      });
+      markClosedAndClose(ctx, ws, 1011, "Storage unavailable", { now });
+    }
+    return;
+  }
+
+  if (att.mode === "enroll") {
+    try {
+      await handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, checkSocketRateLimit });
+    } catch {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "storage_error",
+        message: "Enrollment state unavailable",
+      });
+      markClosedAndClose(ctx, ws, 1011, "Storage unavailable", { now });
+    }
+    return;
   }
 
   if (type === "ping") {
@@ -1010,16 +3368,52 @@ export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
   });
 }
 
-export function handleRoomClose(ctx, ws) {
+export function handleRoomClose(ctx, ws, deps = {}) {
   const att = readAttachment(ws);
   if (!att || att.closed) {
     safeClose(ws, 1000, "Closed");
     return;
   }
 
-  const { role, peerId } = att;
-  writeAttachment(ws, { ...att, role: null, peerId: null, closed: true });
-  notifyPeerDisconnected(ctx, ws, role, peerId, "Host offline");
+  const now = resolveCtxNow(ctx, deps);
+  writeAttachment(ws, {
+    ...att,
+    role: null,
+    peerId: null,
+    nodeId: null,
+    targetNodeId: null,
+    closed: true,
+  });
+
+  if (att.mode === "cluster") {
+    const cached = clusterStateCache.get(ctx);
+    if (cached && cached.loaded) {
+      handleClusterDisconnectSync(ctx, ws, att, cached, now);
+      safeClose(ws, 1000, "Closed");
+      return;
+    }
+    if (typeof ctx?.storage?.get === "function") {
+      return loadClusterState(ctx)
+        .then((state) => {
+          handleClusterDisconnectSync(ctx, ws, att, state, now);
+          safeClose(ws, 1000, "Closed");
+        })
+        .catch(() => {
+          safeClose(ws, 1011, "Storage unavailable");
+        });
+    }
+    handleClusterDisconnectSync(ctx, ws, att, createEmptyClusterState(), now);
+    safeClose(ws, 1000, "Closed");
+    return;
+  }
+
+  if (att.mode === "enroll") {
+    handleEnrollDisconnect(ctx, ws, att);
+    safeClose(ws, 1000, "Closed");
+    return;
+  }
+
+  notifyPeerDisconnected(ctx, ws, att.role, att.peerId, "Host offline");
   safeClose(ws, 1000, "Closed");
 }
 
@@ -1071,35 +3465,12 @@ export async function handleWorkerFetch(request, env) {
     });
   }
 
-  const roomId = (url.searchParams.get("room") || "").trim();
-  if (!ROOM_ID_RE.test(roomId)) {
-    return new Response("Missing or invalid room query parameter", {
-      status: 400,
-      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
-    });
+  const route = parseSignalRoute(url, env, origin, baseHeaders);
+  if (!route.ok) {
+    return route.response;
   }
 
-  const rawRole = url.searchParams.get("role");
-  if (rawRole !== null && rawRole !== "") {
-    const normalized = rawRole.trim().toLowerCase();
-    if (normalized !== "host" && normalized !== "viewer") {
-      return new Response("Invalid role query parameter", {
-        status: 400,
-        headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
-      });
-    }
-    if (normalized === "host") {
-      const hostAllowedOrigins = getHostAllowedOrigins(env);
-      if (!hostAllowedOrigins.has(origin)) {
-        return new Response("Forbidden host origin", {
-          status: 403,
-          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
-        });
-      }
-    }
-  }
-
-  const id = env.SIGNAL_ROOMS.idFromName(roomId);
+  const id = env.SIGNAL_ROOMS.idFromName(route.doName);
   const stub = env.SIGNAL_ROOMS.get(id);
   return stub.fetch(request);
 }

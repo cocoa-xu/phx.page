@@ -53,6 +53,11 @@ export const STATIC_SHELL_EXACT_PATHS = Object.freeze([
   "/pkg_proxy.js",
   "/db_viewer.js",
   "/preview_nav.js",
+  "/cluster_crypto.js",
+  "/cluster_store.js",
+  "/cluster_manager.js",
+  "/cluster_console.js",
+  "/vendor/pqc_core.min.mjs",
 ]);
 
 const INTERNAL_IDE_EXACT_PATHS = new Set(STATIC_SHELL_EXACT_PATHS);
@@ -61,6 +66,7 @@ const INTERNAL_IDE_PREFIXES = [
   "/__vm",
   "/__signal",
   "/__pkg",
+  "/__git",
   "/unkernel",
   "/vendor",
   "/dist",

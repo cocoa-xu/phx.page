@@ -178,6 +178,36 @@
       background: rgba(245, 165, 36, 0.08);
     }
 
+    .badge.cluster-node {
+      max-width: 140px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .badge.variant-blue {
+      color: #7cc0ff;
+      border-color: rgba(82, 168, 255, 0.30);
+      background: rgba(82, 168, 255, 0.10);
+    }
+
+    .badge.variant-green {
+      color: var(--green);
+      border-color: rgba(69, 212, 131, 0.28);
+      background: rgba(69, 212, 131, 0.09);
+    }
+
+    .badge.variant-canary {
+      color: var(--amber);
+      border-color: rgba(245, 165, 36, 0.30);
+      background: rgba(245, 165, 36, 0.10);
+    }
+
+    .badge.variant-primary {
+      color: var(--text-dim);
+      border-color: var(--border-hi);
+      background: rgba(255, 255, 255, 0.05);
+    }
+
     .bar-btn {
       appearance: none;
       border: 1px solid transparent;
@@ -444,6 +474,12 @@
       }
     }
 
+    @media (max-width: 460px) {
+      #cluster-node-badge {
+        display: none !important;
+      }
+    }
+
     @media (max-width: 400px) {
       #mode-badge {
         display: none !important;
@@ -470,10 +506,11 @@
           <span>phx.page</span>
         </span>
         <span class="sep" aria-hidden="true"></span>
-        <span class="status-pill">
+        <span id="share-status" class="status-pill">
           <span id="status-dot" class="dot connecting" aria-hidden="true"></span>
-          <span id="status-text">Initializing…</span>
+          <span id="status-text">Initializing...</span>
         </span>
+        <span id="cluster-node-badge" class="badge cluster-node hidden"></span>
         <button id="info-btn" class="info-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="info-popover" aria-label="About this preview" title="About this preview">
           <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="8" cy="8" r="6.25"/>

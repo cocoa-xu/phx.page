@@ -140,6 +140,49 @@ async function pruneStaleClients(force = false) {
 const HOST_SHELL_EXACT_PATHS = new Set(["/", "/ide.html", "/index.html", "/share", "/share.html"]);
 const IDE_SHELL_EXACT_PATHS = new Set(["/", "/ide.html", "/index.html"]);
 const SHARE_ROOM_HOST_RE = /^\/s\/[A-Za-z0-9_-]{12,64}\/?$/;
+const SHARE_CLUSTER_HOST_RE = /^\/c\/[a-z2-7]{26}\/?$/;
+
+function matchesShareShellNormalized(rawPathname, { caseInsensitive = false } = {}) {
+  const collapsed = String(rawPathname || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/");
+  const segs = collapsed
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => seg.split(";")[0]);
+  const pathname = segs.length > 0 ? `/${segs.join("/")}` : "/";
+  const target = caseInsensitive ? pathname.toLowerCase() : pathname;
+  return SHARE_ROOM_HOST_RE.test(target) || SHARE_CLUSTER_HOST_RE.test(target);
+}
+
+function isShareShellPath(rawPathname, { failClosed = false } = {}) {
+  const raw = String(rawPathname || "").split("?")[0].split("#")[0];
+  if (matchesShareShellNormalized(raw, { caseInsensitive: failClosed })) return true;
+  let current = raw;
+  let converged = false;
+  for (let pass = 0; pass < 4; pass++) {
+    let next;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return failClosed;
+    }
+    if (matchesShareShellNormalized(next, { caseInsensitive: failClosed })) return true;
+    if (next === current) {
+      converged = true;
+      break;
+    }
+    current = next;
+  }
+  if (!converged) {
+    try {
+      if (decodeURIComponent(current) !== current) return failClosed;
+    } catch {
+      return failClosed;
+    }
+  }
+  return false;
+}
 const OPFS_HANDOFF_RELAY_TYPES = new Set([
   "phx-opfs-handoff-ack",
   "phx-opfs-handoff-busy",
@@ -168,7 +211,7 @@ function isEligibleHostClient(client) {
   if (parsed.pathname.startsWith("/__vm/")) return false;
   return (
     HOST_SHELL_EXACT_PATHS.has(parsed.pathname) ||
-    SHARE_ROOM_HOST_RE.test(parsed.pathname)
+    isShareShellPath(parsed.pathname)
   );
 }
 
@@ -1186,6 +1229,11 @@ function matchesStaticShellNormalized(rawPathname) {
     pathname === "/share_viewer.js" ||
     pathname === "/p2p_protocol.js" ||
     pathname === "/p2p_host.js" ||
+    pathname === "/cluster_crypto.js" ||
+    pathname === "/cluster_store.js" ||
+    pathname === "/cluster_manager.js" ||
+    pathname === "/cluster_console.js" ||
+    pathname === "/vendor/pqc_core.min.mjs" ||
     pathname === "/qr_svg.js" ||
     pathname === "/runtime_config.js" ||
     pathname === "/terminal_panel.js" ||
@@ -1650,6 +1698,7 @@ async function proxyToGuest(event, target) {
             isTidewavePath(safePathname) ||
             isInternalVmProxyPath(safePathname) ||
             isStaticShellPath(safePathname, { failClosed: true }) ||
+            isShareShellPath(safePathname, { failClosed: true }) ||
             vmParams.some((v) => v !== String(target.port)) ||
             (hostParams.length > 0 &&
               (!expectedHostToken || hostParams.some((v) => v !== expectedHostToken))) ||
@@ -1846,7 +1895,7 @@ self.addEventListener("fetch", (event) => {
   if (
     isNestedNav &&
     (isStaticShellPath(url.pathname, { failClosed: true }) ||
-      SHARE_ROOM_HOST_RE.test(url.pathname))
+      isShareShellPath(url.pathname, { failClosed: true }))
   ) {
     event.respondWith(
       new Response("Forbidden (IDE shell path cannot load in nested frame)", {
@@ -1864,7 +1913,7 @@ self.addEventListener("fetch", (event) => {
     if (isStaticShellPath(url.pathname)) return;
     if (
       event.request.destination === "document" &&
-      SHARE_ROOM_HOST_RE.test(url.pathname)
+      isShareShellPath(url.pathname)
     ) {
       return;
     }

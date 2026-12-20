@@ -5,6 +5,14 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
+import {
+  CLUSTER_ID_RE,
+  ENROLL_ID_RE,
+  handleRoomAlarm,
+  handleRoomClose,
+  handleRoomFetch,
+  handleRoomMessage,
+} from "../infra/signal-worker/src/protocol.js";
 
 const brotliCompressAsync = promisify(zlib.brotliCompress);
 const gzipAsync = promisify(zlib.gzip);
@@ -1485,6 +1493,11 @@ const server = http.createServer(async (req, res) => {
       pathname = "/ide.html";
     } else if (pathname === "/terms" || pathname === "/terms/") {
       pathname = "/terms.html";
+    } else if (
+      /^\/s\/[A-Za-z0-9_-]{12,64}\/?$/.test(pathname) ||
+      /^\/c\/[a-z2-7]{26}\/?$/.test(pathname)
+    ) {
+      pathname = "/share.html";
     }
 
     // Virtual route: /dist/<name>.kwsnap or .kwsnap3 -> native HTTP Content-Encoding: zstd / br, or raw .zst fallback
@@ -1861,7 +1874,71 @@ function rejectUpgrade(socket, statusCode, statusText, body = statusText) {
 
 function attachSignalServer(httpServer) {
   const rooms = new Map(); // roomId -> { roomId, hostWs, viewers: Map<peerId, ws>, createdAt }
+  const localDoContexts = new Map(); // "cluster:<id>" | "enroll:<id>" -> mock DO ctx
   const sockets = new Set();
+
+  function getOrCreateLocalDoCtx(doName) {
+    let ctx = localDoContexts.get(doName);
+    if (ctx) return ctx;
+    const store = new Map();
+    let alarmAt = null;
+    let alarmTimer = null;
+    const socketMap = new Map();
+
+    const clearAlarmTimer = () => {
+      if (alarmTimer) {
+        clearTimeout(alarmTimer);
+        alarmTimer = null;
+      }
+    };
+
+    ctx = {
+      storage: {
+        async get(key) {
+          return store.has(key) ? structuredClone(store.get(key)) : undefined;
+        },
+        async put(key, val) {
+          store.set(key, structuredClone(val));
+        },
+        async delete(key) {
+          store.delete(key);
+        },
+        async getAlarm() {
+          return alarmAt;
+        },
+        async setAlarm(ts) {
+          alarmAt = ts;
+          clearAlarmTimer();
+          const delay = Math.max(0, ts - Date.now());
+          alarmTimer = setTimeout(() => {
+            alarmTimer = null;
+            alarmAt = null;
+            void handleRoomAlarm(ctx);
+          }, delay);
+          alarmTimer.unref?.();
+        },
+      },
+      acceptWebSocket(doWs, tags = []) {
+        socketMap.set(doWs, [...tags]);
+      },
+      getWebSockets(tag) {
+        const out = [];
+        for (const [s, tags] of socketMap.entries()) {
+          if (!tag || tags.includes(tag)) out.push(s);
+        }
+        return out;
+      },
+      removeWebSocket(doWs) {
+        socketMap.delete(doWs);
+      },
+      destroy() {
+        clearAlarmTimer();
+        socketMap.clear();
+      },
+    };
+    localDoContexts.set(doName, ctx);
+    return ctx;
+  }
 
   function teardownRoom(roomId, reason = "Host offline") {
     const room = rooms.get(roomId);
@@ -1878,6 +1955,14 @@ function attachSignalServer(httpServer) {
 
   function handleDisconnect(ws) {
     sockets.delete(ws);
+    if (ws.doBridge) {
+      const { ctx, doWs } = ws.doBridge;
+      ws.doBridge = null;
+      void Promise.resolve(handleRoomClose(ctx, doWs)).finally(() => {
+        ctx.removeWebSocket(doWs);
+      });
+      return;
+    }
     const { role, roomId, peerId } = ws.meta;
     ws.meta.role = null;
     ws.meta.roomId = null;
@@ -2130,7 +2215,7 @@ function attachSignalServer(httpServer) {
     ws.sendJson({ type: "error", code: "unknown_type", message: "Unsupported signaling message type" });
   }
 
-  function createWsConnection(socket, initialHead) {
+  function createWsConnection(socket, initialHead, doRoute = null) {
     let closed = false;
     let closeSent = false;
     let buf = Buffer.alloc(0);
@@ -2139,6 +2224,7 @@ function attachSignalServer(httpServer) {
 
     const ws = {
       isAlive: true,
+      doBridge: null,
       meta: { role: null, roomId: null, peerId: null, admitted: false, signalWindowStart: 0, signalCount: 0 },
       sendRaw(opcode, payloadBuf) {
         if (closed || socket.destroyed || !socket.writable) return false;
@@ -2191,6 +2277,69 @@ function attachSignalServer(httpServer) {
     };
 
     sockets.add(ws);
+
+    let doQueue = Promise.resolve();
+    if (doRoute) {
+      const ctx = getOrCreateLocalDoCtx(doRoute.doName);
+      let attachment = null;
+      const doWs = {
+        send(data) {
+          ws.sendText(typeof data === "string" ? data : String(data));
+        },
+        close(code = 1000, reason = "") {
+          ws.close(code, reason);
+        },
+        serializeAttachment(obj) {
+          attachment = JSON.parse(JSON.stringify(obj));
+        },
+        deserializeAttachment() {
+          return attachment ? JSON.parse(JSON.stringify(attachment)) : null;
+        },
+      };
+      const localEnv = {
+        ALLOWED_ORIGINS: doRoute.origin,
+        HOST_ALLOWED_ORIGINS: doRoute.origin,
+      };
+      ws.doBridge = { ctx, doWs, env: localEnv };
+      class LocalPair {
+        constructor() {
+          this[0] = null;
+          this[1] = doWs;
+        }
+      }
+      const upgradeReq = new Request(doRoute.url.toString(), {
+        method: "GET",
+        headers: {
+          Upgrade: "websocket",
+          Origin: doRoute.origin,
+        },
+      });
+      doQueue = handleRoomFetch(ctx, localEnv, upgradeReq, {
+        WebSocketPair: LocalPair,
+        createUpgradeResponse: () => ({ status: 101 }),
+      }).then((res) => {
+        if (res.status !== 101) {
+          ws.close(1008, "Signaling rejected");
+        }
+      }).catch(() => {
+        ws.close(1011, "Signaling error");
+      });
+    }
+
+    function dispatchTextMessage(rawText) {
+      if (ws.doBridge) {
+        const { ctx, doWs, env } = ws.doBridge;
+        doQueue = doQueue
+          .then(() => {
+            if (!closed && ws.doBridge) {
+              return handleRoomMessage(ctx, env, doWs, rawText);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+      handleSignalMessage(ws, rawText);
+    }
 
     function processBuffer() {
       while (!closed) {
@@ -2296,7 +2445,7 @@ function attachSignalServer(httpServer) {
 
         if (opcode === 0x1) {
           if (fin) {
-            handleSignalMessage(ws, payload.toString("utf8"));
+            dispatchTextMessage(payload.toString("utf8"));
           } else {
             fragChunks = [payload];
             fragTotal = payload.length;
@@ -2308,7 +2457,7 @@ function attachSignalServer(httpServer) {
             const assembled = Buffer.concat(fragChunks, fragTotal);
             fragChunks = null;
             fragTotal = 0;
-            handleSignalMessage(ws, assembled.toString("utf8"));
+            dispatchTextMessage(assembled.toString("utf8"));
           }
         }
       }
@@ -2394,6 +2543,28 @@ function attachSignalServer(httpServer) {
       return;
     }
 
+    let doRoute = null;
+    if (url.searchParams.has("cluster") || url.searchParams.has("enroll")) {
+      const originStr = String(req.headers.origin || "").trim().toLowerCase();
+      if (url.searchParams.has("cluster")) {
+        const clusterId = (url.searchParams.get("cluster") || "").trim();
+        const role = (url.searchParams.get("role") || "").trim().toLowerCase();
+        if (!CLUSTER_ID_RE.test(clusterId) || (role !== "node" && role !== "viewer")) {
+          rejectUpgrade(socket, 400, "Bad Request", "Invalid cluster signaling parameters");
+          return;
+        }
+        doRoute = { doName: `cluster:${clusterId}`, url, origin: originStr };
+      } else {
+        const enrollId = (url.searchParams.get("enroll") || "").trim();
+        const role = (url.searchParams.get("role") || "").trim().toLowerCase();
+        if (!ENROLL_ID_RE.test(enrollId) || (role !== "controller" && role !== "joiner")) {
+          rejectUpgrade(socket, 400, "Bad Request", "Invalid enrollment signaling parameters");
+          return;
+        }
+        doRoute = { doName: `enroll:${enrollId}`, url, origin: originStr };
+      }
+    }
+
     const accept = crypto
       .createHash("sha1")
       .update(wsKey.trim() + WS_GUID)
@@ -2407,7 +2578,7 @@ function attachSignalServer(httpServer) {
         `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
     );
 
-    createWsConnection(socket, head);
+    createWsConnection(socket, head, doRoute);
   });
 
   const heartbeat = setInterval(() => {
@@ -2427,6 +2598,10 @@ function attachSignalServer(httpServer) {
     for (const roomId of Array.from(rooms.keys())) {
       teardownRoom(roomId, "Server shutting down");
     }
+    for (const ctx of localDoContexts.values()) {
+      ctx.destroy();
+    }
+    localDoContexts.clear();
     for (const ws of Array.from(sockets)) {
       ws.terminate();
     }

@@ -1,14 +1,23 @@
 // ============================================================================
 // phx.page Staging Live Share Viewer Worker (live-staging.phx.page)
 //
-// Serves clean share URLs like:
+// Serves clean share URLs like
 //   https://live-staging.phx.page/s/<roomId>#k=<secret>
+//   https://live-staging.phx.page/c/<clusterId>#k=<viewerKey>
+//   https://<clusterId>.phx.live/#k=<viewerKey>
 //   https://live-staging.phx.page/share.html?room=<roomId>#k=<secret>
 //   https://live-staging.phx.page/
 // with HTTP 200 OK directly from env.ASSETS so URL paths & #k= hashes remain intact.
 // ============================================================================
 
-const CLEAN_SHARE_PATH_RE = /^\/s\/([A-Za-z0-9_-]{12,64})\/?$/;
+export const CLEAN_SHARE_PATH_RE = /^\/s\/([A-Za-z0-9_-]{12,64})\/?$/;
+export const CLEAN_CLUSTER_PATH_RE = /^\/c\/([a-z2-7]{26})\/?$/;
+const CLUSTER_SUBDOMAIN_LABEL_RE = /^[a-z2-7]{26}$/;
+
+export function isClusterSubdomainHost(hostname) {
+  const labels = String(hostname || "").trim().toLowerCase().split(".");
+  return labels.length >= 3 && CLUSTER_SUBDOMAIN_LABEL_RE.test(labels[0]);
+}
 
 const HSTS_HEADER = "max-age=31536000; includeSubDomains; preload";
 
@@ -119,11 +128,15 @@ export default {
       return serveHtmlAsset(request, env, url.origin, "/terms.html", "Terms page unavailable");
     }
 
+    const isClusterSubdomain = isClusterSubdomainHost(url.hostname);
+
     if (
       pathname === "/" ||
       pathname === "/share" ||
       pathname === "/share.html" ||
-      CLEAN_SHARE_PATH_RE.test(pathname)
+      (isClusterSubdomain && pathname === "/index.html") ||
+      CLEAN_SHARE_PATH_RE.test(pathname) ||
+      CLEAN_CLUSTER_PATH_RE.test(pathname)
     ) {
       return serveHtmlAsset(request, env, url.origin, "/share.html", "Share viewer unavailable");
     }

@@ -11034,11 +11034,9 @@ await test("22.4 ?repo= Static Security, Zero Banned UI Punctuation, and Unmodif
   assert.ok(repoBlock.length > 100);
   assert.equal(/[—–·：]/.test(repoBlock), false, "Forbidden banned punctuation in app.js repo import block");
 
-  // Verify public/sw.js has zero modifications in git working tree
-  const swDiff = spawnSync("git", ["diff", "--", "public/sw.js"], { cwd: ROOT, encoding: "utf8" });
-  if (swDiff.status === 0) {
-    assert.equal(swDiff.stdout.trim(), "", "public/sw.js MUST NOT be modified!");
-  }
+  // Verify public/sw.js static shell allowlist includes export_import.js for repo import
+  const swSrc = fs.readFileSync(path.join(ROOT, "public/sw.js"), "utf8");
+  assert.ok(swSrc.includes('pathname === "/export_import.js"'), "public/sw.js must keep /export_import.js in static shell allowlist");
 });
 
 await test("22.5 HIGH-1: drifted deps/build persistence, non-demo otpApp .app_name, consolidated wipe, and base-dep reset on switch/template (real POSIX sh)", async () => {

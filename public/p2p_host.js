@@ -19,6 +19,7 @@ import {
   AUTH_TIMEOUT_MS,
   DEFAULT_ICE_SERVERS,
   HTTP_TOKEN_RE,
+  ROOM_ID_RE,
   NONCE_HEX_RE,
   generateRoomCredentials,
   randomHex,
@@ -752,6 +753,7 @@ export function createP2pHost({
   let shareUrl = null;
   let error = null;
   let signalWs = null;
+  let externalTransport = null; // null | { sendSignal: (peerId, payload) => boolean | void }
   let signalPingTimer = null;
   let signalConnectTimer = null;
   let signalReconnectTimer = null;
@@ -877,6 +879,15 @@ export function createP2pHost({
   }
 
   function sendSignal(obj) {
+    if (externalTransport) {
+      if (!obj || obj.type !== "signal" || typeof obj.to !== "string") return false;
+      try {
+        const res = externalTransport.sendSignal(obj.to, obj.payload);
+        return res !== false;
+      } catch {
+        return false;
+      }
+    }
     if (!signalWs || signalWs.readyState !== 1) return false;
     try {
       signalWs.send(JSON.stringify(obj));
@@ -2129,6 +2140,7 @@ export function createP2pHost({
 
     const myGen = ++sessionGen;
     stopping = false;
+    externalTransport = null;
     clearSignalTimers();
     signalReconnectAttempt = 0;
     error = null;
@@ -2235,6 +2247,7 @@ export function createP2pHost({
     startPromise = null;
     const ws = signalWs;
     signalWs = null;
+    externalTransport = null;
     if (ws) {
       try {
         if (ws.readyState === 1) {
@@ -2268,7 +2281,7 @@ export function createP2pHost({
 
   function admitPeer(peerId) {
     if (stopping || state !== "live" || typeof peerId !== "string") return false;
-    if (!signalWs || signalWs.readyState !== 1) return false;
+    if (!externalTransport && (!signalWs || signalWs.readyState !== 1)) return false;
     const entry = pendingPeers.get(peerId);
     if (!entry) return false;
     if (entry.waitTimer) {
@@ -2333,6 +2346,153 @@ export function createP2pHost({
     return currentApprovalMode;
   }
 
+  function startClusterNodeMode({
+    clusterId,
+    secret: nextSecret,
+    iceServers: nextIceServers = null,
+    shareUrl: nextShareUrl = null,
+    approvalMode: nextApprovalMode = "open",
+    sendSignal: sendSignalFn = null,
+  } = {}) {
+    if (typeof clusterId !== "string" || !ROOM_ID_RE.test(clusterId)) {
+      throw new Error("Invalid clusterId for P2pHost cluster node mode");
+    }
+    if (typeof nextSecret !== "string" || nextSecret.length < 16) {
+      throw new Error("Invalid cluster viewer secret for P2pHost cluster node mode");
+    }
+    if (typeof sendSignalFn !== "function") {
+      throw new TypeError("P2pHost cluster node mode requires a sendSignal callback");
+    }
+    // Non-destructive re-bind when already live for the same clusterId so queued/connecting
+    // or authenticated viewers are never dropped during signaling reconnects.
+    if (!stopping && state === "live" && externalTransport && roomId === clusterId) {
+      externalTransport = { sendSignal: sendSignalFn };
+      secret = nextSecret;
+      shareUrl = typeof nextShareUrl === "string" && nextShareUrl ? nextShareUrl : shareUrl;
+      error = null;
+      currentApprovalMode = nextApprovalMode === "approval" ? "approval" : "open";
+      if (nextIceServers) {
+        activeIceServers = mergeIceServers(nextIceServers, baseIceServers);
+      }
+      emitState();
+      return getState();
+    }
+    stop();
+    sessionGen++;
+    stopping = false;
+    externalTransport = { sendSignal: sendSignalFn };
+    roomId = clusterId;
+    secret = nextSecret;
+    shareUrl = typeof nextShareUrl === "string" && nextShareUrl ? nextShareUrl : null;
+    error = null;
+    currentApprovalMode = nextApprovalMode === "approval" ? "approval" : "open";
+    activeIceServers = nextIceServers
+      ? mergeIceServers(nextIceServers, baseIceServers)
+      : baseIceServers;
+    state = "live";
+    emitState();
+    log(`[p2p-host] cluster node mode active (${clusterId})`);
+    return getState();
+  }
+
+  function handleClusterPeerJoined(peerId, { iceServers: peerIce = null } = {}) {
+    if (stopping || state !== "live" || !externalTransport || typeof peerId !== "string") {
+      return false;
+    }
+    if (peers.has(peerId) || pendingPeers.has(peerId)) return false;
+    if (peers.size + pendingPeers.size >= MAX_VIEWERS_PER_ROOM) {
+      log(`[p2p-host] rejecting cluster viewer ${peerId} (node at capacity)`);
+      sendSignal({
+        type: "signal",
+        to: peerId,
+        payload: { type: "approval-denied" },
+      });
+      return false;
+    }
+    const resolvedIce = peerIce
+      ? mergeIceServers(peerIce, baseIceServers)
+      : activeIceServers;
+    if (currentApprovalMode === "open") {
+      createPeerSession(peerId, resolvedIce);
+      emitState();
+      return true;
+    }
+    const cleanShort =
+      peerId.replace(/^(?:p|v)_?/i, "").replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase() ||
+      "GUEST";
+    const entry = {
+      peerId,
+      shortId: cleanShort,
+      iceServers: resolvedIce,
+      requestedAt: Date.now(),
+      waitTimer: null,
+    };
+    if (Number.isFinite(approvalWaitTimeoutMs) && approvalWaitTimeoutMs > 0) {
+      entry.waitTimer = setTimeout(() => {
+        entry.waitTimer = null;
+        if (pendingPeers.get(peerId) === entry) {
+          denyPeer(peerId);
+        }
+      }, approvalWaitTimeoutMs);
+      entry.waitTimer.unref?.();
+    }
+    pendingPeers.set(peerId, entry);
+    sendSignal({
+      type: "signal",
+      to: peerId,
+      payload: { type: "approval-pending" },
+    });
+    emitState();
+    return true;
+  }
+
+  function handleClusterPeerLeft(peerId) {
+    if (typeof peerId !== "string") return;
+    const pendingEntry = pendingPeers.get(peerId);
+    if (pendingEntry) {
+      if (pendingEntry.waitTimer) {
+        clearTimeout(pendingEntry.waitTimer);
+        pendingEntry.waitTimer = null;
+      }
+      pendingPeers.delete(peerId);
+      emitState();
+    }
+    const peer = peers.get(peerId);
+    if (peer && !peer.authenticated) {
+      peer.close("Viewer disconnected from signaling");
+    }
+  }
+
+  function handleClusterSignal(peerId, payload) {
+    if (stopping || state !== "live" || !externalTransport || typeof peerId !== "string") return;
+    void handleIncomingSignal(peerId, payload);
+  }
+
+  function updateIceServers(nextIceServers) {
+    activeIceServers = mergeIceServers(nextIceServers, baseIceServers);
+  }
+
+  function updateClusterSecret(nextSecret, { shareUrl: nextShareUrl = undefined, closeExisting = false } = {}) {
+    if (typeof nextSecret !== "string" || nextSecret.length < 16) {
+      throw new Error("Invalid cluster viewer secret");
+    }
+    secret = nextSecret;
+    if (nextShareUrl !== undefined) {
+      shareUrl = typeof nextShareUrl === "string" && nextShareUrl ? nextShareUrl : null;
+    }
+    if (closeExisting) {
+      clearAllPendingPeers();
+      closeAllPeers("Cluster viewer key rotated");
+    }
+    emitState();
+  }
+
+  function disconnectAllPeers(reason = "Cluster peer disconnect") {
+    clearAllPendingPeers();
+    closeAllPeers(reason);
+    emitState();
+  }
+
   function setVm(nextVm) {
     currentVm = nextVm;
   }
@@ -2346,6 +2506,13 @@ export function createP2pHost({
     admitPeer,
     denyPeer,
     admitAllPending,
+    startClusterNodeMode,
+    handleClusterPeerJoined,
+    handleClusterPeerLeft,
+    handleClusterSignal,
+    updateIceServers,
+    updateClusterSecret,
+    disconnectAllPeers,
     getState,
   };
 }

@@ -63,6 +63,16 @@
         </svg>
       </button>
       <div id="export-dropdown"></div>
+      <button id="btn-cluster-console" class="topbar-ghost-btn cc-topbar-btn" type="button" title="Open Post-Quantum Cluster Console" aria-haspopup="dialog" aria-label="Cluster Console">
+        <svg class="mc-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="3.25" r="1.75"/>
+          <circle cx="3.5" cy="12.25" r="1.75"/>
+          <circle cx="12.5" cy="12.25" r="1.75"/>
+          <path d="M7.15 4.8L4.35 10.65M8.85 4.8l2.8 5.85M5.25 12.25h5.5"/>
+        </svg>
+        <span id="cluster-btn-label">Cluster</span>
+        <span id="cluster-btn-dot" class="cc-topbar-dot hidden" aria-hidden="true"></span>
+      </button>
 
       <div id="machine-control" class="machine-control">
         <button id="btn-machine-control" class="topbar-ghost-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="Workspace compute, storage, and diagnostics">
@@ -964,6 +974,14 @@
       </div>
     </div>
   </div>
+
+  <!-- Post-Quantum Cluster Console Modal -->
+  <div id="cluster-console-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-console-title">
+    <div id="cluster-console-root" class="modal-card ai-modal-card cc-modal-card"></div>
+  </div>
+
+  <!-- Post-Quantum Cluster Node Enrollment Joiner Dialog -->
+  <div id="cluster-join-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-join-title"></div>
 
   <script src="/runtime_config.js"></script>
   <script type="module" src="/app.js"></script>

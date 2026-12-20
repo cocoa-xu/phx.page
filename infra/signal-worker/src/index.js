@@ -38,12 +38,12 @@ export class SignalRoom extends DurableObject {
     return handleRoomMessage(this.ctx, this.env, ws, message);
   }
 
-  webSocketClose(ws) {
-    handleRoomClose(this.ctx, ws);
+  async webSocketClose(ws) {
+    return handleRoomClose(this.ctx, ws);
   }
 
-  webSocketError(ws) {
-    handleRoomClose(this.ctx, ws);
+  async webSocketError(ws) {
+    return handleRoomClose(this.ctx, ws);
   }
 }
 
