@@ -29,6 +29,7 @@ const STAGING_PKG_MIRROR_BASE = "https://images-staging.phx.page/__pkg";
 const ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
 
 const STAGING_HEADERS = `/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
@@ -66,6 +67,7 @@ const STAGING_HEADERS = `/*
 `;
 
 const SHARE_STAGING_HEADERS = `/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
   X-Robots-Tag: noindex, nofollow
   X-Content-Type-Options: nosniff
   X-Frame-Options: SAMEORIGIN

@@ -30,6 +30,7 @@ const PROD_ROBOTS_TXT = "User-agent: *\nAllow: /\n";
 const SHARE_ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
 
 const PROD_HEADERS = `/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
   Cross-Origin-Opener-Policy: same-origin
   Cross-Origin-Embedder-Policy: require-corp
   Cross-Origin-Resource-Policy: same-origin
@@ -66,6 +67,7 @@ const PROD_HEADERS = `/*
 `;
 
 const SHARE_PROD_HEADERS = `/*
+  Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
   X-Robots-Tag: noindex, nofollow
   X-Content-Type-Options: nosniff
   X-Frame-Options: SAMEORIGIN

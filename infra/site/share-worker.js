@@ -10,13 +10,37 @@
 
 const CLEAN_SHARE_PATH_RE = /^\/s\/([A-Za-z0-9_-]{12,64})\/?$/;
 
+const HSTS_HEADER = "max-age=31536000; includeSubDomains; preload";
+
 const BASE_SECURITY_HEADERS = {
   "X-Robots-Tag": "noindex, nofollow",
+  "Strict-Transport-Security": HSTS_HEADER,
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "SAMEORIGIN",
   "Content-Security-Policy": "frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
   "Referrer-Policy": "strict-origin-when-cross-origin",
 };
+
+function maybeHttpsRedirect(url) {
+  if (
+    url.protocol === "http:" &&
+    url.hostname !== "localhost" &&
+    url.hostname !== "127.0.0.1" &&
+    url.hostname !== "[::1]"
+  ) {
+    const httpsUrl = new URL(url.toString());
+    httpsUrl.protocol = "https:";
+    return new Response(null, {
+      status: 301,
+      headers: {
+        Location: httpsUrl.toString(),
+        "Cache-Control": "public, max-age=3600",
+        "Strict-Transport-Security": HSTS_HEADER,
+      },
+    });
+  }
+  return null;
+}
 
 function applySecurityHeaders(headers, { noCache = false } = {}) {
   for (const [k, v] of Object.entries(BASE_SECURITY_HEADERS)) {
@@ -61,6 +85,11 @@ async function serveHtmlAsset(request, env, origin, assetPath, unavailableMessag
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    const redirect = maybeHttpsRedirect(url);
+    if (redirect) {
+      return redirect;
+    }
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method Not Allowed", {
         status: 405,
@@ -72,7 +101,6 @@ export default {
       });
     }
 
-    const url = new URL(request.url);
     const { pathname } = url;
 
     // Never serve share.html into an unbridged /?__vm=4000 iframe if SW hasn't claimed yet.

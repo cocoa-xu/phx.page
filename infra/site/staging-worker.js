@@ -7,10 +7,13 @@
 // are forwarded directly to Cloudflare Workers Static Assets.
 // ============================================================================
 
+const HSTS_HEADER = "max-age=31536000; includeSubDomains; preload";
+
 const GUARD_HEADERS = {
   "Content-Type": "text/plain; charset=utf-8",
   "Cache-Control": "no-store",
   "X-Robots-Tag": "noindex, nofollow",
+  "Strict-Transport-Security": HSTS_HEADER,
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "SAMEORIGIN",
   "Content-Security-Policy": "frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
@@ -21,6 +24,7 @@ const GUARD_HEADERS = {
 };
 
 const BASE_SECURITY_HEADERS = {
+  "Strict-Transport-Security": HSTS_HEADER,
   "X-Content-Type-Options": "nosniff",
   "X-Frame-Options": "SAMEORIGIN",
   "Content-Security-Policy": "frame-ancestors 'self'; object-src 'none'; base-uri 'self'",
@@ -29,6 +33,27 @@ const BASE_SECURITY_HEADERS = {
   "Cross-Origin-Embedder-Policy": "require-corp",
   "Cross-Origin-Resource-Policy": "same-origin",
 };
+
+function maybeHttpsRedirect(url) {
+  if (
+    url.protocol === "http:" &&
+    url.hostname !== "localhost" &&
+    url.hostname !== "127.0.0.1" &&
+    url.hostname !== "[::1]"
+  ) {
+    const httpsUrl = new URL(url.toString());
+    httpsUrl.protocol = "https:";
+    return new Response(null, {
+      status: 301,
+      headers: {
+        Location: httpsUrl.toString(),
+        "Cache-Control": "public, max-age=3600",
+        "Strict-Transport-Security": HSTS_HEADER,
+      },
+    });
+  }
+  return null;
+}
 
 function getSiteSecurityHeaders(env) {
   if (env?.ALLOW_INDEXING === "1") {
@@ -106,6 +131,10 @@ async function serveTermsHtml(request, env, origin) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const redirect = maybeHttpsRedirect(url);
+    if (redirect) {
+      return redirect;
+    }
     if (url.searchParams.has("__vm") || url.searchParams.has("__dbg") || url.pathname.startsWith("/__vm/")) {
       return new Response(
         request.method === "HEAD"
@@ -124,6 +153,7 @@ export default {
     const res = await env.ASSETS.fetch(request);
     if (
       (allowIndexing || res.headers.has("X-Robots-Tag")) &&
+      res.headers.has("Strict-Transport-Security") &&
       res.headers.has("X-Content-Type-Options") &&
       res.headers.has("X-Frame-Options") &&
       res.headers.has("Content-Security-Policy")
@@ -133,6 +163,9 @@ export default {
     const headers = new Headers(res.headers);
     if (!allowIndexing && !headers.has("X-Robots-Tag")) {
       headers.set("X-Robots-Tag", "noindex, nofollow");
+    }
+    if (!headers.has("Strict-Transport-Security")) {
+      headers.set("Strict-Transport-Security", HSTS_HEADER);
     }
     if (!headers.has("X-Content-Type-Options")) {
       headers.set("X-Content-Type-Options", "nosniff");

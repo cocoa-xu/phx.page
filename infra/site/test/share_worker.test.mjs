@@ -271,3 +271,26 @@ test("staging-worker.js with ALLOW_INDEXING=1 omits X-Robots-Tag on prod pages w
   assert.equal(vmGuardRes.status, 503);
   assert.equal(vmGuardRes.headers.get("X-Robots-Tag"), "noindex, nofollow");
 });
+
+test("staging-worker.js and share-worker.js 301 redirect plain HTTP to HTTPS and emit HSTS", async () => {
+  const prodEnv = {
+    ALLOW_INDEXING: "1",
+    ASSETS: createMockAssets({
+      "/": { body: "<!doctype html><title>phx.page</title>", contentType: "text/html; charset=utf-8" },
+    }),
+  };
+  const httpSite = await stagingWorker.fetch(new Request("http://phx.page/?repo=elixir-lang/elixir"), prodEnv);
+  assert.equal(httpSite.status, 301);
+  assert.equal(httpSite.headers.get("Location"), "https://phx.page/?repo=elixir-lang/elixir");
+  assert.match(httpSite.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+
+  const httpsSite = await stagingWorker.fetch(new Request("https://phx.page/"), prodEnv);
+  assert.equal(httpsSite.status, 200);
+  assert.match(httpsSite.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+
+  const shareEnv = createEnv();
+  const httpShare = await shareWorker.fetch(new Request("http://live.phx.page/s/room_abc123456789"), shareEnv);
+  assert.equal(httpShare.status, 301);
+  assert.equal(httpShare.headers.get("Location"), "https://live.phx.page/s/room_abc123456789");
+  assert.match(httpShare.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+});
