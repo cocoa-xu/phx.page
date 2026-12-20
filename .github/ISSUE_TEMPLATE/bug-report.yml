@@ -1,0 +1,24 @@
+name: Bug Report
+description: Report a bug in phx.page, the browser VM, OPFS persistence, Live Share, or repo import.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened
+      description: Describe the issue and steps to reproduce it.
+    validations:
+      required: true
+  - type: input
+    id: repo_url
+    attributes:
+      label: Imported repository URL (optional)
+      placeholder: https://github.com/owner/repo
+  - type: input
+    id: environment
+    attributes:
+      label: Browser and OS
+      placeholder: Chrome 145 on macOS 15
+    validations:
+      required: true

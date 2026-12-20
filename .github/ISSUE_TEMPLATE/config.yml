@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Phoenix Framework
+    url: https://github.com/phoenixframework/phoenix/issues
+    about: Report upstream Phoenix Framework issues not specific to running in phx.page.
+  - name: Phoenix LiveView
+    url: https://github.com/phoenixframework/phoenix_live_view/issues
+    about: Report upstream Phoenix LiveView issues not specific to running in phx.page.

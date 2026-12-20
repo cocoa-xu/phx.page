@@ -1,0 +1,12 @@
+name: Feature Request
+description: Suggest an improvement or ecosystem integration for phx.page.
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to see
+      description: Explain the workflow or problem this helps solve.
+    validations:
+      required: true
