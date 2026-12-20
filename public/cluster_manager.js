@@ -13,6 +13,7 @@ import {
   ML_DSA_87_PUB_BYTES,
   VALID_NODE_ROLES,
   VALID_VARIANTS,
+  VALID_NODE_SLOTS,
   base64UrlToBytes,
   bytesToBase64Url,
   randomBytes,
@@ -28,6 +29,7 @@ import {
   verifyRevocationList,
   signRoutingPolicy,
   verifyRoutingPolicy,
+  getEffectiveNodeVariant,
   signViewerKeyPolicy,
   verifyViewerKeyPolicy,
   PqcHandshakeInitiator,
@@ -941,9 +943,9 @@ export function createClusterManager({
   // Cluster Creation, Backup, Restore & Deletion
   // --------------------------------------------------------------------------
 
-  async function createCluster({ name = "My Cluster", variant = "blue", label = "web-blue" } = {}) {
+  async function createCluster({ name = "My Cluster", variant = "blue", label = "node-1" } = {}) {
     const resolvedVariant = VALID_VARIANTS.includes(variant) ? variant : "blue";
-    const resolvedLabel = validateLabelOrFallback(label, `web-${resolvedVariant}`);
+    const resolvedLabel = validateLabelOrFallback(label, "node-1");
     const now = Date.now();
 
     const root = generateClusterRoot(now);
@@ -1095,7 +1097,7 @@ export function createClusterManager({
         next.nodeCert = signNodeCertificate(rootSecBytes, rootPubBytes, {
           clusterId: cur.clusterId,
           nodePubKeyBytes: nodePubBytes,
-          label: cur.nodeCert?.payload?.label || "web-blue",
+          label: cur.nodeCert?.payload?.label || "node-1",
           role: "control",
           variant: cur.nodeCert?.payload?.variant || "blue",
           meshIp: cur.nodeCert?.payload?.meshIp || "10.42.0.1",
@@ -1755,6 +1757,7 @@ export function createClusterManager({
         weights: variant === "green" ? { blue: 0, green: 100 } : { blue: 100, green: 0 },
         sticky: typeof p.sticky === "boolean" ? p.sticky : true,
         pinnedNodeId: null,
+        nodeSlots: p.nodeSlots,
         updatedAt: Date.now(),
       });
     });
@@ -1788,6 +1791,7 @@ export function createClusterManager({
         weights,
         sticky: typeof p.sticky === "boolean" ? p.sticky : true,
         pinnedNodeId: null,
+        nodeSlots: p.nodeSlots,
         updatedAt: Date.now(),
       });
     });
@@ -1811,6 +1815,7 @@ export function createClusterManager({
         weights: p.weights || { blue: 100, green: 0 },
         sticky: typeof p.sticky === "boolean" ? p.sticky : true,
         pinnedNodeId: nodeId,
+        nodeSlots: p.nodeSlots,
         updatedAt: Date.now(),
       });
     });
@@ -1831,9 +1836,38 @@ export function createClusterManager({
         weights: p.weights || { blue: 100, green: 0 },
         sticky: Boolean(sticky),
         pinnedNodeId: p.mode === "manual-pin" ? (p.pinnedNodeId || null) : null,
+        nodeSlots: p.nodeSlots,
         updatedAt: Date.now(),
       });
     });
+  }
+
+  async function assignNodeSlot(nodeId, slot, { clusterId = activeClusterId } = {}) {
+    if (typeof nodeId !== "string" || !NODE_ID_RE.test(nodeId)) {
+      throw new Error("Invalid nodeId for slot assignment");
+    }
+    if (typeof slot !== "string" || !VALID_NODE_SLOTS.includes(slot)) {
+      throw new Error("Deployment slot must be blue, green, or canary");
+    }
+    await requireControllerRecord(clusterId);
+    const pol = await publishRoutingPolicy(clusterId, (cur, rootSecBytes, rootPubBytes) => {
+      const p = cur.routingPolicy?.payload || {};
+      const nextEpoch = (Number.isSafeInteger(p.policyEpoch) ? p.policyEpoch : 0) + 1;
+      const nextSlots = { ...(p.nodeSlots || {}), [nodeId]: slot };
+      return signRoutingPolicy(rootSecBytes, rootPubBytes, {
+        clusterId: cur.clusterId,
+        policyEpoch: nextEpoch,
+        mode: p.mode || "blue-green",
+        activeVariant: VALID_VARIANTS.includes(p.activeVariant) ? p.activeVariant : "blue",
+        weights: p.weights || { blue: 100, green: 0 },
+        sticky: typeof p.sticky === "boolean" ? p.sticky : true,
+        pinnedNodeId: p.mode === "manual-pin" ? (p.pinnedNodeId || null) : null,
+        nodeSlots: nextSlots,
+        updatedAt: Date.now(),
+      });
+    });
+    log(`[cluster] Assigned node ${nodeId} to ${slot} slot (policy epoch ${pol.payload.policyEpoch})`);
+    return pol;
   }
 
   function triggerRerouteViewers() {
@@ -2029,21 +2063,74 @@ export function createClusterManager({
     return true;
   }
 
+  function collectActiveClusterNodes(record) {
+    const revoked = new Set(record?.revocationList?.payload?.revokedNodeIds || []);
+    const byId = new Map();
+    for (const n of Object.values(record?.knownNodes || {})) {
+      if (n && n.nodeId && !n.revoked && !revoked.has(n.nodeId)) {
+        byId.set(n.nodeId, n);
+      }
+    }
+    if (record?.clusterId === activeClusterId) {
+      for (const n of liveNodes) {
+        if (n && n.nodeId && !revoked.has(n.nodeId)) {
+          byId.set(n.nodeId, { ...(byId.get(n.nodeId) || {}), ...n });
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }
+
+  function pickAutoEnrollmentVariant(role, record) {
+    if (!canRoleServeWeb(role)) {
+      return "primary";
+    }
+    const policy = record?.routingPolicy || null;
+    const rawActive = policy?.payload?.activeVariant;
+    const activeSlot = rawActive === "green" ? "green" : "blue";
+    const standbySlot = activeSlot === "green" ? "blue" : "green";
+    const webNodes = collectActiveClusterNodes(record).filter((n) =>
+      canRoleServeWeb(n.role || "web")
+    );
+    const activeOccupied = webNodes.some(
+      (n) => getEffectiveNodeVariant(n, policy) === activeSlot
+    );
+    return activeOccupied ? standbySlot : activeSlot;
+  }
+
+  function pickAutoEnrollmentLabel(role, record) {
+    const nodes = collectActiveClusterNodes(record);
+    const usedLabels = new Set(
+      nodes.map((n) => String(n.label || "").trim().toLowerCase()).filter(Boolean)
+    );
+    const prefix = role === "worker" ? "worker" : role === "db" ? "db" : "node";
+    const sameKindCount = nodes.filter((n) => {
+      const r = n.role || "web";
+      if (role === "worker") return r === "worker";
+      if (role === "db") return r === "db";
+      return canRoleServeWeb(r);
+    }).length;
+    let idx = Math.max(1, sameKindCount + 1);
+    while (usedLabels.has(`${prefix}-${idx}`) && idx < 999) {
+      idx += 1;
+    }
+    return `${prefix}-${idx}`;
+  }
+
   async function startEnrollmentInvite({
     clusterId = activeClusterId,
     role = "web",
-    variant = "green",
-    label = "web-green",
+    variant = undefined,
+    label = undefined,
     ttlMs = DEFAULT_ENROLL_TTL_MS,
     validDays = DEFAULT_MEMBER_CERT_DAYS,
   } = {}) {
     if (!VALID_NODE_ROLES.includes(role)) {
       throw new Error("Invalid enrollment role");
     }
-    if (!VALID_VARIANTS.includes(variant)) {
+    if (variant !== undefined && variant !== null && variant !== "" && !VALID_VARIANTS.includes(variant)) {
       throw new Error("Invalid enrollment variant");
     }
-    const cleanLabel = validateLabelOrFallback(label, `${role}-${variant}`);
     const boundedTtl = Number.isFinite(ttlMs) && ttlMs >= 10_000 && ttlMs <= 900_000
       ? Math.floor(ttlMs)
       : DEFAULT_ENROLL_TTL_MS;
@@ -2053,6 +2140,12 @@ export function createClusterManager({
 
     const { record } = await requireControllerRecord(clusterId);
     const freshRec = await ensureControllerCryptoState(record);
+    const resolvedVariant =
+      variant !== undefined && variant !== null && variant !== ""
+        ? variant
+        : pickAutoEnrollmentVariant(role, freshRec);
+    const autoLabel = pickAutoEnrollmentLabel(role, freshRec);
+    const cleanLabel = validateLabelOrFallback(label, autoLabel);
     const { enrollSecret, enrollId } = generateEnrollmentSecret();
     const enrollKnockHash = computeEnrollKnockHash(enrollSecret);
     const joinUrl = buildEnrollmentUrl(resolvedIdeOrigin(), {
@@ -2061,7 +2154,7 @@ export function createClusterManager({
       clusterId: freshRec.clusterId,
       rootPubHash: freshRec.rootKeypair.rootPubHash,
       role,
-      variant,
+      variant: resolvedVariant,
       label: cleanLabel,
     });
     const qrSvg = renderClusterQrSvg(joinUrl, {
@@ -2080,7 +2173,7 @@ export function createClusterManager({
       enrollSecret,
       clusterId: freshRec.clusterId,
       role,
-      variant,
+      variant: resolvedVariant,
       label: cleanLabel,
       validDays: boundedDays,
       joinUrl,
@@ -2961,14 +3054,21 @@ export function createClusterManager({
   // Pure Offline Manual CSR / Signed Cert Fallback (Zero Signaling)
   // --------------------------------------------------------------------------
 
-  async function generateManualCsr({ role = "web", variant = "green", label = "web-green" } = {}) {
+  async function generateManualCsr({ role = "web", variant = undefined, label = undefined } = {}) {
     if (!VALID_NODE_ROLES.includes(role)) {
       throw new Error("Invalid CSR role");
     }
-    if (!VALID_VARIANTS.includes(variant)) {
+    const resolvedVariant =
+      variant !== undefined && variant !== null && variant !== ""
+        ? variant
+        : canRoleServeWeb(role)
+          ? "green"
+          : "primary";
+    if (!VALID_VARIANTS.includes(resolvedVariant)) {
       throw new Error("Invalid CSR variant");
     }
-    const cleanLabel = validateLabelOrFallback(label, `${role}-${variant}`);
+    const defaultLabel = role === "worker" ? "worker-1" : role === "db" ? "db-1" : "node-2";
+    const cleanLabel = validateLabelOrFallback(label, defaultLabel);
     const now = Date.now();
     const nodeIdentity = generateNodeIdentity(now);
 
@@ -2979,7 +3079,7 @@ export function createClusterManager({
         nodeSecretKeyB64: nodeIdentity.nodeSecretKeyB64,
       },
       requestedRole: role,
-      requestedVariant: variant,
+      requestedVariant: resolvedVariant,
       requestedLabel: cleanLabel,
       createdAt: now,
     });
@@ -2989,7 +3089,7 @@ export function createClusterManager({
       nodeId: nodeIdentity.nodeId,
       nodePubKeyB64: nodeIdentity.nodePubKeyB64,
       requestedRole: role,
-      requestedVariant: variant,
+      requestedVariant: resolvedVariant,
       requestedLabel: cleanLabel,
       createdAt: now,
     };
@@ -3042,10 +3142,12 @@ export function createClusterManager({
 
     const finalVariant = VALID_VARIANTS.includes(variant)
       ? variant
-      : VALID_VARIANTS.includes(csr.requestedVariant)
-        ? csr.requestedVariant
-        : "primary";
-    const finalLabel = validateLabelOrFallback(label || csr.requestedLabel, `${finalRole}-${finalVariant}`);
+      : !canRoleServeWeb(finalRole)
+        ? "primary"
+        : VALID_VARIANTS.includes(csr.requestedVariant)
+          ? csr.requestedVariant
+          : pickAutoEnrollmentVariant(finalRole, freshRec);
+    const finalLabel = validateLabelOrFallback(label || csr.requestedLabel, pickAutoEnrollmentLabel(finalRole, freshRec));
     const boundedDays = Number.isFinite(validDays) && validDays >= 1 && validDays <= 365
       ? Math.floor(validDays)
       : DEFAULT_MEMBER_CERT_DAYS;
@@ -3231,6 +3333,7 @@ export function createClusterManager({
     setAbWeights,
     setManualPin,
     setSticky,
+    assignNodeSlot,
     triggerRerouteViewers,
     revokeNode,
     toggleDrain,

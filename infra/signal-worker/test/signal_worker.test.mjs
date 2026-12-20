@@ -31,9 +31,11 @@ import {
   handleWorkerFetch,
 } from "../src/protocol.js";
 import {
+  getEffectiveNodeVariant,
   selectRouteTarget,
   verifyChallenge,
   verifyNodeCertificate,
+  verifyRoutingPolicy,
   verifyViewerKeyPolicy,
 } from "../src/cluster_verify.js";
 import { ml_dsa87 } from "../../../public/vendor/pqc_core.min.mjs";
@@ -2108,4 +2110,177 @@ test("MEDIUM-1 DO alarm expired-node eviction, MEDIUM-3 storage fail-closed, CLA
   const enrollGen = generateEnrollmentSecret();
   const enrollOutageRes = await hEnrollFail.connect({ enrollId: enrollGen.enrollId, role: "controller" });
   assert.equal(enrollOutageRes.res.status, 503);
+});
+
+function signTestRoutingPolicyWithSlots(
+  rootSec,
+  rootPub,
+  {
+    clusterId,
+    policyEpoch,
+    mode = "blue-green",
+    activeVariant = "blue",
+    weights = { blue: 100, green: 0 },
+    sticky = true,
+    pinnedNodeId = null,
+    nodeSlots,
+    updatedAt,
+  }
+) {
+  const payload = {
+    v: 1,
+    clusterId,
+    rootPubKeyB64: bytesToBase64Url(rootPub),
+    policyEpoch,
+    mode,
+    activeVariant,
+    weights,
+    sticky,
+    pinnedNodeId,
+    updatedAt,
+    ...(nodeSlots !== undefined ? { nodeSlots } : {}),
+  };
+  const dom = new TextEncoder().encode("phx-route-policy-v1\0");
+  const msg = concatBytes(dom, new TextEncoder().encode(jcsStringify(payload)));
+  const sig = ml_dsa87.sign(msg, rootSec);
+  return { payload, sigB64: bytesToBase64Url(sig) };
+}
+
+test("dynamic routingPolicy.payload.nodeSlots validates cleanly and moves live nodes between blue/green/canary without re-enrolling", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  const control = fx.createNode({ label: "control-1", role: "control", variant: "primary" });
+  const web1 = fx.createNode({ label: "web-1", role: "web", variant: "blue" });
+  const web2 = fx.createNode({ label: "web-2", role: "web", variant: "primary" });
+
+  // 1. Unit validation of nodeSlots (valid map, omitted backwards-compat, invalid nodeId/slot/type/count)
+  const validWithSlots = signTestRoutingPolicyWithSlots(fx.rootSec, fx.rootPub, {
+    clusterId,
+    policyEpoch: 1,
+    activeVariant: "blue",
+    nodeSlots: { [web1.nodeId]: "blue", [web2.nodeId]: "green" },
+    updatedAt: T0,
+  });
+  assert.equal(verifyRoutingPolicy(validWithSlots, { expectedClusterId: clusterId }).ok, true);
+
+  const validWithoutSlots = signTestRoutingPolicyWithSlots(fx.rootSec, fx.rootPub, {
+    clusterId,
+    policyEpoch: 1,
+    activeVariant: "blue",
+    updatedAt: T0,
+  });
+  assert.equal(verifyRoutingPolicy(validWithoutSlots, { expectedClusterId: clusterId }).ok, true);
+
+  const badNodeIdPolicy = signTestRoutingPolicyWithSlots(fx.rootSec, fx.rootPub, {
+    clusterId,
+    policyEpoch: 1,
+    nodeSlots: { INVALID_NODE_ID: "blue" },
+    updatedAt: T0,
+  });
+  assert.equal(verifyRoutingPolicy(badNodeIdPolicy, { expectedClusterId: clusterId }).ok, false);
+
+  const badSlotPolicy = signTestRoutingPolicyWithSlots(fx.rootSec, fx.rootPub, {
+    clusterId,
+    policyEpoch: 1,
+    nodeSlots: { [web1.nodeId]: "primary" },
+    updatedAt: T0,
+  });
+  assert.equal(verifyRoutingPolicy(badSlotPolicy, { expectedClusterId: clusterId }).ok, false);
+
+  const arraySlotsPolicy = signTestRoutingPolicyWithSlots(fx.rootSec, fx.rootPub, {
+    clusterId,
+    policyEpoch: 1,
+    nodeSlots: ["blue"],
+    updatedAt: T0,
+  });
+  assert.equal(verifyRoutingPolicy(arraySlotsPolicy, { expectedClusterId: clusterId }).ok, false);
+
+  const tooManySlots = {};
+  for (let i = 0; i < 33; i++) {
+    const id = fx.createNode({ label: `n-${i}`, role: "web", variant: "primary" }).nodeId;
+    tooManySlots[id] = "blue";
+  }
+  const overLimitPolicy = signTestRoutingPolicyWithSlots(fx.rootSec, fx.rootPub, {
+    clusterId,
+    policyEpoch: 1,
+    nodeSlots: tooManySlots,
+    updatedAt: T0,
+  });
+  assert.equal(verifyRoutingPolicy(overLimitPolicy, { expectedClusterId: clusterId }).ok, false);
+
+  // getEffectiveNodeVariant checks
+  assert.equal(getEffectiveNodeVariant({ nodeId: web2.nodeId, variant: "primary" }, validWithSlots), "green");
+  assert.equal(getEffectiveNodeVariant({ nodeId: control.nodeId, variant: "primary" }, validWithSlots), "primary");
+
+  // 2. Live cluster routing: reassign web1 from blue -> green and web2 from primary -> blue via cluster-policy-update
+  const h = createHarness({}, null, { startTime: T0 });
+  const ctrlConn = await authClusterNode(h, clusterId, control, {
+    serveWeb: false,
+    viewerKnockHash,
+    routingPolicy: validWithSlots,
+  });
+  const web1Conn = await authClusterNode(h, clusterId, web1, { serveWeb: true });
+  const web2Conn = await authClusterNode(h, clusterId, web2, { serveWeb: true });
+
+  const topo1 = ctrlConn.serverWs.sent.at(-1);
+  assert.equal(topo1.nodes.find((n) => n.nodeId === web1.nodeId).variant, "blue");
+  assert.equal(topo1.nodes.find((n) => n.nodeId === web1.nodeId).certVariant, "blue");
+  assert.equal(topo1.nodes.find((n) => n.nodeId === web2.nodeId).variant, "green");
+  assert.equal(topo1.nodes.find((n) => n.nodeId === web2.nodeId).certVariant, "primary");
+
+  // Viewer joins under epoch 1 (activeVariant = blue) -> routes to web1
+  const v1 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v1.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: "aa".repeat(32) });
+  assert.equal(v1.serverWs.sent.at(-1).type, "cluster-joined");
+  assert.equal(v1.serverWs.sent.at(-1).targetNodeId, web1.nodeId);
+  assert.equal(v1.serverWs.sent.at(-1).variant, "blue");
+
+  // Control updates nodeSlots at epoch 2: move web1 -> green and web2 -> blue (no re-enrollment!)
+  const swappedPolicy = signTestRoutingPolicyWithSlots(fx.rootSec, fx.rootPub, {
+    clusterId,
+    policyEpoch: 2,
+    activeVariant: "blue",
+    nodeSlots: { [web1.nodeId]: "green", [web2.nodeId]: "blue" },
+    updatedAt: T0 + 1000,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: swappedPolicy });
+  const topo2 = ctrlConn.serverWs.sent.at(-1);
+  assert.equal(topo2.type, "cluster-topology");
+  assert.equal(topo2.nodes.find((n) => n.nodeId === web1.nodeId).variant, "green");
+  assert.equal(topo2.nodes.find((n) => n.nodeId === web1.nodeId).certVariant, "blue");
+  assert.equal(topo2.nodes.find((n) => n.nodeId === web2.nodeId).variant, "blue");
+  assert.equal(topo2.nodes.find((n) => n.nodeId === web2.nodeId).certVariant, "primary");
+
+  // New default viewer now routes to web2 (newly assigned blue slot!)
+  const v2 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v2.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: "bb".repeat(32) });
+  const v2Joined = v2.serverWs.sent.at(-1);
+  assert.equal(v2Joined.type, "cluster-joined");
+  assert.equal(v2Joined.targetNodeId, web2.nodeId);
+  assert.equal(v2Joined.variant, "blue");
+  assert.equal(web2Conn.serverWs.sent.some((m) => m.type === "peer-joined" && m.peerId === v2Joined.peerId && m.variant === "blue"), true);
+
+  // Viewer requesting ?variant=green now routes to web1 (dynamically reassigned to green!)
+  const vGreen = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vGreen.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken,
+    viewerSeedHex: "cc".repeat(32),
+    requestedVariant: "green",
+  });
+  const vGreenJoined = vGreen.serverWs.sent.at(-1);
+  assert.equal(vGreenJoined.targetNodeId, web1.nodeId);
+  assert.equal(vGreenJoined.variant, "green");
+  assert.equal(web1Conn.serverWs.sent.some((m) => m.type === "peer-joined" && m.peerId === vGreenJoined.peerId && m.variant === "green"), true);
+
+  // cluster-reroute-viewers migrates v1 (still on web1 which moved to green) while keeping v2 (on blue) and vGreen (requested green)
+  await h.send(ctrlConn.serverWs, { type: "cluster-reroute-viewers" });
+  assert.equal(v1.serverWs.sent.at(-1).type, "cluster-host-failover");
+  assert.equal(v1.serverWs.sent.at(-1).reason, "reroute");
+  assert.equal(v1.serverWs.sent.at(-1).failedNodeId, web1.nodeId);
+  assert.equal(v2.serverWs.closed, false);
+  assert.equal(vGreen.serverWs.closed, false);
 });

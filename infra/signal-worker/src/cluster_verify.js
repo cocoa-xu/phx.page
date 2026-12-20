@@ -12,6 +12,7 @@ export const ML_DSA_87_SIG_BYTES = 4627;
 
 export const VALID_NODE_ROLES = Object.freeze(["control", "web", "db", "worker"]);
 export const VALID_VARIANTS = Object.freeze(["blue", "green", "canary", "primary"]);
+export const VALID_NODE_SLOTS = Object.freeze(["blue", "green", "canary"]);
 export const VALID_ROUTING_MODES = Object.freeze(["blue-green", "ab-weighted", "manual-pin"]);
 
 export const CLUSTER_ID_RE = /^[a-z2-7]{26}$/;
@@ -32,6 +33,7 @@ const DEFAULT_CHALLENGE_FUTURE_SKEW_MS = 30_000;
 const MAX_NODE_LABEL_LEN = 64;
 const MAX_ALLOWED_PORTS = 64;
 const MAX_REVOKED_NODE_IDS = 10_000;
+const MAX_NODE_SLOTS = 32;
 
 const utf8Enc = new TextEncoder();
 
@@ -77,6 +79,20 @@ const ROUTE_POLICY_PAYLOAD_KEYS = Object.freeze([
   "activeVariant",
   "clusterId",
   "mode",
+  "pinnedNodeId",
+  "policyEpoch",
+  "rootPubKeyB64",
+  "sticky",
+  "updatedAt",
+  "v",
+  "weights",
+]);
+
+const ROUTE_POLICY_PAYLOAD_KEYS_WITH_SLOTS = Object.freeze([
+  "activeVariant",
+  "clusterId",
+  "mode",
+  "nodeSlots",
   "pinnedNodeId",
   "policyEpoch",
   "rootPubKeyB64",
@@ -192,6 +208,25 @@ function validateWeights(weights) {
   }
   if (total !== 100) {
     return { ok: false, error: "Routing weights must sum to 100" };
+  }
+  return { ok: true };
+}
+
+function validateNodeSlots(nodeSlots) {
+  if (!isPlainObject(nodeSlots)) {
+    return { ok: false, error: "Routing nodeSlots must be a plain object" };
+  }
+  const entries = Object.entries(nodeSlots);
+  if (entries.length > MAX_NODE_SLOTS) {
+    return { ok: false, error: "Routing nodeSlots exceeds maximum entry limit" };
+  }
+  for (const [nodeId, slot] of entries) {
+    if (!NODE_ID_RE.test(nodeId)) {
+      return { ok: false, error: "Routing nodeSlots contains an invalid nodeId" };
+    }
+    if (typeof slot !== "string" || !VALID_NODE_SLOTS.includes(slot)) {
+      return { ok: false, error: "Routing nodeSlots contains an unsupported slot" };
+    }
   }
   return { ok: true };
 }
@@ -705,8 +740,17 @@ export function verifyRoutingPolicy(
   }
 
   const p = policy.payload;
-  if (!hasExactKeys(p, ROUTE_POLICY_PAYLOAD_KEYS)) {
+  const keysValid =
+    hasExactKeys(p, ROUTE_POLICY_PAYLOAD_KEYS) ||
+    hasExactKeys(p, ROUTE_POLICY_PAYLOAD_KEYS_WITH_SLOTS);
+  if (!keysValid) {
     return { ok: false, error: "Routing policy payload has unexpected or missing fields" };
+  }
+  if (p.nodeSlots !== undefined && p.nodeSlots !== null) {
+    const slotsCheck = validateNodeSlots(p.nodeSlots);
+    if (!slotsCheck.ok) {
+      return { ok: false, error: slotsCheck.error };
+    }
   }
   if (p.v !== 1) {
     return { ok: false, error: "Unsupported routing policy version" };
@@ -884,6 +928,21 @@ function generateEphemeralSeedHex() {
   return sha512Hex(`${Date.now()}:${Math.random()}`).slice(0, 32);
 }
 
+export function getEffectiveNodeVariant(node, policy) {
+  const p = isPlainObject(policy?.payload) ? policy.payload : policy;
+  const slots = isPlainObject(p?.nodeSlots) ? p.nodeSlots : null;
+  const nodeId = typeof node?.nodeId === "string" ? node.nodeId : "";
+  if (slots && nodeId && Object.prototype.hasOwnProperty.call(slots, nodeId)) {
+    const slot = slots[nodeId];
+    if (typeof slot === "string" && VALID_NODE_SLOTS.includes(slot)) {
+      return slot;
+    }
+  }
+  return typeof node?.variant === "string" && VALID_VARIANTS.includes(node.variant)
+    ? node.variant
+    : "primary";
+}
+
 export function selectRouteTarget(
   policy,
   healthyWebNodes,
@@ -912,7 +971,7 @@ export function selectRouteTarget(
 
   const byVariant = new Map();
   for (const n of candidates) {
-    const v = VALID_VARIANTS.includes(n.variant) ? n.variant : "primary";
+    const v = getEffectiveNodeVariant(n, p);
     let list = byVariant.get(v);
     if (!list) {
       list = [];

@@ -1,17 +1,20 @@
 // ============================================================================
 // phx.page Post-Quantum Cluster Console & Joiner UI (Zero DOM XSS Sinks)
 // ============================================================================
-// Renders the Cluster Console modal and Joiner SAS verification modal strictly
-// using document.createElement and textContent.
+// Renders the 3-Tab Cluster Console modal (Nodes / Traffic / Keys) and Joiner
+// SAS verification dialog strictly using document.createElement and textContent.
 // Optimizations & hardening:
 //   - Skips modal DOM rendering when hidden (updates topbar indicator only).
-//   - Fingerprint-diffs selects, approval cards, and node cards so open menus
+//   - Fingerprint-diffs dropdowns, approval cards, and node cards so open menus
 //     and Approve/Revoke buttons are never destroyed mid-click.
 //   - Tracks per-action in-flight locks to prevent duplicate mutations.
-//   - Exposes RAM-only / Encrypted Vault unlock & lock controls and explicit
-//     role/variant overrides for Offline Manual CSR signing.
+//   - Uses custom dark IDE dropdowns (ui_dropdown.js) with zero native selects.
+//   - 1-click Create & Connect, auto Blue/Green Standby staging, live dynamic
+//     slot assignment, and calm progressive disclosure for Traffic & Keys.
 
 import { renderClusterQrSvg } from "./cluster_manager.js";
+import { getEffectiveNodeVariant } from "./cluster_crypto.js";
+import { createDropdown, closeAllDropdowns } from "./ui_dropdown.js";
 
 function el(doc, tag, className = "", text = null) {
   const node = doc.createElement(tag);
@@ -41,6 +44,11 @@ function formatCountdown(expiresAtMs) {
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
   return `${mins}m ${String(secs).padStart(2, "0")}s`;
+}
+
+function capitalizeWord(word) {
+  const s = String(word || "");
+  return s ? s[0].toUpperCase() + s.slice(1) : "";
 }
 
 async function copyText(text, fallbackInput = null) {
@@ -73,8 +81,174 @@ function triggerJsonDownload(filename, jsonText) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+const INVITE_ROLE_OPTIONS = Object.freeze([
+  { value: "web", label: "Web Node", sub: "Serves live Phoenix app traffic" },
+  { value: "worker", label: "Worker Node", sub: "Background compute member" },
+  { value: "db", label: "Database Node", sub: "Storage member" },
+]);
+
+const SIGN_CSR_ROLE_OPTIONS = Object.freeze([
+  { value: "web", label: "Assign Web Node" },
+  { value: "worker", label: "Assign Worker Node" },
+  { value: "db", label: "Assign Database Node" },
+  { value: "control", label: "Assign Control Plane" },
+]);
+
+const DEPLOYMENT_SLOT_OPTIONS = Object.freeze([
+  { value: "blue", label: "Blue", shortLabel: "Blue" },
+  { value: "green", label: "Green", shortLabel: "Green" },
+  { value: "canary", label: "Canary", shortLabel: "Canary" },
+]);
+
+function rolePlaceholderLabel(role) {
+  if (role === "worker") return "worker-1";
+  if (role === "db") return "db-1";
+  return "node-2";
+}
+
+function makeSelectWidget({
+  doc,
+  value = "",
+  options = [],
+  placeholder = "Select",
+  ariaLabel = "",
+  compact = false,
+  align = "left",
+  className = "",
+  onChange = () => {},
+} = {}) {
+  const clsParts = ["cc-dd-wrap"];
+  if (compact) clsParts.push("is-compact");
+  if (className) clsParts.push(className);
+  const wrap = el(doc, "div", clsParts.join(" "));
+
+  const useRealDropdown =
+    typeof globalThis.document !== "undefined" &&
+    doc === globalThis.document &&
+    typeof wrap.replaceChildren === "function";
+
+  if (useRealDropdown) {
+    const dd = createDropdown(wrap, {
+      options,
+      value,
+      placeholder,
+      align,
+      onChange: (nextVal, opt) => onChange(nextVal, opt),
+    });
+    if (ariaLabel) {
+      dd.trigger.setAttribute("aria-label", ariaLabel);
+    }
+    return {
+      el: wrap,
+      trigger: dd.trigger,
+      menu: dd.menu,
+      getValue: () => dd.getValue(),
+      setValue: (v, silent = true) => dd.setValue(v, silent),
+      setOptions: (nextOpts, nextVal) => dd.setOptions(nextOpts, nextVal),
+      setDisabled(dis) {
+        const d = Boolean(dis);
+        dd.trigger.disabled = d;
+        wrap.classList.toggle("is-disabled", d);
+        if (d) dd.close();
+      },
+      close: () => dd.close(),
+      destroy: () => dd.destroy(),
+    };
+  }
+
+  let currentValue = value;
+  let currentOptions = Array.isArray(options) ? options.slice() : [];
+  let isDisabled = false;
+
+  const trigger = el(doc, "button", "cdd-trigger");
+  trigger.type = "button";
+  trigger.setAttribute("aria-haspopup", "menu");
+  trigger.setAttribute("aria-expanded", "false");
+  if (ariaLabel) trigger.setAttribute("aria-label", ariaLabel);
+  const labelEl = el(doc, "span", "cdd-label", "");
+  trigger.appendChild(labelEl);
+
+  const menu = el(doc, "div", "cdd-menu hidden");
+  menu.setAttribute("role", "menu");
+  wrap.appendChild(trigger);
+  wrap.appendChild(menu);
+
+  function renderLabel() {
+    const match = currentOptions.find((o) => o && !o.divider && o.value === currentValue);
+    labelEl.textContent = match ? (match.shortLabel || match.label) : (currentValue || placeholder);
+  }
+
+  function renderMenu() {
+    clearChildren(menu);
+    for (const opt of currentOptions) {
+      if (!opt || opt.divider) continue;
+      const item = el(doc, "button", `cdd-item${opt.value === currentValue ? " selected" : ""}`, opt.label);
+      item.type = "button";
+      item.setAttribute("role", "menuitem");
+      item.dataset.value = String(opt.value ?? "");
+      item.addEventListener("click", () => {
+        if (isDisabled) return;
+        const changed = currentValue !== opt.value;
+        currentValue = opt.value;
+        renderLabel();
+        renderMenu();
+        menu.classList.add("hidden");
+        trigger.setAttribute("aria-expanded", "false");
+        if (changed) onChange(currentValue, opt);
+      });
+      menu.appendChild(item);
+    }
+  }
+
+  trigger.addEventListener("click", () => {
+    if (isDisabled) return;
+    const opening = menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !opening);
+    trigger.setAttribute("aria-expanded", opening ? "true" : "false");
+  });
+
+  renderLabel();
+  renderMenu();
+
+  return {
+    el: wrap,
+    trigger,
+    menu,
+    getValue: () => currentValue,
+    setValue(v, silent = true) {
+      const changed = currentValue !== v;
+      currentValue = v;
+      renderLabel();
+      renderMenu();
+      if (!silent && changed) onChange(currentValue);
+    },
+    setOptions(nextOpts, nextVal) {
+      currentOptions = Array.isArray(nextOpts) ? nextOpts.slice() : [];
+      if (nextVal !== undefined) currentValue = nextVal;
+      renderLabel();
+      renderMenu();
+    },
+    setDisabled(dis) {
+      isDisabled = Boolean(dis);
+      trigger.disabled = isDisabled;
+      wrap.classList.toggle("is-disabled", isDisabled);
+      if (isDisabled) {
+        menu.classList.add("hidden");
+        trigger.setAttribute("aria-expanded", "false");
+      }
+    },
+    close() {
+      menu.classList.add("hidden");
+      trigger.setAttribute("aria-expanded", "false");
+    },
+    destroy() {
+      menu.classList.add("hidden");
+    },
+  };
+}
+
 // ----------------------------------------------------------------------------
-// Cluster Console Modal Controller
+// Cluster Console Modal Controller (3-Tab Architecture: Nodes | Traffic | Keys)
 // ----------------------------------------------------------------------------
 
 export function createClusterConsole({
@@ -92,9 +266,8 @@ export function createClusterConsole({
   }
 
   let currentState = manager.getState();
+  let activeTab = "nodes"; // "nodes" | "traffic" | "keys"
   let showCreateForm = false;
-  let showBackupPanel = false;
-  let showVaultUnlockRow = false;
   let showShareQr = false;
   let showDeleteConfirm = false;
   let selectedRouterTab = null;
@@ -111,8 +284,11 @@ export function createClusterConsole({
   let lastPinSelectFp = "";
   let lastPendingApprovalsFp = "";
   let lastNodesListFp = "";
+  let lastTrafficSlotsFp = "";
   let renderCount = 0;
   const inFlightActions = new Set();
+  const activeNodeSlotDropdowns = [];
+  const activeTrafficSlotDropdowns = [];
 
   async function runExclusive(actionKey, fn) {
     if (inFlightActions.has(actionKey)) return false;
@@ -127,74 +303,72 @@ export function createClusterConsole({
     }
   }
 
+  function switchTab(nextTab) {
+    if (nextTab !== "nodes" && nextTab !== "traffic" && nextTab !== "keys") return;
+    closeAllDropdowns();
+    activeTab = nextTab;
+    showDeleteConfirm = false;
+    render();
+  }
+
   clearChildren(rootEl);
 
-  // --- Header ---
-  const header = el(doc, "div", "ai-modal-header cc-modal-header");
-  const headerTitleWrap = el(doc, "div", "cc-title-wrap");
-  const titleH3 = el(doc, "h3", "", "Cluster Console");
-  titleH3.id = "cluster-console-title";
-  const subP = el(doc, "p", "ai-modal-sub", "Post-Quantum ML-DSA-87 Control Plane and Traffic Router");
-  headerTitleWrap.appendChild(titleH3);
-  headerTitleWrap.appendChild(subP);
+  // ==========================================================================
+  // 1. Compact Top Header (Cluster Switcher + New | Status + Key Pill + Connect + Close)
+  // ==========================================================================
+  const headerBar = el(doc, "div", "cc-header-bar");
+  const titleSr = el(doc, "h3", "cc-sr-only", "Cluster Console");
+  titleSr.id = "cluster-console-title";
+  headerBar.appendChild(titleSr);
 
-  const btnClose = el(doc, "button", "icon-btn sm ai-modal-close", "×");
-  btnClose.type = "button";
-  btnClose.title = "Close (Esc)";
-  btnClose.setAttribute("aria-label", "Close Cluster Console");
-  btnClose.addEventListener("click", () => close());
-
-  header.appendChild(headerTitleWrap);
-  header.appendChild(btnClose);
-  rootEl.appendChild(header);
-
-  // --- Toolbar Row ---
-  const toolbar = el(doc, "div", "cc-toolbar");
-  const toolbarLeft = el(doc, "div", "cc-toolbar-left");
-  const clusterSelect = el(doc, "select", "cc-select");
-  clusterSelect.setAttribute("aria-label", "Select Cluster");
-  clusterSelect.addEventListener("change", () => {
-    const cid = clusterSelect.value;
-    if (!cid) return;
-    setNotice("");
-    void runExclusive("select-cluster", async () => {
-      try {
-        await manager.selectCluster(cid);
-      } catch (err) {
-        setNotice(err?.message || "Failed to switch cluster", true);
-      }
-    });
+  const headerLeft = el(doc, "div", "cc-header-left");
+  const clusterDropdown = makeSelectWidget({
+    doc,
+    value: "",
+    options: [],
+    placeholder: "No clusters",
+    ariaLabel: "Select Cluster",
+    compact: true,
+    className: "cc-cluster-dd",
+    onChange: (cid) => {
+      if (!cid) return;
+      setNotice("");
+      void runExclusive("select-cluster", async () => {
+        try {
+          await manager.selectCluster(cid);
+        } catch (err) {
+          setNotice(err?.message || "Failed to switch cluster", true);
+        }
+      });
+    },
   });
 
-  const btnNewCluster = el(doc, "button", "btn sm", "+ New Cluster");
+  const btnNewCluster = el(doc, "button", "btn sm", "+ New");
   btnNewCluster.type = "button";
   btnNewCluster.addEventListener("click", () => {
     showCreateForm = !showCreateForm;
-    if (showCreateForm) showBackupPanel = false;
     render();
     if (showCreateForm) createNameInput.focus();
   });
 
-  const btnBackupToggle = el(doc, "button", "btn sm", "Backup / Restore");
-  btnBackupToggle.type = "button";
-  btnBackupToggle.addEventListener("click", () => {
-    showBackupPanel = !showBackupPanel;
-    if (showBackupPanel) showCreateForm = false;
-    showDeleteConfirm = false;
-    render();
-  });
+  headerLeft.appendChild(clusterDropdown.el);
+  headerLeft.appendChild(btnNewCluster);
 
-  toolbarLeft.appendChild(clusterSelect);
-  toolbarLeft.appendChild(btnNewCluster);
-  toolbarLeft.appendChild(btnBackupToggle);
-
-  const toolbarRight = el(doc, "div", "cc-toolbar-right");
+  const headerRight = el(doc, "div", "cc-header-right");
   const statusPill = el(doc, "span", "p2p-status-badge state-off");
   const statusDot = el(doc, "span", "p2p-status-dot");
   statusDot.setAttribute("aria-hidden", "true");
   const statusText = el(doc, "span", "", "Offline");
   statusPill.appendChild(statusDot);
   statusPill.appendChild(statusText);
+
+  const keyStateBtn = el(doc, "button", "cc-key-pill", "Session only");
+  keyStateBtn.type = "button";
+  keyStateBtn.title = "Manage browser vault encryption and cluster backups";
+  keyStateBtn.addEventListener("click", () => {
+    showCreateForm = false;
+    switchTab("keys");
+  });
 
   const btnConnectToggle = el(doc, "button", "btn sm primary", "Connect");
   btnConnectToggle.type = "button";
@@ -217,73 +391,49 @@ export function createClusterConsole({
     });
   });
 
-  toolbarRight.appendChild(statusPill);
-  toolbarRight.appendChild(btnConnectToggle);
-  toolbar.appendChild(toolbarLeft);
-  toolbar.appendChild(toolbarRight);
-  rootEl.appendChild(toolbar);
+  const btnClose = el(doc, "button", "icon-btn sm ai-modal-close cc-close-btn", "×");
+  btnClose.type = "button";
+  btnClose.title = "Close (Esc)";
+  btnClose.setAttribute("aria-label", "Close Cluster Console");
+  btnClose.addEventListener("click", () => close());
 
-  // --- Vault Storage Protection Bar (HIGH-3 RAM-only default / Opt-in Encrypted Vault) ---
-  const vaultBar = el(doc, "div", "cc-vault-bar");
-  const vaultTopRow = el(doc, "div", "cc-inline-actions cc-spread");
-  const vaultStatusPill = el(doc, "span", "cc-vault-pill", "RAM-only keys (cleared on reload)");
-  const vaultBtns = el(doc, "div", "cc-inline-actions");
-  const btnVaultSetup = el(doc, "button", "btn sm", "Enable Encrypted Vault");
-  btnVaultSetup.type = "button";
-  btnVaultSetup.addEventListener("click", () => {
-    showVaultUnlockRow = !showVaultUnlockRow;
-    render();
-    if (showVaultUnlockRow) vaultPassInput.focus();
-  });
-  const btnVaultLock = el(doc, "button", "btn sm ai-delete-btn hidden", "Lock Vault");
-  btnVaultLock.type = "button";
-  btnVaultLock.addEventListener("click", () => {
-    setNotice("");
-    void runExclusive("vault-lock", async () => {
-      try {
-        await manager.lockEncryptedVault();
-        showVaultUnlockRow = true;
-        setNotice("Vault locked and all in-memory keys cleared");
-      } catch (err) {
-        setNotice(err?.message || "Failed to lock vault", true);
-      }
-    });
-  });
-  vaultBtns.appendChild(btnVaultSetup);
-  vaultBtns.appendChild(btnVaultLock);
-  vaultTopRow.appendChild(vaultStatusPill);
-  vaultTopRow.appendChild(vaultBtns);
-  vaultBar.appendChild(vaultTopRow);
+  headerRight.appendChild(statusPill);
+  headerRight.appendChild(keyStateBtn);
+  headerRight.appendChild(btnConnectToggle);
+  headerRight.appendChild(btnClose);
 
-  const vaultUnlockRow = el(doc, "div", "cc-vault-row hidden");
-  const vaultPassInput = el(doc, "input", "ai-field-input");
-  vaultPassInput.type = "password";
-  vaultPassInput.placeholder = "Vault passphrase (scrypt + AES-256-GCM, min 4 chars)";
-  vaultPassInput.autocomplete = "off";
-  const btnVaultUnlockSubmit = el(doc, "button", "btn sm primary", "Unlock / Save");
-  btnVaultUnlockSubmit.type = "button";
-  btnVaultUnlockSubmit.addEventListener("click", () => {
-    setNotice("");
-    const pass = vaultPassInput.value;
-    if (!pass || pass.length < 4) {
-      setNotice("Enter a vault passphrase with at least 4 characters", true);
-      return;
+  headerBar.appendChild(headerLeft);
+  headerBar.appendChild(headerRight);
+  rootEl.appendChild(headerBar);
+
+  // ==========================================================================
+  // 2. Primary 3-Tab Navigation Bar (Nodes | Traffic | Keys)
+  // ==========================================================================
+  const tabBar = el(doc, "div", "cc-tab-bar");
+  tabBar.setAttribute("role", "tablist");
+  tabBar.setAttribute("aria-label", "Cluster Console Sections");
+  const tabButtons = new Map();
+  let nodesPendingBadge = null;
+
+  for (const [tabKey, label] of [
+    ["nodes", "Nodes"],
+    ["traffic", "Traffic"],
+    ["keys", "Keys"],
+  ]) {
+    const btn = el(doc, "button", "cc-tab-btn");
+    btn.type = "button";
+    btn.setAttribute("role", "tab");
+    btn.dataset.tab = tabKey;
+    btn.appendChild(el(doc, "span", "", label));
+    if (tabKey === "nodes") {
+      nodesPendingBadge = el(doc, "span", "cc-tab-badge hidden", "0");
+      btn.appendChild(nodesPendingBadge);
     }
-    void runExclusive("vault-unlock", async () => {
-      try {
-        await manager.unlockEncryptedVault(pass);
-        vaultPassInput.value = "";
-        showVaultUnlockRow = false;
-        setNotice("Encrypted IndexedDB vault unlocked");
-      } catch (err) {
-        setNotice(err?.message || "Failed to unlock encrypted vault", true);
-      }
-    });
-  });
-  vaultUnlockRow.appendChild(vaultPassInput);
-  vaultUnlockRow.appendChild(btnVaultUnlockSubmit);
-  vaultBar.appendChild(vaultUnlockRow);
-  rootEl.appendChild(vaultBar);
+    btn.addEventListener("click", () => switchTab(tabKey));
+    tabBar.appendChild(btn);
+    tabButtons.set(tabKey, btn);
+  }
+  rootEl.appendChild(tabBar);
 
   // --- Inline Feedback / Error Banner ---
   const noticeBox = el(doc, "div", "cc-notice hidden");
@@ -317,262 +467,145 @@ export function createClusterConsole({
   const scrollBody = el(doc, "div", "cc-body");
   rootEl.appendChild(scrollBody);
 
-  // --- Pending Approval Banner (Mandatory SAS Secondary Confirmation) ---
-  const approvalSection = el(doc, "section", "cc-approval-banner hidden");
-  approvalSection.setAttribute("aria-live", "polite");
-  scrollBody.appendChild(approvalSection);
+  // ==========================================================================
+  // Inline Create & Connect Form (Triggered by "+ New")
+  // ==========================================================================
+  async function handleCreateAndConnect(nameInput, labelInput) {
+    setNotice("");
+    await runExclusive("create-cluster", async () => {
+      try {
+        const rec = await manager.createCluster({
+          name: nameInput.value.trim() || "My Cluster",
+          label: labelInput.value.trim() || "node-1",
+        });
+        nameInput.value = "";
+        labelInput.value = "";
+        showCreateForm = false;
+        activeTab = "nodes";
+        try {
+          await manager.connectCluster(rec.clusterId, { serveWeb: true });
+          setNotice(`Created and connected ${rec.name}`);
+        } catch {
+          setNotice(`Created ${rec.name}. Click Connect when signaling is available.`);
+        }
+      } catch (err) {
+        setNotice(err?.message || "Failed to create cluster", true);
+      }
+    });
+  }
 
-  // --- Inline Create Cluster Form ---
   const createSection = el(doc, "section", "cc-panel hidden");
   const createHead = el(doc, "div", "cc-panel-head");
-  createHead.appendChild(el(doc, "span", "cc-panel-title", "Create New ML-DSA-87 Cluster"));
+  createHead.appendChild(el(doc, "span", "cc-panel-title", "Create New Cluster"));
   createSection.appendChild(createHead);
 
-  const createGrid = el(doc, "div", "cc-form-grid");
+  const createGrid = el(doc, "div", "cc-form-grid is-two");
   const createNameInput = el(doc, "input", "ai-field-input");
   createNameInput.type = "text";
   createNameInput.maxLength = 64;
-  createNameInput.placeholder = "Cluster name (e.g. Production Blue-Green)";
-  createNameInput.value = "My Cluster";
-
-  const createVariantSelect = el(doc, "select", "cc-select");
-  for (const v of ["blue", "green", "canary"]) {
-    const opt = el(doc, "option", "", `Variant ${v}`);
-    opt.value = v;
-    createVariantSelect.appendChild(opt);
-  }
+  createNameInput.placeholder = "My Cluster";
+  createNameInput.value = "";
+  createNameInput.setAttribute("aria-label", "Cluster name");
 
   const createLabelInput = el(doc, "input", "ai-field-input");
   createLabelInput.type = "text";
   createLabelInput.maxLength = 64;
-  createLabelInput.placeholder = "Control node label";
-  createLabelInput.value = "web-blue";
-
-  createVariantSelect.addEventListener("change", () => {
-    if (/^web-(blue|green|canary)$/.test(createLabelInput.value.trim())) {
-      createLabelInput.value = `web-${createVariantSelect.value}`;
-    }
-  });
+  createLabelInput.placeholder = "node-1";
+  createLabelInput.value = "";
+  createLabelInput.setAttribute("aria-label", "Optional node name");
 
   createGrid.appendChild(createNameInput);
-  createGrid.appendChild(createVariantSelect);
   createGrid.appendChild(createLabelInput);
   createSection.appendChild(createGrid);
 
   const createActions = el(doc, "div", "cc-inline-actions");
-  const btnCreateCancel = el(doc, "button", "btn sm", "Cancel");
+  const btnCreateCancel = el(doc, "button", "btn", "Cancel");
   btnCreateCancel.type = "button";
   btnCreateCancel.addEventListener("click", () => {
     showCreateForm = false;
     render();
   });
-  const btnCreateSubmit = el(doc, "button", "btn sm primary", "Create Cluster");
+  const btnCreateSubmit = el(doc, "button", "btn primary", "Create & Connect");
   btnCreateSubmit.type = "button";
   btnCreateSubmit.addEventListener("click", () => {
-    setNotice("");
-    void runExclusive("create-cluster", async () => {
-      try {
-        const rec = await manager.createCluster({
-          name: createNameInput.value.trim() || "My Cluster",
-          variant: createVariantSelect.value || "blue",
-          label: createLabelInput.value.trim() || "web-blue",
-        });
-        showCreateForm = false;
-        setNotice(`Created cluster ${rec.name} (${rec.clusterId})`);
-      } catch (err) {
-        setNotice(err?.message || "Failed to create cluster", true);
-      }
-    });
+    void handleCreateAndConnect(createNameInput, createLabelInput);
   });
   createActions.appendChild(btnCreateCancel);
   createActions.appendChild(btnCreateSubmit);
   createSection.appendChild(createActions);
   scrollBody.appendChild(createSection);
 
-  // --- Inline Backup / Restore / Delete Panel ---
-  const backupSection = el(doc, "section", "cc-panel hidden");
-  const backupHead = el(doc, "div", "cc-panel-head");
-  backupHead.appendChild(el(doc, "span", "cc-panel-title", "Encrypted Vault Backup and Restore"));
-  backupHead.appendChild(el(doc, "span", "cc-muted", "scrypt and AES-256-GCM"));
-  backupSection.appendChild(backupHead);
-
-  const backupPassRow = el(doc, "div", "cc-form-row");
-  const backupPassInput = el(doc, "input", "ai-field-input");
-  backupPassInput.type = "password";
-  backupPassInput.placeholder = "Backup passphrase (min 4 chars)";
-  backupPassInput.autocomplete = "off";
-  const backupScopeSelect = el(doc, "select", "cc-select");
-  const optSelected = el(doc, "option", "", "Selected cluster");
-  optSelected.value = "selected";
-  const optAll = el(doc, "option", "", "All clusters");
-  optAll.value = "all";
-  backupScopeSelect.appendChild(optSelected);
-  backupScopeSelect.appendChild(optAll);
-  backupPassRow.appendChild(backupPassInput);
-  backupPassRow.appendChild(backupScopeSelect);
-  backupSection.appendChild(backupPassRow);
-
-  const backupExportRow = el(doc, "div", "cc-inline-actions");
-  const btnBackupDownload = el(doc, "button", "btn sm primary", "Download Backup");
-  btnBackupDownload.type = "button";
-  const btnBackupCopy = el(doc, "button", "btn sm", "Copy Backup JSON");
-  btnBackupCopy.type = "button";
-  const btnBackupFile = el(doc, "button", "btn sm", "Load File");
-  btnBackupFile.type = "button";
-  const backupFileInput = el(doc, "input", "hidden");
-  backupFileInput.type = "file";
-  backupFileInput.accept = ".json,application/json";
-  backupFileInput.addEventListener("change", async () => {
-    const file = backupFileInput.files?.[0];
-    backupFileInput.value = "";
-    if (!file) return;
-    try {
-      backupBlobTextarea.value = await file.text();
-      setNotice(`Loaded backup file ${file.name}`);
-    } catch {
-      setNotice("Failed to read backup file", true);
-    }
-  });
-  btnBackupFile.addEventListener("click", () => backupFileInput.click());
-
-  const runExport = (mode) => {
-    setNotice("");
-    const pass = backupPassInput.value;
-    if (!pass || pass.length < 4) {
-      setNotice("Enter a passphrase with at least 4 characters", true);
-      return;
-    }
-    const scope = backupScopeSelect.value === "all" ? "all" : currentState.activeClusterId;
-    void runExclusive("backup-export", async () => {
-      try {
-        const blob = await manager.exportClusterBackup(scope, pass);
-        backupBlobTextarea.value = blob;
-        if (mode === "download") {
-          const fname = scope === "all" ? "phx-clusters-backup.json" : `phx-cluster-${scope.slice(0, 8)}.json`;
-          triggerJsonDownload(fname, blob);
-          setNotice(`Downloaded encrypted backup ${fname}`);
-        } else {
-          const ok = await copyText(blob, backupBlobTextarea);
-          setNotice(ok ? "Copied encrypted backup JSON" : "Generated encrypted backup JSON below");
-        }
-      } catch (err) {
-        setNotice(err?.message || "Backup export failed", true);
-      }
-    });
-  };
-  btnBackupDownload.addEventListener("click", () => runExport("download"));
-  btnBackupCopy.addEventListener("click", () => runExport("copy"));
-
-  backupExportRow.appendChild(btnBackupDownload);
-  backupExportRow.appendChild(btnBackupCopy);
-  backupExportRow.appendChild(btnBackupFile);
-  backupExportRow.appendChild(backupFileInput);
-  backupSection.appendChild(backupExportRow);
-
-  const backupBlobTextarea = el(doc, "textarea", "cc-textarea");
-  backupBlobTextarea.rows = 3;
-  backupBlobTextarea.placeholder = "Paste encrypted cluster backup JSON here to restore";
-  backupBlobTextarea.spellcheck = false;
-  backupSection.appendChild(backupBlobTextarea);
-
-  const backupRestoreRow = el(doc, "div", "cc-inline-actions cc-spread");
-  const backupLeftActs = el(doc, "div", "cc-inline-actions");
-  const btnBackupRestore = el(doc, "button", "btn sm primary", "Restore Backup");
-  btnBackupRestore.type = "button";
-  btnBackupRestore.addEventListener("click", () => {
-    setNotice("");
-    const pass = backupPassInput.value;
-    const blob = backupBlobTextarea.value.trim();
-    if (!blob) {
-      setNotice("Paste an encrypted backup JSON or load a backup file first", true);
-      return;
-    }
-    if (!pass || pass.length < 4) {
-      setNotice("Enter the backup passphrase to decrypt", true);
-      return;
-    }
-    void runExclusive("backup-restore", async () => {
-      try {
-        const res = await manager.importClusterBackup(blob, pass);
-        backupBlobTextarea.value = "";
-        showBackupPanel = false;
-        setNotice(`Restored ${res.count} cluster(s) into vault`);
-      } catch (err) {
-        setNotice(err?.message || "Backup restore failed", true);
-      }
-    });
-  });
-  backupLeftActs.appendChild(btnBackupRestore);
-
-  const backupDeleteWrap = el(doc, "div", "cc-inline-actions");
-  const btnDeleteCluster = el(doc, "button", "btn sm ai-delete-btn", "Delete Cluster");
-  btnDeleteCluster.type = "button";
-  btnDeleteCluster.addEventListener("click", () => {
-    if (!currentState.activeClusterId) return;
-    if (!showDeleteConfirm) {
-      showDeleteConfirm = true;
-      render();
-      return;
-    }
-    void runExclusive("delete-cluster", async () => {
-      try {
-        await manager.deleteCluster(currentState.activeClusterId);
-        showDeleteConfirm = false;
-        showBackupPanel = false;
-        setNotice("Cluster deleted from vault");
-      } catch (err) {
-        setNotice(err?.message || "Failed to delete cluster", true);
-      }
-    });
-  });
-  backupDeleteWrap.appendChild(btnDeleteCluster);
-
-  backupRestoreRow.appendChild(backupLeftActs);
-  backupRestoreRow.appendChild(backupDeleteWrap);
-  backupSection.appendChild(backupRestoreRow);
-  scrollBody.appendChild(backupSection);
-
-  // --- Empty Onboarding State ---
+  // ==========================================================================
+  // Empty Onboarding State (Shown on Nodes / Traffic when no clusters exist)
+  // ==========================================================================
   const emptySection = el(doc, "section", "cc-empty-card hidden");
-  emptySection.appendChild(el(doc, "h4", "cc-empty-title", "No Post-Quantum Clusters Yet"));
+  emptySection.appendChild(el(doc, "h4", "cc-empty-title", "Create a Multi-Tab Cluster"));
   emptySection.appendChild(
     el(
       doc,
       "p",
       "cc-empty-desc",
-      "Create a browser-native ML-DSA-87 cluster for permanent URLs, Blue/Green deployments, and A/B traffic routing across tabs. Private keys stay RAM-only by default or encrypted with your vault passphrase, and never touch the VM."
+      "Run your Phoenix app across multiple browser tabs with a permanent share link, Blue/Green deployments, and A/B traffic routing."
     )
   );
+
+  const emptyLockedHint = el(doc, "div", "cc-empty-locked hidden");
+  emptyLockedHint.appendChild(
+    el(doc, "span", "cc-vault-pill is-locked", "Saved encrypted clusters are locked in this browser.")
+  );
+  const btnEmptyUnlock = el(doc, "button", "btn sm primary", "Unlock Saved Clusters");
+  btnEmptyUnlock.type = "button";
+  btnEmptyUnlock.addEventListener("click", () => switchTab("keys"));
+  emptyLockedHint.appendChild(btnEmptyUnlock);
+  emptySection.appendChild(emptyLockedHint);
+
+  const emptyFormGrid = el(doc, "div", "cc-form-grid is-two");
+  const emptyNameInput = el(doc, "input", "ai-field-input");
+  emptyNameInput.type = "text";
+  emptyNameInput.maxLength = 64;
+  emptyNameInput.placeholder = "My Cluster";
+  emptyNameInput.value = "";
+  emptyNameInput.setAttribute("aria-label", "Cluster name");
+
+  const emptyLabelInput = el(doc, "input", "ai-field-input");
+  emptyLabelInput.type = "text";
+  emptyLabelInput.maxLength = 64;
+  emptyLabelInput.placeholder = "node-1";
+  emptyLabelInput.value = "";
+  emptyLabelInput.setAttribute("aria-label", "Optional node name");
+  emptyFormGrid.appendChild(emptyNameInput);
+  emptyFormGrid.appendChild(emptyLabelInput);
+  emptySection.appendChild(emptyFormGrid);
+
   const emptyActions = el(doc, "div", "cc-inline-actions");
-  const btnEmptyCreate = el(doc, "button", "btn primary", "Create First Cluster");
+  const btnEmptyCreate = el(doc, "button", "btn primary", "Create & Connect");
   btnEmptyCreate.type = "button";
   btnEmptyCreate.addEventListener("click", () => {
-    showCreateForm = true;
-    showBackupPanel = false;
-    render();
-    createNameInput.focus();
+    void handleCreateAndConnect(emptyNameInput, emptyLabelInput);
   });
-  const btnEmptyRestore = el(doc, "button", "btn", "Restore Encrypted Backup");
+  const btnEmptyRestore = el(doc, "button", "btn", "Import Backup");
   btnEmptyRestore.type = "button";
-  btnEmptyRestore.addEventListener("click", () => {
-    showBackupPanel = true;
-    showCreateForm = false;
-    render();
-    backupPassInput.focus();
-  });
+  btnEmptyRestore.addEventListener("click", () => switchTab("keys"));
   emptyActions.appendChild(btnEmptyCreate);
   emptyActions.appendChild(btnEmptyRestore);
   emptySection.appendChild(emptyActions);
   scrollBody.appendChild(emptySection);
 
-  // --- Active Cluster Main Content ---
-  const mainContent = el(doc, "div", "cc-main hidden");
-  scrollBody.appendChild(mainContent);
+  // ==========================================================================
+  // TAB 1: NODES PANE (Default Landing Screen)
+  // ==========================================================================
+  const nodesTabPane = el(doc, "div", "cc-tab-pane hidden");
+  scrollBody.appendChild(nodesTabPane);
 
-  // 1. Persistent Share URL Section
+  // 1a. Pending Approval Banner (Mandatory SAS Secondary Confirmation)
+  const approvalSection = el(doc, "section", "cc-approval-banner hidden");
+  approvalSection.setAttribute("aria-live", "polite");
+  nodesTabPane.appendChild(approvalSection);
+
+  // 1b. Compact Share URL Card
   const shareSection = el(doc, "section", "cc-panel");
   const shareHead = el(doc, "div", "cc-panel-head");
-  shareHead.appendChild(el(doc, "span", "cc-panel-title", "Persistent Share URL"));
+  shareHead.appendChild(el(doc, "span", "cc-panel-title", "Share Link"));
   const shareMetaBadge = el(doc, "span", "cc-mono-pill", "");
   shareHead.appendChild(shareMetaBadge);
   shareSection.appendChild(shareHead);
@@ -587,49 +620,33 @@ export function createClusterConsole({
     if (shareUrlInput.value) shareUrlInput.select();
   });
 
-  const btnShareCopy = el(doc, "button", "btn sm primary", "Copy URL");
+  const btnShareCopy = el(doc, "button", "btn primary", "Copy");
   btnShareCopy.type = "button";
   btnShareCopy.addEventListener("click", async () => {
     const val = shareUrlInput.value;
     if (!val) return;
     const ok = await copyText(val, shareUrlInput);
-    btnShareCopy.textContent = ok ? "Copied" : "Copy URL";
+    btnShareCopy.textContent = ok ? "Copied" : "Copy";
     setTimeout(() => {
-      btnShareCopy.textContent = "Copy URL";
+      btnShareCopy.textContent = "Copy";
     }, 1800);
   });
 
-  const linkShareOpen = el(doc, "a", "btn sm p2p-open-link", "Open");
+  const linkShareOpen = el(doc, "a", "btn p2p-open-link", "Open");
   linkShareOpen.target = "_blank";
   linkShareOpen.rel = "noopener noreferrer";
 
-  const btnShareQr = el(doc, "button", "btn sm", "QR");
+  const btnShareQr = el(doc, "button", "btn", "QR");
   btnShareQr.type = "button";
   btnShareQr.addEventListener("click", () => {
     showShareQr = !showShareQr;
     renderShareQr();
   });
 
-  const btnRotateKey = el(doc, "button", "btn sm", "Rotate Key");
-  btnRotateKey.type = "button";
-  btnRotateKey.title = "Generate a fresh viewer secret key and sign updated viewer key policy";
-  btnRotateKey.addEventListener("click", () => {
-    setNotice("");
-    void runExclusive("rotate-key", async () => {
-      try {
-        await manager.rotateViewerKey();
-        setNotice("Rotated viewer key and pushed signed key policy");
-      } catch (err) {
-        setNotice(err?.message || "Failed to rotate viewer key", true);
-      }
-    });
-  });
-
   shareUrlRow.appendChild(shareUrlInput);
   shareUrlRow.appendChild(btnShareCopy);
   shareUrlRow.appendChild(linkShareOpen);
   shareUrlRow.appendChild(btnShareQr);
-  shareUrlRow.appendChild(btnRotateKey);
   shareSection.appendChild(shareUrlRow);
 
   const shareQrWrap = el(doc, "div", "cc-qr-drawer hidden");
@@ -641,16 +658,315 @@ export function createClusterConsole({
     doc,
     "p",
     "cc-note",
-    "Derived from your ML-DSA-87 root keypair. Stays yours permanently as long as you keep the backup key."
+    "Permanent URL derived from your cluster key. Save your key in the Keys tab to keep it after reloading."
   );
   shareSection.appendChild(shareHonestNote);
-  mainContent.appendChild(shareSection);
+  nodesTabPane.appendChild(shareSection);
 
-  // 2. Traffic Router Section
-  const routerSection = el(doc, "section", "cc-panel");
+  // 1c. Nodes List Card
+  const nodesSection = el(doc, "section", "cc-panel");
+  const nodesHead = el(doc, "div", "cc-panel-head");
+  nodesHead.appendChild(el(doc, "span", "cc-panel-title", "Nodes"));
+  const nodesCountPill = el(doc, "span", "cc-mono-pill", "0 online");
+  nodesHead.appendChild(nodesCountPill);
+  nodesSection.appendChild(nodesHead);
+
+  const nodesListEl = el(doc, "div", "cc-nodes-list");
+  nodesSection.appendChild(nodesListEl);
+  nodesTabPane.appendChild(nodesSection);
+
+  // 1d. Add Node Card (Online Invite Link & QR + Collapsed Manual Offline Pairing)
+  const addNodeSection = el(doc, "section", "cc-panel");
+  const addNodeHead = el(doc, "div", "cc-panel-head");
+  addNodeHead.appendChild(el(doc, "span", "cc-panel-title", "Add Node"));
+  addNodeHead.appendChild(el(doc, "span", "cc-muted", "Verified with 6-character SAS code"));
+  addNodeSection.appendChild(addNodeHead);
+
+  const inviteForm = el(doc, "div", "cc-form-grid is-two");
+  const invLabelInput = el(doc, "input", "ai-field-input");
+  invLabelInput.type = "text";
+  invLabelInput.maxLength = 64;
+  invLabelInput.placeholder = "node-2";
+  invLabelInput.value = "";
+  invLabelInput.setAttribute("aria-label", "Optional node name");
+
+  const invRoleDropdown = makeSelectWidget({
+    doc,
+    value: "web",
+    options: INVITE_ROLE_OPTIONS,
+    ariaLabel: "Node role",
+    onChange: (nextRole) => {
+      invLabelInput.placeholder = rolePlaceholderLabel(nextRole);
+    },
+  });
+
+  inviteForm.appendChild(invRoleDropdown.el);
+  inviteForm.appendChild(invLabelInput);
+  addNodeSection.appendChild(inviteForm);
+
+  const invActionRow = el(doc, "div", "cc-inline-actions");
+  const btnGenInvite = el(doc, "button", "btn primary", "+ Add Node");
+  btnGenInvite.type = "button";
+  btnGenInvite.addEventListener("click", () => {
+    setNotice("");
+    void runExclusive("gen-invite", async () => {
+      try {
+        await manager.startEnrollmentInvite({
+          role: invRoleDropdown.getValue() || "web",
+          label: invLabelInput.value.trim() || undefined,
+        });
+        setNotice("1-time join invite ready. Share link or QR code with the joining tab.");
+      } catch (err) {
+        setNotice(err?.message || "Failed to generate enrollment invite", true);
+      }
+    });
+  });
+  invActionRow.appendChild(btnGenInvite);
+  addNodeSection.appendChild(invActionRow);
+
+  const activeInviteBox = el(doc, "div", "cc-invite-box hidden");
+  const invMetaRow = el(doc, "div", "cc-inline-actions cc-spread");
+  const invCountdownText = el(doc, "span", "cc-mono-pill", "");
+  const btnCancelInvite = el(doc, "button", "btn sm ai-delete-btn", "Cancel");
+  btnCancelInvite.type = "button";
+  btnCancelInvite.addEventListener("click", () => {
+    const eid = currentState.activeInvite?.enrollId;
+    if (eid) manager.cancelEnrollmentInvite(eid);
+    render();
+  });
+  invMetaRow.appendChild(invCountdownText);
+  invMetaRow.appendChild(btnCancelInvite);
+  activeInviteBox.appendChild(invMetaRow);
+
+  const invUrlRow = el(doc, "div", "p2p-url-row cc-url-row");
+  const invUrlInput = el(doc, "input", "ai-field-input p2p-url-input");
+  invUrlInput.type = "text";
+  invUrlInput.readOnly = true;
+  invUrlInput.spellcheck = false;
+  invUrlInput.setAttribute("aria-label", "1-Time Node Join Link");
+  invUrlInput.addEventListener("click", () => {
+    if (invUrlInput.value) invUrlInput.select();
+  });
+  const btnCopyJoinLink = el(doc, "button", "btn primary", "Copy Join Link");
+  btnCopyJoinLink.type = "button";
+  btnCopyJoinLink.addEventListener("click", async () => {
+    const url = invUrlInput.value;
+    if (!url) return;
+    const ok = await copyText(url, invUrlInput);
+    btnCopyJoinLink.textContent = ok ? "Copied" : "Copy Join Link";
+    setTimeout(() => {
+      btnCopyJoinLink.textContent = "Copy Join Link";
+    }, 1800);
+  });
+  invUrlRow.appendChild(invUrlInput);
+  invUrlRow.appendChild(btnCopyJoinLink);
+  activeInviteBox.appendChild(invUrlRow);
+
+  const invQrWrap = el(doc, "div", "cc-invite-qr-wrap");
+  const invQrBox = el(doc, "div", "p2p-qr-box cc-qr-box");
+  invQrWrap.appendChild(invQrBox);
+  invQrWrap.appendChild(
+    el(
+      doc,
+      "p",
+      "cc-note",
+      "Scan QR or open the 1-time Join Link on another browser tab or device, then verify the 6-character SAS code."
+    )
+  );
+  activeInviteBox.appendChild(invQrWrap);
+  addNodeSection.appendChild(activeInviteBox);
+
+  // Quietly tucked manual offline pairing inside Add Node section (or accessible for joining tabs)
+  const offlineDetails = el(doc, "details", "ai-advanced-protocol cc-offline-details");
+  const offlineSummary = el(doc, "summary", "ai-advanced-summary");
+  offlineSummary.appendChild(el(doc, "span", "ai-advanced-chevron", "▸"));
+  offlineSummary.appendChild(el(doc, "span", "", "Manual offline pairing (no signaling)"));
+  offlineDetails.appendChild(offlineSummary);
+
+  const offlineBody = el(doc, "div", "ai-advanced-body cc-offline-body");
+
+  // Offline 1: Generate CSR
+  const csrGenBlock = el(doc, "div", "cc-offline-block");
+  csrGenBlock.appendChild(el(doc, "div", "cc-offline-title", "Generate CSR on Joining Tab"));
+  const csrGenRow = el(doc, "div", "cc-form-grid is-two");
+  const csrLabelIn = el(doc, "input", "ai-field-input");
+  csrLabelIn.type = "text";
+  csrLabelIn.maxLength = 64;
+  csrLabelIn.placeholder = "node-2";
+  csrLabelIn.value = "";
+  csrLabelIn.setAttribute("aria-label", "Offline node name");
+
+  const csrRoleDropdown = makeSelectWidget({
+    doc,
+    value: "web",
+    options: INVITE_ROLE_OPTIONS,
+    ariaLabel: "Offline node role",
+    onChange: (nextRole) => {
+      csrLabelIn.placeholder = rolePlaceholderLabel(nextRole);
+    },
+  });
+  csrGenRow.appendChild(csrRoleDropdown.el);
+  csrGenRow.appendChild(csrLabelIn);
+  csrGenBlock.appendChild(csrGenRow);
+
+  const csrOutArea = el(doc, "textarea", "cc-textarea");
+  csrOutArea.rows = 3;
+  csrOutArea.readOnly = true;
+  csrOutArea.placeholder = "Generated public CSR JSON appears here";
+
+  const csrGenBtns = el(doc, "div", "cc-inline-actions");
+  const btnGenCsr = el(doc, "button", "btn sm", "Generate CSR");
+  btnGenCsr.type = "button";
+  btnGenCsr.addEventListener("click", () => {
+    setNotice("");
+    void runExclusive("gen-csr", async () => {
+      try {
+        const res = await manager.generateManualCsr({
+          role: csrRoleDropdown.getValue() || "web",
+          label: csrLabelIn.value.trim() || undefined,
+        });
+        csrOutArea.value = res.csrJson;
+        setNotice(`Generated offline CSR for node ${res.nodeId}`);
+      } catch (err) {
+        setNotice(err?.message || "Failed to generate CSR", true);
+      }
+    });
+  });
+  const btnCopyCsr = el(doc, "button", "btn sm", "Copy CSR");
+  btnCopyCsr.type = "button";
+  btnCopyCsr.addEventListener("click", async () => {
+    if (!csrOutArea.value) return;
+    const ok = await copyText(csrOutArea.value, csrOutArea);
+    if (ok) setNotice("Copied public CSR JSON");
+  });
+  csrGenBtns.appendChild(btnGenCsr);
+  csrGenBtns.appendChild(btnCopyCsr);
+  csrGenBlock.appendChild(csrGenBtns);
+  csrGenBlock.appendChild(csrOutArea);
+  offlineBody.appendChild(csrGenBlock);
+
+  // Offline 2: Sign CSR (Controller only, HIGH-2 explicit Role selector defaulting to web)
+  const csrSignBlock = el(doc, "div", "cc-offline-block");
+  csrSignBlock.appendChild(el(doc, "div", "cc-offline-title", "Sign CSR (Controller)"));
+
+  const csrSignPolicyRow = el(doc, "div", "cc-form-row");
+  const csrSignRoleDropdown = makeSelectWidget({
+    doc,
+    value: "web",
+    options: SIGN_CSR_ROLE_OPTIONS,
+    ariaLabel: "Signed certificate role",
+  });
+  csrSignPolicyRow.appendChild(csrSignRoleDropdown.el);
+  csrSignBlock.appendChild(csrSignPolicyRow);
+
+  const csrInArea = el(doc, "textarea", "cc-textarea");
+  csrInArea.rows = 3;
+  csrInArea.placeholder = "Paste Joiner CSR JSON here to sign";
+  const signedCertOutArea = el(doc, "textarea", "cc-textarea");
+  signedCertOutArea.rows = 3;
+  signedCertOutArea.readOnly = true;
+  signedCertOutArea.placeholder = "Signed certificate bundle JSON appears here";
+  const csrSignBtns = el(doc, "div", "cc-inline-actions");
+  const btnSignCsr = el(doc, "button", "btn sm primary", "Sign CSR");
+  btnSignCsr.type = "button";
+  btnSignCsr.addEventListener("click", () => {
+    setNotice("");
+    const raw = csrInArea.value.trim();
+    if (!raw) {
+      setNotice("Paste a CSR JSON payload first", true);
+      return;
+    }
+    void runExclusive("sign-csr", async () => {
+      try {
+        const res = await manager.signManualCsr(currentState.activeClusterId, raw, {
+          role: csrSignRoleDropdown.getValue() || "web",
+        });
+        signedCertOutArea.value = res.certBundleJson;
+        setNotice(`Signed offline certificate for node ${res.cert.payload.nodeId}`);
+      } catch (err) {
+        setNotice(err?.message || "Failed to sign CSR", true);
+      }
+    });
+  });
+  const btnCopySignedCert = el(doc, "button", "btn sm", "Copy Signed Cert");
+  btnCopySignedCert.type = "button";
+  btnCopySignedCert.addEventListener("click", async () => {
+    if (!signedCertOutArea.value) return;
+    const ok = await copyText(signedCertOutArea.value, signedCertOutArea);
+    if (ok) setNotice("Copied signed certificate bundle JSON");
+  });
+  csrSignBtns.appendChild(btnSignCsr);
+  csrSignBtns.appendChild(btnCopySignedCert);
+  csrSignBlock.appendChild(csrInArea);
+  csrSignBlock.appendChild(csrSignBtns);
+  csrSignBlock.appendChild(signedCertOutArea);
+  offlineBody.appendChild(csrSignBlock);
+
+  // Offline 3: Import Signed Cert
+  const certImportBlock = el(doc, "div", "cc-offline-block");
+  certImportBlock.appendChild(el(doc, "div", "cc-offline-title", "Import Signed Cert on Joining Tab"));
+  const certImportArea = el(doc, "textarea", "cc-textarea");
+  certImportArea.rows = 3;
+  certImportArea.placeholder = "Paste signed certificate bundle JSON from the Control Plane";
+  const certImportBtns = el(doc, "div", "cc-inline-actions");
+  const btnImportCert = el(doc, "button", "btn sm primary", "Import Signed Cert");
+  btnImportCert.type = "button";
+  btnImportCert.addEventListener("click", () => {
+    setNotice("");
+    const raw = certImportArea.value.trim();
+    if (!raw) {
+      setNotice("Paste a signed certificate bundle JSON first", true);
+      return;
+    }
+    void runExclusive("import-cert", async () => {
+      try {
+        const res = await manager.importManualCert(raw, { autoConnect: true });
+        certImportArea.value = "";
+        setNotice(`Imported certificate for node ${res.nodeId} and connected`);
+      } catch (err) {
+        setNotice(err?.message || "Failed to import signed certificate", true);
+      }
+    });
+  });
+  certImportBtns.appendChild(btnImportCert);
+  certImportBlock.appendChild(certImportArea);
+  certImportBlock.appendChild(certImportBtns);
+  offlineBody.appendChild(certImportBlock);
+
+  offlineDetails.appendChild(offlineBody);
+  nodesTabPane.appendChild(addNodeSection);
+  scrollBody.appendChild(offlineDetails);
+
+  // ==========================================================================
+  // TAB 2: TRAFFIC PANE (Calm Empty State for 1 Node | Full Router for 2+ Web Nodes)
+  // ==========================================================================
+  const trafficTabPane = el(doc, "div", "cc-tab-pane hidden");
+  scrollBody.appendChild(trafficTabPane);
+
+  // 2a. Calm 1-Node Empty State
+  const trafficEmptyCard = el(doc, "section", "cc-empty-card hidden");
+  trafficEmptyCard.appendChild(el(doc, "h4", "cc-empty-title", "Add a 2nd web node to route traffic"));
+  trafficEmptyCard.appendChild(
+    el(
+      doc,
+      "p",
+      "cc-empty-desc",
+      "Once two or more web nodes are connected, switch between Blue/Green releases, split A/B traffic, or direct all visitors to a single node."
+    )
+  );
+  const trafficEmptyActions = el(doc, "div", "cc-inline-actions");
+  const btnGoAddNode = el(doc, "button", "btn primary", "Go to Add Node");
+  btnGoAddNode.type = "button";
+  btnGoAddNode.addEventListener("click", () => switchTab("nodes"));
+  trafficEmptyActions.appendChild(btnGoAddNode);
+  trafficEmptyCard.appendChild(trafficEmptyActions);
+  trafficTabPane.appendChild(trafficEmptyCard);
+
+  // 2b. Full Traffic Router Panel (2+ Connected Web Nodes)
+  const routerSection = el(doc, "section", "cc-panel hidden");
   const routerHead = el(doc, "div", "cc-panel-head");
   routerHead.appendChild(el(doc, "span", "cc-panel-title", "Traffic Router"));
-  const routerEpochPill = el(doc, "span", "cc-mono-pill", "Epoch 1");
+  const routerEpochPill = el(doc, "span", "cc-mono-pill", "Policy v1");
   routerHead.appendChild(routerEpochPill);
   routerSection.appendChild(routerHead);
 
@@ -661,7 +977,7 @@ export function createClusterConsole({
   for (const [modeKey, label] of [
     ["blue-green", "Blue / Green"],
     ["ab-weighted", "A/B Split"],
-    ["manual-pin", "Manual Pin"],
+    ["manual-pin", "Single Node"],
   ]) {
     const btn = el(doc, "button", "mp-seg-btn", label);
     btn.type = "button";
@@ -676,43 +992,71 @@ export function createClusterConsole({
   }
   routerSection.appendChild(routerModeSeg);
 
-  // Blue / Green pane
+  // Blue / Green Pane
   const bgPane = el(doc, "div", "cc-router-pane");
-  const bgBtnRow = el(doc, "div", "cc-bg-row");
-  const btnBgBlue = el(doc, "button", "btn cc-variant-btn is-blue", "100% Blue");
-  btnBgBlue.type = "button";
-  btnBgBlue.addEventListener("click", () => {
+  const bgCardsRow = el(doc, "div", "cc-bg-row");
+  const bgActiveCard = el(doc, "div", "cc-slot-summary is-blue is-active");
+  const bgActiveBadge = el(doc, "span", "cc-slot-kicker", "Active (100%)");
+  const bgActiveTitle = el(doc, "div", "cc-slot-name", "Blue");
+  const bgActiveCount = el(doc, "div", "cc-muted", "0 web nodes");
+  bgActiveCard.appendChild(bgActiveBadge);
+  bgActiveCard.appendChild(bgActiveTitle);
+  bgActiveCard.appendChild(bgActiveCount);
+
+  const bgStandbyCard = el(doc, "div", "cc-slot-summary is-green");
+  const bgStandbyBadge = el(doc, "span", "cc-slot-kicker", "Standby (0%)");
+  const bgStandbyTitle = el(doc, "div", "cc-slot-name", "Green");
+  const bgStandbyCount = el(doc, "div", "cc-muted", "0 web nodes");
+  bgStandbyCard.appendChild(bgStandbyBadge);
+  bgStandbyCard.appendChild(bgStandbyTitle);
+  bgStandbyCard.appendChild(bgStandbyCount);
+
+  bgCardsRow.appendChild(bgActiveCard);
+  bgCardsRow.appendChild(bgStandbyCard);
+  bgPane.appendChild(bgCardsRow);
+
+  const bgActionsRow = el(doc, "div", "cc-inline-actions");
+  const btnBgSwitch = el(doc, "button", "btn primary", "Switch to Green");
+  btnBgSwitch.type = "button";
+  btnBgSwitch.addEventListener("click", () => {
     setNotice("");
+    const pol = currentState.routingPolicy?.payload || {};
+    const targetSlot = pol.mode === "blue-green" && pol.activeVariant === "green" ? "blue" : "green";
     void runExclusive("router-bg", async () => {
       try {
-        await manager.setBlueGreen("blue");
+        await manager.setBlueGreen(targetSlot);
         selectedRouterTab = "blue-green";
-        setNotice("Switched live traffic policy to 100% Blue");
+        setNotice(`Switched live traffic to 100% ${capitalizeWord(targetSlot)}`);
       } catch (err) {
         setNotice(err?.message || "Failed to update routing policy", true);
       }
     });
   });
-  const btnBgGreen = el(doc, "button", "btn cc-variant-btn is-green", "100% Green");
-  btnBgGreen.type = "button";
-  btnBgGreen.addEventListener("click", () => {
+
+  const btnBgMigrate = el(doc, "button", "btn", "Migrate active viewers");
+  btnBgMigrate.type = "button";
+  btnBgMigrate.addEventListener("click", () => {
     setNotice("");
-    void runExclusive("router-bg", async () => {
-      try {
-        await manager.setBlueGreen("green");
-        selectedRouterTab = "blue-green";
-        setNotice("Switched live traffic policy to 100% Green");
-      } catch (err) {
-        setNotice(err?.message || "Failed to update routing policy", true);
-      }
-    });
+    try {
+      manager.triggerRerouteViewers();
+      setNotice("Requested active viewers to reconnect on the active slot");
+    } catch (err) {
+      setNotice(err?.message || "Failed to migrate active viewers", true);
+    }
   });
-  bgBtnRow.appendChild(btnBgBlue);
-  bgBtnRow.appendChild(btnBgGreen);
-  bgPane.appendChild(bgBtnRow);
+  bgActionsRow.appendChild(btnBgSwitch);
+  bgActionsRow.appendChild(btnBgMigrate);
+  bgPane.appendChild(bgActionsRow);
+
+  // Per-node slot assignment list in Blue / Green pane
+  const trafficSlotsWrap = el(doc, "div", "cc-traffic-slots");
+  trafficSlotsWrap.appendChild(el(doc, "div", "cc-offline-title", "Deployment Slots"));
+  const trafficSlotListEl = el(doc, "div", "cc-nodes-list");
+  trafficSlotsWrap.appendChild(trafficSlotListEl);
+  bgPane.appendChild(trafficSlotsWrap);
   routerSection.appendChild(bgPane);
 
-  // A/B Split pane
+  // A/B Split Pane
   const abPane = el(doc, "div", "cc-router-pane hidden");
   const abBar = el(doc, "div", "cc-traffic-bar");
   const abBarBlue = el(doc, "div", "cc-bar-seg is-blue");
@@ -782,16 +1126,16 @@ export function createClusterConsole({
     void runExclusive("router-sticky", async () => {
       try {
         await manager.setSticky(stickyCheckbox.checked);
-        setNotice(`Sticky sessions ${stickyCheckbox.checked ? "enabled" : "disabled"}`);
+        setNotice(`Keep visitors on the same variant ${stickyCheckbox.checked ? "enabled" : "disabled"}`);
       } catch (err) {
         setNotice(err?.message || "Failed to update sticky setting", true);
       }
     });
   });
   stickyLabel.appendChild(stickyCheckbox);
-  stickyLabel.appendChild(el(doc, "span", "", "Sticky sessions"));
+  stickyLabel.appendChild(el(doc, "span", "", "Keep visitors on the same variant"));
 
-  const btnApplyAb = el(doc, "button", "btn sm primary", "Apply Split");
+  const btnApplyAb = el(doc, "button", "btn primary", "Apply Split");
   btnApplyAb.type = "button";
   btnApplyAb.addEventListener("click", () => {
     setNotice("");
@@ -803,9 +1147,9 @@ export function createClusterConsole({
           canary: abDraftCanary > 0 ? abDraftCanary : undefined,
         });
         selectedRouterTab = "ab-weighted";
-        setNotice("Applied signed A/B traffic split policy");
+        setNotice("Applied signed A/B traffic split");
       } catch (err) {
-        setNotice(err?.message || "Failed to apply A/B weights", true);
+        setNotice(err?.message || "Failed to apply A/B split", true);
       }
     });
   });
@@ -814,347 +1158,289 @@ export function createClusterConsole({
   abPane.appendChild(abFooterRow);
   routerSection.appendChild(abPane);
 
-  // Manual Pin pane
+  // Single Node Pane
   const pinPane = el(doc, "div", "cc-router-pane hidden");
   const pinRow = el(doc, "div", "cc-form-row");
-  const pinNodeSelect = el(doc, "select", "cc-select");
-  pinNodeSelect.setAttribute("aria-label", "Select node to pin");
-  const btnApplyPin = el(doc, "button", "btn sm primary", "Pin Node");
+  const pinNodeDropdown = makeSelectWidget({
+    doc,
+    value: "",
+    options: [],
+    placeholder: "No nodes available",
+    ariaLabel: "Select single node for all traffic",
+    className: "cc-pin-dd",
+  });
+  const btnApplyPin = el(doc, "button", "btn primary", "Use Single Node");
   btnApplyPin.type = "button";
   btnApplyPin.addEventListener("click", () => {
     setNotice("");
-    const nid = pinNodeSelect.value;
+    const nid = pinNodeDropdown.getValue();
     if (!nid) return;
     void runExclusive("router-pin", async () => {
       try {
         await manager.setManualPin(nid);
         selectedRouterTab = "manual-pin";
-        setNotice(`Pinned traffic to node ${nid}`);
+        setNotice(`Routed 100% traffic to node ${nid}`);
       } catch (err) {
-        setNotice(err?.message || "Failed to pin node", true);
+        setNotice(err?.message || "Failed to route to single node", true);
       }
     });
   });
-  pinRow.appendChild(pinNodeSelect);
+  pinRow.appendChild(pinNodeDropdown.el);
   pinRow.appendChild(btnApplyPin);
   pinPane.appendChild(pinRow);
   routerSection.appendChild(pinPane);
 
-  // Shared Migrate Active Viewers footer
   const routerFoot = el(doc, "div", "cc-router-foot");
-  const routerReadonlyNote = el(doc, "span", "cc-muted", "Signed ML-DSA-87 routing policy");
-  const btnMigrateViewers = el(doc, "button", "btn sm", "Migrate Active Viewers");
-  btnMigrateViewers.type = "button";
-  btnMigrateViewers.addEventListener("click", () => {
-    setNotice("");
-    try {
-      manager.triggerRerouteViewers();
-      setNotice("Requested active viewers to reroute to the latest policy");
-    } catch (err) {
-      setNotice(err?.message || "Failed to trigger viewer migration", true);
-    }
-  });
+  const routerReadonlyNote = el(doc, "span", "cc-muted", "Signed routing policy");
   routerFoot.appendChild(routerReadonlyNote);
-  routerFoot.appendChild(btnMigrateViewers);
   routerSection.appendChild(routerFoot);
-  mainContent.appendChild(routerSection);
+  trafficTabPane.appendChild(routerSection);
 
-  // 3. Nodes and Topology Section
-  const nodesSection = el(doc, "section", "cc-panel");
-  const nodesHead = el(doc, "div", "cc-panel-head");
-  nodesHead.appendChild(el(doc, "span", "cc-panel-title", "Nodes and Topology"));
-  const nodesCountPill = el(doc, "span", "cc-mono-pill", "0 online");
-  nodesHead.appendChild(nodesCountPill);
-  nodesSection.appendChild(nodesHead);
+  // ==========================================================================
+  // TAB 3: KEYS PANE (Browser Encrypted Vault | Backup File | Share Link & Danger Zone)
+  // ==========================================================================
+  const keysTabPane = el(doc, "div", "cc-tab-pane hidden");
+  scrollBody.appendChild(keysTabPane);
 
-  const nodesListEl = el(doc, "div", "cc-nodes-list");
-  nodesSection.appendChild(nodesListEl);
-  mainContent.appendChild(nodesSection);
+  // 3a. Save Cluster Across Reloads
+  const vaultSection = el(doc, "section", "cc-panel");
+  const vaultHead = el(doc, "div", "cc-panel-head");
+  vaultHead.appendChild(el(doc, "span", "cc-panel-title", "Save Cluster Across Reloads"));
+  const vaultStatusPill = el(doc, "span", "cc-vault-pill", "Session only");
+  vaultHead.appendChild(vaultStatusPill);
+  vaultSection.appendChild(vaultHead);
 
-  // 4. Add Node Section (Online Invite Link & QR)
-  const addNodeSection = el(doc, "section", "cc-panel");
-  const addNodeHead = el(doc, "div", "cc-panel-head");
-  addNodeHead.appendChild(el(doc, "span", "cc-panel-title", "Add Node"));
-  addNodeHead.appendChild(el(doc, "span", "cc-muted", "MLKEM1024-P384 and SAS verification"));
-  addNodeSection.appendChild(addNodeHead);
-
-  const inviteForm = el(doc, "div", "cc-form-grid");
-  const invRoleSelect = el(doc, "select", "cc-select");
-  for (const r of ["web", "worker", "db"]) {
-    const opt = el(doc, "option", "", `Role ${r}`);
-    opt.value = r;
-    invRoleSelect.appendChild(opt);
-  }
-  const invVariantSelect = el(doc, "select", "cc-select");
-  for (const v of ["green", "blue", "canary"]) {
-    const opt = el(doc, "option", "", `Variant ${v}`);
-    opt.value = v;
-    invVariantSelect.appendChild(opt);
-  }
-  const invLabelInput = el(doc, "input", "ai-field-input");
-  invLabelInput.type = "text";
-  invLabelInput.maxLength = 64;
-  invLabelInput.placeholder = "Node label";
-  invLabelInput.value = "web-green";
-
-  const syncDefaultInvLabel = () => {
-    if (/^(web|worker|db)-(blue|green|canary)$/.test(invLabelInput.value.trim())) {
-      invLabelInput.value = `${invRoleSelect.value}-${invVariantSelect.value}`;
-    }
-  };
-  invRoleSelect.addEventListener("change", syncDefaultInvLabel);
-  invVariantSelect.addEventListener("change", syncDefaultInvLabel);
-
-  inviteForm.appendChild(invRoleSelect);
-  inviteForm.appendChild(invVariantSelect);
-  inviteForm.appendChild(invLabelInput);
-  addNodeSection.appendChild(inviteForm);
-
-  const invActionRow = el(doc, "div", "cc-inline-actions");
-  const btnGenInvite = el(doc, "button", "btn sm primary", "Generate 1-Time Invite");
-  btnGenInvite.type = "button";
-  btnGenInvite.addEventListener("click", () => {
-    setNotice("");
-    void runExclusive("gen-invite", async () => {
-      try {
-        await manager.startEnrollmentInvite({
-          role: invRoleSelect.value,
-          variant: invVariantSelect.value,
-          label: invLabelInput.value.trim() || `${invRoleSelect.value}-${invVariantSelect.value}`,
-        });
-        setNotice("1-time enrollment invite ready. Share link or QR code with the joining tab.");
-      } catch (err) {
-        setNotice(err?.message || "Failed to generate enrollment invite", true);
-      }
-    });
-  });
-  invActionRow.appendChild(btnGenInvite);
-  addNodeSection.appendChild(invActionRow);
-
-  const activeInviteBox = el(doc, "div", "cc-invite-box hidden");
-  const invMetaRow = el(doc, "div", "cc-inline-actions cc-spread");
-  const invCountdownText = el(doc, "span", "cc-mono-pill", "");
-  const btnCancelInvite = el(doc, "button", "btn sm ai-delete-btn", "Cancel Invite");
-  btnCancelInvite.type = "button";
-  btnCancelInvite.addEventListener("click", () => {
-    const eid = currentState.activeInvite?.enrollId;
-    if (eid) manager.cancelEnrollmentInvite(eid);
-    render();
-  });
-  invMetaRow.appendChild(invCountdownText);
-  invMetaRow.appendChild(btnCancelInvite);
-  activeInviteBox.appendChild(invMetaRow);
-
-  const invUrlRow = el(doc, "div", "p2p-url-row cc-url-row");
-  const invUrlInput = el(doc, "input", "ai-field-input p2p-url-input");
-  invUrlInput.type = "text";
-  invUrlInput.readOnly = true;
-  invUrlInput.spellcheck = false;
-  invUrlInput.setAttribute("aria-label", "1-Time Node Join Link");
-  invUrlInput.addEventListener("click", () => {
-    if (invUrlInput.value) invUrlInput.select();
-  });
-  const btnCopyJoinLink = el(doc, "button", "btn sm primary", "Copy Join Link");
-  btnCopyJoinLink.type = "button";
-  btnCopyJoinLink.addEventListener("click", async () => {
-    const url = invUrlInput.value;
-    if (!url) return;
-    const ok = await copyText(url, invUrlInput);
-    btnCopyJoinLink.textContent = ok ? "Copied" : "Copy Join Link";
-    setTimeout(() => {
-      btnCopyJoinLink.textContent = "Copy Join Link";
-    }, 1800);
-  });
-  invUrlRow.appendChild(invUrlInput);
-  invUrlRow.appendChild(btnCopyJoinLink);
-  activeInviteBox.appendChild(invUrlRow);
-
-  const invQrWrap = el(doc, "div", "cc-invite-qr-wrap");
-  const invQrBox = el(doc, "div", "p2p-qr-box cc-qr-box");
-  invQrWrap.appendChild(invQrBox);
-  invQrWrap.appendChild(
-    el(doc, "p", "cc-note", "Scan QR or open the 1-time Join Link on another browser tab or device, then verify the 6-character SAS code.")
+  vaultSection.appendChild(
+    el(
+      doc,
+      "p",
+      "cc-note",
+      "By default, cluster keys stay only in this tab's memory so untrusted code in Live Preview cannot read them. Set a password to save them encrypted in this browser."
+    )
   );
-  activeInviteBox.appendChild(invQrWrap);
-  addNodeSection.appendChild(activeInviteBox);
-  mainContent.appendChild(addNodeSection);
 
-  // 5. Offline Manual CSR / Cert Fallback
-  const offlineDetails = el(doc, "details", "ai-advanced-protocol cc-offline-details");
-  const offlineSummary = el(doc, "summary", "ai-advanced-summary");
-  offlineSummary.appendChild(el(doc, "span", "ai-advanced-chevron", "▸"));
-  offlineSummary.appendChild(el(doc, "span", "", "Offline Manual CSR / Cert Fallback (Zero Signaling)"));
-  offlineDetails.appendChild(offlineSummary);
-
-  const offlineBody = el(doc, "div", "ai-advanced-body cc-offline-body");
-
-  // 5a. Generate CSR
-  const csrGenBlock = el(doc, "div", "cc-offline-block");
-  csrGenBlock.appendChild(el(doc, "div", "cc-offline-title", "Generate CSR on Joining Tab"));
-  const csrGenRow = el(doc, "div", "cc-form-grid");
-  const csrRoleSel = el(doc, "select", "cc-select");
-  for (const r of ["web", "worker", "db"]) {
-    const o = el(doc, "option", "", `Role ${r}`);
-    o.value = r;
-    csrRoleSel.appendChild(o);
-  }
-  const csrVarSel = el(doc, "select", "cc-select");
-  for (const v of ["green", "blue", "canary"]) {
-    const o = el(doc, "option", "", `Variant ${v}`);
-    o.value = v;
-    csrVarSel.appendChild(o);
-  }
-  const csrLabelIn = el(doc, "input", "ai-field-input");
-  csrLabelIn.type = "text";
-  csrLabelIn.maxLength = 64;
-  csrLabelIn.value = "web-green";
-  csrGenRow.appendChild(csrRoleSel);
-  csrGenRow.appendChild(csrVarSel);
-  csrGenRow.appendChild(csrLabelIn);
-  csrGenBlock.appendChild(csrGenRow);
-
-  const csrOutArea = el(doc, "textarea", "cc-textarea");
-  csrOutArea.rows = 3;
-  csrOutArea.readOnly = true;
-  csrOutArea.placeholder = "Generated public CSR JSON appears here (private key stays in vault)";
-
-  const csrGenBtns = el(doc, "div", "cc-inline-actions");
-  const btnGenCsr = el(doc, "button", "btn sm", "Generate CSR");
-  btnGenCsr.type = "button";
-  btnGenCsr.addEventListener("click", () => {
+  const vaultUnlockRow = el(doc, "div", "cc-form-row");
+  const vaultPassInput = el(doc, "input", "ai-field-input");
+  vaultPassInput.type = "password";
+  vaultPassInput.placeholder = "Browser vault password (min 4 chars)";
+  vaultPassInput.autocomplete = "off";
+  const btnVaultUnlockSubmit = el(doc, "button", "btn primary", "Save Encrypted in Browser");
+  btnVaultUnlockSubmit.type = "button";
+  btnVaultUnlockSubmit.addEventListener("click", () => {
     setNotice("");
-    void runExclusive("gen-csr", async () => {
-      try {
-        const res = await manager.generateManualCsr({
-          role: csrRoleSel.value,
-          variant: csrVarSel.value,
-          label: csrLabelIn.value.trim() || `${csrRoleSel.value}-${csrVarSel.value}`,
-        });
-        csrOutArea.value = res.csrJson;
-        setNotice(`Generated offline CSR for node ${res.nodeId}`);
-      } catch (err) {
-        setNotice(err?.message || "Failed to generate CSR", true);
-      }
-    });
-  });
-  const btnCopyCsr = el(doc, "button", "btn sm", "Copy CSR");
-  btnCopyCsr.type = "button";
-  btnCopyCsr.addEventListener("click", async () => {
-    if (!csrOutArea.value) return;
-    const ok = await copyText(csrOutArea.value, csrOutArea);
-    if (ok) setNotice("Copied public CSR JSON");
-  });
-  csrGenBtns.appendChild(btnGenCsr);
-  csrGenBtns.appendChild(btnCopyCsr);
-  csrGenBlock.appendChild(csrGenBtns);
-  csrGenBlock.appendChild(csrOutArea);
-  offlineBody.appendChild(csrGenBlock);
-
-  // 5b. Sign CSR (Controller only, HIGH-2 explicit Role & Variant selectors defaulting to web / green)
-  const csrSignBlock = el(doc, "div", "cc-offline-block");
-  csrSignBlock.appendChild(el(doc, "div", "cc-offline-title", "Sign CSR (Controller)"));
-
-  const csrSignPolicyRow = el(doc, "div", "cc-form-row");
-  const csrSignRoleSel = el(doc, "select", "cc-select");
-  csrSignRoleSel.setAttribute("aria-label", "Signed certificate role");
-  for (const r of ["web", "worker", "db", "control"]) {
-    const o = el(doc, "option", "", `Assign role ${r}`);
-    o.value = r;
-    csrSignRoleSel.appendChild(o);
-  }
-  csrSignRoleSel.value = "web";
-
-  const csrSignVarSel = el(doc, "select", "cc-select");
-  csrSignVarSel.setAttribute("aria-label", "Signed certificate variant");
-  for (const v of ["green", "blue", "canary"]) {
-    const o = el(doc, "option", "", `Assign variant ${v}`);
-    o.value = v;
-    csrSignVarSel.appendChild(o);
-  }
-  csrSignVarSel.value = "green";
-  csrSignPolicyRow.appendChild(csrSignRoleSel);
-  csrSignPolicyRow.appendChild(csrSignVarSel);
-  csrSignBlock.appendChild(csrSignPolicyRow);
-
-  const csrInArea = el(doc, "textarea", "cc-textarea");
-  csrInArea.rows = 3;
-  csrInArea.placeholder = "Paste Joiner CSR JSON here to sign with Cluster Root ML-DSA-87";
-  const signedCertOutArea = el(doc, "textarea", "cc-textarea");
-  signedCertOutArea.rows = 3;
-  signedCertOutArea.readOnly = true;
-  signedCertOutArea.placeholder = "Signed certificate bundle JSON appears here";
-  const csrSignBtns = el(doc, "div", "cc-inline-actions");
-  const btnSignCsr = el(doc, "button", "btn sm primary", "Sign CSR");
-  btnSignCsr.type = "button";
-  btnSignCsr.addEventListener("click", () => {
-    setNotice("");
-    const raw = csrInArea.value.trim();
-    if (!raw) {
-      setNotice("Paste a CSR JSON payload first", true);
+    const pass = vaultPassInput.value;
+    if (!pass || pass.length < 4) {
+      setNotice("Enter a password with at least 4 characters", true);
       return;
     }
-    void runExclusive("sign-csr", async () => {
+    void runExclusive("vault-unlock", async () => {
       try {
-        const res = await manager.signManualCsr(currentState.activeClusterId, raw, {
-          role: csrSignRoleSel.value,
-          variant: csrSignVarSel.value,
-        });
-        signedCertOutArea.value = res.certBundleJson;
-        setNotice(`Signed offline ML-DSA-87 certificate for node ${res.cert.payload.nodeId}`);
+        await manager.unlockEncryptedVault(pass);
+        vaultPassInput.value = "";
+        setNotice("Cluster keys saved encrypted in this browser");
       } catch (err) {
-        setNotice(err?.message || "Failed to sign CSR", true);
+        setNotice(err?.message || "Failed to unlock encrypted vault", true);
       }
     });
   });
-  const btnCopySignedCert = el(doc, "button", "btn sm", "Copy Signed Cert");
-  btnCopySignedCert.type = "button";
-  btnCopySignedCert.addEventListener("click", async () => {
-    if (!signedCertOutArea.value) return;
-    const ok = await copyText(signedCertOutArea.value, signedCertOutArea);
-    if (ok) setNotice("Copied signed certificate bundle JSON");
-  });
-  csrSignBtns.appendChild(btnSignCsr);
-  csrSignBtns.appendChild(btnCopySignedCert);
-  csrSignBlock.appendChild(csrInArea);
-  csrSignBlock.appendChild(csrSignBtns);
-  csrSignBlock.appendChild(signedCertOutArea);
-  offlineBody.appendChild(csrSignBlock);
+  vaultUnlockRow.appendChild(vaultPassInput);
+  vaultUnlockRow.appendChild(btnVaultUnlockSubmit);
+  vaultSection.appendChild(vaultUnlockRow);
 
-  // 5c. Import Signed Cert
-  const certImportBlock = el(doc, "div", "cc-offline-block");
-  certImportBlock.appendChild(el(doc, "div", "cc-offline-title", "Import Signed Cert on Joining Tab"));
-  const certImportArea = el(doc, "textarea", "cc-textarea");
-  certImportArea.rows = 3;
-  certImportArea.placeholder = "Paste signed certificate bundle JSON from the Control Plane";
-  const certImportBtns = el(doc, "div", "cc-inline-actions");
-  const btnImportCert = el(doc, "button", "btn sm primary", "Import Signed Cert");
-  btnImportCert.type = "button";
-  btnImportCert.addEventListener("click", () => {
+  const vaultLockRow = el(doc, "div", "cc-inline-actions hidden");
+  const btnVaultLock = el(doc, "button", "btn ai-delete-btn", "Lock & Clear RAM");
+  btnVaultLock.type = "button";
+  btnVaultLock.addEventListener("click", () => {
     setNotice("");
-    const raw = certImportArea.value.trim();
-    if (!raw) {
-      setNotice("Paste a signed certificate bundle JSON first", true);
+    void runExclusive("vault-lock", async () => {
+      try {
+        await manager.lockEncryptedVault();
+        setNotice("Vault locked and all in-memory keys cleared");
+      } catch (err) {
+        setNotice(err?.message || "Failed to lock vault", true);
+      }
+    });
+  });
+  vaultLockRow.appendChild(btnVaultLock);
+  vaultSection.appendChild(vaultLockRow);
+  keysTabPane.appendChild(vaultSection);
+
+  // 3b. Encrypted Backup File
+  const backupSection = el(doc, "section", "cc-panel");
+  const backupHead = el(doc, "div", "cc-panel-head");
+  backupHead.appendChild(el(doc, "span", "cc-panel-title", "Encrypted Backup File"));
+  backupHead.appendChild(el(doc, "span", "cc-muted", "AES-256-GCM"));
+  backupSection.appendChild(backupHead);
+
+  const backupPassRow = el(doc, "div", "cc-form-row");
+  const backupPassInput = el(doc, "input", "ai-field-input");
+  backupPassInput.type = "password";
+  backupPassInput.placeholder = "Backup password (min 4 chars)";
+  backupPassInput.autocomplete = "off";
+  const backupScopeDropdown = makeSelectWidget({
+    doc,
+    value: "selected",
+    options: [
+      { value: "selected", label: "Active Cluster" },
+      { value: "all", label: "All Clusters" },
+    ],
+    ariaLabel: "Backup scope",
+    className: "cc-scope-dd",
+  });
+  backupPassRow.appendChild(backupPassInput);
+  backupPassRow.appendChild(backupScopeDropdown.el);
+  backupSection.appendChild(backupPassRow);
+
+  const backupExportRow = el(doc, "div", "cc-inline-actions");
+  const btnBackupDownload = el(doc, "button", "btn primary", "Export Backup");
+  btnBackupDownload.type = "button";
+  const btnBackupCopy = el(doc, "button", "btn", "Copy JSON");
+  btnBackupCopy.type = "button";
+  const btnBackupFile = el(doc, "button", "btn", "Load File");
+  btnBackupFile.type = "button";
+  const backupFileInput = el(doc, "input", "hidden");
+  backupFileInput.type = "file";
+  backupFileInput.accept = ".json,application/json";
+  backupFileInput.addEventListener("change", async () => {
+    const file = backupFileInput.files?.[0];
+    backupFileInput.value = "";
+    if (!file) return;
+    try {
+      backupBlobTextarea.value = await file.text();
+      setNotice(`Loaded backup file ${file.name}`);
+    } catch {
+      setNotice("Failed to read backup file", true);
+    }
+  });
+  btnBackupFile.addEventListener("click", () => backupFileInput.click());
+
+  const runExport = (mode) => {
+    setNotice("");
+    const pass = backupPassInput.value;
+    if (!pass || pass.length < 4) {
+      setNotice("Enter a password with at least 4 characters", true);
       return;
     }
-    void runExclusive("import-cert", async () => {
+    const scope = backupScopeDropdown.getValue() === "all" ? "all" : currentState.activeClusterId;
+    void runExclusive("backup-export", async () => {
       try {
-        const res = await manager.importManualCert(raw, { autoConnect: true });
-        certImportArea.value = "";
-        setNotice(`Imported certificate for node ${res.nodeId} and connected`);
+        const blob = await manager.exportClusterBackup(scope, pass);
+        backupBlobTextarea.value = blob;
+        if (mode === "download") {
+          const fname = scope === "all" ? "phx-clusters-backup.json" : `phx-cluster-${scope.slice(0, 8)}.json`;
+          triggerJsonDownload(fname, blob);
+          setNotice(`Exported encrypted backup ${fname}`);
+        } else {
+          const ok = await copyText(blob, backupBlobTextarea);
+          setNotice(ok ? "Copied encrypted backup JSON" : "Generated encrypted backup JSON below");
+        }
       } catch (err) {
-        setNotice(err?.message || "Failed to import signed certificate", true);
+        setNotice(err?.message || "Backup export failed", true);
+      }
+    });
+  };
+  btnBackupDownload.addEventListener("click", () => runExport("download"));
+  btnBackupCopy.addEventListener("click", () => runExport("copy"));
+
+  backupExportRow.appendChild(btnBackupDownload);
+  backupExportRow.appendChild(btnBackupCopy);
+  backupExportRow.appendChild(btnBackupFile);
+  backupExportRow.appendChild(backupFileInput);
+  backupSection.appendChild(backupExportRow);
+
+  const backupBlobTextarea = el(doc, "textarea", "cc-textarea");
+  backupBlobTextarea.rows = 3;
+  backupBlobTextarea.placeholder = "Paste encrypted cluster backup JSON here to import";
+  backupBlobTextarea.spellcheck = false;
+  backupSection.appendChild(backupBlobTextarea);
+
+  const backupRestoreRow = el(doc, "div", "cc-inline-actions");
+  const btnBackupRestore = el(doc, "button", "btn primary", "Import Backup");
+  btnBackupRestore.type = "button";
+  btnBackupRestore.addEventListener("click", () => {
+    setNotice("");
+    const pass = backupPassInput.value;
+    const blob = backupBlobTextarea.value.trim();
+    if (!blob) {
+      setNotice("Paste an encrypted backup JSON or load a backup file first", true);
+      return;
+    }
+    if (!pass || pass.length < 4) {
+      setNotice("Enter the backup password to decrypt", true);
+      return;
+    }
+    void runExclusive("backup-restore", async () => {
+      try {
+        const res = await manager.importClusterBackup(blob, pass);
+        backupBlobTextarea.value = "";
+        activeTab = "nodes";
+        setNotice(`Imported ${res.count} cluster(s)`);
+      } catch (err) {
+        setNotice(err?.message || "Backup import failed", true);
       }
     });
   });
-  certImportBtns.appendChild(btnImportCert);
-  certImportBlock.appendChild(certImportArea);
-  certImportBlock.appendChild(certImportBtns);
-  offlineBody.appendChild(certImportBlock);
+  backupRestoreRow.appendChild(btnBackupRestore);
+  backupSection.appendChild(backupRestoreRow);
+  keysTabPane.appendChild(backupSection);
 
-  offlineDetails.appendChild(offlineBody);
-  scrollBody.appendChild(offlineDetails);
+  // 3c. Share Link & Danger Zone
+  const dangerSection = el(doc, "section", "cc-panel hidden");
+  const dangerHead = el(doc, "div", "cc-panel-head");
+  dangerHead.appendChild(el(doc, "span", "cc-panel-title", "Share Link & Danger Zone"));
+  dangerSection.appendChild(dangerHead);
 
-  // --- Rendering Helpers ---
+  dangerSection.appendChild(
+    el(
+      doc,
+      "p",
+      "cc-note",
+      "Rotating the share link invalidates old visitor URLs immediately. Deleting removes this cluster from this browser."
+    )
+  );
+
+  const dangerRow = el(doc, "div", "cc-inline-actions cc-spread");
+  const btnRotateKey = el(doc, "button", "btn", "Rotate Share Link");
+  btnRotateKey.type = "button";
+  btnRotateKey.addEventListener("click", () => {
+    setNotice("");
+    void runExclusive("rotate-key", async () => {
+      try {
+        await manager.rotateViewerKey();
+        setNotice("Rotated share link and pushed signed viewer key update");
+      } catch (err) {
+        setNotice(err?.message || "Failed to rotate share link", true);
+      }
+    });
+  });
+
+  const btnDeleteCluster = el(doc, "button", "btn ai-delete-btn", "Delete Cluster");
+  btnDeleteCluster.type = "button";
+  btnDeleteCluster.addEventListener("click", () => {
+    if (!currentState.activeClusterId) return;
+    if (!showDeleteConfirm) {
+      showDeleteConfirm = true;
+      render();
+      return;
+    }
+    void runExclusive("delete-cluster", async () => {
+      try {
+        await manager.deleteCluster(currentState.activeClusterId);
+        showDeleteConfirm = false;
+        setNotice("Cluster deleted from browser");
+      } catch (err) {
+        setNotice(err?.message || "Failed to delete cluster", true);
+      }
+    });
+  });
+  dangerRow.appendChild(btnRotateKey);
+  dangerRow.appendChild(btnDeleteCluster);
+  dangerSection.appendChild(dangerRow);
+  keysTabPane.appendChild(dangerSection);
+
+  // ==========================================================================
+  // Rendering Helpers
+  // ==========================================================================
 
   function syncAbDraftVisuals() {
     abBarBlue.style.width = `${abDraftBlue}%`;
@@ -1234,7 +1520,9 @@ export function createClusterConsole({
       const meta = el(doc, "div", "cc-approval-meta");
       meta.appendChild(el(doc, "span", "cc-mono-pill", `Node ${req.nodeId}`));
       meta.appendChild(el(doc, "span", "cc-role-badge", req.requestedRole));
-      meta.appendChild(el(doc, "span", `cc-var-badge is-${req.requestedVariant}`, req.requestedVariant));
+      if (req.requestedVariant && req.requestedVariant !== "primary") {
+        meta.appendChild(el(doc, "span", `cc-var-badge is-${req.requestedVariant}`, req.requestedVariant));
+      }
       card.appendChild(meta);
 
       card.appendChild(
@@ -1242,7 +1530,7 @@ export function createClusterConsole({
           doc,
           "p",
           "cc-note",
-          "Confirm this 6-character SAS code matches the joining tab before signing its ML-DSA-87 certificate."
+          "Confirm this 6-character SAS code matches the joining tab before approving."
         )
       );
 
@@ -1258,7 +1546,7 @@ export function createClusterConsole({
         void runExclusive(`approve:${req.enrollId}`, async () => {
           try {
             await manager.approvePendingEnrollment(req.enrollId);
-            setNotice(`Approved and signed certificate for ${req.requestedLabel}`);
+            setNotice(`Approved ${req.requestedLabel}`);
           } catch (err) {
             setNotice(err?.message || "Approval failed", true);
           }
@@ -1285,25 +1573,61 @@ export function createClusterConsole({
     }
   }
 
+  function createSlotWidgetForNode(node, effectiveSlot) {
+    const slotVal = ["blue", "green", "canary"].includes(effectiveSlot) ? effectiveSlot : "blue";
+    const slotWidget = makeSelectWidget({
+      doc,
+      value: slotVal,
+      options: DEPLOYMENT_SLOT_OPTIONS,
+      ariaLabel: `Deployment slot for ${node.label || node.nodeId}`,
+      compact: true,
+      align: "right",
+      className: `cc-node-slot-dd is-${slotVal}`,
+      onChange: (nextSlot) => {
+        setNotice("");
+        void runExclusive(`slot:${node.nodeId}`, async () => {
+          try {
+            await manager.assignNodeSlot(node.nodeId, nextSlot);
+            setNotice(`Assigned ${node.label || node.nodeId} to ${capitalizeWord(nextSlot)} slot`);
+          } catch (err) {
+            setNotice(err?.message || "Failed to update node slot", true);
+          }
+        });
+      },
+    });
+    slotWidget.setDisabled(inFlightActions.has(`slot:${node.nodeId}`));
+    return slotWidget;
+  }
+
+  function getDisplayNodes(active) {
+    const live = Array.isArray(currentState.nodes) ? currentState.nodes : [];
+    if (live.length > 0) return live;
+    if (!active) return [];
+    return [
+      {
+        nodeId: active.nodeId,
+        label: active.label,
+        role: active.role,
+        variant: active.variant,
+        viewerCount: currentState.localViewerCount || 0,
+        expiresAt: active.certExpiresAt,
+        draining: currentState.draining,
+        offlineLocal: true,
+      },
+    ];
+  }
+
   function renderNodesList() {
     const active = currentState.activeCluster;
     if (!active) return;
 
     const live = Array.isArray(currentState.nodes) ? currentState.nodes : [];
-    const displayNodes = live.length > 0
-      ? live
-      : [
-          {
-            nodeId: active.nodeId,
-            label: active.label,
-            role: active.role,
-            variant: active.variant,
-            viewerCount: currentState.localViewerCount || 0,
-            expiresAt: active.certExpiresAt,
-            draining: currentState.draining,
-            offlineLocal: true,
-          },
-        ];
+    const displayNodes = getDisplayNodes(active);
+    const webNodesCount = displayNodes.filter((n) => {
+      const r = n.role || "web";
+      return r === "web" || r === "control";
+    }).length;
+    const pol = currentState.routingPolicy?.payload || { mode: "blue-green", activeVariant: "blue" };
 
     nodesCountPill.textContent = `${live.length} online`;
 
@@ -1312,25 +1636,41 @@ export function createClusterConsole({
       isCtrl: active.isController,
       conn: currentState.connectionState,
       draining: currentState.draining,
+      activeVar: pol.activeVariant || "blue",
+      mode: pol.mode || "blue-green",
+      webNodesCount,
       nodes: displayNodes.map((n) => [
         n.nodeId,
         n.label,
         n.role,
-        n.variant,
+        getEffectiveNodeVariant(n, currentState.routingPolicy),
         n.viewerCount || 0,
         n.expiresAt || n.certExpiresAt || 0,
         Boolean(n.draining),
         Boolean(n.offlineLocal),
         inFlightActions.has(`revoke:${n.nodeId}`),
+        inFlightActions.has(`slot:${n.nodeId}`),
       ]),
     });
     if (fp === lastNodesListFp) return;
     lastNodesListFp = fp;
 
+    while (activeNodeSlotDropdowns.length > 0) {
+      try { activeNodeSlotDropdowns.pop().destroy(); } catch {}
+    }
     clearChildren(nodesListEl);
+
     for (const node of displayNodes) {
       const isSelf = node.nodeId === active.nodeId;
-      const card = el(doc, "div", `cc-node-card${isSelf ? " is-self" : ""}${node.draining ? " is-draining" : ""}`);
+      const role = node.role || "web";
+      const isWebCapable = role === "web" || role === "control";
+      const effectiveSlot = getEffectiveNodeVariant(node, currentState.routingPolicy);
+      const showSlotPicker = isWebCapable && active.isController && webNodesCount >= 2;
+      const card = el(
+        doc,
+        "div",
+        `cc-node-card${isSelf ? " is-self" : ""}${node.draining ? " is-draining" : ""}`
+      );
 
       const left = el(doc, "div", "cc-node-left");
       const titleRow = el(doc, "div", "cc-node-head");
@@ -1347,9 +1687,15 @@ export function createClusterConsole({
       left.appendChild(titleRow);
 
       const metaRow = el(doc, "div", "cc-node-meta");
-      metaRow.appendChild(el(doc, "span", "cc-mono-pill", node.nodeId));
-      metaRow.appendChild(el(doc, "span", "cc-role-badge", node.role || "web"));
-      metaRow.appendChild(el(doc, "span", `cc-var-badge is-${node.variant || "primary"}`, node.variant || "primary"));
+      metaRow.appendChild(el(doc, "span", "cc-role-badge", role));
+      if (!showSlotPicker && isWebCapable) {
+        const isActiveSlot = pol.mode === "blue-green" && effectiveSlot === (pol.activeVariant || "blue");
+        const slotText =
+          webNodesCount >= 2 && pol.mode === "blue-green"
+            ? `${capitalizeWord(effectiveSlot)} ${isActiveSlot ? "Active" : "Standby"}`
+            : capitalizeWord(effectiveSlot);
+        metaRow.appendChild(el(doc, "span", `cc-var-badge is-${effectiveSlot}`, slotText));
+      }
       const vc = Number.isFinite(node.viewerCount) ? node.viewerCount : 0;
       metaRow.appendChild(el(doc, "span", "cc-muted", `${vc} ${vc === 1 ? "viewer" : "viewers"}`));
       const nodeExp = node.expiresAt || node.certExpiresAt;
@@ -1360,6 +1706,11 @@ export function createClusterConsole({
       card.appendChild(left);
 
       const right = el(doc, "div", "cc-node-actions");
+      if (showSlotPicker) {
+        const slotWidget = createSlotWidgetForNode(node, effectiveSlot);
+        activeNodeSlotDropdowns.push(slotWidget);
+        right.appendChild(slotWidget.el);
+      }
       if (isSelf && currentState.connectionState === "connected") {
         const btnDrain = el(doc, "button", "btn sm", currentState.draining ? "Resume" : "Drain");
         btnDrain.type = "button";
@@ -1388,6 +1739,49 @@ export function createClusterConsole({
       }
       card.appendChild(right);
       nodesListEl.appendChild(card);
+    }
+  }
+
+  function renderTrafficSlotAssignments(webNodes, isController) {
+    const fp = JSON.stringify({
+      isCtrl: isController,
+      nodes: webNodes.map((n) => [
+        n.nodeId,
+        n.label || "",
+        getEffectiveNodeVariant(n, currentState.routingPolicy),
+        inFlightActions.has(`slot:${n.nodeId}`),
+      ]),
+    });
+    if (fp === lastTrafficSlotsFp) return;
+    lastTrafficSlotsFp = fp;
+
+    while (activeTrafficSlotDropdowns.length > 0) {
+      try { activeTrafficSlotDropdowns.pop().destroy(); } catch {}
+    }
+    clearChildren(trafficSlotListEl);
+
+    for (const node of webNodes) {
+      const effectiveSlot = getEffectiveNodeVariant(node, currentState.routingPolicy);
+      const row = el(doc, "div", "cc-node-card cc-slot-row");
+      const left = el(doc, "div", "cc-node-left");
+      const head = el(doc, "div", "cc-node-head");
+      head.appendChild(el(doc, "span", "cc-node-label", node.label || node.nodeId));
+      head.appendChild(el(doc, "span", "cc-mono-pill", node.nodeId.slice(0, 8)));
+      left.appendChild(head);
+      row.appendChild(left);
+
+      const right = el(doc, "div", "cc-node-actions");
+      if (isController) {
+        const slotWidget = createSlotWidgetForNode(node, effectiveSlot);
+        activeTrafficSlotDropdowns.push(slotWidget);
+        right.appendChild(slotWidget.el);
+      } else {
+        right.appendChild(
+          el(doc, "span", `cc-var-badge is-${effectiveSlot}`, capitalizeWord(effectiveSlot))
+        );
+      }
+      row.appendChild(right);
+      trafficSlotListEl.appendChild(row);
     }
   }
 
@@ -1436,29 +1830,46 @@ export function createClusterConsole({
     }
   }
 
-  function renderVaultBar() {
+  function renderVaultControls() {
     const vs = currentState.vaultStatus || { mode: "ram", locked: false, hasEncryptedVault: false };
-    if (vs.locked || (vs.hasEncryptedVault && vs.mode === "ram")) {
-      vaultStatusPill.textContent = "Encrypted vault locked";
-      vaultStatusPill.className = "cc-vault-pill is-locked";
-      btnVaultSetup.textContent = showVaultUnlockRow ? "Hide Unlock" : "Unlock Vault";
-      btnVaultSetup.classList.remove("hidden");
-      btnVaultLock.classList.add("hidden");
-    } else if (vs.mode === "encrypted_idb") {
-      vaultStatusPill.textContent = "Encrypted vault unlocked (AES-256-GCM)";
-      vaultStatusPill.className = "cc-vault-pill is-unlocked";
-      btnVaultSetup.classList.add("hidden");
-      btnVaultLock.classList.remove("hidden");
-      btnVaultLock.disabled = inFlightActions.has("vault-lock");
+    const isLocked = Boolean(vs.locked || (vs.hasEncryptedVault && vs.mode === "ram"));
+    const isSaved = vs.mode === "encrypted_idb";
+
+    // Subtle clickable header key-state pill
+    if (isLocked) {
+      keyStateBtn.textContent = "Locked";
+      keyStateBtn.className = "cc-key-pill is-locked";
+    } else if (isSaved) {
+      keyStateBtn.textContent = "Saved";
+      keyStateBtn.className = "cc-key-pill is-saved";
     } else {
-      vaultStatusPill.textContent = "RAM-only keys (cleared on reload)";
-      vaultStatusPill.className = "cc-vault-pill";
-      btnVaultSetup.textContent = showVaultUnlockRow ? "Cancel" : "Enable Encrypted Vault";
-      btnVaultSetup.classList.remove("hidden");
-      btnVaultLock.classList.add("hidden");
+      keyStateBtn.textContent = "Session only";
+      keyStateBtn.className = "cc-key-pill";
     }
-    vaultUnlockRow.classList.toggle("hidden", !showVaultUnlockRow);
+
+    // Keys tab browser vault card
+    if (isLocked) {
+      vaultStatusPill.textContent = "Locked";
+      vaultStatusPill.className = "cc-vault-pill is-locked";
+      btnVaultUnlockSubmit.textContent = "Unlock Saved Clusters";
+      vaultUnlockRow.classList.remove("hidden");
+      vaultLockRow.classList.add("hidden");
+    } else if (isSaved) {
+      vaultStatusPill.textContent = "Saved encrypted";
+      vaultStatusPill.className = "cc-vault-pill is-unlocked";
+      vaultUnlockRow.classList.add("hidden");
+      vaultLockRow.classList.remove("hidden");
+    } else {
+      vaultStatusPill.textContent = "Session only";
+      vaultStatusPill.className = "cc-vault-pill";
+      btnVaultUnlockSubmit.textContent = "Save Encrypted in Browser";
+      vaultUnlockRow.classList.remove("hidden");
+      vaultLockRow.classList.add("hidden");
+    }
+
     btnVaultUnlockSubmit.disabled = inFlightActions.has("vault-unlock");
+    btnVaultLock.disabled = inFlightActions.has("vault-lock");
+    emptyLockedHint.classList.toggle("hidden", !isLocked);
   }
 
   function render() {
@@ -1467,9 +1878,10 @@ export function createClusterConsole({
     const clusters = st.clusters || [];
     const active = st.activeCluster;
     const isController = Boolean(active?.isController);
+    const pendingCount = (st.pendingEnrollments || []).length;
 
     syncTopbarButton();
-    renderVaultBar();
+    renderVaultControls();
 
     // CLAUDE-13: Fingerprint-diff cluster selector options so open dropdowns stay open
     const clusterFp = JSON.stringify({
@@ -1478,25 +1890,24 @@ export function createClusterConsole({
     });
     if (clusterFp !== lastClusterSelectFp) {
       lastClusterSelectFp = clusterFp;
-      clearChildren(clusterSelect);
       if (clusters.length === 0) {
-        const opt = el(doc, "option", "", "No clusters");
-        opt.value = "";
-        clusterSelect.appendChild(opt);
-        clusterSelect.disabled = true;
+        clusterDropdown.setOptions([], "");
+        clusterDropdown.setDisabled(true);
       } else {
-        clusterSelect.disabled = false;
-        for (const c of clusters) {
-          const opt = el(doc, "option", "", `${c.name} (${c.isController ? "Control" : c.role})`);
-          opt.value = c.clusterId;
-          if (c.clusterId === st.activeClusterId) opt.selected = true;
-          clusterSelect.appendChild(opt);
-        }
+        clusterDropdown.setDisabled(false);
+        const opts = clusters.map((c) => ({
+          value: c.clusterId,
+          label: c.name,
+          shortLabel: c.name,
+          sub: c.isController ? "Control Plane" : `${c.role} node`,
+        }));
+        clusterDropdown.setOptions(opts, st.activeClusterId || clusters[0].clusterId);
       }
     }
 
     // Status pill & connect button
     const connState = st.connectionState || "offline";
+    const liveCount = Array.isArray(st.nodes) && st.nodes.length > 0 ? st.nodes.length : 1;
     const badgeClass =
       connState === "connected"
         ? "state-live"
@@ -1509,7 +1920,7 @@ export function createClusterConsole({
     statusDot.className = `p2p-status-dot ${badgeClass}`;
     statusText.textContent =
       connState === "connected"
-        ? "Connected"
+        ? `Online (${liveCount} ${liveCount === 1 ? "node" : "nodes"})`
         : connState === "connecting"
           ? "Connecting"
           : connState === "error"
@@ -1525,30 +1936,53 @@ export function createClusterConsole({
           : "Connect";
     btnConnectToggle.classList.toggle("primary", connState === "offline" || connState === "error");
 
+    // 3-Tab state & pending approval alert badge on Nodes tab
+    for (const [key, btn] of tabButtons.entries()) {
+      const isAct = key === activeTab;
+      btn.classList.toggle("is-active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    }
+    if (nodesPendingBadge) {
+      nodesPendingBadge.textContent = String(pendingCount);
+      nodesPendingBadge.classList.toggle("hidden", pendingCount === 0);
+    }
+
     createSection.classList.toggle("hidden", !showCreateForm);
     btnCreateSubmit.disabled = inFlightActions.has("create-cluster");
-    backupSection.classList.toggle("hidden", !showBackupPanel);
-    btnDeleteCluster.classList.toggle("hidden", !active);
-    btnDeleteCluster.disabled = inFlightActions.has("delete-cluster");
-    btnDeleteCluster.textContent = showDeleteConfirm ? "Confirm Delete" : "Delete Cluster";
+    btnEmptyCreate.disabled = inFlightActions.has("create-cluster");
+
+    // Backup & Danger controls on Keys tab
     btnBackupDownload.disabled = clusters.length === 0 || inFlightActions.has("backup-export");
     btnBackupCopy.disabled = clusters.length === 0 || inFlightActions.has("backup-export");
     btnBackupRestore.disabled = inFlightActions.has("backup-restore");
+    dangerSection.classList.toggle("hidden", !active);
+    btnRotateKey.classList.toggle("hidden", !isController || !active?.shareUrl);
+    btnRotateKey.disabled = inFlightActions.has("rotate-key");
+    btnDeleteCluster.classList.toggle("hidden", !active);
+    btnDeleteCluster.disabled = inFlightActions.has("delete-cluster");
+    btnDeleteCluster.textContent = showDeleteConfirm ? "Confirm Delete" : "Delete Cluster";
+
+    // Tab pane visibility
+    const showEmpty = !active && activeTab !== "keys";
+    emptySection.classList.toggle("hidden", !showEmpty);
+    nodesTabPane.classList.toggle("hidden", !active || activeTab !== "nodes");
+    trafficTabPane.classList.toggle("hidden", !active || activeTab !== "traffic");
+    keysTabPane.classList.toggle("hidden", activeTab !== "keys");
+    offlineDetails.classList.toggle("hidden", activeTab !== "nodes");
+    btnGenCsr.disabled = inFlightActions.has("gen-csr");
+    btnSignCsr.disabled = inFlightActions.has("sign-csr");
+    btnImportCert.disabled = inFlightActions.has("import-cert");
 
     renderPendingApprovals();
 
     if (!active) {
-      emptySection.classList.remove("hidden");
-      mainContent.classList.add("hidden");
       csrSignBlock.classList.add("hidden");
       return;
     }
 
-    emptySection.classList.add("hidden");
-    mainContent.classList.remove("hidden");
     csrSignBlock.classList.toggle("hidden", !isController);
 
-    // Persistent Share URL (only shown when node holds a viewer share URL)
+    // --- TAB 1: Nodes ---
     const hasShareUrl = Boolean(active.shareUrl);
     shareSection.classList.toggle("hidden", !hasShareUrl);
     if (hasShareUrl) {
@@ -1556,91 +1990,12 @@ export function createClusterConsole({
       shareMetaBadge.title = active.clusterId;
       shareUrlInput.value = active.shareUrl;
       linkShareOpen.href = active.shareUrl;
-      btnRotateKey.classList.toggle("hidden", !isController);
-      btnRotateKey.disabled = inFlightActions.has("rotate-key");
       renderShareQr();
     }
 
-    // Traffic Router
-    const pol = st.routingPolicy?.payload || {
-      policyEpoch: 1,
-      mode: "blue-green",
-      activeVariant: "blue",
-      weights: { blue: 100, green: 0 },
-      sticky: true,
-      pinnedNodeId: null,
-    };
-    routerEpochPill.textContent = `Epoch ${pol.policyEpoch || 1}`;
-    const activeTab = selectedRouterTab || pol.mode || "blue-green";
-    for (const [key, btn] of routerModeButtons.entries()) {
-      const isAct = key === activeTab;
-      btn.classList.toggle("active", isAct);
-      btn.setAttribute("aria-selected", isAct ? "true" : "false");
-    }
-
-    bgPane.classList.toggle("hidden", activeTab !== "blue-green");
-    abPane.classList.toggle("hidden", activeTab !== "ab-weighted");
-    pinPane.classList.toggle("hidden", activeTab !== "manual-pin");
-
-    btnBgBlue.classList.toggle("is-active", pol.mode === "blue-green" && pol.activeVariant === "blue");
-    btnBgGreen.classList.toggle("is-active", pol.mode === "blue-green" && pol.activeVariant === "green");
-    btnBgBlue.disabled = !isController || inFlightActions.has("router-bg");
-    btnBgGreen.disabled = !isController || inFlightActions.has("router-bg");
-
-    if (doc.activeElement !== abSlider && doc.activeElement !== abCanaryInput) {
-      abDraftBlue = Number(pol.weights?.blue) || 0;
-      abDraftGreen = Number(pol.weights?.green) || 0;
-      abDraftCanary = Number(pol.weights?.canary) || 0;
-      if (abDraftBlue + abDraftGreen + abDraftCanary !== 100) {
-        abDraftBlue = 80;
-        abDraftGreen = 20;
-        abDraftCanary = 0;
-      }
-      abSlider.value = String(abDraftBlue);
-      abCanaryInput.value = String(abDraftCanary);
-      syncAbDraftVisuals();
-    }
-    abSlider.disabled = !isController;
-    abCanaryInput.disabled = !isController;
-    stickyCheckbox.checked = pol.sticky !== false;
-    stickyCheckbox.disabled = !isController || inFlightActions.has("router-sticky");
-    btnApplyAb.disabled = !isController || inFlightActions.has("router-ab");
-
-    // CLAUDE-13: Fingerprint-diff Manual Pin node dropdown options
-    const pinCandidates = (st.nodes && st.nodes.length > 0 ? st.nodes : Object.values(active.knownNodes || {}))
-      .filter((n) => n && n.nodeId);
-    const pinFp = JSON.stringify({
-      pinned: pol.pinnedNodeId || "",
-      list: pinCandidates.map((n) => [n.nodeId, n.label || "", n.variant || ""]),
-    });
-    if (pinFp !== lastPinSelectFp) {
-      lastPinSelectFp = pinFp;
-      const prevPinVal = pinNodeSelect.value || pol.pinnedNodeId || "";
-      clearChildren(pinNodeSelect);
-      if (pinCandidates.length === 0) {
-        const o = el(doc, "option", "", "No nodes available");
-        o.value = "";
-        pinNodeSelect.appendChild(o);
-      } else {
-        for (const n of pinCandidates) {
-          const o = el(doc, "option", "", `${n.label || n.nodeId} (${n.variant || "primary"})`);
-          o.value = n.nodeId;
-          if (n.nodeId === prevPinVal || n.nodeId === pol.pinnedNodeId) o.selected = true;
-          pinNodeSelect.appendChild(o);
-        }
-      }
-    }
-    pinNodeSelect.disabled = !isController || pinCandidates.length === 0;
-    btnApplyPin.disabled = !isController || pinCandidates.length === 0 || inFlightActions.has("router-pin");
-
-    btnMigrateViewers.disabled = !isController || connState !== "connected";
-    routerReadonlyNote.textContent = isController
-      ? "Signed ML-DSA-87 routing policy"
-      : "Read-only member view (managed by Control Plane)";
-
     renderNodesList();
 
-    // Add Node panel (Controller only)
+    // Add Node panel (Controller only; offline CSR remains accessible inside it for controllers)
     addNodeSection.classList.toggle("hidden", !isController);
     btnGenInvite.disabled = inFlightActions.has("gen-invite");
     btnGenCsr.disabled = inFlightActions.has("gen-csr");
@@ -1676,6 +2031,120 @@ export function createClusterConsole({
         inviteCountdownTimer = null;
       }
     }
+
+    // --- TAB 2: Traffic ---
+    const connectedWebNodes = (Array.isArray(st.nodes) ? st.nodes : []).filter((n) => {
+      if (!n || !n.nodeId) return false;
+      const r = n.role || "web";
+      return r === "web" || r === "control";
+    });
+    const hasMultiWeb = connectedWebNodes.length >= 2;
+    trafficEmptyCard.classList.toggle("hidden", hasMultiWeb);
+    routerSection.classList.toggle("hidden", !hasMultiWeb);
+
+    if (hasMultiWeb) {
+      const pol = st.routingPolicy?.payload || {
+        policyEpoch: 1,
+        mode: "blue-green",
+        activeVariant: "blue",
+        weights: { blue: 100, green: 0 },
+        sticky: true,
+        pinnedNodeId: null,
+      };
+      routerEpochPill.textContent = `Policy v${pol.policyEpoch || 1}`;
+      const activeModeTab = selectedRouterTab || pol.mode || "blue-green";
+      for (const [key, btn] of routerModeButtons.entries()) {
+        const isAct = key === activeModeTab;
+        btn.classList.toggle("active", isAct);
+        btn.setAttribute("aria-selected", isAct ? "true" : "false");
+      }
+
+      bgPane.classList.toggle("hidden", activeModeTab !== "blue-green");
+      abPane.classList.toggle("hidden", activeModeTab !== "ab-weighted");
+      pinPane.classList.toggle("hidden", activeModeTab !== "manual-pin");
+
+      const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
+      const standbySlot = activeSlot === "green" ? "blue" : "green";
+      const activeSlotCount = connectedWebNodes.filter(
+        (n) => getEffectiveNodeVariant(n, st.routingPolicy) === activeSlot
+      ).length;
+      const standbySlotCount = connectedWebNodes.filter(
+        (n) => getEffectiveNodeVariant(n, st.routingPolicy) === standbySlot
+      ).length;
+
+      bgActiveCard.className = `cc-slot-summary is-${activeSlot} is-active`;
+      bgActiveBadge.textContent = "Active (100%)";
+      bgActiveTitle.textContent = capitalizeWord(activeSlot);
+      bgActiveCount.textContent = `${activeSlotCount} web ${activeSlotCount === 1 ? "node" : "nodes"}`;
+
+      bgStandbyCard.className = `cc-slot-summary is-${standbySlot}`;
+      bgStandbyBadge.textContent = "Standby (0%)";
+      bgStandbyTitle.textContent = capitalizeWord(standbySlot);
+      bgStandbyCount.textContent = `${standbySlotCount} web ${standbySlotCount === 1 ? "node" : "nodes"}`;
+
+      btnBgSwitch.textContent = `Switch to ${capitalizeWord(standbySlot)}`;
+      btnBgSwitch.disabled = !isController || inFlightActions.has("router-bg");
+      btnBgMigrate.disabled = !isController || connState !== "connected";
+
+      renderTrafficSlotAssignments(connectedWebNodes, isController);
+
+      if (doc.activeElement !== abSlider && doc.activeElement !== abCanaryInput) {
+        abDraftBlue = Number(pol.weights?.blue) || 0;
+        abDraftGreen = Number(pol.weights?.green) || 0;
+        abDraftCanary = Number(pol.weights?.canary) || 0;
+        if (abDraftBlue + abDraftGreen + abDraftCanary !== 100) {
+          abDraftBlue = 80;
+          abDraftGreen = 20;
+          abDraftCanary = 0;
+        }
+        abSlider.value = String(abDraftBlue);
+        abCanaryInput.value = String(abDraftCanary);
+        syncAbDraftVisuals();
+      }
+      abSlider.disabled = !isController;
+      abCanaryInput.disabled = !isController;
+      stickyCheckbox.checked = pol.sticky !== false;
+      stickyCheckbox.disabled = !isController || inFlightActions.has("router-sticky");
+      btnApplyAb.disabled = !isController || inFlightActions.has("router-ab");
+
+      // CLAUDE-13: Fingerprint-diff Single Node dropdown options
+      const pinFp = JSON.stringify({
+        pinned: pol.pinnedNodeId || "",
+        list: connectedWebNodes.map((n) => [
+          n.nodeId,
+          n.label || "",
+          getEffectiveNodeVariant(n, st.routingPolicy),
+        ]),
+      });
+      if (pinFp !== lastPinSelectFp) {
+        lastPinSelectFp = pinFp;
+        const prevPinVal = pinNodeDropdown.getValue();
+        const nextPinVal = connectedWebNodes.some((n) => n.nodeId === prevPinVal)
+          ? prevPinVal
+          : connectedWebNodes.some((n) => n.nodeId === pol.pinnedNodeId)
+            ? pol.pinnedNodeId
+            : connectedWebNodes[0].nodeId;
+        pinNodeDropdown.setOptions(
+          connectedWebNodes.map((n) => {
+            const slot = getEffectiveNodeVariant(n, st.routingPolicy);
+            return {
+              value: n.nodeId,
+              label: n.label || n.nodeId,
+              shortLabel: `${n.label || n.nodeId} (${capitalizeWord(slot)})`,
+              sub: `${capitalizeWord(slot)} slot`,
+            };
+          }),
+          nextPinVal
+        );
+      }
+      pinNodeDropdown.setDisabled(!isController || connectedWebNodes.length === 0);
+      btnApplyPin.disabled =
+        !isController || connectedWebNodes.length === 0 || inFlightActions.has("router-pin");
+
+      routerReadonlyNote.textContent = isController
+        ? "Signed ML-DSA-87 routing policy"
+        : "Read-only member view (managed by Control Plane)";
+    }
   }
 
   function isOpen() {
@@ -1685,7 +2154,7 @@ export function createClusterConsole({
   function updateState(nextState) {
     currentState = nextState || manager.getState();
     syncTopbarButton();
-    // CLAUDE-13: Skip full modal DOM rebuild when modal is hidden!
+    // CLAUDE-13: Skip full modal DOM rebuild when modal is hidden
     if (!isOpen()) {
       return;
     }
@@ -1701,6 +2170,7 @@ export function createClusterConsole({
   }
 
   function close() {
+    closeAllDropdowns();
     modalEl.classList.add("hidden");
     onClose?.();
   }
@@ -1710,6 +2180,19 @@ export function createClusterConsole({
   });
 
   function destroy() {
+    closeAllDropdowns();
+    clusterDropdown.destroy();
+    backupScopeDropdown.destroy();
+    pinNodeDropdown.destroy();
+    invRoleDropdown.destroy();
+    csrRoleDropdown.destroy();
+    csrSignRoleDropdown.destroy();
+    while (activeNodeSlotDropdowns.length > 0) {
+      try { activeNodeSlotDropdowns.pop().destroy(); } catch {}
+    }
+    while (activeTrafficSlotDropdowns.length > 0) {
+      try { activeTrafficSlotDropdowns.pop().destroy(); } catch {}
+    }
     if (inviteCountdownTimer) {
       clearInterval(inviteCountdownTimer);
       inviteCountdownTimer = null;
@@ -1727,6 +2210,8 @@ export function createClusterConsole({
     close,
     isOpen,
     updateState,
+    switchTab,
+    getActiveTab: () => activeTab,
     getRenderCount: () => renderCount,
     destroy,
   };
@@ -1808,7 +2293,7 @@ export function createClusterJoinDialog({
     clusterPill.title = clusterId;
     rolePill.textContent = role;
     varPill.className = `cc-var-badge is-${variant}`;
-    varPill.textContent = label ? `${variant} (${label})` : variant;
+    varPill.textContent = label ? `${capitalizeWord(variant)} (${label})` : capitalizeWord(variant);
     sasWrap.classList.add("hidden");
     sasCodeEl.textContent = "";
     errorBox.classList.add("hidden");

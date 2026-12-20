@@ -19,6 +19,7 @@ import {
   NODE_ID_RE,
   SHA512_HEX_RE,
   VALID_VARIANTS,
+  getEffectiveNodeVariant,
   selectRouteTarget,
   sha512Hex,
   verifyChallenge,
@@ -496,7 +497,8 @@ function buildClusterNodesList(ctx, state, now, excludeWs = null) {
       nodeId: att.nodeId,
       label: att.label,
       role: att.nodeRole,
-      variant: att.variant,
+      variant: getEffectiveNodeVariant(att, state?.routingPolicy),
+      certVariant: att.variant,
       serveWeb: canServeWebRole(att.nodeRole) && Boolean(att.serveWeb),
       draining: Boolean(att.draining),
       viewerKeyEpoch: Number.isSafeInteger(att.viewerKeyEpoch) ? att.viewerKeyEpoch : 0,
@@ -531,7 +533,8 @@ function getHealthyClusterWebNodes(
       nodeId: att.nodeId,
       label: att.label,
       nodeRole: att.nodeRole,
-      variant: att.variant,
+      variant: getEffectiveNodeVariant(att, state?.routingPolicy),
+      certVariant: att.variant,
       healthy: true,
       viewerCount: count,
     });
@@ -1749,7 +1752,9 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
             requestedVariant: vAtt.requestedVariant || null,
           });
           if (desired) {
-            needsReroute = currentNode.variant !== desired.variant;
+            const currentSlot = getEffectiveNodeVariant(currentNode, state.routingPolicy);
+            const desiredSlot = getEffectiveNodeVariant(desired, state.routingPolicy);
+            needsReroute = currentSlot !== desiredSlot;
           }
         }
 
@@ -2396,7 +2401,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       const currentTarget = targetValid
         ? {
             nodeId: targetAtt.nodeId,
-            variant: targetAtt.variant,
+            variant: getEffectiveNodeVariant(targetAtt, state?.routingPolicy),
             label: targetAtt.label,
           }
         : null;
@@ -2518,6 +2523,8 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       peerId = generatePeerId();
     }
 
+    const effectiveChosenVariant = getEffectiveNodeVariant(chosen, state?.routingPolicy);
+
     // Bind viewer synchronously before awaiting ICE servers
     writeAttachment(ws, {
       ...(readAttachment(ws) || postLoadAtt),
@@ -2527,7 +2534,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       clusterId,
       peerId,
       targetNodeId: chosen.nodeId,
-      variant: chosen.variant,
+      variant: effectiveChosenVariant,
       label: chosen.label,
       viewerSeedHex,
       requestedVariant,
@@ -2561,7 +2568,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       peerId,
       clusterId,
       targetNodeId: chosen.nodeId,
-      variant: chosen.variant,
+      variant: effectiveChosenVariant,
       label: chosen.label,
       iceServers,
     });
@@ -2569,7 +2576,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       type: "peer-joined",
       peerId,
       clusterId,
-      variant: chosen.variant,
+      variant: effectiveChosenVariant,
     });
     broadcastClusterTopology(ctx, clusterId, state, now);
     return;

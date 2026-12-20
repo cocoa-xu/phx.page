@@ -2335,7 +2335,7 @@ await runTest("16.2 cluster_console.js mounts safely with zero DOM XSS sinks and
   assert.ok(allConsoleText.includes("Approve Node"), "Console approval banner must render Approve Node button");
   assert.ok(allConsoleText.includes("Reject"), "Console approval banner must render Reject button");
   assert.ok(
-    allConsoleText.some((t) => t.includes("Derived from your ML-DSA-87 root keypair")),
+    allConsoleText.some((t) => t.includes("Permanent URL derived from your cluster key")),
     "Console must display honest permanent URL note"
   );
 
@@ -3118,13 +3118,14 @@ await runTest("17.6 CLAUDE-13 and app.js HIGH-3 Console skips hidden renders, pr
     }
     return null;
   }
-  const selectBefore = findByClass(rootEl, "cc-select");
-  const firstOptBefore = selectBefore.children[0];
+  const clusterDdBefore = findByClass(rootEl, "cc-cluster-dd");
+  const clusterMenuBefore = findByClass(clusterDdBefore, "cdd-menu");
+  const firstOptBefore = clusterMenuBefore.children[0];
   const nodesListEl = findByClass(rootEl, "cc-nodes-list");
   const firstNodeCardBefore = nodesListEl.children[0];
 
   ui.updateState({ ...st, connectionState: "connected", nodes: [{ nodeId: rec.nodeIdentity.nodeId, label: "web-blue", role: "control", variant: "blue", viewerCount: 1 }] });
-  assert.equal(selectBefore.children[0], firstOptBefore, "Unchanged cluster dropdown option node must NOT be recreated");
+  assert.equal(clusterMenuBefore.children[0], firstOptBefore, "Unchanged cluster dropdown option node must NOT be recreated");
   assert.equal(nodesListEl.children[0], firstNodeCardBefore, "Unchanged node card DOM element must NOT be recreated");
 
   // Static verification that app.js clears/locks cluster vault on untrusted external imports
@@ -3350,6 +3351,320 @@ await runTest("17.7 Delta Sign-Off: stale member disconnects live peers and keep
   assert.ok(pauseFrame, "Member web node must report serveWeb:false to signaling when its viewerKey becomes stale");
   assert.equal(pauseFrame.viewerKeyEpoch, 1, "Member web node must report held viewerKeyEpoch=1, not 2");
   memberMgr.destroy();
+});
+
+// ============================================================================
+// 18. Dynamic Traffic Router nodeSlots, Auto Standby & 3-Tab Custom Dropdown UI
+// ============================================================================
+
+await runTest("18.1 Dynamic nodeSlots cross-verification parity, assignNodeSlot preservation, and auto Blue/Green Standby invites", async () => {
+  const {
+    generateClusterRoot,
+    generateNodeIdentity,
+    base64UrlToBytes,
+    signRoutingPolicy,
+    verifyRoutingPolicy,
+    getEffectiveNodeVariant,
+    selectRouteTarget,
+  } = cryptoCore;
+
+  // Part A: Crypto & Worker cross-verification parity for nodeSlots
+  const root = generateClusterRoot();
+  const rootSec = base64UrlToBytes(root.rootSecretKeyB64);
+  const rootPub = base64UrlToBytes(root.rootPubKeyB64);
+  const n1 = generateNodeIdentity();
+  const n2 = generateNodeIdentity();
+
+  // Empty nodeSlots omitted for backwards compatibility
+  const plainPol = signRoutingPolicy(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    policyEpoch: 1,
+    mode: "blue-green",
+    activeVariant: "blue",
+    weights: { blue: 100, green: 0 },
+    nodeSlots: {},
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(plainPol.payload, "nodeSlots"), false, "Empty nodeSlots must be omitted");
+  assert.equal(verifyRoutingPolicy(plainPol, { expectedClusterId: root.clusterId }).ok, true);
+  assert.equal(workerVerify.verifyRoutingPolicy(plainPol, { expectedClusterId: root.clusterId }).ok, true);
+
+  // Valid nodeSlots verified identically by browser & signal-worker
+  const slotPol = signRoutingPolicy(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    policyEpoch: 2,
+    mode: "blue-green",
+    activeVariant: "green",
+    weights: { blue: 0, green: 100 },
+    nodeSlots: { [n1.nodeId]: "green", [n2.nodeId]: "canary" },
+  });
+  assert.equal(verifyRoutingPolicy(slotPol, { expectedClusterId: root.clusterId }).ok, true);
+  assert.equal(workerVerify.verifyRoutingPolicy(slotPol, { expectedClusterId: root.clusterId }).ok, true);
+
+  // Effective slot overrides static cert variant in BOTH browser & worker selectRouteTarget
+  const webNodes = [
+    { nodeId: n1.nodeId, role: "web", variant: "blue", healthy: true, viewerCount: 0 },
+    { nodeId: n2.nodeId, role: "web", variant: "green", healthy: true, viewerCount: 0 },
+  ];
+  assert.equal(getEffectiveNodeVariant(webNodes[0], slotPol), "green");
+  assert.equal(workerVerify.getEffectiveNodeVariant(webNodes[0], slotPol), "green");
+  assert.equal(getEffectiveNodeVariant(webNodes[1], slotPol), "canary");
+  assert.equal(workerVerify.getEffectiveNodeVariant(webNodes[1], slotPol), "canary");
+
+  const browserPick = selectRouteTarget(slotPol, webNodes, { viewerSeedHex: "abcd" });
+  const workerPick = workerVerify.selectRouteTarget(slotPol, webNodes, { viewerSeedHex: "abcd" });
+  assert.equal(browserPick?.nodeId, n1.nodeId, "Browser router must route green traffic to node dynamically assigned to green");
+  assert.equal(workerPick?.nodeId, n1.nodeId, "Worker router must route green traffic to node dynamically assigned to green");
+
+  // Reject invalid nodeSlots (bad slot value, bad nodeId, >32 entries)
+  assert.throws(() =>
+    signRoutingPolicy(rootSec, rootPub, {
+      clusterId: root.clusterId,
+      policyEpoch: 3,
+      nodeSlots: { [n1.nodeId]: "primary" },
+    })
+  );
+  const forgedSlotsPol = {
+    ...slotPol,
+    payload: { ...slotPol.payload, nodeSlots: { "bad-id": "blue" } },
+  };
+  assert.equal(verifyRoutingPolicy(forgedSlotsPol, { expectedClusterId: root.clusterId }).ok, false);
+  assert.equal(workerVerify.verifyRoutingPolicy(forgedSlotsPol, { expectedClusterId: root.clusterId }).ok, false);
+
+  const tooManySlots = {};
+  for (let i = 0; i < 33; i++) {
+    tooManySlots[generateNodeIdentity().nodeId] = "blue";
+  }
+  assert.throws(() =>
+    signRoutingPolicy(rootSec, rootPub, {
+      clusterId: root.clusterId,
+      policyEpoch: 4,
+      nodeSlots: tooManySlots,
+    })
+  );
+
+  // Part B: Cluster Manager createCluster defaults, assignNodeSlot preservation, and auto Standby invites
+  const sentEnrollPayloads = [];
+  class EnrollReadyWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      queueMicrotask(() => this.onopen?.({}));
+    }
+    send(raw) {
+      const msg = JSON.parse(raw);
+      sentEnrollPayloads.push(msg);
+      if (msg.type === "enroll-open") {
+        const u = new URL(this.url);
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: "enroll-ready",
+              enrollId: u.searchParams.get("enroll"),
+              expiresAt: Date.now() + 300_000,
+              iceServers: [],
+            }),
+          });
+        });
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const store = createClusterStore({ memoryOnly: true });
+  const mgr = createClusterManager({
+    store,
+    signalUrl: "wss://signal.example.test/__signal",
+    shareOrigin: "https://live-staging.phx.page",
+    ideOrigin: "https://staging.phx.page",
+    WebSocketImpl: EnrollReadyWs,
+  });
+  await mgr.init();
+
+  const rec = await mgr.createCluster({ name: "Dynamic Slots" });
+  assert.equal(rec.nodeCert.payload.label, "node-1", "createCluster must default label to node-1");
+  assert.equal(rec.nodeCert.payload.variant, "blue", "createCluster must default variant to blue");
+
+  // Invite web node without specifying variant or label -> auto-stages in Standby (green) + node-2
+  const invWeb1 = await mgr.startEnrollmentInvite({ role: "web" });
+  const parsedInvWeb1 = cryptoCore.parseEnrollmentLocation(new URL(invWeb1.joinUrl));
+  assert.equal(parsedInvWeb1.variant, "green", "Auto standby for active blue cluster must be green");
+  assert.equal(parsedInvWeb1.label, "node-2", "Auto label for 2nd web node must be node-2");
+  mgr.cancelEnrollmentInvite(invWeb1.enrollId);
+
+  // Invite worker and db -> auto primary + worker-1 / db-1
+  const invWorker = await mgr.startEnrollmentInvite({ role: "worker" });
+  const parsedInvWorker = cryptoCore.parseEnrollmentLocation(new URL(invWorker.joinUrl));
+  assert.equal(parsedInvWorker.variant, "primary");
+  assert.equal(parsedInvWorker.label, "worker-1");
+  mgr.cancelEnrollmentInvite(invWorker.enrollId);
+
+  const invDb = await mgr.startEnrollmentInvite({ role: "db" });
+  const parsedInvDb = cryptoCore.parseEnrollmentLocation(new URL(invDb.joinUrl));
+  assert.equal(parsedInvDb.variant, "primary");
+  assert.equal(parsedInvDb.label, "db-1");
+  mgr.cancelEnrollmentInvite(invDb.enrollId);
+
+  // Move node-1 dynamically from blue to green via assignNodeSlot
+  const slotRes = await mgr.assignNodeSlot(rec.nodeIdentity.nodeId, "green");
+  assert.equal(slotRes.payload.nodeSlots[rec.nodeIdentity.nodeId], "green");
+  assert.equal(workerVerify.verifyRoutingPolicy(slotRes, { expectedClusterId: rec.clusterId }).ok, true);
+
+  // Preserve nodeSlots across setBlueGreen, setAbWeights, setManualPin, and setSticky
+  const bgRes = await mgr.setBlueGreen("green");
+  assert.equal(bgRes.payload.nodeSlots[rec.nodeIdentity.nodeId], "green", "setBlueGreen must preserve nodeSlots");
+  const abRes = await mgr.setAbWeights({ blue: 60, green: 40 });
+  assert.equal(abRes.payload.nodeSlots[rec.nodeIdentity.nodeId], "green", "setAbWeights must preserve nodeSlots");
+  const pinRes = await mgr.setManualPin(rec.nodeIdentity.nodeId);
+  assert.equal(pinRes.payload.nodeSlots[rec.nodeIdentity.nodeId], "green", "setManualPin must preserve nodeSlots");
+  const stickyRes = await mgr.setSticky(false);
+  assert.equal(stickyRes.payload.nodeSlots[rec.nodeIdentity.nodeId], "green", "setSticky must preserve nodeSlots");
+
+  // With activeVariant = green and node-1 now in green via nodeSlots -> next web invite auto-stages in Standby (blue)
+  await mgr.setBlueGreen("green");
+  const invWeb2 = await mgr.startEnrollmentInvite({ role: "web" });
+  const parsedInvWeb2 = cryptoCore.parseEnrollmentLocation(new URL(invWeb2.joinUrl));
+  assert.equal(parsedInvWeb2.variant, "blue", "Auto standby for active green cluster occupied by node-1 must be blue");
+  mgr.cancelEnrollmentInvite(invWeb2.enrollId);
+
+  mgr.destroy();
+});
+
+await runTest("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node Traffic empty state, and live custom slot dropdowns", async () => {
+  // Static check: ZERO createElement("select") or el(doc, "select") in cluster_console.js
+  const consoleSrc = fs.readFileSync(path.join(ROOT, "public/cluster_console.js"), "utf8");
+  assert.equal(/createElement\s*\(\s*["']select["']\s*\)/i.test(consoleSrc), false, "cluster_console.js must never call createElement('select')");
+  assert.equal(/\bel\s*\(\s*doc\s*,\s*["']select["']/i.test(consoleSrc), false, "cluster_console.js must never create native select elements");
+  assert.ok(consoleSrc.includes('from "./ui_dropdown.js"'), "cluster_console.js must import custom dropdowns from ui_dropdown.js");
+
+  // Interactive mock DOM check
+  function makeInteractiveDoc() {
+    function makeEl(tag, ns = null) {
+      const classes = new Set();
+      const attrs = new Map();
+      const listeners = new Map();
+      const children = [];
+      return {
+        tagName: String(tag).toUpperCase(),
+        namespaceURI: ns,
+        children,
+        dataset: {},
+        style: {},
+        value: "",
+        checked: false,
+        disabled: false,
+        readOnly: false,
+        href: "",
+        title: "",
+        id: "",
+        textContent: "",
+        get firstChild() { return children[0] || null; },
+        get className() { return Array.from(classes).join(" "); },
+        set className(val) {
+          classes.clear();
+          for (const c of String(val || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); }
+            else if (force) classes.add(c);
+            else classes.delete(c);
+          },
+          contains(c) { return classes.has(c); },
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        appendChild(ch) { children.push(ch); return ch; },
+        removeChild(ch) { const i = children.indexOf(ch); if (i >= 0) children.splice(i, 1); return ch; },
+        focus() {},
+        select() {},
+        click() {
+          for (const fn of listeners.get("click") || []) fn({ target: this, stopPropagation() {} });
+        },
+      };
+    }
+    return { activeElement: null, createElement: (t) => makeEl(t), createElementNS: (ns, t) => makeEl(t, ns) };
+  }
+
+  function findAll(node, pred, out = []) {
+    if (pred(node)) out.push(node);
+    for (const ch of node.children || []) findAll(ch, pred, out);
+    return out;
+  }
+
+  const doc = makeInteractiveDoc();
+  const modalEl = doc.createElement("div");
+  modalEl.classList.add("hidden");
+  const rootEl = doc.createElement("div");
+
+  const store = createClusterStore({ memoryOnly: true });
+  const mgr = createClusterManager({ store, doc });
+  await mgr.init();
+  const rec = await mgr.createCluster({ name: "Three Tab UX" });
+  const peerNode = cryptoCore.generateNodeIdentity();
+
+  const ui = createClusterConsole({ modalEl, rootEl, manager: mgr, doc });
+  ui.open();
+
+  // Confirm ZERO native <select> elements exist anywhere in mounted DOM
+  const nativeSelects = findAll(rootEl, (n) => n.tagName === "SELECT");
+  assert.equal(nativeSelects.length, 0, "Mounted Cluster Console DOM must contain ZERO native <select> elements");
+
+  // Confirm 3 tabs exist and default tab is Nodes
+  const tabBtns = findAll(rootEl, (n) => n.classList?.contains("cc-tab-btn"));
+  assert.equal(tabBtns.length, 3, "Must render 3 primary tabs (Nodes, Traffic, Keys)");
+  assert.equal(ui.getActiveTab(), "nodes");
+
+  // With 1 web node: Traffic tab shows calm empty state & hides full router controls
+  ui.switchTab("traffic");
+  assert.equal(ui.getActiveTab(), "traffic");
+  const trafficEmptyCards = findAll(rootEl, (n) => n.classList?.contains("cc-empty-card") && !n.classList?.contains("hidden"));
+  assert.equal(trafficEmptyCards.length, 1, "1-node cluster must show calm empty state on Traffic tab");
+  assert.ok(
+    findAll(trafficEmptyCards[0], (n) => n.textContent === "Add a 2nd web node to route traffic").length === 1,
+    "1-node Traffic empty state must prompt user to add a 2nd web node"
+  );
+
+  // With 2 connected web nodes: Traffic tab reveals Blue/Green, A/B Split, Single Node & custom slot dropdowns
+  const twoNodes = [
+    { nodeId: rec.nodeIdentity.nodeId, label: "node-1", role: "control", variant: "blue", viewerCount: 1 },
+    { nodeId: peerNode.nodeId, label: "node-2", role: "web", variant: "green", viewerCount: 0 },
+  ];
+  ui.updateState({ ...mgr.getState(), connectionState: "connected", nodes: twoNodes });
+
+  const slotWidgets = findAll(rootEl, (n) => n.classList?.contains("cc-node-slot-dd"));
+  assert.ok(slotWidgets.length >= 2, "2-node cluster must render custom slot dropdowns for web nodes");
+
+  // Click 'canary' menu item on first node slot dropdown -> triggers manager.assignNodeSlot live!
+  const canaryBtn = findAll(slotWidgets[0], (n) => n.dataset?.value === "canary")[0];
+  assert.ok(canaryBtn, "Slot dropdown must expose Canary menu item");
+  canaryBtn.click();
+  await new Promise((r) => setTimeout(r, 40));
+
+  const updatedState = mgr.getState();
+  assert.equal(
+    updatedState.routingPolicy?.payload?.nodeSlots?.[rec.nodeIdentity.nodeId],
+    "canary",
+    "Clicking Canary in custom slot dropdown must persist signed nodeSlots update"
+  );
+
+  // Clicking Keys tab shows Save Cluster Across Reloads, Encrypted Backup File, and Danger Zone
+  ui.switchTab("keys");
+  assert.equal(ui.getActiveTab(), "keys");
+  const allTitles = findAll(rootEl, (n) => n.classList?.contains("cc-panel-title")).map((n) => n.textContent);
+  assert.ok(allTitles.includes("Save Cluster Across Reloads"));
+  assert.ok(allTitles.includes("Encrypted Backup File"));
+  assert.ok(allTitles.includes("Share Link & Danger Zone"));
+
+  ui.destroy();
+  mgr.destroy();
 });
 
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);
