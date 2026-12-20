@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>phx.page | Live Preview</title>
+  <meta name="description" content="Live Phoenix preview served directly from the host browser tab over WebRTC P2P." />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="phx.page" />
+  <meta property="og:url" content="https://live.phx.page/" />
+  <meta property="og:title" content="phx.page | Live Preview" />
+  <meta property="og:description" content="Live Phoenix preview served directly from the host browser tab over WebRTC P2P." />
+  <meta property="og:image" content="https://live.phx.page/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="phx.page live preview served peer to peer over WebRTC from a browser tab" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="phx.page | Live Preview" />
+  <meta name="twitter:description" content="Live Phoenix preview served directly from the host browser tab over WebRTC P2P." />
+  <meta name="twitter:image" content="https://live.phx.page/og-image.png" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-0: #050507;
+      --bg-1: #0b0b0e;
+      --bg-2: #141418;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-hi: rgba(255, 255, 255, 0.14);
+      --text: #ededf0;
+      --text-dim: #9c9ca6;
+      --text-muted: #666672;
+      --accent: #52a8ff;
+      --green: #45d483;
+      --amber: #f5a524;
+      --red: #ff6166;
+      --card-bg: rgba(14, 14, 18, 0.88);
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Geist", "Inter", "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, "SF Mono", "Geist Mono", Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100vh;
+      height: 100dvh;
+      overflow: hidden;
+      background: var(--bg-0);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 12px;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    .shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+    }
+
+    .hairline-bar {
+      height: 28px;
+      flex: 0 0 28px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 0 10px;
+      background: var(--bg-1);
+      border-bottom: 1px solid var(--border);
+      user-select: none;
+      z-index: 30;
+    }
+
+    .hairline-bar.collapsed {
+      display: none;
+    }
+
+    .bar-left, .bar-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      font-size: 11.5px;
+      letter-spacing: -0.02em;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    .sep {
+      width: 1px;
+      height: 12px;
+      background: var(--border-hi);
+      flex: 0 0 1px;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: var(--text-dim);
+      font-size: 11px;
+      white-space: nowrap;
+      min-width: 0;
+      overflow: visible;
+    }
+
+    #status-text {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex: 0 0 7px;
+      background: var(--amber);
+    }
+
+    .dot.live {
+      background: var(--green);
+      box-shadow: 0 0 6px rgba(69, 212, 131, 0.45);
+    }
+
+    .dot.connecting {
+      background: var(--amber);
+      animation: pulse 1.2s ease-in-out infinite;
+    }
+
+    .dot.offline {
+      background: var(--red);
+    }
+
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.03);
+      color: var(--text-dim);
+      font-family: var(--mono);
+      font-size: 10px;
+      line-height: 15px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .badge.direct {
+      color: var(--green);
+      border-color: rgba(69, 212, 131, 0.25);
+      background: rgba(69, 212, 131, 0.08);
+    }
+
+    .badge.relay {
+      color: var(--amber);
+      border-color: rgba(245, 165, 36, 0.28);
+      background: rgba(245, 165, 36, 0.08);
+    }
+
+    .bar-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-dim);
+      font-family: var(--sans);
+      font-size: 11px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 5px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+
+    .bar-btn:hover {
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .bar-btn:focus-visible, .primary-btn:focus-visible, .floating-pill:focus-visible, .info-btn:focus-visible {
+      outline: none;
+    }
+
+    .info-btn {
+      appearance: none;
+      width: 18px;
+      height: 18px;
+      flex: 0 0 18px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 50%;
+      background: transparent;
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
+    }
+
+    .info-btn:hover,
+    .info-btn[aria-expanded="true"] {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.07);
+      border-color: var(--border);
+    }
+
+    .info-popover {
+      position: fixed;
+      top: 34px;
+      left: 10px;
+      z-index: 50;
+      width: max-content;
+      max-width: min(260px, calc(100vw - 16px));
+      padding: 10px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(14, 14, 18, 0.96);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 36px rgba(0, 0, 0, 0.6);
+      user-select: text;
+    }
+
+    .info-popover-title {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text);
+      margin: 0 0 5px;
+    }
+
+    .info-popover-body {
+      margin: 0 0 8px;
+      font-size: 11.5px;
+      line-height: 1.48;
+      color: var(--text-dim);
+    }
+
+    .info-popover-link {
+      display: inline-flex;
+      align-items: center;
+      font-size: 11px;
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .info-popover-link:hover {
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .info-popover-link:focus-visible {
+      outline: none;
+    }
+
+    .stage {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      background: var(--bg-0);
+    }
+
+    #viewer-frame {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: var(--bg-0);
+    }
+
+    .floating-pill {
+      position: fixed;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 40;
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 12px;
+      padding: 0 10px;
+      border-radius: 0 0 7px 7px;
+      border: 1px solid rgba(255, 255, 255, 0.10);
+      border-top: 0;
+      background: rgba(11, 11, 14, 0.72);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      opacity: 0.55;
+      cursor: pointer;
+      transition: opacity 160ms ease, height 160ms ease, background 160ms ease, border-color 160ms ease;
+    }
+
+    .floating-pill::after {
+      content: "";
+      position: absolute;
+      inset: 0 -10px -14px -10px;
+      background: transparent;
+    }
+
+    .floating-pill:hover,
+    .floating-pill:focus-visible {
+      opacity: 1;
+      height: 16px;
+      background: rgba(11, 11, 14, 0.9);
+      border-color: rgba(255, 255, 255, 0.18);
+    }
+
+    .floating-pill .dot {
+      width: 5px;
+      height: 5px;
+      flex: 0 0 5px;
+      box-shadow: none;
+    }
+
+    .pill-grip {
+      width: 18px;
+      height: 2px;
+      flex: 0 0 18px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.35);
+      transition: background 160ms ease;
+    }
+
+    .floating-pill:hover .pill-grip,
+    .floating-pill:focus-visible .pill-grip {
+      background: rgba(255, 255, 255, 0.65);
+    }
+
+    .overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: radial-gradient(circle at 50% 35%, rgba(28, 30, 38, 0.55), rgba(5, 5, 7, 0.94) 68%);
+    }
+
+    .overlay-card {
+      width: 100%;
+      max-width: 380px;
+      padding: 22px 24px;
+      border-radius: 12px;
+      border: 1px solid var(--border-hi);
+      background: var(--card-bg);
+      backdrop-filter: blur(22px) saturate(1.5);
+      -webkit-backdrop-filter: blur(22px) saturate(1.5);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 20px 50px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .overlay-head {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .overlay-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text);
+    }
+
+    .overlay-detail {
+      margin: 0;
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text-dim);
+    }
+
+    .overlay-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .primary-btn {
+      appearance: none;
+      border: 1px solid rgba(82, 168, 255, 0.35);
+      background: rgba(82, 168, 255, 0.16);
+      color: #d6ebff;
+      font-family: var(--sans);
+      font-size: 12px;
+      font-weight: 500;
+      height: 30px;
+      padding: 0 14px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+
+    .primary-btn:hover {
+      background: rgba(82, 168, 255, 0.25);
+      border-color: rgba(82, 168, 255, 0.55);
+    }
+
+    @media (max-width: 520px) {
+      .hairline-bar {
+        gap: 6px;
+        padding: 0 8px;
+      }
+      .bar-left, .bar-right {
+        gap: 6px;
+      }
+      .bar-btn {
+        padding: 0 5px;
+      }
+      #rtt-badge {
+        display: none !important;
+      }
+    }
+
+    @media (max-width: 400px) {
+      #mode-badge {
+        display: none !important;
+      }
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header id="hairline-bar" class="hairline-bar">
+      <div class="bar-left">
+        <span class="brand">
+          <svg viewBox="0 0 32 32" width="14" height="14" fill="none" aria-hidden="true" style="display:block;flex-shrink:0">
+            <g transform="translate(0 1.5)">
+              <rect x="3" y="10" width="19" height="19" rx="4.5" fill="#FF9E70"/>
+              <rect x="10" y="3" width="19" height="19" rx="4.5" fill="#FD4F00"/>
+              <circle cx="23.4" cy="8.6" r="2.6" fill="#FFFFFF"/>
+            </g>
+          </svg>
+          <span>phx.page</span>
+        </span>
+        <span class="sep" aria-hidden="true"></span>
+        <span class="status-pill">
+          <span id="status-dot" class="dot connecting" aria-hidden="true"></span>
+          <span id="status-text">Initializing…</span>
+        </span>
+        <button id="info-btn" class="info-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="info-popover" aria-label="About this preview" title="About this preview">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.25"/>
+            <path d="M8 5.2v3.3"/>
+            <circle cx="8" cy="10.9" r="0.65" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
+      </div>
+      <div class="bar-right">
+        <span id="mode-badge" class="badge hidden"></span>
+        <span id="rtt-badge" class="badge hidden"></span>
+        <button id="reload-btn" class="bar-btn" type="button" title="Reload preview">Reload</button>
+        <button id="collapse-btn" class="bar-btn" type="button" title="Hide preview bar">Hide</button>
+      </div>
+    </header>
+
+    <div id="info-popover" class="info-popover hidden" role="dialog" aria-label="About this preview">
+      <div class="info-popover-title">Browser-hosted preview</div>
+      <p class="info-popover-body">Served directly from another user's browser tab via phx.page. Not affiliated with phx.page or Phoenix. Avoid entering sensitive credentials.</p>
+      <a class="info-popover-link" href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Disclaimer</a>
+    </div>
+
+    <button id="floating-pill" class="floating-pill hidden" type="button" aria-label="Show preview bar" title="Show preview bar">
+      <span id="pill-dot" class="dot connecting" aria-hidden="true"></span>
+      <span class="pill-grip" aria-hidden="true"></span>
+    </button>
+
+    <main class="stage">
+      <iframe id="viewer-frame" title="Phoenix Live Preview"></iframe>
+
+      <div id="overlay" class="overlay" role="status" aria-live="polite">
+        <div class="overlay-card">
+          <div class="overlay-head">
+            <span id="overlay-dot" class="dot connecting" aria-hidden="true"></span>
+            <h1 id="overlay-title" class="overlay-title">Connecting to Live Share…</h1>
+          </div>
+          <p id="overlay-detail" class="overlay-detail">Establishing encrypted peer-to-peer connection to the host browser.</p>
+          <div id="overlay-actions" class="overlay-actions hidden">
+            <button id="retry-btn" class="primary-btn" type="button">Retry Connection</button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="/runtime_config.js"></script>
+  <script type="module" src="/share_viewer.js"></script>
+</body>
+</html>

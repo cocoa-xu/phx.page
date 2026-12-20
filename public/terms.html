@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>phx.page | Terms &amp; Disclaimer</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #060608;
+      --card: #0d0d12;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-hi: rgba(255, 255, 255, 0.14);
+      --text: #ededf0;
+      --text-dim: #a1a1ad;
+      --text-muted: #6c6c78;
+      --accent: #52a8ff;
+      --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Geist", "Inter", "Segoe UI", Roboto, sans-serif;
+      --mono: ui-monospace, "SF Mono", "Geist Mono", Menlo, Monaco, Consolas, monospace;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+    }
+
+    .wrap {
+      min-height: 100vh;
+      min-height: 100dvh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 32px 16px;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 640px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px 30px 26px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 24px 60px rgba(0, 0, 0, 0.55);
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-bottom: 18px;
+      margin-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text);
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 13.5px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand:hover {
+      opacity: 0.9;
+    }
+
+    .brand-ext {
+      color: var(--text-dim);
+      font-weight: 500;
+    }
+
+    .license-pill {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 2px 9px;
+      white-space: nowrap;
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .lead {
+      margin: 0 0 22px;
+      font-size: 13.5px;
+      color: var(--text-dim);
+    }
+
+    section {
+      margin: 0 0 18px;
+    }
+
+    section:last-of-type {
+      margin-bottom: 0;
+    }
+
+    h2 {
+      margin: 0 0 4px;
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--text-dim);
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 1px 5px;
+    }
+
+    .footer {
+      margin-top: 24px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .footer a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    .footer a:hover {
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    @media (max-width: 520px) {
+      .card {
+        padding: 22px 20px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <article class="card">
+      <header class="header">
+        <span class="brand">
+          <svg viewBox="0 0 32 32" width="16" height="16" fill="none" aria-hidden="true">
+            <g transform="translate(0 1.5)">
+              <rect x="3" y="10" width="19" height="19" rx="4.5" fill="#FF9E70"/>
+              <rect x="10" y="3" width="19" height="19" rx="4.5" fill="#FD4F00"/>
+              <circle cx="23.4" cy="8.6" r="2.6" fill="#FFFFFF"/>
+            </g>
+          </svg>
+          <span>phx<span class="brand-ext">.page</span></span>
+        </span>
+        <span class="license-pill">Apache-2.0</span>
+      </header>
+
+      <h1>Terms &amp; Disclaimer</h1>
+      <p class="lead">Plain-English terms for <code>phx.page</code> and Live Share (<code>live.phx.page</code>).</p>
+
+      <section>
+        <h2>1. What phx.page is</h2>
+        <p><code>phx.page</code> is an open-source, zero-account, zero-analytics browser sandbox for Phoenix and Elixir. Code runs locally inside your browser, and Live Share links (<code>live.phx.page</code>) stream previews peer-to-peer directly from the host's browser tab.</p>
+      </section>
+
+      <section>
+        <h2>2. Acceptable Use</h2>
+        <p>Do not use <code>phx.page</code> or Live Share for phishing, credential harvesting, impersonation, fraud, malware, or any illegal content.</p>
+      </section>
+
+      <section>
+        <h2>3. User-Hosted Previews &amp; Trademarks</h2>
+        <p>Shared previews are controlled solely by the person who shared the link and are not reviewed, hosted, or endorsed by <code>phx.page</code>. <code>phx.page</code> is an independent community project and is not affiliated with or endorsed by the Phoenix Framework, Dashbit, or Elixir teams.</p>
+      </section>
+
+      <section>
+        <h2>4. Ephemeral &amp; As-Is</h2>
+        <p>This software is provided "as is" under the Apache-2.0 license with no warranty of any kind. Browser VM state is ephemeral; export any files you want to keep.</p>
+      </section>
+
+      <section>
+        <h2>5. Abuse &amp; Disconnection</h2>
+        <p>Shared rooms are ephemeral and shut down immediately when the host tab closes or stops sharing. Avoid entering sensitive passwords or credentials into untrusted previews.</p>
+      </section>
+
+      <footer class="footer">
+        <span>Zero accounts, zero tracking</span>
+        <span style="display:flex;gap:14px;align-items:center;">
+          <a href="https://github.com/cocoa-xu/phx.page" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/cocoa-xu/phx.page/issues/new/choose" target="_blank" rel="noopener noreferrer">Report issue</a>
+        </span>
+      </footer>
+    </article>
+  </main>
+</body>
+</html>

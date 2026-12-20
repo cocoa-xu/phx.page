@@ -1,0 +1,1874 @@
+// ============================================================================
+// Viewer-Side WebRTC P2P Client & Service Worker HostToken Bridge (:4000 ONLY)
+// ============================================================================
+
+import {
+  SHARE_TARGET_PORT,
+  MSG,
+  WS_OP,
+  MAX_HTTP_HEAD_BYTES,
+  MAX_HTTP_RES_BODY_BYTES,
+  MAX_WS_MSG_BYTES,
+  DEFAULT_ICE_SERVERS,
+  ROOM_ID_RE,
+  NONCE_HEX_RE,
+  randomHex,
+  extractDtlsFingerprintFromSdp,
+  buildSignalWsUrl,
+  mergeIceServers,
+  computeAuthProof,
+  verifyAuthProof,
+  computeKnockToken,
+  decodeFrame,
+  encodeChunkedFrames,
+  encodeJsonFrames,
+  decodeJsonPayload,
+  ChunkReassembler,
+  encodeWsChunks,
+  encodeWsCloseChunk,
+  decodeWsClosePayload,
+  createWsFrameReassembler,
+  sendWithBackpressure,
+  sendFramesWithBackpressure,
+  gunzipBytes,
+  validateWsProtocols,
+  validateSharePath,
+  toUint8Array,
+} from "./p2p_protocol.js";
+
+const SW_CLAIM_TIMEOUT_MS = 1500;
+const SW_CLAIM_RELOAD_KEY = "phx_share_sw_claim_reload_ts";
+const SW_CLAIM_RELOAD_WINDOW_MS = 10000;
+const CONNECT_TIMEOUT_MS = 20000;
+const APPROVAL_WAIT_TIMEOUT_MS = 5 * 60 * 1000;
+const HTTP_TIMEOUT_MS = 30000;
+const STATS_POLL_MS = 2000;
+const ETAG_CACHE_MAX_ENTRIES = 64;
+const ETAG_CACHE_MAX_BYTES = 16 * 1024 * 1024;
+const ETAG_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
+const DEFAULT_SHARE_TITLE = "phx.page | Live Preview";
+const INFO_POPOVER_CLOSE_DELAY_MS = 220;
+const REDUNDANT_TITLE_PREFIX_RE = /^phx\.page(?:\s*[|·:\-–—]\s*|\s+|$)/i;
+
+export function sanitizeGuestTitle(rawTitle) {
+  if (typeof rawTitle !== "string" || !rawTitle) return "";
+  let clean = rawTitle
+    .slice(0, 2048)
+    .replace(/[\t\n\v\f\r]+/g, " ")
+    .replace(/[\u0000-\u001F\u007F-\u009F\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  while (REDUNDANT_TITLE_PREFIX_RE.test(clean)) {
+    clean = clean.replace(REDUNDANT_TITLE_PREFIX_RE, "").trim();
+  }
+  if (!clean) return "";
+  return Array.from(clean).slice(0, 72).join("").trim();
+}
+
+export function pruneShareSecretStorage(currentRoomId = null, storage = null) {
+  const store = storage || (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+  if (!store) return;
+  const keepKey = currentRoomId ? `phx_share_k_${currentRoomId}` : null;
+  try {
+    const toRemove = [];
+    for (let i = 0; i < store.length; i++) {
+      const k = store.key(i);
+      if (typeof k === "string" && k.startsWith("phx_share_k_") && k !== keepKey) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      store.removeItem(k);
+    }
+  } catch {}
+}
+
+export function clearRoomSecretStorage(roomId, storage = null) {
+  const store = storage || (typeof globalThis.sessionStorage !== "undefined" ? globalThis.sessionStorage : null);
+  if (!store || !roomId) return;
+  try {
+    store.removeItem(`phx_share_k_${roomId}`);
+  } catch {}
+}
+
+const utf8Enc = new TextEncoder();
+const utf8Dec = new TextDecoder();
+
+function defaultSignalUrl() {
+  const cfg = (typeof window !== "undefined" && window.__PHX_CONFIG__) || {};
+  if (typeof cfg.signalUrl === "string" && cfg.signalUrl.trim()) {
+    return cfg.signalUrl.trim();
+  }
+  if (typeof window === "undefined" || !window.location) {
+    throw new Error("signalUrl is required outside a browser window");
+  }
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  return `${proto}//${window.location.host}/__signal`;
+}
+
+export function parseShareLocation(loc) {
+  const pathname = String(loc?.pathname || "");
+  const search = String(loc?.search || "");
+  const hash = String(loc?.hash || "");
+  let roomId = "";
+  const pathMatch = /^\/s\/([^/?#]+)\/?$/.exec(pathname);
+  if (pathMatch) {
+    try {
+      roomId = decodeURIComponent(pathMatch[1]).trim();
+    } catch {
+      roomId = "";
+    }
+  }
+  if (!roomId) {
+    const searchParams = new URLSearchParams(search);
+    roomId = (searchParams.get("room") || "").trim();
+  }
+  const hashParams = new URLSearchParams(hash.replace(/^#/, ""));
+  const secret = (hashParams.get("k") || "").trim();
+  return { roomId, secret };
+}
+
+function getHeader(headers, targetLower) {
+  if (!Array.isArray(headers)) return null;
+  for (const pair of headers) {
+    if (Array.isArray(pair) && typeof pair[0] === "string" && pair[0].toLowerCase() === targetLower) {
+      return String(pair[1] ?? "");
+    }
+  }
+  return null;
+}
+
+function rejectWsClientPort(clientPort, reason, code = 1008) {
+  try {
+    clientPort.postMessage({ type: "error", message: reason });
+    clientPort.postMessage({ type: "close", code, reason, wasClean: false });
+    clientPort.close();
+  } catch {}
+}
+
+class EtagCache {
+  constructor() {
+    this.entries = new Map(); // path -> { etag, status, statusText, headers, body: Uint8Array }
+    this.totalBytes = 0;
+  }
+
+  get(path) {
+    const entry = this.entries.get(path);
+    if (!entry) return null;
+    this.entries.delete(path);
+    this.entries.set(path, entry);
+    return entry;
+  }
+
+  set(path, entry) {
+    if (!entry || !entry.etag || !entry.body) return;
+    const size = entry.body.byteLength;
+    if (size > ETAG_CACHE_MAX_ENTRY_BYTES) return;
+    if (this.entries.has(path)) {
+      this.totalBytes -= this.entries.get(path).body.byteLength;
+      this.entries.delete(path);
+    }
+    this.entries.set(path, entry);
+    this.totalBytes += size;
+    while (this.entries.size > ETAG_CACHE_MAX_ENTRIES || this.totalBytes > ETAG_CACHE_MAX_BYTES) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      this.totalBytes -= oldest.body.byteLength;
+    }
+  }
+
+  clear() {
+    this.entries.clear();
+    this.totalBytes = 0;
+  }
+}
+
+export function createP2pViewerClient({
+  roomId,
+  secret,
+  signalUrl = null,
+  iceServers = null,
+  onStateChange = null,
+  onStats = null,
+  WebSocketImpl = null,
+  RTCPeerConnectionImpl = null,
+  connectTimeoutMs = CONNECT_TIMEOUT_MS,
+  storage = null,
+} = {}) {
+  const WsCtor = WebSocketImpl || globalThis.WebSocket;
+  const PcCtor = RTCPeerConnectionImpl || globalThis.RTCPeerConnection;
+  const baseIceServers = mergeIceServers(iceServers, DEFAULT_ICE_SERVERS);
+  let activeIceServers = baseIceServers;
+
+  let state = "idle"; // "idle" | "connecting" | "authenticating" | "live" | "reconnecting" | "offline" | "error"
+  let error = null;
+  let mode = null;
+  let rttMs = null;
+
+  let signalWs = null;
+  let pc = null;
+  let ctrlDc = null;
+  let httpDc = null;
+  let authenticated = false;
+  let pendingAuth = null;
+  let closed = false;
+  let sessionEpoch = 0;
+  let offerReceived = false;
+  let remoteDescSet = false;
+  const pendingCandidates = [];
+
+  let nextStreamId = 1;
+  let nextWsId = 1;
+  let statsTimer = null;
+  let connectTimer = null;
+  let signalSettleTimer = null;
+  let connectResolve = null;
+  let connectReject = null;
+
+  const ctrlReassemblers = new Map();
+  const pendingHttp = new Map(); // streamId -> { resolve, reject, timer, headReasm, bodyReasm, head, cacheHit, path, method }
+  const activeWsCleanups = new Set();
+  const etagCache = new EtagCache();
+
+  function clearConnectTimer() {
+    if (connectTimer) {
+      clearTimeout(connectTimer);
+      connectTimer = null;
+    }
+  }
+
+  function getState() {
+    return { state, mode, rttMs, error };
+  }
+
+  function setState(nextState, nextError = null) {
+    state = nextState;
+    error = nextError;
+    try {
+      onStateChange?.(getState());
+    } catch {}
+  }
+
+  function emitStats(nextMode, nextRttMs) {
+    mode = nextMode;
+    rttMs = nextRttMs;
+    try {
+      onStats?.({ mode, rttMs });
+    } catch {}
+  }
+
+  function sendSignal(obj) {
+    if (!signalWs || signalWs.readyState !== 1) return false;
+    try {
+      signalWs.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function maybeMarkLive() {
+    if (closed || !authenticated) return;
+    if (!httpDc || httpDc.readyState !== "open") return;
+    clearConnectTimer();
+    if (state !== "live") {
+      setState("live", null);
+      startStatsPolling();
+    }
+    if (signalWs && !signalSettleTimer) {
+      // Allow a brief window for late trickle-ICE candidates, then release the DO signaling slot.
+      signalSettleTimer = setTimeout(() => {
+        signalSettleTimer = null;
+        if (closed || !authenticated) return;
+        const ws = signalWs;
+        signalWs = null;
+        try {
+          ws?.close(1000, "p2p-live");
+        } catch {}
+      }, 3000);
+      signalSettleTimer.unref?.();
+    }
+    if (connectResolve) {
+      const res = connectResolve;
+      connectResolve = null;
+      connectReject = null;
+      res();
+    }
+  }
+
+  function failAllPending(reason) {
+    for (const [streamId, entry] of Array.from(pendingHttp.entries())) {
+      clearTimeout(entry.timer);
+      pendingHttp.delete(streamId);
+      entry.reject(new Error(reason));
+    }
+    for (const closeFn of Array.from(activeWsCleanups)) {
+      try {
+        closeFn(1006, reason);
+      } catch {}
+    }
+    activeWsCleanups.clear();
+  }
+
+  function teardown(nextState, reason, { authFailed = false } = {}) {
+    if (closed) return;
+    closed = true;
+    sessionEpoch += 1;
+    authenticated = false;
+    pendingAuth = null;
+    offerReceived = false;
+    clearConnectTimer();
+    if (authFailed) {
+      clearRoomSecretStorage(roomId, storage);
+    }
+    if (statsTimer) {
+      clearInterval(statsTimer);
+      statsTimer = null;
+    }
+    if (signalSettleTimer) {
+      clearTimeout(signalSettleTimer);
+      signalSettleTimer = null;
+    }
+    failAllPending(reason || "Connection closed");
+
+    try { ctrlDc?.close(); } catch {}
+    try { httpDc?.close(); } catch {}
+    try { pc?.close(); } catch {}
+    try { signalWs?.close(); } catch {}
+    ctrlDc = null;
+    httpDc = null;
+    pc = null;
+    signalWs = null;
+
+    setState(nextState, reason || null);
+    if (connectReject) {
+      const rej = connectReject;
+      connectResolve = null;
+      connectReject = null;
+      rej(new Error(reason || "Connection failed"));
+    }
+  }
+
+  async function pollStatsOnce() {
+    if (closed || !pc || state !== "live") return;
+    let nextMode = mode;
+    let nextRtt = rttMs;
+    try {
+      if (typeof pc.getStats === "function") {
+        const report = await pc.getStats();
+        let activePair = null;
+        let selectedPairId = null;
+        const candidates = new Map();
+
+        report.forEach((stat) => {
+          if (stat.type === "transport" && stat.selectedCandidatePairId) {
+            selectedPairId = stat.selectedCandidatePairId;
+          } else if (stat.type === "local-candidate" || stat.type === "remote-candidate") {
+            candidates.set(stat.id, stat);
+          }
+        });
+
+        report.forEach((stat) => {
+          if (stat.type !== "candidate-pair") return;
+          if (selectedPairId && stat.id === selectedPairId) {
+            activePair = stat;
+          } else if (!activePair && stat.state === "succeeded" && stat.nominated) {
+            activePair = stat;
+          } else if (!activePair && stat.state === "succeeded") {
+            activePair = stat;
+          }
+        });
+
+        if (activePair) {
+          if (typeof activePair.currentRoundTripTime === "number" && Number.isFinite(activePair.currentRoundTripTime)) {
+            nextRtt = Math.max(0, Math.round(activePair.currentRoundTripTime * 1000));
+          }
+          const local = candidates.get(activePair.localCandidateId);
+          const remote = candidates.get(activePair.remoteCandidateId);
+          if (local || remote) {
+            const lt = local?.candidateType;
+            const rt = remote?.candidateType;
+            if (lt === "relay" || rt === "relay") nextMode = "Relay";
+            else if (lt === "host" && rt === "host") nextMode = "LAN";
+            else nextMode = "P2P Direct";
+          }
+        }
+      }
+    } catch {}
+
+    // Fallback RTT probe via ctrl PING/PONG if getStats() lacked currentRoundTripTime
+    if (nextRtt === null && ctrlDc && ctrlDc.readyState === "open" && authenticated) {
+      const pingFrames = encodeJsonFrames(MSG.PING, 0, { ts: Date.now() });
+      sendFramesWithBackpressure(ctrlDc, pingFrames).catch(() => {});
+    }
+
+    emitStats(nextMode || "P2P Direct", nextRtt);
+  }
+
+  function startStatsPolling() {
+    if (statsTimer) clearInterval(statsTimer);
+    void pollStatsOnce();
+    statsTimer = setInterval(() => {
+      void pollStatsOnce();
+    }, STATS_POLL_MS);
+    statsTimer.unref?.();
+  }
+
+  async function handleCtrlFrame(raw) {
+    if (closed) return;
+    const frame = decodeFrame(raw);
+    if (frame.streamId !== 0) {
+      throw new Error("Control frame must use streamId=0");
+    }
+
+    if (!authenticated) {
+      if (
+        frame.type !== MSG.AUTH_CHALLENGE &&
+        frame.type !== MSG.AUTH_OK &&
+        frame.type !== MSG.AUTH_FAIL
+      ) {
+        throw new Error(`Unexpected pre-auth ctrl frame type: ${frame.type}`);
+      }
+    } else if (frame.type !== MSG.PONG) {
+      throw new Error(`Unexpected post-auth ctrl frame type: ${frame.type}`);
+    }
+
+    let reasm = ctrlReassemblers.get(frame.type);
+    if (!reasm) {
+      reasm = new ChunkReassembler(16 * 1024);
+      ctrlReassemblers.set(frame.type, reasm);
+    }
+    const full = reasm.push(frame.payload, frame.fin);
+    if (!full) return;
+    ctrlReassemblers.delete(frame.type);
+
+    const payload = decodeJsonPayload(full);
+
+    if (frame.type === MSG.AUTH_CHALLENGE) {
+      if (authenticated || pendingAuth) {
+        teardown("error", "Host sent duplicate authentication challenge", { authFailed: true });
+        return;
+      }
+      if (payload?.type !== undefined && payload.type !== "auth-challenge") {
+        teardown("error", "Host sent invalid authentication challenge", { authFailed: true });
+        return;
+      }
+      const hostNonce = typeof payload?.hostNonce === "string" ? payload.hostNonce : "";
+      if (!NONCE_HEX_RE.test(hostNonce)) {
+        teardown("error", "Host sent invalid authentication challenge", { authFailed: true });
+        return;
+      }
+      const viewerDtlsFp = extractDtlsFingerprintFromSdp(pc?.localDescription?.sdp);
+      const hostDtlsFp = extractDtlsFingerprintFromSdp(pc?.remoteDescription?.sdp);
+      if (!viewerDtlsFp || !hostDtlsFp) {
+        teardown("error", "Authentication failed (missing WebRTC DTLS fingerprint)", { authFailed: true });
+        return;
+      }
+
+      setState("authenticating", null);
+      const viewerNonce = randomHex(32);
+      pendingAuth = { hostNonce, viewerNonce, hostDtlsFp, viewerDtlsFp };
+      const viewerProof = await computeAuthProof(secret, {
+        roomId,
+        hostNonce,
+        viewerNonce,
+        hostDtlsFp,
+        viewerDtlsFp,
+        role: "viewer",
+      });
+      if (closed) return;
+      const respFrames = encodeJsonFrames(MSG.AUTH_RESPONSE, 0, {
+        type: "auth-response",
+        viewerNonce,
+        proof: viewerProof,
+      });
+      await sendFramesWithBackpressure(ctrlDc, respFrames);
+      return;
+    }
+
+    if (frame.type === MSG.AUTH_OK) {
+      const authCtx = pendingAuth;
+      pendingAuth = null;
+      if (!authCtx || authenticated) {
+        teardown(
+          "error",
+          "Authentication failed, remote host does not match share link (possible room hijack or MITM)",
+          { authFailed: true }
+        );
+        return;
+      }
+      if (payload?.type !== undefined && payload.type !== "auth-ok") {
+        teardown(
+          "error",
+          "Authentication failed, remote host does not match share link (possible room hijack or MITM)",
+          { authFailed: true }
+        );
+        return;
+      }
+      const hostProof = typeof payload?.hostProof === "string" ? payload.hostProof : "";
+      const currentViewerFp = extractDtlsFingerprintFromSdp(pc?.localDescription?.sdp);
+      const currentHostFp = extractDtlsFingerprintFromSdp(pc?.remoteDescription?.sdp);
+      const fpStable =
+        Boolean(currentViewerFp && currentHostFp) &&
+        currentViewerFp === authCtx.viewerDtlsFp &&
+        currentHostFp === authCtx.hostDtlsFp;
+
+      // Mutual authentication + DTLS channel binding: verify host matches BOTH secret AND exact DTLS endpoints
+      const hostValid =
+        fpStable &&
+        (await verifyAuthProof(
+          secret,
+          {
+            roomId,
+            hostNonce: authCtx.hostNonce,
+            viewerNonce: authCtx.viewerNonce,
+            hostDtlsFp: authCtx.hostDtlsFp,
+            viewerDtlsFp: authCtx.viewerDtlsFp,
+            role: "host",
+          },
+          hostProof
+        ));
+      if (closed) return;
+      if (!hostValid) {
+        teardown(
+          "error",
+          "Authentication failed, remote host does not match share link (possible room hijack or MITM)",
+          { authFailed: true }
+        );
+        return;
+      }
+      authenticated = true;
+      maybeMarkLive();
+      return;
+    }
+
+    if (frame.type === MSG.AUTH_FAIL) {
+      teardown("error", payload?.reason || "Authentication rejected by host", { authFailed: true });
+      return;
+    }
+
+    if (frame.type === MSG.PONG) {
+      if (typeof payload?.ts === "number") {
+        const delta = Math.max(0, Date.now() - payload.ts);
+        emitStats(mode || "P2P Direct", delta);
+      }
+      return;
+    }
+  }
+
+  async function handleHttpFrame(raw) {
+    if (closed || !authenticated) return;
+    const frame = decodeFrame(raw);
+    const { type, fin, streamId, payload } = frame;
+    const entry = pendingHttp.get(streamId);
+    if (!entry) return;
+
+    if (type === MSG.HTTP_ERR) {
+      let errReasm = entry.errReasm;
+      if (!errReasm) {
+        errReasm = new ChunkReassembler(16 * 1024);
+        entry.errReasm = errReasm;
+      }
+      const full = errReasm.push(payload, fin);
+      if (!full) return;
+      clearTimeout(entry.timer);
+      pendingHttp.delete(streamId);
+      let errObj = null;
+      try {
+        errObj = decodeJsonPayload(full);
+      } catch {}
+      const status = Number(errObj?.status) || 502;
+      const message = String(errObj?.message || "Host request error");
+      // Return HTTP-level 4xx (like 403 Forbidden / 429) cleanly as an HTTP Response
+      if (status >= 400 && status < 500) {
+        entry.resolve({
+          status,
+          statusText: status === 403 ? "Forbidden" : "Error",
+          headers: [["Content-Type", "text/plain; charset=utf-8"]],
+          body: utf8Enc.encode(message),
+        });
+      } else {
+        entry.reject(new Error(`HTTP ${status} (${message})`));
+      }
+      return;
+    }
+
+    if (type === MSG.HTTP_RES_HEAD) {
+      if (!entry.headReasm) {
+        entry.headReasm = new ChunkReassembler(MAX_HTTP_HEAD_BYTES);
+      }
+      const full = entry.headReasm.push(payload, fin);
+      if (!full) return;
+      entry.headReasm = null;
+      entry.head = decodeJsonPayload(full);
+      entry.bodyReasm = new ChunkReassembler(MAX_HTTP_RES_BODY_BYTES);
+      return;
+    }
+
+    if (type === MSG.HTTP_RES_BODY) {
+      if (!entry.head || !entry.bodyReasm) {
+        clearTimeout(entry.timer);
+        pendingHttp.delete(streamId);
+        entry.reject(new Error("Received HTTP_RES_BODY before HTTP_RES_HEAD"));
+        return;
+      }
+      let fullBody;
+      try {
+        fullBody = entry.bodyReasm.push(payload, fin);
+      } catch (err) {
+        clearTimeout(entry.timer);
+        pendingHttp.delete(streamId);
+        entry.reject(err);
+        return;
+      }
+      if (!fullBody) return;
+
+      clearTimeout(entry.timer);
+      pendingHttp.delete(streamId);
+
+      try {
+        let finalBody = fullBody;
+        if (entry.head.compressed === "gzip" && fullBody.byteLength > 0) {
+          finalBody = await gunzipBytes(fullBody, MAX_HTTP_RES_BODY_BYTES);
+        }
+
+        const status = Number(entry.head.status) || 200;
+        const statusText = String(entry.head.statusText || "");
+        const headers = Array.isArray(entry.head.headers) ? entry.head.headers : [];
+
+        // Transparent ETag 304 hit from viewer cache
+        if (status === 304 && entry.cacheHit) {
+          const cachedCopy = new Uint8Array(entry.cacheHit.body.byteLength);
+          cachedCopy.set(entry.cacheHit.body);
+          entry.resolve({
+            status: entry.cacheHit.status,
+            statusText: entry.cacheHit.statusText,
+            headers: entry.cacheHit.headers,
+            body: cachedCopy,
+          });
+          return;
+        }
+
+        // Populate ETag cache for cacheable GET 200 responses
+        if (entry.method === "GET" && status === 200) {
+          const etag = getHeader(headers, "etag");
+          const cacheCtrl = (getHeader(headers, "cache-control") || "").toLowerCase();
+          if (etag && !cacheCtrl.includes("no-store")) {
+            const cachedCopy = new Uint8Array(finalBody.byteLength);
+            cachedCopy.set(finalBody);
+            etagCache.set(entry.path, {
+              etag,
+              status,
+              statusText,
+              headers,
+              body: cachedCopy,
+            });
+          }
+        }
+
+        entry.resolve({ status, statusText, headers, body: finalBody });
+      } catch (err) {
+        entry.reject(err);
+      }
+    }
+  }
+
+  function ensurePeerConnection() {
+    if (pc || closed) return pc;
+    const myEpoch = sessionEpoch;
+    const createdPc = new PcCtor({ iceServers: activeIceServers });
+    pc = createdPc;
+
+    createdPc.onicecandidate = (ev) => {
+      if (closed || myEpoch !== sessionEpoch || pc !== createdPc || !ev || !ev.candidate) return;
+      const cand = typeof ev.candidate.toJSON === "function" ? ev.candidate.toJSON() : ev.candidate;
+      sendSignal({
+        type: "signal",
+        to: "host",
+        payload: { type: "candidate", candidate: cand },
+      });
+    };
+
+    createdPc.oniceconnectionstatechange = () => {
+      if (closed || myEpoch !== sessionEpoch || pc !== createdPc) return;
+      const st = createdPc.iceConnectionState;
+      if (st === "disconnected") {
+        if (authenticated) setState("reconnecting", "Connection interrupted, reconnecting");
+      } else if (st === "connected" || st === "completed") {
+        if (authenticated && state === "reconnecting") setState("live", null);
+      } else if (st === "failed" || st === "closed") {
+        teardown("offline", "Peer connection lost");
+      }
+    };
+
+    createdPc.onconnectionstatechange = () => {
+      if (closed || myEpoch !== sessionEpoch || pc !== createdPc) return;
+      const st = createdPc.connectionState;
+      if (st === "failed" || st === "closed") {
+        teardown("offline", "Host connection closed");
+      }
+    };
+
+    createdPc.ondatachannel = (ev) => {
+      const dc = ev?.channel;
+      if (!dc || closed || myEpoch !== sessionEpoch || pc !== createdPc) return;
+      dc.binaryType = "arraybuffer";
+
+      if (dc.label === "ctrl") {
+        if (ctrlDc) {
+          try { dc.close(); } catch {}
+          return;
+        }
+        ctrlDc = dc;
+        dc.onmessage = (msgEv) => {
+          if (closed || myEpoch !== sessionEpoch || ctrlDc !== dc) return;
+          handleCtrlFrame(msgEv.data).catch((err) => {
+            if (closed || myEpoch !== sessionEpoch || ctrlDc !== dc) return;
+            teardown("error", `Control protocol error (${err?.message || err})`);
+          });
+        };
+        dc.onclose = () => {
+          if (!closed && myEpoch === sessionEpoch && ctrlDc === dc) {
+            teardown("offline", "Host disconnected");
+          }
+        };
+        return;
+      }
+
+      if (dc.label === "http") {
+        if (httpDc) {
+          try { dc.close(); } catch {}
+          return;
+        }
+        httpDc = dc;
+        dc.onopen = () => {
+          if (closed || myEpoch !== sessionEpoch || httpDc !== dc) return;
+          maybeMarkLive();
+        };
+        dc.onmessage = (msgEv) => {
+          if (closed || myEpoch !== sessionEpoch || httpDc !== dc) return;
+          handleHttpFrame(msgEv.data).catch(() => {});
+        };
+        dc.onclose = () => {
+          if (!closed && myEpoch === sessionEpoch && httpDc === dc) {
+            teardown("offline", "Host HTTP channel closed");
+          }
+        };
+        if (dc.readyState === "open") maybeMarkLive();
+        return;
+      }
+
+      try { dc.close(); } catch {}
+    };
+    return createdPc;
+  }
+
+  async function handleIncomingSignal(payload, myEpoch = sessionEpoch) {
+    if (closed || myEpoch !== sessionEpoch || !payload || typeof payload !== "object") return;
+    if (payload.type === "approval-pending") {
+      if (authenticated || offerReceived || remoteDescSet || state === "waiting_approval") return;
+      clearConnectTimer();
+      connectTimer = setTimeout(() => {
+        connectTimer = null;
+        if (!closed && myEpoch === sessionEpoch && state === "waiting_approval") {
+          teardown("offline", "Timed out waiting for host approval");
+        }
+      }, APPROVAL_WAIT_TIMEOUT_MS);
+      setState("waiting_approval", null);
+      return;
+    }
+    if (payload.type === "approval-denied") {
+      if (authenticated) return;
+      teardown("denied", "The host declined this join request");
+      return;
+    }
+    if (payload.type === "candidate" && payload.candidate) {
+      if (!remoteDescSet) {
+        if (pendingCandidates.length < 128) pendingCandidates.push(payload.candidate);
+        return;
+      }
+      if (!pc) return;
+      await pc.addIceCandidate(payload.candidate).catch(() => {});
+      return;
+    }
+    if (payload.type !== "offer") {
+      return;
+    }
+    if (state === "waiting_approval") {
+      clearConnectTimer();
+      if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
+        connectTimer = setTimeout(() => {
+          connectTimer = null;
+          if (!closed && myEpoch === sessionEpoch && state !== "live") {
+            teardown("offline", "Timed out connecting to host");
+          }
+        }, connectTimeoutMs);
+      }
+      setState("connecting", null);
+    }
+    ensurePeerConnection();
+    if (!pc) return;
+    try {
+      if (offerReceived || remoteDescSet || authenticated) {
+        teardown("error", "Unexpected renegotiation offer");
+        return;
+      }
+      if (typeof payload.sdp !== "string" || !extractDtlsFingerprintFromSdp(payload.sdp)) {
+        teardown("error", "Host offer missing valid SHA-256 DTLS fingerprint");
+        return;
+      }
+      offerReceived = true;
+      await pc.setRemoteDescription({ type: "offer", sdp: payload.sdp });
+      if (closed || myEpoch !== sessionEpoch || !pc) return;
+      remoteDescSet = true;
+      const queued = pendingCandidates.splice(0);
+      for (const cand of queued) {
+        if (closed || myEpoch !== sessionEpoch || !pc) return;
+        await pc.addIceCandidate(cand).catch(() => {});
+      }
+      if (closed || myEpoch !== sessionEpoch || !pc) return;
+      const answer = await pc.createAnswer();
+      if (closed || myEpoch !== sessionEpoch || !pc) return;
+      await pc.setLocalDescription(answer);
+      if (closed || myEpoch !== sessionEpoch || !pc) return;
+      sendSignal({
+        type: "signal",
+        to: "host",
+        payload: { type: "answer", sdp: pc.localDescription?.sdp || answer.sdp },
+      });
+    } catch (err) {
+      if (closed || myEpoch !== sessionEpoch) return;
+      teardown("error", `WebRTC negotiation failed (${err?.message || err})`);
+    }
+  }
+
+  function connect() {
+    if (!ROOM_ID_RE.test(String(roomId || ""))) {
+      const err = new Error("Invalid share room ID");
+      setState("error", err.message);
+      return Promise.reject(err);
+    }
+    if (typeof secret !== "string" || secret.length < 16) {
+      clearRoomSecretStorage(roomId, storage);
+      const err = new Error("Missing or invalid share secret");
+      setState("error", err.message);
+      return Promise.reject(err);
+    }
+
+    // Detach handlers and tear down any prior in-flight/live session cleanly before starting a fresh epoch
+    if (ctrlDc) {
+      ctrlDc.onopen = null;
+      ctrlDc.onmessage = null;
+      ctrlDc.onclose = null;
+      try { ctrlDc.close(); } catch {}
+    }
+    if (httpDc) {
+      httpDc.onopen = null;
+      httpDc.onmessage = null;
+      httpDc.onclose = null;
+      try { httpDc.close(); } catch {}
+    }
+    if (pc) {
+      pc.onicecandidate = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      pc.ondatachannel = null;
+      try { pc.close(); } catch {}
+    }
+    if (signalWs) {
+      signalWs.onopen = null;
+      signalWs.onmessage = null;
+      signalWs.onerror = null;
+      signalWs.onclose = null;
+      try { signalWs.close(); } catch {}
+    }
+    if (connectReject) {
+      const prevRej = connectReject;
+      connectResolve = null;
+      connectReject = null;
+      prevRej(new Error("Superseded by reconnect"));
+    }
+
+    sessionEpoch += 1;
+    const myEpoch = sessionEpoch;
+    closed = false;
+    authenticated = false;
+    pendingAuth = null;
+    offerReceived = false;
+    remoteDescSet = false;
+    pendingCandidates.length = 0;
+    clearConnectTimer();
+    pc = null;
+    ctrlDc = null;
+    httpDc = null;
+    signalWs = null;
+    activeIceServers = baseIceServers;
+    setState("connecting", null);
+
+    let targetSignalUrl;
+    try {
+      targetSignalUrl = buildSignalWsUrl(signalUrl || defaultSignalUrl(), {
+        roomId,
+        role: "viewer",
+      });
+    } catch (err) {
+      const msg = err?.message || "Invalid signaling URL";
+      teardown("error", msg);
+      return Promise.reject(new Error(msg));
+    }
+
+    return new Promise((resolve, reject) => {
+      connectResolve = resolve;
+      connectReject = reject;
+
+      if (Number.isFinite(connectTimeoutMs) && connectTimeoutMs > 0) {
+        connectTimer = setTimeout(() => {
+          connectTimer = null;
+          if (!closed && myEpoch === sessionEpoch && state !== "live") {
+            teardown("offline", "Timed out connecting to host");
+          }
+        }, connectTimeoutMs);
+      }
+
+      let ws;
+      try {
+        ws = new WsCtor(targetSignalUrl);
+      } catch (err) {
+        teardown("error", `Unable to open signaling socket (${err?.message || err})`);
+        return;
+      }
+      signalWs = ws;
+
+      ws.onopen = () => {
+        if (closed || myEpoch !== sessionEpoch || signalWs !== ws) {
+          try { ws.close(); } catch {}
+          return;
+        }
+        void (async () => {
+          try {
+            const knockToken = await computeKnockToken(secret, roomId);
+            if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
+            sendSignal({ type: "viewer-join", roomId, knockToken });
+          } catch (err) {
+            if (!closed && myEpoch === sessionEpoch) {
+              teardown("error", `Failed to prepare join request (${err?.message || err})`);
+            }
+          }
+        })();
+      };
+
+      ws.onmessage = (ev) => {
+        if (closed || myEpoch !== sessionEpoch || signalWs !== ws) return;
+        let msg;
+        try {
+          msg = JSON.parse(String(ev.data));
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== "object") return;
+
+        if (msg.type === "joined") {
+          if (msg.iceServers) {
+            activeIceServers = mergeIceServers(msg.iceServers, baseIceServers);
+          }
+          return;
+        }
+
+        if (msg.type === "signal" && msg.from === "host") {
+          if (msg.iceServers && !pc) {
+            activeIceServers = mergeIceServers(msg.iceServers, activeIceServers);
+          }
+          void handleIncomingSignal(msg.payload, myEpoch);
+          return;
+        }
+
+        if (msg.type === "host-offline") {
+          if (!authenticated && !closed) {
+            teardown("offline", "Host tab closed or stopped sharing");
+          }
+          return;
+        }
+
+        if (msg.type === "error") {
+          if (!authenticated && !closed) {
+            const isOffline = msg.code === "room_not_found";
+            teardown(isOffline ? "offline" : "error", msg.message || msg.code || "Signaling error");
+          }
+          return;
+        }
+      };
+
+      ws.onerror = () => {
+        if (myEpoch !== sessionEpoch || signalWs !== ws) return;
+        if (!authenticated && !closed) {
+          teardown("error", "Unable to reach signaling server");
+        }
+      };
+
+      ws.onclose = () => {
+        if (myEpoch !== sessionEpoch || signalWs !== ws) return;
+        signalWs = null;
+        // Once WebRTC P2P is authenticated & live, signaling WS closing does NOT kill the P2P tunnel!
+        if (!authenticated && !closed) {
+          teardown("offline", "Disconnected from signaling server");
+        }
+      };
+    });
+  }
+
+  async function httpRequest({ method = "GET", path = "/", headers = [], body = null }) {
+    if (closed || !authenticated || !httpDc || httpDc.readyState !== "open") {
+      throw new Error("Live Share P2P tunnel is not connected");
+    }
+
+    const pathCheck = validateSharePath(path);
+    if (!pathCheck.ok) {
+      return {
+        status: 403,
+        statusText: "Forbidden",
+        headers: [["Content-Type", "text/plain; charset=utf-8"]],
+        body: utf8Enc.encode(`Forbidden (${pathCheck.reason})`),
+      };
+    }
+
+    const upperMethod = String(method || "GET").toUpperCase();
+    const outHeaders = Array.isArray(headers) ? headers.map(([k, v]) => [k, v]) : [];
+    let cacheHit = null;
+    if (upperMethod === "GET" && !getHeader(outHeaders, "if-none-match")) {
+      const hit = etagCache.get(pathCheck.path);
+      if (hit) {
+        cacheHit = hit;
+        outHeaders.push(["If-None-Match", hit.etag]);
+      }
+    }
+
+    const bodyBytes = body && body.byteLength ? toUint8Array(body) : null;
+    const hasBody = Boolean(bodyBytes && bodyBytes.byteLength > 0);
+    const streamId = nextStreamId++;
+    if (nextStreamId > 0x7fffffff) nextStreamId = 1;
+
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pendingHttp.delete(streamId)) {
+          if (httpDc && httpDc.readyState === "open") {
+            const abortFrames = encodeJsonFrames(MSG.HTTP_ABORT, streamId, { reason: "timeout" });
+            sendFramesWithBackpressure(httpDc, abortFrames).catch(() => {});
+          }
+          reject(new Error("Timed out waiting for host response"));
+        }
+      }, HTTP_TIMEOUT_MS);
+
+      pendingHttp.set(streamId, {
+        resolve,
+        reject,
+        timer,
+        headReasm: null,
+        bodyReasm: null,
+        errReasm: null,
+        head: null,
+        cacheHit,
+        path: pathCheck.path,
+        method: upperMethod,
+      });
+
+      (async () => {
+        try {
+          const headFrames = encodeJsonFrames(MSG.HTTP_REQ_HEAD, streamId, {
+            method: upperMethod,
+            path: pathCheck.path,
+            headers: outHeaders,
+            hasBody,
+          });
+          await sendFramesWithBackpressure(httpDc, headFrames);
+          if (hasBody) {
+            const bodyFrames = encodeChunkedFrames(MSG.HTTP_REQ_BODY, streamId, bodyBytes);
+            await sendFramesWithBackpressure(httpDc, bodyFrames);
+          }
+        } catch (err) {
+          if (pendingHttp.delete(streamId)) {
+            clearTimeout(timer);
+            reject(err);
+          }
+        }
+      })();
+    });
+  }
+
+  function openWebSocket({ path, protocols = [], clientPort }) {
+    if (!clientPort) return;
+    if (closed || !authenticated || !pc) {
+      rejectWsClientPort(clientPort, "Live Share P2P tunnel is not connected", 1006);
+      return;
+    }
+
+    const pathCheck = validateSharePath(path);
+    if (!pathCheck.ok) {
+      rejectWsClientPort(clientPort, `Forbidden (${pathCheck.reason})`, 1008);
+      return;
+    }
+
+    const validProtos = validateWsProtocols(protocols);
+    if (validProtos === null) {
+      rejectWsClientPort(clientPort, "Invalid WebSocket protocol", 1008);
+      return;
+    }
+
+    const wsId = nextWsId++;
+    const dc = pc.createDataChannel(`ws:${wsId}`, { ordered: true });
+    dc.binaryType = "arraybuffer";
+
+    let wsClosed = false;
+    let wsOpened = false;
+    let sendChain = Promise.resolve();
+    const reassembler = createWsFrameReassembler({ maxMessageBytes: MAX_WS_MSG_BYTES });
+
+    const cleanup = (code = 1006, reason = "", wasClean = false) => {
+      if (wsClosed) return;
+      wsClosed = true;
+      activeWsCleanups.delete(cleanup);
+      reassembler.reset();
+      try {
+        clientPort.postMessage({ type: "close", code, reason, wasClean });
+        clientPort.close();
+      } catch {}
+      try { dc.close(); } catch {}
+    };
+
+    activeWsCleanups.add(cleanup);
+
+    const sendOpenHandshake = () => {
+      if (wsClosed) return;
+      try {
+        dc.send(JSON.stringify({ type: "ws-open", path: pathCheck.path, protocols: validProtos }));
+      } catch {
+        cleanup(1006, "Failed to send ws-open", false);
+      }
+    };
+    if (dc.readyState === "open") sendOpenHandshake();
+    else dc.onopen = sendOpenHandshake;
+
+    dc.onmessage = (ev) => {
+      if (wsClosed) return;
+
+      if (!wsOpened) {
+        if (typeof ev.data !== "string") {
+          cleanup(1002, "Unexpected binary frame before ws-opened", false);
+          return;
+        }
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          cleanup(1002, "Invalid ws-opened JSON", false);
+          return;
+        }
+        if (msg?.type === "ws-opened") {
+          wsOpened = true;
+          clientPort.onmessage = (portEv) => {
+            const m = portEv.data;
+            if (!m || wsClosed) return;
+            if (m.type === "send") {
+              const opcode = m.binary ? WS_OP.BINARY : WS_OP.TEXT;
+              const payloadBytes = m.binary ? toUint8Array(m.data) : utf8Enc.encode(String(m.data));
+              const chunks = encodeWsChunks(opcode, payloadBytes);
+              sendChain = sendChain
+                .then(() => {
+                  if (!wsClosed) return sendFramesWithBackpressure(dc, chunks);
+                })
+                .catch(() => cleanup(1006, "WebSocket send error", false));
+            } else if (m.type === "close") {
+              const code = m.code ?? 1000;
+              const reason = m.reason || "";
+              const closeChunk = encodeWsCloseChunk(code, reason);
+              sendChain = sendChain
+                .then(() => {
+                  if (!wsClosed && dc.readyState === "open") {
+                    return sendWithBackpressure(dc, closeChunk);
+                  }
+                })
+                .catch(() => {})
+                .finally(() => cleanup(code, reason, true));
+            }
+          };
+          clientPort.start?.();
+          clientPort.postMessage({ type: "open", protocol: msg.protocol || "" });
+          return;
+        }
+        if (msg?.type === "ws-close") {
+          cleanup(Number(msg.code) || 1006, String(msg.reason || ""), false);
+          return;
+        }
+        cleanup(1002, "Unexpected WebSocket handshake message", false);
+        return;
+      }
+
+      // Binary frames from Host
+      if (typeof ev.data === "string") {
+        cleanup(1002, "Unexpected text frame on WebSocket DataChannel", false);
+        return;
+      }
+
+      let assembled;
+      try {
+        assembled = reassembler.push(ev.data);
+      } catch (err) {
+        cleanup(typeof err?.wsCode === "number" ? err.wsCode : 1002, String(err?.message || err), false);
+        return;
+      }
+      if (!assembled) return;
+
+      if (assembled.opcode === WS_OP.TEXT) {
+        clientPort.postMessage({
+          type: "message",
+          binary: false,
+          data: utf8Dec.decode(assembled.payload),
+        });
+      } else if (assembled.opcode === WS_OP.BINARY) {
+        const buf =
+          assembled.payload.byteOffset === 0 &&
+          assembled.payload.byteLength === assembled.payload.buffer.byteLength
+            ? assembled.payload.buffer
+            : assembled.payload.buffer.slice(
+                assembled.payload.byteOffset,
+                assembled.payload.byteOffset + assembled.payload.byteLength
+              );
+        clientPort.postMessage({ type: "message", binary: true, data: buf }, [buf]);
+      } else if (assembled.opcode === WS_OP.CLOSE) {
+        const { code, reason } = decodeWsClosePayload(assembled.payload);
+        cleanup(code, reason, true);
+      }
+    };
+
+    dc.onclose = () => cleanup(1006, "WebSocket channel closed", false);
+    dc.onerror = () => cleanup(1006, "WebSocket channel error", false);
+  }
+
+  function disconnect(reason = "Disconnected") {
+    teardown("offline", reason);
+  }
+
+  return {
+    connect,
+    disconnect,
+    httpRequest,
+    openWebSocket,
+    getState,
+  };
+}
+
+// ============================================================================
+// Service Worker Registration & Browser Viewer Shell Controller
+// ============================================================================
+
+async function ensureServiceWorkerReady(swUrl = "/sw.js") {
+  const reg = await navigator.serviceWorker.register(swUrl, { scope: "/" });
+  reg.update().catch(() => {});
+  const readyReg = (await navigator.serviceWorker.ready) || reg;
+  if (!navigator.serviceWorker.controller) {
+    const activeWorker = readyReg?.active || reg?.active || null;
+    const controlled = await new Promise((resolve) => {
+      if (navigator.serviceWorker.controller) {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const finish = (ok) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+        resolve(ok);
+      };
+      const onControllerChange = () => {
+        if (navigator.serviceWorker.controller) finish(true);
+      };
+      navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+      const timer = setTimeout(
+        () => finish(Boolean(navigator.serviceWorker.controller)),
+        SW_CLAIM_TIMEOUT_MS
+      );
+      if (activeWorker && typeof activeWorker.postMessage === "function") {
+        try {
+          activeWorker.postMessage({ type: "phx-claim" });
+        } catch {}
+      }
+    });
+
+    if (!controlled && !navigator.serviceWorker.controller) {
+      const now = Date.now();
+      let recentlyReloaded = false;
+      try {
+        const prev = Number(sessionStorage.getItem(SW_CLAIM_RELOAD_KEY) || "0");
+        if (Number.isFinite(prev) && prev > 0 && now - prev < SW_CLAIM_RELOAD_WINDOW_MS) {
+          recentlyReloaded = true;
+        }
+      } catch {}
+
+      if (!recentlyReloaded) {
+        let recorded = false;
+        try {
+          sessionStorage.setItem(SW_CLAIM_RELOAD_KEY, String(now));
+          recorded = true;
+        } catch {}
+        if (recorded) {
+          window.location.reload();
+          return new Promise(() => {});
+        }
+      }
+
+      throw new Error(
+        "Service Worker control could not be acquired. Please reload the page normally (not Shift+Reload)."
+      );
+    }
+  }
+  return reg;
+}
+
+function bootShareViewerPage() {
+  const hairlineBar = document.getElementById("hairline-bar");
+  const statusDot = document.getElementById("status-dot");
+  const statusText = document.getElementById("status-text");
+  const modeBadge = document.getElementById("mode-badge");
+  const rttBadge = document.getElementById("rtt-badge");
+  const reloadBtn = document.getElementById("reload-btn");
+  const collapseBtn = document.getElementById("collapse-btn");
+  const infoBtn = document.getElementById("info-btn");
+  const infoPopover = document.getElementById("info-popover");
+  const floatingPill = document.getElementById("floating-pill");
+  const pillDot = document.getElementById("pill-dot");
+  const viewerFrame = document.getElementById("viewer-frame");
+  const overlay = document.getElementById("overlay");
+  const overlayDot = document.getElementById("overlay-dot");
+  const overlayTitle = document.getElementById("overlay-title");
+  const overlayDetail = document.getElementById("overlay-detail");
+  const overlayActions = document.getElementById("overlay-actions");
+  const retryBtn = document.getElementById("retry-btn");
+
+  function setDotClass(el, kind) {
+    el.classList.remove("live", "connecting", "offline");
+    el.classList.add(kind);
+  }
+
+  function showOverlay(kind, title, detail, showRetry = false) {
+    setDotClass(overlayDot, kind);
+    overlayTitle.textContent = title;
+    overlayDetail.textContent = detail;
+    overlayActions.classList.toggle("hidden", !showRetry);
+    overlay.classList.remove("hidden");
+  }
+
+  function hideOverlay() {
+    overlay.classList.add("hidden");
+  }
+
+  function resetShareTitle() {
+    document.title = DEFAULT_SHARE_TITLE;
+  }
+
+  function applyGuestTitle(rawTitle) {
+    const clean = sanitizeGuestTitle(rawTitle);
+    document.title = clean ? `phx.page | ${clean}` : DEFAULT_SHARE_TITLE;
+  }
+
+  function updateStatusUI(kind, label) {
+    setDotClass(statusDot, kind);
+    setDotClass(pillDot, kind);
+    statusText.textContent = label;
+    if (floatingPill) {
+      const tip = label ? `Show preview bar (${label})` : "Show preview bar";
+      floatingPill.setAttribute("aria-label", tip);
+      floatingPill.title = tip;
+    }
+  }
+
+  // 1. Parse /s/<roomId> or ?room=<roomId> and #k=... and IMMEDIATELY strip #k= from the URL bar!
+  const parsedLoc = parseShareLocation(window.location);
+  const roomId = parsedLoc.roomId;
+  let secret = parsedLoc.secret;
+
+  if (window.location.hash) {
+    try {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    } catch {}
+  }
+
+  // Prune stale phx_share_k_* keys for other rooms from sessionStorage on boot
+  pruneShareSecretStorage(roomId);
+
+  const secretStorageKey = roomId ? `phx_share_k_${roomId}` : null;
+  if (secret && secretStorageKey) {
+    try {
+      sessionStorage.setItem(secretStorageKey, secret);
+    } catch {}
+  } else if (!secret && secretStorageKey) {
+    try {
+      secret = sessionStorage.getItem(secretStorageKey) || "";
+    } catch {}
+  }
+
+  // Subtle circle-exclamation info popover (desktop hover w/ 220ms grace + mobile tap)
+  let infoOpen = false;
+  let infoPinned = false;
+  let infoOpenedByHoverAt = 0;
+  let infoCloseTimer = null;
+
+  const canHoverPointer = () =>
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+
+  function cancelInfoClose() {
+    if (infoCloseTimer !== null) {
+      clearTimeout(infoCloseTimer);
+      infoCloseTimer = null;
+    }
+  }
+
+  function positionInfoPopover() {
+    if (!infoBtn || !infoPopover || !infoOpen) return;
+    const rect = infoBtn.getBoundingClientRect();
+    const popW = infoPopover.offsetWidth || 260;
+    const maxLeft = Math.max(8, window.innerWidth - popW - 8);
+    const left = Math.round(Math.max(8, Math.min(rect.left, maxLeft)));
+    const top = Math.round(rect.bottom + 6);
+    infoPopover.style.left = `${left}px`;
+    infoPopover.style.top = `${top}px`;
+  }
+
+  function openInfoPopover({ pin = false } = {}) {
+    if (!infoBtn || !infoPopover) return;
+    cancelInfoClose();
+    infoOpen = true;
+    if (pin) infoPinned = true;
+    infoPopover.classList.remove("hidden");
+    infoBtn.setAttribute("aria-expanded", "true");
+    positionInfoPopover();
+  }
+
+  function closeInfoPopover() {
+    cancelInfoClose();
+    if (!infoOpen) return;
+    infoOpen = false;
+    infoPinned = false;
+    infoPopover?.classList.add("hidden");
+    infoBtn?.setAttribute("aria-expanded", "false");
+  }
+
+  function scheduleInfoClose() {
+    if (infoPinned || !infoOpen) return;
+    cancelInfoClose();
+    infoCloseTimer = setTimeout(() => {
+      infoCloseTimer = null;
+      closeInfoPopover();
+    }, INFO_POPOVER_CLOSE_DELAY_MS);
+  }
+
+  infoBtn?.addEventListener("mouseenter", () => {
+    if (!canHoverPointer()) return;
+    cancelInfoClose();
+    if (!infoOpen) {
+      infoOpenedByHoverAt = Date.now();
+      openInfoPopover({ pin: false });
+    }
+  });
+  infoBtn?.addEventListener("mouseleave", () => {
+    if (!canHoverPointer()) return;
+    scheduleInfoClose();
+  });
+  infoPopover?.addEventListener("mouseenter", () => {
+    if (!canHoverPointer()) return;
+    cancelInfoClose();
+  });
+  infoPopover?.addEventListener("mouseleave", () => {
+    if (!canHoverPointer()) return;
+    scheduleInfoClose();
+  });
+  infoBtn?.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if (infoOpen && (infoPinned || Date.now() - infoOpenedByHoverAt > 350)) {
+      closeInfoPopover();
+    } else {
+      openInfoPopover({ pin: true });
+    }
+  });
+  document.addEventListener("pointerdown", (ev) => {
+    if (!infoOpen) return;
+    const target = ev.target;
+    if (infoBtn?.contains(target) || infoPopover?.contains(target)) return;
+    closeInfoPopover();
+  });
+  window.addEventListener("blur", () => {
+    if (infoOpen) closeInfoPopover();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && infoOpen) {
+      closeInfoPopover();
+      infoBtn?.focus();
+    }
+  });
+  window.addEventListener("resize", positionInfoPopover);
+
+  // Collapse / expand subtle top hairline
+  collapseBtn?.addEventListener("click", () => {
+    closeInfoPopover();
+    hairlineBar?.classList.add("collapsed");
+    floatingPill?.classList.remove("hidden");
+  });
+  floatingPill?.addEventListener("click", () => {
+    hairlineBar?.classList.remove("collapsed");
+    floatingPill?.classList.add("hidden");
+  });
+
+  if (!roomId || !ROOM_ID_RE.test(roomId)) {
+    updateStatusUI("offline", "Invalid link");
+    showOverlay("offline", "Invalid share link", "This Live Share URL is missing a valid room identifier.", false);
+    return;
+  }
+
+  if (!secret) {
+    updateStatusUI("offline", "Missing key");
+    showOverlay(
+      "offline",
+      "Share secret missing",
+      "The encryption secret (#k=...) was not found. Please reopen the full share link from the host.",
+      false
+    );
+    return;
+  }
+
+  // 2. Service Worker availability check (e.g. Safari on plain HTTP LAN IP)
+  if (!("serviceWorker" in navigator)) {
+    updateStatusUI("offline", "HTTPS required");
+    showOverlay(
+      "offline",
+      "Service Worker unavailable",
+      "Viewer requires HTTPS or localhost for Service Worker support. Open this share link over HTTPS or localhost.",
+      false
+    );
+    return;
+  }
+
+  // 3. Dedicated viewer hostToken for multi-tab SW isolation
+  const viewerHostToken =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `v_${randomHex(16)}`;
+  window.__PHX_HOST_TOKEN__ = viewerHostToken;
+
+  let activeClient = null;
+  let frameBooted = false;
+  let swPingTimer = null;
+
+  function loadPreviewFrame() {
+    if (!viewerFrame) return;
+    viewerFrame.src = `/?__vm=${SHARE_TARGET_PORT}&__host=${encodeURIComponent(viewerHostToken)}`;
+    frameBooted = true;
+  }
+
+  reloadBtn?.addEventListener("click", () => {
+    if (!activeClient || activeClient.getState().state !== "live") return;
+    try {
+      if (viewerFrame?.contentWindow) {
+        viewerFrame.contentWindow.location.reload();
+        return;
+      }
+    } catch {}
+    loadPreviewFrame();
+  });
+
+  // Wire Service Worker bridge messages (port 4000 ONLY!)
+  const onSwMessage = async (event) => {
+    if (event?.isTrusted !== true) return;
+    if (typeof ServiceWorker !== "undefined" && !(event.source instanceof ServiceWorker)) return;
+    if (event.origin && event.origin !== window.location.origin) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.type === "phx-bridge-probe" || msg.type === "phx-probe-port") {
+      const replyPort = event.ports?.[0];
+      if (replyPort) {
+        try {
+          replyPort.postMessage({ role: "host", hostToken: viewerHostToken });
+          replyPort.close();
+        } catch {}
+      }
+      return;
+    }
+
+    if (msg.type === "phx-http-request") {
+      const replyPort = event.ports?.[0];
+      if (!replyPort) return;
+      try {
+        const targetPort = Number(msg.port);
+        if (targetPort !== SHARE_TARGET_PORT) {
+          replyPort.postMessage({ error: `Port ${targetPort} is not accessible in Live Share` });
+          return;
+        }
+        if (!activeClient) {
+          replyPort.postMessage({ error: "Live Share tunnel not connected" });
+          return;
+        }
+        const res = await activeClient.httpRequest({
+          method: msg.method,
+          path: msg.path,
+          headers: msg.headers,
+          body: msg.body,
+        });
+        const bodyBuf =
+          res.body.byteOffset === 0 && res.body.byteLength === res.body.buffer.byteLength
+            ? res.body.buffer
+            : res.body.buffer.slice(res.body.byteOffset, res.body.byteOffset + res.body.byteLength);
+        replyPort.postMessage(
+          { status: res.status, statusText: res.statusText, headers: res.headers, body: bodyBuf },
+          [bodyBuf]
+        );
+      } catch (err) {
+        try {
+          replyPort.postMessage({ error: String(err?.message || err) });
+        } catch {}
+      } finally {
+        try { replyPort.close(); } catch {}
+      }
+      return;
+    }
+
+    if (msg.type === "phx-ws-open") {
+      const clientPort = event.ports?.[0];
+      if (!clientPort) return;
+      const targetPort = Number(msg.port);
+      if (targetPort !== SHARE_TARGET_PORT) {
+        rejectWsClientPort(clientPort, `Port ${targetPort} is not accessible in Live Share`, 1008);
+        return;
+      }
+      if (!activeClient) {
+        rejectWsClientPort(clientPort, "Live Share tunnel not connected", 1006);
+        return;
+      }
+      activeClient.openWebSocket({
+        path: msg.path,
+        protocols: msg.protocols,
+        clientPort,
+      });
+    }
+  };
+
+  // Wire direct postMessage from ws_shim.js inside #viewer-frame (port 4000 ONLY!)
+  const onWindowMessage = (event) => {
+    if (event?.isTrusted !== true) return;
+    if (event.origin !== window.location.origin) return;
+    const msg = event.data;
+    if (!msg || typeof msg !== "object") return;
+
+    const isValidFrameSource = Boolean(
+      viewerFrame?.contentWindow && event.source === viewerFrame.contentWindow
+    );
+    const hasValidHostToken = Boolean(
+      typeof msg.hostToken === "string" &&
+        typeof viewerHostToken === "string" &&
+        viewerHostToken.length > 0 &&
+        msg.hostToken === viewerHostToken
+    );
+
+    if (msg.type === "phx-title-change") {
+      if (!isValidFrameSource) return;
+      if (Number(msg.port) !== SHARE_TARGET_PORT) return;
+      if (!hasValidHostToken) return;
+      applyGuestTitle(msg.title);
+      return;
+    }
+
+    if (msg.type !== "phx-ws-open") return;
+    const clientPort = event.ports?.[0];
+    if (!clientPort) return;
+
+    if (!isValidFrameSource) {
+      rejectWsClientPort(clientPort, "Unauthorized WebSocket source", 1008);
+      return;
+    }
+    if (!hasValidHostToken) {
+      rejectWsClientPort(clientPort, "Missing or mismatched hostToken", 1008);
+      return;
+    }
+
+    const targetPort = Number(msg.port);
+    if (targetPort !== SHARE_TARGET_PORT) {
+      rejectWsClientPort(clientPort, `Port ${targetPort} is not accessible in Live Share`, 1008);
+      return;
+    }
+    if (!activeClient) {
+      rejectWsClientPort(clientPort, "Live Share tunnel not connected", 1006);
+      return;
+    }
+    activeClient.openWebSocket({
+      path: msg.path,
+      protocols: msg.protocols,
+      clientPort,
+    });
+  };
+
+  let deniedRetryCooldownTimer = null;
+
+  function clearDeniedRetryCooldown() {
+    if (deniedRetryCooldownTimer) {
+      clearTimeout(deniedRetryCooldownTimer);
+      deniedRetryCooldownTimer = null;
+    }
+    if (retryBtn) {
+      retryBtn.disabled = false;
+      retryBtn.textContent = "Retry Connection";
+    }
+  }
+
+  function hideLiveStatsBadges() {
+    modeBadge?.classList.add("hidden");
+    rttBadge?.classList.add("hidden");
+  }
+
+  function connectTunnel() {
+    clearDeniedRetryCooldown();
+    if (activeClient) {
+      const oldClient = activeClient;
+      activeClient = null;
+      oldClient.disconnect("Reconnecting");
+    }
+    frameBooted = false;
+    resetShareTitle();
+    hideLiveStatsBadges();
+
+    updateStatusUI("connecting", "Connecting");
+    showOverlay("connecting", "Connecting to Live Share", "Negotiating encrypted WebRTC DataChannel with host", false);
+
+    const client = createP2pViewerClient({
+      roomId,
+      secret,
+      onStateChange: (st) => {
+        if (activeClient !== client) return;
+        if (st.state !== "live") hideLiveStatsBadges();
+        if (st.state === "connecting") {
+          updateStatusUI("connecting", "Connecting");
+          showOverlay("connecting", "Connecting to Live Share", "Negotiating encrypted WebRTC DataChannel with host", false);
+        } else if (st.state === "waiting_approval") {
+          updateStatusUI("connecting", "Waiting");
+          showOverlay(
+            "connecting",
+            "Waiting for host approval",
+            "The host needs to admit you before the preview loads",
+            false
+          );
+        } else if (st.state === "authenticating") {
+          updateStatusUI("connecting", "Authenticating");
+          showOverlay("connecting", "Authenticating tunnel", "Verifying HMAC-SHA256 shared secret with host", false);
+        } else if (st.state === "live") {
+          updateStatusUI("live", "Live");
+          hideOverlay();
+          if (!frameBooted) loadPreviewFrame();
+        } else if (st.state === "reconnecting") {
+          resetShareTitle();
+          updateStatusUI("connecting", "Reconnecting");
+        } else if (st.state === "denied") {
+          resetShareTitle();
+          updateStatusUI("offline", "Declined");
+          showOverlay(
+            "offline",
+            "Join request declined",
+            st.error || "The host did not admit this session",
+            true
+          );
+          if (retryBtn) {
+            retryBtn.disabled = true;
+            retryBtn.textContent = "Retry in 3s";
+            deniedRetryCooldownTimer = setTimeout(() => {
+              deniedRetryCooldownTimer = null;
+              if (retryBtn) {
+                retryBtn.disabled = false;
+                retryBtn.textContent = "Retry Connection";
+              }
+            }, 3000);
+          }
+        } else if (st.state === "offline") {
+          resetShareTitle();
+          updateStatusUI("offline", "Host offline");
+          showOverlay(
+            "offline",
+            "Host went offline",
+            st.error || "Host tab closed or stopped sharing",
+            true
+          );
+        } else if (st.state === "error") {
+          resetShareTitle();
+          updateStatusUI("offline", "Error");
+          showOverlay(
+            "offline",
+            "Connection failed",
+            st.error || "Unable to connect to the Live Share host",
+            true
+          );
+        }
+      },
+      onStats: ({ mode, rttMs }) => {
+        if (activeClient !== client) return;
+        if (mode && modeBadge) {
+          modeBadge.textContent = mode;
+          modeBadge.classList.remove("hidden", "direct", "relay");
+          modeBadge.classList.add(mode === "Relay" ? "relay" : "direct");
+        }
+        if (typeof rttMs === "number" && Number.isFinite(rttMs) && rttBadge) {
+          rttBadge.textContent = `${rttMs} ms`;
+          rttBadge.classList.remove("hidden");
+        }
+      },
+    });
+
+    activeClient = client;
+    client.connect().catch(() => {});
+  }
+
+  retryBtn?.addEventListener("click", () => {
+    connectTunnel();
+  });
+
+  window.addEventListener("pagehide", () => {
+    if (swPingTimer) clearInterval(swPingTimer);
+    activeClient?.disconnect("Viewer closed");
+  });
+
+  // 4. Boot Service Worker -> Connect WebRTC Tunnel
+  (async () => {
+    try {
+      updateStatusUI("connecting", "Starting SW…");
+      showOverlay("connecting", "Initializing preview bridge…", "Activating local Service Worker for Phoenix live preview.", false);
+      await ensureServiceWorkerReady("/sw.js");
+
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+      navigator.serviceWorker.startMessages?.();
+      window.addEventListener("message", onWindowMessage);
+
+      const registerHost = () => {
+        try {
+          navigator.serviceWorker.controller?.postMessage({
+            type: "phx-bridge-register",
+            hostToken: viewerHostToken,
+          });
+        } catch {}
+      };
+      navigator.serviceWorker.addEventListener("controllerchange", registerHost);
+      registerHost();
+      swPingTimer = setInterval(registerHost, 15000);
+
+      connectTunnel();
+    } catch (err) {
+      updateStatusUI("offline", "SW Error");
+      showOverlay(
+        "offline",
+        "Service Worker error",
+        String(err?.message || err),
+        false
+      );
+    }
+  })();
+}
+
+if (typeof document !== "undefined" && document.getElementById("viewer-frame")) {
+  bootShareViewerPage();
+}
