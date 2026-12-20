@@ -1,0 +1,970 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>phx.page | Browser Sandbox for Phoenix</title>
+  <meta name="description" content="Your browser tab is a Phoenix server. Run Elixir, LiveDebugger, SQLite, and PostgreSQL 17 locally with direct WebRTC P2P live sharing." />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="phx.page" />
+  <meta property="og:url" content="https://phx.page/" />
+  <meta property="og:title" content="phx.page | Browser Sandbox for Phoenix" />
+  <meta property="og:description" content="Your browser tab is a Phoenix server. Run Elixir, LiveDebugger, SQLite, and PostgreSQL 17 locally with direct WebRTC P2P live sharing." />
+  <meta property="og:image" content="https://phx.page/og-image.png" />
+  <meta property="og:image:type" content="image/png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="phx.page browser workstation running Phoenix LiveView, LiveDebugger, SQLite, PostgreSQL 17, and WebRTC P2P live share" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="phx.page | Browser Sandbox for Phoenix" />
+  <meta name="twitter:description" content="Your browser tab is a Phoenix server. Run Elixir, LiveDebugger, SQLite, and PostgreSQL 17 locally with direct WebRTC P2P live sharing." />
+  <meta name="twitter:image" content="https://phx.page/og-image.png" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="preload" href="/dist/manifest.json" as="fetch" crossorigin />
+  <link rel="modulepreload" href="/dock_layout.js" />
+  <link rel="modulepreload" href="/app.js" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 32 32" width="16" height="16" fill="none" aria-hidden="true">
+          <g transform="translate(0 1.5)">
+            <rect x="3" y="10" width="19" height="19" rx="4.5" fill="#FF9E70"/>
+            <rect x="10" y="3" width="19" height="19" rx="4.5" fill="#FD4F00"/>
+            <circle cx="23.4" cy="8.6" r="2.6" fill="#FFFFFF"/>
+          </g>
+        </svg>
+        <span class="brand-name">phx<span class="brand-ext">.page</span></span>
+      </div>
+      <div id="vm-status" class="vm-status neutral" title="Booting...">
+        <span class="vm-status-dot" aria-hidden="true"></span>
+        <span id="vm-status-text" class="vm-status-text">Starting...</span>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btn-p2p-live-pill" class="p2p-live-pill hidden" type="button" title="Live Preview sharing active, click to manage">
+        <span class="p2p-live-pill-dot" aria-hidden="true"></span>
+        <span id="p2p-live-pill-label">Live</span>
+      </button>
+      <button id="btn-toggle-sidebar" class="icon-btn topbar-icon-btn" type="button" title="Toggle Explorer (Cmd+B)" aria-label="Toggle Explorer">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+          <path d="M5.75 2.5v11"/>
+        </svg>
+      </button>
+      <button id="btn-shortcuts" class="icon-btn topbar-icon-btn" type="button" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="1.75" y="3.5" width="12.5" height="9" rx="1.75"/>
+          <path d="M4.25 6.5h.75M7.25 6.5h.75M10.25 6.5h1.5M4.25 9.25h.75M6.75 9.25h3.5M11.75 9.25h.01"/>
+        </svg>
+      </button>
+      <div id="export-dropdown"></div>
+
+      <div id="machine-control" class="machine-control">
+        <button id="btn-machine-control" class="topbar-ghost-btn" type="button" aria-haspopup="dialog" aria-expanded="false" title="Workspace compute, storage, and diagnostics">
+          <svg class="mc-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 5h1.75M7.25 5H14M2 11h6.75M12.25 11H14"/>
+            <circle cx="5.5" cy="5" r="1.75"/>
+            <circle cx="10.5" cy="11" r="1.75"/>
+          </svg>
+          <span id="machine-preset-label" class="mc-preset-label">4C / 1G</span>
+          <span id="machine-mount-dot" class="mc-mount-dot hidden" aria-hidden="true"></span>
+        </button>
+
+        <div id="machine-popover" class="machine-popover hidden" role="dialog" aria-label="Workspace Control Center">
+          <div class="mp-header">
+            <div class="mp-title-group">
+              <span id="mp-status-dot" class="mp-status-dot neutral" aria-hidden="true"></span>
+              <span class="mp-title">Workspace</span>
+            </div>
+            <span id="machine-telemetry" class="mp-telemetry">Starting...</span>
+          </div>
+
+          <!-- Module 1: Compute Bento Tile -->
+          <div class="mp-tile">
+            <div class="mp-tile-head">
+              <div class="mp-tile-head-left">
+                <span class="mp-section-label">Compute</span>
+                <span id="phx-server-badge" class="mp-inline-status hidden" aria-live="polite"></span>
+              </div>
+              <button id="btn-mp-restart-phoenix" class="mp-link-btn" type="button" title="Restart Phoenix server">Restart Server</button>
+            </div>
+            <div id="preset-segmented" class="mp-seg" role="radiogroup" aria-label="VM Compute Preset">
+              <button class="mp-seg-btn" type="button" data-preset="1c-1g" role="radio" aria-checked="false">1C / 1G</button>
+              <button class="mp-seg-btn active" type="button" data-preset="4c-1g" role="radio" aria-checked="true">4C / 1G</button>
+              <button class="mp-seg-btn" type="button" data-preset="8c-2g" role="radio" aria-checked="false">8C / 2G</button>
+            </div>
+            <div id="mp-preset-desc" class="mp-caption hidden"></div>
+          </div>
+
+          <!-- Module 2: Database Bento Tile -->
+          <div class="mp-tile">
+            <div class="mp-tile-head">
+              <div class="mp-tile-head-left">
+                <span class="mp-section-label">Database</span>
+                <span id="db-status-text" class="mp-inline-status hidden" aria-live="polite"></span>
+              </div>
+              <div class="mp-tile-head-actions">
+                <button id="btn-stop-manual-pg" class="mp-link-btn danger hidden" type="button" title="Stop manual PostgreSQL 17 daemon">Stop PG</button>
+                <button id="btn-copy-db-config" class="mp-link-btn hidden" type="button" title="Copy PostgreSQL dev.exs configuration">Copy dev.exs</button>
+              </div>
+            </div>
+            <div id="db-engine-segmented" class="mp-seg mp-seg-2" role="radiogroup" aria-label="Database Engine">
+              <button id="btn-db-sqlite" class="mp-seg-btn active" type="button" data-db-engine="sqlite" role="radio" aria-checked="true">SQLite</button>
+              <button id="btn-db-postgres" class="mp-seg-btn" type="button" data-db-engine="postgres" role="radio" aria-checked="false">PostgreSQL 17</button>
+            </div>
+            <div id="mp-db-progress" class="mp-db-progress hidden" role="status" aria-live="polite">
+              <span class="mp-spinner" aria-hidden="true"></span>
+              <span id="mp-db-progress-text" class="mp-db-progress-text">Starting PostgreSQL 17</span>
+            </div>
+            <div class="mp-db-meta-row">
+              <span id="mp-db-name" class="mp-db-name">example_task_board_dev</span>
+              <span class="mp-db-meta-right">
+                <span id="mp-db-port" class="mp-db-port hidden" title="127.0.0.1:5432">5432</span>
+                <span id="mp-db-size" class="mp-db-size"></span>
+              </span>
+            </div>
+            <div id="mp-db-manual-note" class="mp-db-note hidden">Postgres running on 127.0.0.1:5432, copy dev.exs to connect</div>
+            <div class="mp-db-actions">
+              <button id="btn-mp-db-inspect" class="mp-mini-btn" type="button" title="Open Database Explorer panel">Inspect</button>
+              <button id="btn-mp-db-download" class="mp-mini-btn" type="button" title="Download active database file">Download</button>
+              <button id="btn-mp-db-reset" class="mp-mini-btn" type="button" title="Reset active database">Reset</button>
+              <button id="btn-mp-db-delete" class="mp-mini-btn danger" type="button" title="Delete active database">Delete</button>
+            </div>
+          </div>
+
+          <!-- Module 3: Services 2-Column Control Center Tiles -->
+          <div class="mp-services-wrap">
+            <div class="mp-services-grid">
+              <button id="btn-lsp-pill" class="mp-cc-tile lsp-off" type="button" role="switch" aria-checked="false" aria-label="Toggle Expert Elixir LSP" title="Toggle Expert Elixir LSP (hover, definition, diagnostics, formatting)">
+                <span class="mp-cc-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5.5 4.5L2 8l3.5 3.5"/>
+                    <path d="M10.5 4.5L14 8l-3.5 3.5"/>
+                    <path d="M9 3.25L7 12.75"/>
+                  </svg>
+                </span>
+                <span class="mp-cc-copy">
+                  <span class="mp-cc-title">Expert LSP</span>
+                  <span id="lsp-pill-text" class="mp-cc-sub">Off</span>
+                </span>
+              </button>
+              <button id="btn-cdp-pill" class="mp-cc-tile cdp-off" type="button" role="switch" aria-checked="false" aria-label="Toggle Headless Chromium CDP" title="Optional in-VM Headless Chromium CDP for pixel-exact screenshots and profiling">
+                <span class="mp-cc-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="8" cy="8" r="5.5"/>
+                    <circle cx="8" cy="8" r="2"/>
+                    <path d="M8 2.5h4.5M3.5 11L6.25 7M10.5 12.8L9.75 9"/>
+                  </svg>
+                </span>
+                <span class="mp-cc-copy">
+                  <span class="mp-cc-title">Headless CDP</span>
+                  <span id="cdp-pill-text" class="mp-cc-sub">Off</span>
+                </span>
+              </button>
+            </div>
+            <div id="lsp-error-box" class="mp-tool-err hidden">
+              <div class="mp-tool-err-head">
+                <div id="lsp-pop-title" class="mp-tool-err-title">Expert LSP Error</div>
+                <button id="btn-lsp-restart" class="mp-mini-btn hidden" type="button" title="Reset Expert LSP build and retry">Reset &amp; Retry</button>
+              </div>
+              <pre id="lsp-pop-stderr" class="mp-tool-stderr hidden"></pre>
+            </div>
+          </div>
+
+          <!-- Module 4: Storage Bento Tile -->
+          <div id="storage-pill" class="mp-tile mp-storage-tile storage-browser" title="All files stay isolated inside browser OPFS">
+            <div class="mp-storage-info">
+              <span class="mp-storage-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M2.25 5.25A1.5 1.5 0 0 1 3.75 3.75h2.6l1.3 1.5h4.6a1.5 1.5 0 0 1 1.5 1.5v4.5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-6z"/>
+                </svg>
+              </span>
+              <span class="mp-storage-copy">
+                <span id="storage-label" class="mp-storage-label">Browser OPFS</span>
+                <span id="storage-sub" class="mp-storage-sub">Persistent</span>
+              </span>
+            </div>
+            <div class="mp-storage-actions">
+              <button id="btn-storage-claim" class="mp-inline-btn primary hidden" type="button" title="Use persistent browser OPFS storage in this tab">Claim</button>
+              <button id="btn-mount-local" class="mp-inline-btn" type="button">Mount</button>
+              <button id="btn-unmount-local" class="mp-inline-btn danger hidden" type="button">Unmount</button>
+            </div>
+          </div>
+
+          <!-- Module 5: Panels 3x2 Control Center Grid -->
+          <div class="mp-tile">
+            <div class="mp-tile-head">
+              <span class="mp-section-label">Panels</span>
+              <button id="btn-reset-layout" class="mp-link-btn" type="button" title="Restore default split layout">Reset Layout</button>
+            </div>
+            <div id="mp-panels-grid" class="mp-panels-grid" role="group" aria-label="Toggle Workspace Panels">
+              <button class="mp-panel-chip mp-panel-tile active" type="button" data-panel="agent" aria-pressed="true">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M8 2.25l1.1 2.85 2.85 1.1-2.85 1.1L8 10.15l-1.1-2.85-2.85-1.1 2.85-1.1L8 2.25z"/>
+                  <path d="M12.2 10.2l.45 1.15 1.15.45-1.15.45-.45 1.15-.45-1.15-1.15-.45 1.15-.45.45-1.15z"/>
+                </svg>
+                <span class="mp-panel-tile-label">AI Agent</span>
+              </button>
+              <button class="mp-panel-chip mp-panel-tile active" type="button" data-panel="preview" aria-pressed="true">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="2.75" width="12" height="10.5" rx="1.75"/>
+                  <path d="M6.75 6.1L10.25 8l-3.5 1.9V6.1z"/>
+                </svg>
+                <span class="mp-panel-tile-label">Preview</span>
+              </button>
+              <button class="mp-panel-chip mp-panel-tile active" type="button" data-panel="debugger" aria-pressed="true">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2 8.5h2.5l1.6-4 2.4 7 1.8-4.5 1.2 1.5H14"/>
+                </svg>
+                <span class="mp-panel-tile-label">Debugger</span>
+              </button>
+              <button class="mp-panel-chip mp-panel-tile active" type="button" data-panel="database" aria-pressed="true">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <ellipse cx="8" cy="4.25" rx="4.75" ry="1.85"/>
+                  <path d="M3.25 4.25v7.5c0 1.02 2.13 1.85 4.75 1.85s4.75-.83 4.75-1.85v-7.5"/>
+                  <path d="M3.25 8c0 1.02 2.13 1.85 4.75 1.85s4.75-.83 4.75-1.85"/>
+                </svg>
+                <span class="mp-panel-tile-label">Database</span>
+              </button>
+              <button class="mp-panel-chip mp-panel-tile active" type="button" data-panel="logs" aria-pressed="true">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 4.5h10M3 8h7.5M3 11.5h5.5"/>
+                </svg>
+                <span class="mp-panel-tile-label">Logs</span>
+              </button>
+              <button id="btn-mp-terminal-chip" class="mp-panel-chip mp-panel-tile" type="button" data-action="open-terminal" aria-pressed="false" title="Open or focus Linux terminal (Ctrl+` or Cmd+J)">
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 5l3.25 3L3 11"/>
+                  <path d="M7.75 11H13"/>
+                </svg>
+                <span class="mp-panel-tile-label">Terminal</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Module 6: AI Provider Settings Bento Tile & Quiet Ports Footer -->
+          <button id="btn-open-ai-settings" class="mp-tile mp-action-tile" type="button" title="Configure AI provider, custom endpoint, wire format, and RAM-only API key">
+            <span class="mp-action-left">
+              <span class="mp-action-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M8 2.25l1.05 2.7 2.7 1.05-2.7 1.05L8 9.75l-1.05-2.7-2.7-1.05 2.7-1.05L8 2.25z"/>
+                  <path d="M12.25 10.25l.45 1.15 1.15.45-1.15.45-.45 1.15-.45-1.15-1.15-.45 1.15-.45.45-1.15z"/>
+                </svg>
+              </span>
+              <span class="mp-action-title">AI Provider Settings</span>
+            </span>
+            <span class="mp-action-right">
+              <span id="mp-ai-meta" class="mp-action-meta">BYOK</span>
+              <svg class="mp-action-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M6.25 4L10.25 8l-4 4"/>
+              </svg>
+            </span>
+          </button>
+
+          <div id="mp-ports-row" class="mp-ports-row">App 4000, Debugger 4007</div>
+          <div class="mp-links-row">
+            <a href="https://github.com/cocoa-xu/phx.page" target="_blank" rel="noopener noreferrer">GitHub</a>
+            <a href="https://github.com/cocoa-xu/phx.page/issues/new/choose" target="_blank" rel="noopener noreferrer">Report issue</a>
+            <a href="/terms" target="_blank" rel="noopener noreferrer">Terms</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div id="temp-storage-banner" class="temp-storage-banner hidden" role="status" aria-live="polite">
+    <div class="temp-storage-banner-left">
+      <span class="temp-storage-dot" aria-hidden="true"></span>
+      <span id="temp-storage-banner-text" class="temp-storage-banner-text">Another tab owns persistent storage. This tab runs in temporary memory so your saved files and databases stay safe.</span>
+    </div>
+    <div class="temp-storage-banner-actions">
+      <button id="btn-claim-opfs" class="btn sm primary" type="button">Use storage here</button>
+      <button id="btn-dismiss-temp-banner" class="btn sm" type="button">Keep temporary</button>
+    </div>
+  </div>
+
+  <main id="workbench" class="workbench">
+    <!-- Left: VS Code-style File Explorer Tree -->
+    <aside id="explorer-pane" class="explorer-pane">
+      <div class="sidebar-header">
+        <span class="sidebar-title">EXPLORER</span>
+        <div class="sidebar-actions">
+          <button id="btn-new-file" class="icon-btn xs" type="button" title="New File" aria-label="New File">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 2.25h5l3.5 3.5v8H4v-11.5z"/>
+              <path d="M8 7v4M6 9h4"/>
+            </svg>
+          </button>
+          <button id="btn-new-folder" class="icon-btn xs" type="button" title="New Folder" aria-label="New Folder">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h3l1.25 1.5h5.25A1.25 1.25 0 0 1 14 5.75v6.5A1.25 1.25 0 0 1 12.75 13.5h-9.5A1.25 1.25 0 0 1 2 12.25v-8z"/>
+              <path d="M8 7v3.5M6.25 8.75h3.5"/>
+            </svg>
+          </button>
+          <button id="btn-upload-files" class="icon-btn xs" type="button" title="Upload Files to Browser OPFS" aria-label="Upload Files">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 10V2.75"/>
+              <path d="M5.25 5.5L8 2.75 10.75 5.5"/>
+              <path d="M3 10.5v2a1.25 1.25 0 0 0 1.25 1.25h7.5A1.25 1.25 0 0 0 13 12.5v-2"/>
+            </svg>
+          </button>
+          <button id="btn-open-hex" class="icon-btn xs" type="button" title="Add Hex.pm Package" aria-label="Add Hex.pm Package">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 2.1L13.1 5v6L8 13.9 2.9 11V5L8 2.1z"/>
+              <path d="M8 8.1V13.9M8 8.1L13.1 5M8 8.1L2.9 5"/>
+            </svg>
+          </button>
+          <button id="btn-collapse-files" class="icon-btn xs" type="button" title="Collapse All Folders" aria-label="Collapse All Folders">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4.5 6.5L8 3.5l3.5 3M4.5 12.5L8 9.5l3.5 3"/>
+            </svg>
+          </button>
+          <button id="btn-refresh-files" class="icon-btn xs" type="button" title="Refresh File Tree" aria-label="Refresh File Tree">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+              <path d="M13 8a5 5 0 11-1.3-3.4M13 2.5v2.5h-2.5"/>
+            </svg>
+          </button>
+          <div id="project-menu-dropdown" class="explorer-menu-dd"></div>
+        </div>
+      </div>
+      <div id="file-tree" class="file-tree"></div>
+      <div id="explorer-footer" class="sidebar-footer hidden">
+        <span id="reload-metric" class="status-metric"></span>
+      </div>
+      <input id="inp-upload-files" type="file" multiple class="hidden" aria-hidden="true" tabindex="-1" />
+      <input id="inp-upload-folder" type="file" webkitdirectory directory multiple class="hidden" aria-hidden="true" tabindex="-1" />
+    </aside>
+
+    <div id="drag-sidebar" class="gutter-v" title="Drag to resize Explorer"></div>
+
+    <!-- Dockable Workspace Stage (VS Code-style drag-to-split + zero-reload iframe portals) -->
+    <div id="dock-stage" class="dock-stage">
+      <div id="mix-deps-banner" class="mix-deps-banner hidden" role="status" aria-live="polite">
+        <div class="mix-deps-banner-left">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.1L13.1 5v6L8 13.9 2.9 11V5L8 2.1z"/>
+            <path d="M8 8.1V13.9M8 8.1L13.1 5M8 8.1L2.9 5"/>
+          </svg>
+          <span id="mix-deps-banner-text" class="mix-deps-banner-text">mix.exs changed</span>
+        </div>
+        <div class="mix-deps-banner-actions">
+          <button id="btn-mix-install-restart" class="btn sm primary" type="button">Install Deps &amp; Restart</button>
+          <button id="btn-mix-banner-dismiss" class="icon-btn sm" type="button" title="Dismiss" aria-label="Dismiss">×</button>
+        </div>
+      </div>
+      <div id="dock-viewport" class="dock-viewport">
+        <div id="dock-root" class="dock-root"></div>
+        <div id="dock-portal-host" class="dock-portal-host">
+          <!-- Permanently mounted iframe portals: NEVER reparented or reloaded on drag/split/reorder -->
+          <div id="panel-preview" class="dock-portal-panel">
+            <div id="preview-addr-bar" class="preview-addr-bar">
+              <div class="preview-nav-btns">
+                <button id="btn-preview-back" class="preview-nav-btn" type="button" title="Back" aria-label="Back" disabled>
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10.5 3.5L6 8l4.5 4.5"/>
+                  </svg>
+                </button>
+                <button id="btn-preview-forward" class="preview-nav-btn" type="button" title="Forward" aria-label="Forward" disabled>
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5.5 3.5L10 8l-4.5 4.5"/>
+                  </svg>
+                </button>
+                <button id="btn-reload-frame" class="preview-nav-btn" type="button" title="Reload Live Preview" aria-label="Reload Live Preview">
+                  <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M13 8a5 5 0 11-1.3-3.4M13 2.5v2.5h-2.5"/>
+                  </svg>
+                </button>
+              </div>
+              <form id="preview-url-form" class="preview-url-form" novalidate>
+                <input id="preview-url-input" class="preview-url-input" type="text" value="http://localhost:4000/" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Preview URL" title="Enter a local Phoenix route on port 4000 and press Enter" />
+                <button id="btn-preview-copy-url" class="preview-url-copy-btn" type="button" title="Copy local URL" aria-label="Copy local URL">
+                  <svg class="preview-copy-ic" viewBox="0 0 16 16" width="11.5" height="11.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
+                    <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/>
+                  </svg>
+                  <svg class="preview-check-ic hidden" viewBox="0 0 16 16" width="11.5" height="11.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.25 8.5L6.5 11.75L12.75 4.75"/>
+                  </svg>
+                </button>
+              </form>
+              <div id="preview-share-controls" class="preview-share-controls">
+                <button id="btn-preview-share-start" class="preview-share-btn" type="button" title="Start Live Share and copy link">
+                  <svg id="preview-share-icon-lock" viewBox="0 0 16 16" width="11.5" height="11.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3.5" y="7.25" width="9" height="6.5" rx="1.6"/>
+                    <path d="M5.5 7.25V5.25a2.5 2.5 0 0 1 5 0v2"/>
+                  </svg>
+                  <svg id="preview-share-icon-open" class="hidden" viewBox="0 0 16 16" width="11.5" height="11.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="8" cy="8" r="1.5"/>
+                    <path d="M5.2 10.8a4 4 0 0 1 0-5.6M10.8 5.2a4 4 0 0 1 0 5.6"/>
+                    <path d="M3.1 12.9a7 7 0 0 1 0-9.8M12.9 3.1a7 7 0 0 1 0 9.8"/>
+                  </svg>
+                  <span id="preview-share-start-label">Share</span>
+                </button>
+                <button id="btn-preview-share-copy" class="preview-share-live-btn hidden" type="button" title="Copy Live Share link">
+                  <span id="preview-share-live-dot" class="preview-share-live-dot" aria-hidden="true"></span>
+                  <span id="preview-share-copy-label">Live</span>
+                </button>
+                <button id="btn-preview-share-pending" class="preview-share-pending-btn hidden" type="button" title="Review waiting guest requests">
+                  <span class="preview-share-pending-dot" aria-hidden="true"></span>
+                  <span id="preview-share-pending-label">1 waiting</span>
+                </button>
+                <button id="btn-preview-share-stop" class="preview-share-stop-btn hidden" type="button" title="Stop Live Share immediately" aria-label="Stop Live Share">Stop</button>
+              </div>
+            </div>
+            <div class="preview-stage">
+              <iframe id="preview-frame" title="Phoenix LiveView Preview"></iframe>
+              <div id="preview-busy-overlay" class="preview-busy-overlay hidden" role="status" aria-live="polite">
+                <div class="preview-busy-card">
+                  <div id="preview-busy-title" class="preview-busy-title">Restarting Phoenix server</div>
+                  <div id="preview-busy-steps" class="preview-busy-steps"></div>
+                </div>
+              </div>
+              <div id="hover-box" class="hover-box"></div>
+              <div id="hover-tip" class="hover-tip"></div>
+              <canvas id="annot-canvas" class="annot-canvas"></canvas>
+              <div id="overlay-layer" class="overlay-layer"></div>
+            </div>
+          </div>
+
+          <div id="panel-debugger" class="dock-portal-panel">
+            <iframe id="debugger-frame" title="LiveDebugger"></iframe>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Initial staging host for non-portal dock panels & leaf header tools (attached on dock init) -->
+    <div id="dock-initial-panels" class="hidden" aria-hidden="true">
+      <div id="panel-database" class="database-panel"></div>
+
+      <div id="agent-zone" class="agent-zone">
+        <div id="agent-log" class="agent-log">
+          <div class="agent-empty">
+            Pick or circle any element in Live Preview, or send any assign or trace from LiveDebugger, then describe what you want to change.
+          </div>
+        </div>
+
+        <div class="composer-wrap">
+          <div id="annot-chips" class="annot-chips hidden"></div>
+          <div class="composer-card">
+            <textarea id="agent-prompt" rows="2" placeholder="Ask AI to inspect Tidewave or edit picked elements... (Cmd+Enter to send)"></textarea>
+            <div class="composer-footer">
+              <div class="composer-pickers">
+                <div id="provider-dropdown"></div>
+                <div id="model-dropdown"></div>
+                <div id="reasoning-dropdown" title="Reasoning effort / thinking depth"></div>
+              </div>
+              <button id="btn-send-agent" class="send-btn" type="button" title="Send (Cmd+Enter)" aria-label="Send prompt">
+                <span id="btn-send-agent-label">Send</span>
+                <svg id="btn-send-agent-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+                  <path d="M3 8h10M9 4l4 4-4 4"/>
+                </svg>
+                <svg id="btn-stop-agent-icon" class="hidden" viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true">
+                  <rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="agent-header-tools" class="agent-header-tools">
+        <span class="agent-tw-status" title="Tidewave MCP runtime connected via /__vm/4000/tidewave/mcp">
+          <span class="agent-tw-dot" aria-hidden="true"></span>
+          <span>Tidewave</span>
+        </span>
+        <button id="btn-toggle-key" class="key-pill empty" type="button" title="Configure AI provider, endpoint, format &amp; RAM-only API key">
+          <span id="key-pill-dot" class="key-pill-dot hidden" aria-hidden="true"></span>
+          <span id="key-pill-label">Configure AI</span>
+        </button>
+        <button id="btn-ai-clear" class="icon-btn sm" type="button" title="Clear conversation" aria-label="Clear conversation">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="panel-logs" class="logs-panel">
+        <pre id="vm-logs" class="vm-logs"></pre>
+      </div>
+
+      <div id="logs-header-tools" class="logs-header-tools">
+        <button id="btn-restart-server" class="btn sm logs-restart-btn" type="button" title="Restart Phoenix server">Restart Server</button>
+        <button id="btn-refresh-logs" class="icon-btn sm" type="button" title="Tail /tmp/phoenix.log" aria-label="Refresh Phoenix Log">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M13 8a5 5 0 11-1.3-3.4M13 2.5v2.5h-2.5"/>
+          </svg>
+        </button>
+        <button id="btn-clear-logs" class="icon-btn sm" type="button" title="Clear logs" aria-label="Clear Logs">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6">
+            <path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"/>
+          </svg>
+        </button>
+      </div>
+
+      <div id="preview-header-tools" class="preview-header-tools">
+        <div class="preview-tools">
+          <div class="seg" role="group" aria-label="Preview interaction mode">
+            <button class="seg-btn active" data-mode="interact" type="button" title="Interact with app" aria-label="Interact with app" aria-pressed="true">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3.5 2.5L12.5 8.5L8.6 9.3L6.8 13.5L3.5 2.5Z"/>
+              </svg>
+            </button>
+            <button class="seg-btn" data-mode="pick" type="button" title="Pick element for AI" aria-label="Pick element for AI" aria-pressed="false">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 13.5H4.25A1.75 1.75 0 0 1 2.5 11.75V4.25A1.75 1.75 0 0 1 4.25 2.5h7.5A1.75 1.75 0 0 1 13.5 4.25V8"/>
+                <path d="M8.5 8.5L13.75 10.6L11.4 11.4L10.6 13.75L8.5 8.5Z"/>
+              </svg>
+            </button>
+            <button class="seg-btn" data-mode="draw" type="button" title="Draw annotation for AI" aria-label="Draw annotation for AI" aria-pressed="false">
+              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10.6 2.8a1.56 1.56 0 0 1 2.2 2.2L6 11.8l-3.2 1 1-3.2 6.8-6.8Z"/>
+                <path d="M9.1 4.3l2.2 2.2"/>
+              </svg>
+            </button>
+          </div>
+          <button id="btn-cdp-shot" class="btn sm hidden" type="button" title="Capture 100% pixel-exact PNG via in-VM Headless Chromium CDP">
+            Pixel Shot
+          </button>
+          <button id="btn-clear-annot" class="icon-btn sm" type="button" title="Clear annotations" aria-label="Clear annotations">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3.5 4.5h9M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5"/>
+            </svg>
+          </button>
+        </div>
+        <span class="preview-tools-divider" aria-hidden="true"></span>
+        <div class="preview-view-actions">
+          <button id="btn-stage-fullscreen" class="icon-btn sm stage-fs-btn" type="button" title="Fullscreen Preview (Cmd+Shift+F)" aria-label="Fullscreen Preview" aria-pressed="false">
+            <svg class="stage-fs-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect class="stage-fs-screen" x="2" y="2.5" width="12" height="8.5" rx="1.5"/>
+              <path d="M5.5 13.5h5M8 11v2.5"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- Frosted-Glass AI Provider Settings Modal (RAM-only BYOK + Custom Endpoints + 4 Wire Formats) -->
+  <div id="ai-settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ai-settings-title">
+    <div class="modal-card ai-modal-card">
+      <div class="ai-modal-header">
+        <div>
+          <h3 id="ai-settings-title">AI Provider Settings</h3>
+          <p class="ai-modal-sub">Keys stay strictly in browser RAM, direct fetch, zero proxy</p>
+        </div>
+        <button id="btn-ai-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close AI Settings">×</button>
+      </div>
+
+      <div id="ai-provider-tabs" class="ai-provider-tabs" role="tablist" aria-label="AI Provider">
+        <button class="ai-provider-tab active" type="button" data-provider="anthropic" role="tab" aria-selected="true">
+          <span class="ai-pt-dot" aria-hidden="true"></span>
+          <span class="ai-pt-label">Anthropic</span>
+        </button>
+        <button class="ai-provider-tab" type="button" data-provider="openai" role="tab" aria-selected="false">
+          <span class="ai-pt-dot" aria-hidden="true"></span>
+          <span class="ai-pt-label">OpenAI</span>
+        </button>
+        <button class="ai-provider-tab" type="button" data-provider="gemini" role="tab" aria-selected="false">
+          <span class="ai-pt-dot" aria-hidden="true"></span>
+          <span class="ai-pt-label">Gemini</span>
+        </button>
+        <button class="ai-provider-tab" type="button" data-provider="openrouter" role="tab" aria-selected="false">
+          <span class="ai-pt-dot" aria-hidden="true"></span>
+          <span class="ai-pt-label">OpenRouter</span>
+        </button>
+        <button class="ai-provider-tab ai-provider-tab-add" type="button" data-action="add-profile" role="tab" aria-selected="false" title="Add custom AI provider preset">
+          <span>+ Add</span>
+        </button>
+      </div>
+
+      <div class="ai-form">
+        <div id="ai-profile-name-field" class="ai-field hidden">
+          <div class="ai-field-head">
+            <label class="ai-field-label" for="ai-profile-name">Profile Name</label>
+            <span class="ai-field-hint">Max 32 chars, saved locally</span>
+          </div>
+          <input id="ai-profile-name" type="text" maxlength="32" class="ai-field-input ai-profile-name-input" placeholder="DeepSeek, Work Relay, Local Ollama..." autocomplete="off" spellcheck="false" />
+          <div id="ai-starter-chips" class="ai-model-chips ai-starter-chips hidden" role="group" aria-label="Starter Templates"></div>
+        </div>
+
+        <div class="ai-field">
+          <div class="ai-field-head">
+            <label class="ai-field-label" for="llm-key">API Key <span class="ai-ram-tag">RAM only</span></label>
+            <button id="btn-key-clear" class="ai-link-btn danger hidden" type="button" title="Wipe saved API key from browser RAM">Clear Key</button>
+          </div>
+          <div id="ai-key-input-wrap" class="ai-key-input-wrap">
+            <span id="ai-key-saved-badge" class="ai-key-saved-badge hidden" aria-hidden="true">
+              <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <circle cx="8" cy="8" r="7.5" fill="#e4e4e7"></circle>
+                <path d="M4.7 8.2L7 10.5L11.5 5.7" stroke="#0a0a0d" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"></path>
+              </svg>
+            </span>
+            <input id="llm-key" type="text" class="ai-field-input ai-key-input" placeholder="Paste API key (RAM only, zero backend)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" />
+          </div>
+        </div>
+
+        <div class="ai-field">
+          <div class="ai-field-head">
+            <label class="ai-field-label" for="ai-model-input">Model ID</label>
+            <span class="ai-field-hint">Type any custom alias or pick a preset</span>
+          </div>
+          <input id="ai-model-input" type="text" class="ai-field-input" placeholder="e.g. claude-opus-5-5, gpt-6.3-astra, gemini-4-neon, deepseek-v4-pro" autocomplete="off" spellcheck="false" />
+          <div id="ai-model-chips" class="ai-model-chips"></div>
+        </div>
+
+        <div class="ai-field">
+          <div class="ai-field-head">
+            <span class="ai-field-label" id="ai-reasoning-label">Reasoning Effort</span>
+            <span id="ai-reasoning-hint" class="ai-field-hint"></span>
+          </div>
+          <div id="ai-reasoning-chips" class="ai-model-chips" role="radiogroup" aria-labelledby="ai-reasoning-label"></div>
+        </div>
+
+        <details id="ai-advanced-protocol" class="ai-advanced-protocol">
+          <summary id="ai-advanced-summary" class="ai-advanced-summary">
+            <span class="ai-advanced-chevron" aria-hidden="true">▸</span>
+            <span>Custom endpoint and protocol</span>
+          </summary>
+          <div class="ai-advanced-body">
+            <div class="ai-field">
+              <div class="ai-field-head">
+                <label class="ai-field-label" for="ai-base-url">Base URL / Endpoint</label>
+                <button id="btn-ai-reset-url" class="ai-link-btn hidden" type="button">Reset default</button>
+              </div>
+              <input id="ai-base-url" type="url" class="ai-field-input" placeholder="https://api.anthropic.com/v1 or http://127.0.0.1:11434/v1" autocomplete="off" spellcheck="false" />
+              <div id="ai-endpoint-preview" class="ai-endpoint-preview"></div>
+            </div>
+
+            <div class="ai-field">
+              <div class="ai-field-head">
+                <span class="ai-field-label" id="ai-format-label">API Format</span>
+                <span class="ai-field-hint">Wire protocol</span>
+              </div>
+              <div id="ai-format-select" class="ai-format-grid" role="radiogroup" aria-labelledby="ai-format-label">
+                <button class="ai-format-opt" type="button" data-format="openai_responses" role="radio" aria-checked="false">
+                  <span class="ai-format-title">OpenAI Responses</span>
+                  <span class="ai-format-path">/v1/responses</span>
+                </button>
+                <button class="ai-format-opt active" type="button" data-format="anthropic_messages" role="radio" aria-checked="true">
+                  <span class="ai-format-title">Anthropic</span>
+                  <span class="ai-format-path">/v1/messages</span>
+                </button>
+                <button class="ai-format-opt" type="button" data-format="gemini" role="radio" aria-checked="false">
+                  <span class="ai-format-title">Google Gemini</span>
+                  <span class="ai-format-path">/v1beta/models</span>
+                </button>
+                <button class="ai-format-opt" type="button" data-format="openai_chat" role="radio" aria-checked="false">
+                  <span class="ai-format-title">OpenAI-Compatible</span>
+                  <span class="ai-format-path">/v1/chat/completions</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <div id="ai-form-error" class="ai-form-error hidden" role="alert"></div>
+      </div>
+
+      <div class="modal-actions ai-modal-footer">
+        <button id="btn-ai-delete-profile" class="btn ai-delete-btn hidden" type="button" title="Delete this custom profile and clear its RAM key">Delete</button>
+        <div class="ai-modal-footer-right">
+          <button id="btn-ai-modal-cancel" class="btn" type="button">Cancel</button>
+          <button id="btn-key-done" class="btn primary" type="button">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explicit Storage Model Selection Modal -->
+  <div id="mount-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mount-modal-title">
+    <div class="modal-card">
+      <h3 id="mount-modal-title">Mount Local Folder into VM (/mnt/local)</h3>
+      <p class="modal-desc">
+        Phoenix build artifacts (<code>_build</code>, <code>deps</code>, SQLite) remain on fast browser OPFS storage.
+        Select the access mode for your host folder.
+      </p>
+      <div class="mode-options">
+        <label class="mode-option">
+          <input type="radio" name="mount-mode" value="ro" checked />
+          <div>
+            <strong>Read-Only (Default)</strong>
+            <p>VM and AI can inspect files at <code>/mnt/local</code> without modifying your local disk.</p>
+          </div>
+        </label>
+        <label class="mode-option warn">
+          <input type="radio" name="mount-mode" value="rw" />
+          <div>
+            <strong>Read-Write (Direct Disk Edits)</strong>
+            <p>VM and AI can write directly to the mounted local folder. Unmount anytime from the workspace menu.</p>
+          </div>
+        </label>
+      </div>
+      <div class="modal-actions">
+        <button id="btn-mount-cancel" class="btn" type="button">Cancel</button>
+        <button id="btn-mount-confirm" class="btn primary" type="button">Choose Folder...</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Transparent 2-Sentence Headless Chromium CDP Consent Modal -->
+  <div id="cdp-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cdp-modal-title">
+    <div class="modal-card">
+      <h3 id="cdp-modal-title">Enable In-VM Headless Chromium (CDP)</h3>
+      <p class="modal-desc">
+        Loads headless Chromium lazily once (~75 MB, cached locally) and uses ~185 MB extra VM RAM inside this tab to unlock 100% pixel-exact screenshots without browser popups, full Chrome DevTools Protocol profiling, and real-browser tests.
+      </p>
+      <p class="modal-desc">
+        You can turn it off anytime from the workspace menu to immediately reclaim all RAM.
+      </p>
+      <div class="modal-actions">
+        <button id="btn-cdp-cancel" class="btn" type="button">Keep Off</button>
+        <button id="btn-cdp-confirm" class="btn primary" type="button">Enable Headless CDP</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Import Single-File .exs / Gist Modal -->
+  <div id="import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
+    <div class="modal-card">
+      <h3 id="import-modal-title">Import Single-File LiveView (.exs or GitHub Gist URL)</h3>
+      <p class="modal-desc">
+        Paste a raw <code>https://</code> <code>.exs</code> URL (such as a <code>phoenix_playground</code> Gist) to load it into <code>lib/demo_web/live/home_live.ex</code>.
+      </p>
+      <p class="modal-desc">
+        Imported Elixir code executes inside this VM. Active RAM API keys are cleared and any mounted local folder is unmounted before applying the import. Reload this tab before re-entering API keys.
+      </p>
+      <input id="inp-import-url" type="url" class="modal-input" placeholder="https://gist.githubusercontent.com/..." />
+      <div class="modal-actions">
+        <button id="btn-import-cancel" class="btn" type="button">Cancel</button>
+        <button id="btn-import-confirm" class="btn primary" type="button">Import &amp; Run</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Explicit Confirmation Modal for External #repro= / ?url= Imports -->
+  <div id="untrusted-import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="untrusted-import-title">
+    <div class="modal-card">
+      <h3 id="untrusted-import-title">Confirm External Code Import</h3>
+      <p id="untrusted-import-desc" class="modal-desc"></p>
+      <pre id="untrusted-import-list" class="untrusted-import-list"></pre>
+      <p id="untrusted-import-key-note" class="modal-desc ai-form-error hidden" role="note"></p>
+      <p class="modal-desc">
+        Imported Elixir code executes inside this VM and renders in the same browser origin as this IDE tab. Only import code you trust. Active in-memory API keys are cleared and any mounted local folder is unmounted before applying the import. Reload this tab before re-entering API keys.
+      </p>
+      <div class="modal-actions">
+        <button id="btn-untrusted-import-cancel" class="btn" type="button">Cancel</button>
+        <button id="btn-untrusted-import-confirm" class="btn primary" type="button">Confirm &amp; Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Frosted-Glass Live Share (P2P) Modal -->
+  <div id="p2p-share-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="p2p-share-title">
+    <div class="modal-card ai-modal-card p2p-modal-card">
+      <div class="ai-modal-header p2p-modal-header">
+        <div class="p2p-header-title-wrap">
+          <h3 id="p2p-share-title">Share Live Preview (P2P)</h3>
+          <div class="p2p-status-meta">
+            <span id="p2p-status-badge" class="p2p-status-badge state-off">
+              <span id="p2p-status-dot" class="p2p-status-dot" aria-hidden="true"></span>
+              <span id="p2p-status-text">Starting...</span>
+            </span>
+            <span id="p2p-viewer-count" class="p2p-viewer-count">0 viewers</span>
+          </div>
+        </div>
+        <button id="btn-p2p-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Live Share">×</button>
+      </div>
+
+      <div id="p2p-share-error" class="ai-form-error p2p-share-error hidden" role="alert"></div>
+
+      <div class="p2p-url-row">
+        <input id="p2p-share-url" type="text" readonly class="ai-field-input p2p-url-input" placeholder="Generating encrypted share link..." aria-label="Live Share URL" autocomplete="off" spellcheck="false" />
+        <button id="btn-p2p-copy" class="btn sm primary" type="button" disabled>Copy Link</button>
+        <a id="link-p2p-open" class="btn sm p2p-open-link disabled" href="#" target="_blank" rel="noopener noreferrer" aria-disabled="true" tabindex="-1">Open Tab</a>
+      </div>
+
+      <div class="p2p-access-box">
+        <div class="p2p-access-head">
+          <span class="p2p-access-label">Guest access</span>
+          <span id="p2p-access-hint" class="p2p-access-hint">Host approves each guest</span>
+        </div>
+        <div id="p2p-access-segmented" class="mp-seg mp-seg-2" role="radiogroup" aria-label="Live Share Guest Access">
+          <button class="mp-seg-btn active" type="button" data-access-mode="approval" role="radio" aria-checked="true">Ask to join</button>
+          <button class="mp-seg-btn" type="button" data-access-mode="open" role="radio" aria-checked="false">Anyone with link</button>
+        </div>
+      </div>
+
+      <div id="p2p-pending-section" class="p2p-pending-section hidden" aria-live="polite">
+        <div class="p2p-pending-head">
+          <span id="p2p-pending-title" class="p2p-pending-title">Waiting to join</span>
+          <button id="btn-p2p-admit-all" class="mp-link-btn" type="button">Admit all</button>
+        </div>
+        <div id="p2p-pending-list" class="p2p-pending-list"></div>
+      </div>
+
+      <div class="p2p-qr-wrap">
+        <div id="p2p-qr-box" class="p2p-qr-box is-empty" aria-label="Share link QR code"></div>
+        <p class="p2p-qr-caption">Scan with phone camera or send link to test live</p>
+      </div>
+
+      <p class="p2p-privacy-note">App-only preview share on port 4000. Source files, Tidewave MCP, LiveDebugger, and API keys stay private on your device. Closing this tab stops sharing.</p>
+
+      <div class="modal-actions ai-modal-footer">
+        <div class="p2p-footer-left">
+          <button id="btn-p2p-stop" class="btn ai-delete-btn" type="button">Stop Sharing</button>
+          <button id="btn-p2p-rotate" class="btn" type="button" title="Close current room and generate a fresh link &amp; secret">New Link</button>
+        </div>
+        <div class="ai-modal-footer-right">
+          <button id="btn-p2p-done" class="btn primary" type="button">Done</button>
+        </div>
+      </div>
+
+      <p class="p2p-terms-note"><span id="p2p-terms-copy">You approve each guest before they connect.</span> <a href="/terms" target="_blank" rel="noopener noreferrer">Terms</a></p>
+    </div>
+  </div>
+
+  <!-- Non-blocking Google Meet-style Guest Approval Knock Toast -->
+  <div id="p2p-knock-toast" class="p2p-knock-toast hidden" role="dialog" aria-live="polite" aria-label="Guest join request"></div>
+
+  <!-- Frosted-Glass Deploy to Fly.io Graduation Modal -->
+  <div id="fly-graduate-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="fly-graduate-title">
+    <div class="modal-card ai-modal-card fly-modal-card">
+      <div class="ai-modal-header fly-modal-header">
+        <div>
+          <h3 id="fly-graduate-title">Deploy to Fly.io</h3>
+          <p class="ai-modal-sub fly-modal-sub">Export a clean Mix project and deploy to Fly.io from your terminal.</p>
+        </div>
+        <button id="btn-fly-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Deploy to Fly.io">×</button>
+      </div>
+
+      <div id="fly-graduate-error" class="ai-form-error fly-error hidden" role="alert"></div>
+
+      <div class="fly-steps">
+        <section class="fly-step">
+          <div class="fly-step-head">
+            <span class="fly-step-num" aria-hidden="true">1</span>
+            <span class="fly-step-title">Export Mix project archive</span>
+          </div>
+          <div class="fly-download-row">
+            <button id="btn-fly-download" class="btn primary fly-download-btn" type="button">Download Fly-ready .zip</button>
+            <span id="fly-download-badge" class="fly-download-badge hidden" role="status" aria-live="polite">Downloaded phx-page-app.zip</span>
+          </div>
+          <p class="fly-step-note">Ready for production releases and <code>fly launch</code> auto-detection.</p>
+        </section>
+
+        <section class="fly-step">
+          <div class="fly-step-head">
+            <span class="fly-step-num" aria-hidden="true">2</span>
+            <span class="fly-step-title">Launch from your terminal</span>
+          </div>
+          <div class="fly-cmd-box">
+            <code id="fly-launch-cmd" class="fly-cmd-code">unzip phx-page-app.zip &amp;&amp; cd phx-page-app &amp;&amp; fly launch</code>
+            <button id="btn-fly-copy-cmd" class="btn sm fly-copy-btn" type="button" aria-label="Copy fly launch command">Copy</button>
+          </div>
+          <p class="fly-step-note fly-install-note">Need flyctl? <code>curl -L https://fly.io/install.sh | sh</code></p>
+        </section>
+      </div>
+
+      <div class="fly-modal-footer">
+        <a class="fly-footer-link" href="https://docs.fly.io/elixir/getting-started" target="_blank" rel="noopener noreferrer">Fly.io Phoenix Guide</a>
+        <a class="fly-footer-link" href="https://fly.io/dashboard/personal/new" target="_blank" rel="noopener noreferrer">Open Fly Dashboard</a>
+      </div>
+    </div>
+  </div>
+
+  <!-- Frosted-Glass Hex.pm Package Picker Modal -->
+  <div id="hex-picker-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="hex-picker-title">
+    <div class="modal-card ai-modal-card hex-modal-card">
+      <div class="ai-modal-header hex-modal-header">
+        <div>
+          <h3 id="hex-picker-title">Hex.pm Packages</h3>
+          <p class="ai-modal-sub">Search Hex packages directly and add dependencies to mix.exs</p>
+        </div>
+        <button id="btn-hex-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Hex Package Picker">×</button>
+      </div>
+
+      <div class="hex-search-row">
+        <input id="hex-search-input" type="search" class="ai-field-input hex-search-input" placeholder="Search Hex.pm (e.g. req, timex, floki, oban, nimble_csv)..." autocomplete="off" spellcheck="false" aria-label="Search Hex.pm packages" />
+      </div>
+
+      <div id="hex-status-msg" class="hex-status-msg">Type a package name to search Hex.pm</div>
+      <div id="hex-results-list" class="hex-results-list" role="list" aria-label="Hex package search results"></div>
+
+      <div class="modal-actions ai-modal-footer hex-modal-footer">
+        <span id="hex-footer-note" class="hex-footer-note">Pure-Elixir packages compile in browser</span>
+        <div class="ai-modal-footer-right">
+          <button id="btn-hex-install-restart" class="btn primary hidden" type="button">Install &amp; Restart Phoenix</button>
+          <button id="btn-hex-modal-done" class="btn" type="button">Done</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Obsidian Database Reset Modal (Split Migrate vs Empty) -->
+  <div id="db-reset-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="db-reset-title">
+    <div class="modal-card ai-modal-card db-modal-card">
+      <div class="ai-modal-header db-modal-header">
+        <div>
+          <h3 id="db-reset-title">Reset database</h3>
+          <p id="db-reset-scope" class="ai-modal-sub">Only affects this database in this project. Other projects and databases stay untouched.</p>
+        </div>
+        <button id="btn-db-reset-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Reset Database">×</button>
+      </div>
+
+      <div class="db-reset-options">
+        <button id="btn-db-reset-migrate" class="db-reset-option" type="button">
+          <span class="db-reset-opt-title">Reset and migrate</span>
+          <span class="db-reset-opt-desc">Drop and recreate this database, then run migrations and seeds</span>
+        </button>
+        <button id="btn-db-reset-empty" class="db-reset-option" type="button">
+          <span class="db-reset-opt-title">Reset to empty</span>
+          <span class="db-reset-opt-desc">Drop and recreate with 0 tables, skip migrations and seeds</span>
+        </button>
+      </div>
+
+      <div class="modal-actions db-modal-actions">
+        <button id="btn-db-reset-cancel" class="btn" type="button">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Obsidian Reusable Database Confirm Modal (Delete Database / Switch to SQLite) -->
+  <div id="db-confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="db-confirm-title">
+    <div class="modal-card ai-modal-card db-modal-card">
+      <div class="ai-modal-header db-modal-header">
+        <h3 id="db-confirm-title">Confirm action</h3>
+        <button id="btn-db-confirm-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Confirmation">×</button>
+      </div>
+      <p id="db-confirm-body" class="modal-desc db-confirm-body"></p>
+      <div class="modal-actions db-modal-actions">
+        <button id="btn-db-confirm-cancel" class="btn" type="button">Cancel</button>
+        <button id="btn-db-confirm-ok" class="btn primary" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hand-Crafted Obsidian Keyboard Shortcuts Overlay -->
+  <div id="shortcuts-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title">
+    <div class="modal-card ai-modal-card shortcuts-modal-card">
+      <div class="ai-modal-header shortcuts-modal-header">
+        <h3 id="shortcuts-title">Keyboard Shortcuts</h3>
+        <button id="btn-shortcuts-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Keyboard Shortcuts">×</button>
+      </div>
+      <div id="shortcuts-grid" class="shortcuts-grid"></div>
+      <div class="shortcuts-footer">
+        <span>Press</span>
+        <kbd class="kbd-cap">?</kbd>
+        <span>anywhere outside an editor to toggle</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/runtime_config.js"></script>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
