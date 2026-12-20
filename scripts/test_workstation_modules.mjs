@@ -10425,5 +10425,110 @@ await test("21.7 Live Preview local URL bar, preview history, and Google Meet-st
   assert.equal(toastSlice.includes("innerHTML"), false, "Guest approval UI and knock toast must NEVER use innerHTML");
 });
 
+await test("AI Agent: default maxSteps is unlimited (runs >8 tool steps cleanly) while explicit finite maxSteps still caps", async () => {
+  let unlimitedReqCount = 0;
+  let cappedReqCount = 0;
+  let listCalls = 0;
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
+    req.on("end", () => {
+      if (req.url && req.url.includes("/capped")) {
+        cappedReqCount += 1;
+        if (cappedReqCount > 10) {
+          res.writeHead(500, { "Content-Type": "application/json", Connection: "close" });
+          res.end(JSON.stringify({ error: { message: "Mock safety break" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+        res.end(
+          JSON.stringify({
+            output: [
+              {
+                type: "function_call",
+                call_id: `cap_${cappedReqCount}`,
+                name: "vm_list_files",
+                arguments: "{}",
+              },
+            ],
+          })
+        );
+        return;
+      }
+
+      unlimitedReqCount += 1;
+      res.writeHead(200, { "Content-Type": "application/json", Connection: "close" });
+      if (unlimitedReqCount <= 12) {
+        res.end(
+          JSON.stringify({
+            output: [
+              {
+                type: "function_call",
+                call_id: `fc_${unlimitedReqCount}`,
+                name: "vm_list_files",
+                arguments: "{}",
+              },
+            ],
+          })
+        );
+        return;
+      }
+      res.end(
+        JSON.stringify({
+          output: [
+            {
+              type: "message",
+              content: [{ type: "output_text", text: "Completed after 12 tool steps" }],
+            },
+          ],
+        })
+      );
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const vmFileOps = {
+    listFiles: async () => {
+      listCalls += 1;
+      return ["lib/demo_web/live/home_live.ex"];
+    },
+    readFile: async () => "",
+    writeFile: async () => ({ ok: true }),
+  };
+
+  try {
+    const reply = await runAgentTurn({
+      provider: "openai",
+      apiFormat: "openai_responses",
+      baseUrl: `http://127.0.0.1:${port}/v1/responses`,
+      apiKey: "sk-test-unlimited",
+      model: "gpt-5.4",
+      userPrompt: "Do a large multi-file refactor",
+      vmFileOps,
+    });
+    assert.equal(reply, "Completed after 12 tool steps");
+    assert.equal(listCalls, 12, "Default runAgentTurn must not stop at 8 tool steps");
+
+    const cappedReply = await runAgentTurn({
+      provider: "openai",
+      apiFormat: "openai_responses",
+      baseUrl: `http://127.0.0.1:${port}/v1/capped/responses`,
+      apiKey: "sk-test-capped",
+      model: "gpt-5.4",
+      userPrompt: "Run capped loop",
+      vmFileOps,
+      maxSteps: 2,
+    });
+    assert.equal(cappedReply, "Stopped after reaching the maximum tool step limit");
+    assert.equal(cappedReqCount, 2, "Explicit finite maxSteps: 2 must stop after 2 LLM steps");
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

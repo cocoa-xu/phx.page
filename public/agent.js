@@ -40,7 +40,7 @@ export {
 };
 
 const nativeFetch = globalThis.fetch.bind(globalThis);
-const LLM_REQUEST_TIMEOUT_MS = 90000;
+const LLM_REQUEST_TIMEOUT_MS = 300000;
 const MAX_TOOL_RESULT_CHARS = 24000;
 const MAX_STEP_LIMIT_MESSAGE = "Stopped after reaching the maximum tool step limit";
 
@@ -741,12 +741,16 @@ export async function runAgentTurn({
   expertLsp = null,
   fetchHexDocs = null,
   vmFileOps = null,
-  maxSteps = 8,
+  maxSteps = Infinity,
   systemPrompt = SYSTEM_PROMPT,
   signal = null,
   onEvent = () => {},
 }) {
   throwIfAborted(signal);
+  const stepLimit =
+    typeof maxSteps === "number" && Number.isFinite(maxSteps) && maxSteps > 0
+      ? Math.floor(maxSteps)
+      : Infinity;
   const normalizedProvider = String(provider || "openai").trim().toLowerCase();
   const displayProvider =
     (typeof providerLabel === "string" && providerLabel.trim()) || normalizedProvider;
@@ -1021,7 +1025,7 @@ export async function runAgentTurn({
     userContent.push({ type: "text", text: promptText });
     const messages = [{ role: "user", content: userContent }];
 
-    for (let step = 0; step < maxSteps; step++) {
+    for (let step = 0; step < stepLimit; step++) {
       throwIfAborted(signal);
       onEvent({
         type: "status",
@@ -1106,7 +1110,7 @@ export async function runAgentTurn({
     }
     const input = [{ role: "user", content: userContent }];
 
-    for (let step = 0; step < maxSteps; step++) {
+    for (let step = 0; step < stepLimit; step++) {
       throwIfAborted(signal);
       onEvent({
         type: "status",
@@ -1257,7 +1261,7 @@ export async function runAgentTurn({
     }
     const contents = [{ role: "user", parts: userParts }];
 
-    for (let step = 0; step < maxSteps; step++) {
+    for (let step = 0; step < stepLimit; step++) {
       throwIfAborted(signal);
       onEvent({
         type: "status",
@@ -1374,7 +1378,7 @@ export async function runAgentTurn({
       : promptText;
   const messages = [{ role: "user", content: userContent }];
 
-  for (let step = 0; step < maxSteps; step++) {
+  for (let step = 0; step < stepLimit; step++) {
     throwIfAborted(signal);
     onEvent({
       type: "status",
