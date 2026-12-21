@@ -615,11 +615,11 @@ export function buildManifestScanCommand(knownCacheRows = [], nowSec = Math.floo
     "set -eu",
     "cd /workspace/app",
     "K=$(mktemp); S=$(mktemp); trap 'rm -f \"$K\" \"$S\"' EXIT",
-    `cat > "$K" <<'__PHX_KNOWN__'\n${heredocBody}__PHX_KNOWN__`,
+    `cat > "$K" <<'__PHX_KNOWN__'\n#K\n${heredocBody}__PHX_KNOWN__`,
     "BAD_CHARS=$(printf '*[\\t\\n\\r]*')",
     "find . -maxdepth 12 \\( -type d \\( -name _build -o -name deps -o -name .git -o -name .expert -o -name .elixir_ls -o -name node_modules -o -name .opfs_deps -o -name .opfs_build -o -name .phx_sync_stage -o -path ./mnt -o -name \"$BAD_CHARS\" \\) \\) -prune -o \\( -type f ! -name \"$BAD_CHARS\" ! -name .DS_Store ! -name .phx_project.json ! -name .seed_complete ! -name .env ! -name '.env.*' ! -name '*.db' ! -name '*.db-wal' ! -name '*.db-shm' ! -name '*.db-journal' ! -name '*.sqlite*' ! -name '*.phx_tmp.*' \\) -print0 | xargs -0 -r stat --printf '%s\\t%Y\\t%n\\n' 2>/dev/null > \"$S\" || true",
     "echo '#STAT'; cat \"$S\"; echo '#HASH'",
-    `awk -F'\\t' -v racy=$((${safeNowSec} - 2)) -v max=${MAX_SYNC_FILE_BYTES} 'NR==FNR{k[$3]=$1"\\t"$2;next} $1<=max && (k[$3]!=$1"\\t"$2 || $2>=racy){print $3}' "$K" "$S" | tr '\\n' '\\0' | xargs -0 -r sha256sum 2>/dev/null || true`,
+    `awk -F'\\t' -v racy=$((${safeNowSec} - 2)) -v max=${MAX_SYNC_FILE_BYTES} 'NR==FNR{if($0!="#K")k[$3]=$1"\\t"$2;next} $1<=max && (k[$3]!=$1"\\t"$2 || $2>=racy){print $3}' "$K" "$S" | tr '\\n' '\\0' | xargs -0 -r sha256sum 2>/dev/null || true`,
     "echo '#END'",
   ].join("\n");
 }

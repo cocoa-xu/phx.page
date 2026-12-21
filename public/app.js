@@ -10133,7 +10133,8 @@ function prefetchDbConfigSnippet(force = false) {
   if (dbConfigSnippetPrefetchPromise && !force) {
     return dbConfigSnippetPrefetchPromise;
   }
-  const p = (async () => {
+  let p = null;
+  p = (async () => {
     try {
       const wdb = await getWorkspaceDb(myGen, vm);
       if (myGen !== bootGen) return "";
@@ -10148,7 +10149,7 @@ function prefetchDbConfigSnippet(force = false) {
     } catch {
       return "";
     } finally {
-      if (dbConfigSnippetPrefetchPromise === p) {
+      if (p && dbConfigSnippetPrefetchPromise === p) {
         dbConfigSnippetPrefetchPromise = null;
       }
     }

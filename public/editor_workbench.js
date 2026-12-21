@@ -1407,7 +1407,8 @@ export function createEditorWorkbench({
     const doc = { content: "", savedContent: "", dirty: false, loading: true, contentStale: false };
     docs.set(path, doc);
 
-    const promise = (async () => {
+    let promise = null;
+    promise = (async () => {
       try {
         const content = await readFile(path);
         if (myGen !== cacheGen) return null;
@@ -1426,7 +1427,7 @@ export function createEditorWorkbench({
         }
         throw err;
       } finally {
-        if (loadPromises.get(path) === promise) {
+        if (promise && loadPromises.get(path) === promise) {
           loadPromises.delete(path);
         }
       }

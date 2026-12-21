@@ -1535,15 +1535,17 @@ export function createClusterMesh({
     if (beamBootstrapped) return true;
     if (beamBootstrapPromise) return beamBootstrapPromise;
 
+    const vm = typeof getVm === "function" ? getVm() : null;
+    if (!vm && !evalElixir) {
+      scheduleBeamBootstrapRetry();
+      return false;
+    }
+
     const myGen = meshGen;
     const nodeIdSnapshot = myNodeId;
-    const myPromise = (async () => {
+    let myPromise = null;
+    myPromise = (async () => {
       try {
-        const vm = typeof getVm === "function" ? getVm() : null;
-        if (!vm && !evalElixir) {
-          scheduleBeamBootstrapRetry();
-          return false;
-        }
         const code = buildGuestMeshBootstrapElixir(nodeIdSnapshot, myRole);
         beamBootstrapTouched = true;
         lastBootstrapShortName = erlNodeShortName(nodeIdSnapshot);
@@ -1578,7 +1580,7 @@ export function createClusterMesh({
         scheduleBeamBootstrapRetry();
         return false;
       } finally {
-        if (beamBootstrapPromise === myPromise) {
+        if (myPromise && beamBootstrapPromise === myPromise) {
           beamBootstrapPromise = null;
         }
       }
