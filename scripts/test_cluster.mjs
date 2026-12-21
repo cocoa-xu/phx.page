@@ -25,6 +25,17 @@ import {
 } from "../public/cluster_manager.js";
 import { createP2pHost } from "../public/p2p_host.js";
 import { createClusterConsole, createClusterJoinDialog } from "../public/cluster_console.js";
+import {
+  ERLANG_DIST_PORT,
+  POSTGRES_MESH_PORT,
+  MESH_MSG_OPEN,
+  MESH_MSG_DATA,
+  encodeMeshFrame,
+  decodeMeshFrame,
+  isMeshPortAllowedForPeer,
+  erlNodeFullName,
+  createClusterMesh,
+} from "../public/cluster_mesh.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -3713,6 +3724,551 @@ await runTest("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node T
 
   ui.destroy();
   mgr.destroy();
+});
+
+await runTest("19.1 Phase 2 cluster_mesh.js static security audit, cookie derivation, frame codec, and least-privilege port allowlist", () => {
+  const meshSrc = fs.readFileSync(path.join(ROOT, "public/cluster_mesh.js"), "utf8");
+  assert.equal(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(meshSrc), false);
+  assert.equal(/node:crypto|node:fs/.test(meshSrc), false);
+  assert.equal(/[—–·：]/.test(meshSrc), false, "cluster_mesh.js must contain zero banned punctuation");
+
+  // Frame codec round-trip
+  const payload = new Uint8Array([1, 2, 3, 4, 255]);
+  const enc = encodeMeshFrame(MESH_MSG_DATA, 42, ERLANG_DIST_PORT, payload);
+  const dec = decodeMeshFrame(enc);
+  assert.equal(dec.msgType, MESH_MSG_DATA);
+  assert.equal(dec.streamId, 42);
+  assert.equal(dec.port, ERLANG_DIST_PORT);
+  assert.deepEqual(Array.from(dec.payload), [1, 2, 3, 4, 255]);
+
+  // Least-privilege port allowlist: ONLY 9100 for BEAM roles, 5432 ONLY for db role with cert allowedPorts
+  const webPeerCert = { role: "web", allowedPorts: [4369, 9100, 5432] };
+  const dbPeerCert = { role: "db", allowedPorts: [5432] };
+  assert.equal(isMeshPortAllowedForPeer("control", webPeerCert, ERLANG_DIST_PORT), true);
+  assert.equal(isMeshPortAllowedForPeer("web", webPeerCert, ERLANG_DIST_PORT), true);
+  assert.equal(isMeshPortAllowedForPeer("db", webPeerCert, ERLANG_DIST_PORT), false);
+  assert.equal(isMeshPortAllowedForPeer("web", dbPeerCert, ERLANG_DIST_PORT), false);
+  assert.equal(isMeshPortAllowedForPeer("db", webPeerCert, POSTGRES_MESH_PORT), true);
+  assert.equal(isMeshPortAllowedForPeer("web", webPeerCert, POSTGRES_MESH_PORT), false);
+  for (const forbidden of [4000, 4007, 4098, 4099, 22, 80, 443, 4369]) {
+    assert.equal(
+      isMeshPortAllowedForPeer("control", { role: "control", allowedPorts: [forbidden] }, forbidden),
+      false,
+      `Dev/host port ${forbidden} MUST be hard-blocked on mesh`
+    );
+  }
+
+  // Per-pair Erlang cookie derivation: deterministic across initiator & responder, unique across sessions
+  const root = cryptoCore.generateClusterRoot();
+  const rootPub = cryptoCore.base64UrlToBytes(root.rootPubKeyB64);
+  const rootSec = cryptoCore.base64UrlToBytes(root.rootSecretKeyB64);
+  const n1 = cryptoCore.generateNodeIdentity();
+  const n2 = cryptoCore.generateNodeIdentity();
+  const c1 = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodeId: n1.nodeId,
+    nodePubKeyB64: n1.nodePubKeyB64,
+    role: "control",
+    variant: "blue",
+    label: "node-1",
+    meshIp: "10.42.0.1",
+  });
+  const c2 = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodeId: n2.nodeId,
+    nodePubKeyB64: n2.nodePubKeyB64,
+    role: "web",
+    variant: "blue",
+    label: "node-2",
+    meshIp: "10.42.0.2",
+  });
+  const { initiator, responder } = cryptoCore.createPqcHandshakePair(
+    {
+      clusterId: root.clusterId,
+      nodeSecretKeyBytes: cryptoCore.base64UrlToBytes(n1.nodeSecretKeyB64),
+      cert: c1,
+      mode: "peer",
+      expectedRootPubHash: root.rootPubHash,
+    },
+    {
+      clusterId: root.clusterId,
+      nodeSecretKeyBytes: cryptoCore.base64UrlToBytes(n2.nodeSecretKeyB64),
+      cert: c2,
+      mode: "peer",
+      expectedRootPubHash: root.rootPubHash,
+    }
+  );
+  const m1 = initiator.createHello();
+  const m2 = responder.handleHello(m1);
+  const { message: m3, session: sI } = initiator.handleHelloAck(m2);
+  const sR = responder.handleFinish(m3);
+  const cookieI = cryptoCore.derivePairErlangCookie(sI);
+  const cookieR = cryptoCore.derivePairErlangCookie(sR);
+  assert.match(cookieI, /^c_[0-9a-f]{64}$/);
+  assert.equal(cookieI, cookieR, "Initiator and responder must derive identical per-pair Erlang cookie");
+  sI.channel.destroy();
+  sR.channel.destroy();
+});
+
+await runTest("19.2 Phase 2 PQC node-to-node mesh handshake, AEAD TCP tunneling on 9100, BEAM link, and revocation teardown", async () => {
+  const root = cryptoCore.generateClusterRoot();
+  const rootPub = cryptoCore.base64UrlToBytes(root.rootPubKeyB64);
+  const rootSec = cryptoCore.base64UrlToBytes(root.rootSecretKeyB64);
+  let nA = cryptoCore.generateNodeIdentity();
+  let nB = cryptoCore.generateNodeIdentity();
+  if (nA.nodeId > nB.nodeId) [nA, nB] = [nB, nA];
+
+  const certA = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodeId: nA.nodeId,
+    nodePubKeyB64: nA.nodePubKeyB64,
+    role: "control",
+    variant: "blue",
+    label: "node-1",
+    meshIp: "10.42.0.1",
+  });
+  const certB = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodeId: nB.nodeId,
+    nodePubKeyB64: nB.nodePubKeyB64,
+    role: "web",
+    variant: "blue",
+    label: "node-2",
+    meshIp: "10.42.0.2",
+  });
+
+  // In-memory WebRTC PeerConnection pair for deterministic mesh testing
+  const pcRegistry = new Map();
+  class MockDc {
+    constructor(label) {
+      this.label = label;
+      this.readyState = "connecting";
+      this.bufferedAmount = 0;
+      this.binaryType = "arraybuffer";
+      this.peer = null;
+      this.onopen = null;
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+    }
+    send(data) {
+      if (this.readyState !== "open" || !this.peer || this.peer.readyState !== "open") return;
+      const copy = data instanceof Uint8Array ? data.slice() : new Uint8Array(data).slice();
+      queueMicrotask(() => {
+        this.peer?.onmessage?.({ data: copy.buffer });
+      });
+    }
+    close() {
+      if (this.readyState === "closed") return;
+      this.readyState = "closed";
+      const p = this.peer;
+      this.peer = null;
+      this.onclose?.();
+      if (p && p.readyState !== "closed") {
+        p.readyState = "closed";
+        p.peer = null;
+        p.onclose?.();
+      }
+    }
+  }
+  let nextPcId = 1;
+  class MockPc {
+    constructor() {
+      this._id = `pc_${nextPcId++}`;
+      this.connectionState = "new";
+      this.onicecandidate = null;
+      this.onconnectionstatechange = null;
+      this.ondatachannel = null;
+      this._dc = null;
+      pcRegistry.set(this._id, this);
+    }
+    createDataChannel(label) {
+      this._dc = new MockDc(label);
+      return this._dc;
+    }
+    async createOffer() { return { type: "offer", sdp: `offer:${this._id}` }; }
+    async createAnswer() { return { type: "answer", sdp: `answer:${this._id}` }; }
+    async setLocalDescription() {}
+    async setRemoteDescription(desc) {
+      if (desc.type === "offer") {
+        const offerId = desc.sdp.slice("offer:".length);
+        const initPc = pcRegistry.get(offerId);
+        if (initPc && initPc._dc) {
+          const respDc = new MockDc(initPc._dc.label);
+          initPc._dc.peer = respDc;
+          respDc.peer = initPc._dc;
+          this._dc = respDc;
+          queueMicrotask(() => {
+            this.ondatachannel?.({ channel: respDc });
+            initPc._dc.readyState = "open";
+            respDc.readyState = "open";
+            initPc._dc.onopen?.();
+            respDc.onopen?.();
+          });
+        }
+      }
+    }
+    async addIceCandidate() {}
+    close() {
+      this.connectionState = "closed";
+      this._dc?.close();
+    }
+  }
+
+  // Mock guest VM streams to verify raw TCP bytes tunnel bidirectionally through PQC AEAD!
+  function makePipePair() {
+    let ctrlA;
+    let ctrlB;
+    const readA = new ReadableStream({ start(c) { ctrlA = c; } });
+    const readB = new ReadableStream({ start(c) { ctrlB = c; } });
+    const connA = {
+      readable: readA,
+      writable: new WritableStream({ write(chunk) { ctrlB.enqueue(chunk); }, close() { try { ctrlB.close(); } catch {} } }),
+      close() { try { ctrlA.close(); } catch {} try { ctrlB.close(); } catch {} },
+    };
+    const connB = {
+      readable: readB,
+      writable: new WritableStream({ write(chunk) { ctrlA.enqueue(chunk); }, close() { try { ctrlA.close(); } catch {} } }),
+      close() { try { ctrlA.close(); } catch {} try { ctrlB.close(); } catch {} },
+    };
+    return [connA, connB];
+  }
+
+  const vsockListenersA = new Map();
+  const receivedAtVmB = [];
+  const vmA = {
+    vsock: {
+      listen(port, cb) {
+        vsockListenersA.set(port, cb);
+        return { close() { vsockListenersA.delete(port); } };
+      },
+    },
+    async exec() { return { exitCode: 0, stdout: "", stderr: "" }; },
+    async connect() { throw new Error("not used on A"); },
+  };
+  const vmB = {
+    vsock: { listen() { return { close() {} }; } },
+    async exec() { return { exitCode: 0, stdout: "", stderr: "" }; },
+    async connect(port) {
+      assert.equal(port, ERLANG_DIST_PORT, "Inbound tunnel must target Erlang Dist port 9100");
+      const [hostSide, guestSide] = makePipePair();
+      // Echo back Erlang dist bytes prefixed with "ECHO:"
+      (async () => {
+        const r = guestSide.readable.getReader();
+        const w = guestSide.writable.getWriter();
+        while (true) {
+          const { value, done } = await r.read();
+          if (done) break;
+          receivedAtVmB.push(new TextDecoder().decode(value));
+          await w.write(new TextEncoder().encode(`ECHO:${new TextDecoder().decode(value)}`));
+        }
+      })().catch(() => {});
+      return hostSide;
+    },
+  };
+
+  const evalLogA = [];
+  const evalLogB = [];
+  let meshA;
+  let meshB;
+
+  meshA = createClusterMesh({
+    getVm: () => vmA,
+    RTCPeerConnectionImpl: MockPc,
+    evalElixir: async (code) => {
+      evalLogA.push(code);
+      if (code.includes("ensure_distributed")) return `MESH_BOOT_OK:${erlNodeFullName(nA.nodeId)}`;
+      if (code.includes("prepare_peer")) return `MESH_PREPARED:n_${nB.nodeId}`;
+      if (code.includes("connect_peer")) return `MESH_LINKED:n_${nB.nodeId}`;
+      return "OK";
+    },
+    sendNodeSignal: (target, payload) => {
+      if (target === nB.nodeId) void meshB.handleNodeSignal(nA.nodeId, payload);
+    },
+  });
+  meshB = createClusterMesh({
+    getVm: () => vmB,
+    RTCPeerConnectionImpl: MockPc,
+    evalElixir: async (code) => {
+      evalLogB.push(code);
+      if (code.includes("ensure_distributed")) return `MESH_BOOT_OK:${erlNodeFullName(nB.nodeId)}`;
+      if (code.includes("prepare_peer")) return `MESH_PREPARED:n_${nA.nodeId}`;
+      if (code.includes("status()")) return `MESH_STATUS:true:${erlNodeFullName(nB.nodeId)}:${erlNodeFullName(nA.nodeId)}`;
+      return "OK";
+    },
+    sendNodeSignal: (target, payload) => {
+      if (target === nA.nodeId) void meshA.handleNodeSignal(nB.nodeId, payload);
+    },
+  });
+
+  meshA.start({
+    clusterId: root.clusterId,
+    nodeId: nA.nodeId,
+    role: "control",
+    nodeCert: certA,
+    nodeSecretKeyB64: nA.nodeSecretKeyB64,
+    rootPubHash: root.rootPubHash,
+  });
+  meshB.start({
+    clusterId: root.clusterId,
+    nodeId: nB.nodeId,
+    role: "web",
+    nodeCert: certB,
+    nodeSecretKeyB64: nB.nodeSecretKeyB64,
+    rootPubHash: root.rootPubHash,
+  });
+
+  const topo = [{ nodeId: nA.nodeId }, { nodeId: nB.nodeId }];
+  meshA.syncTopology(topo);
+  meshB.syncTopology(topo);
+
+  // Wait for PQC mutual auth + BEAM_READY + connect_peer
+  const t0 = Date.now();
+  while (Date.now() - t0 < 5000) {
+    if (meshA.getStatus().beamLinkedCount === 1 && meshB.getStatus().pqcConnectedCount === 1) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(meshA.getStatus().beamLinkedCount, 1, "Node A must reach beam_linked after PQC handshake");
+  assert.ok(evalLogA.some((c) => c.includes(`prepare_peer("n_${nB.nodeId}"`)), "Node A must prepare peer in VirtualEpmd");
+  assert.ok(evalLogB.some((c) => c.includes(`prepare_peer("n_${nA.nodeId}"`)), "Node B must prepare peer in VirtualEpmd");
+  assert.ok(evalLogA.some((c) => c.includes(`connect_peer("n_${nB.nodeId}")`)), "Initiator Node A must dial Node.connect");
+
+  // Verify raw Erlang dist TCP stream tunnels end-to-end over PQC AEAD from VM A vsock -> VM B connect(9100)!
+  const relayPortA = meshA.getStatus().peers[nB.nodeId].relayPort;
+  assert.ok(relayPortA >= 19101 && relayPortA <= 19132);
+  const vsockCb = vsockListenersA.get(relayPortA);
+  assert.ok(typeof vsockCb === "function");
+  const [guestClientA, hostSideA] = makePipePair();
+  vsockCb(hostSideA);
+  const gw = guestClientA.writable.getWriter();
+  const gr = guestClientA.readable.getReader();
+  await gw.write(new TextEncoder().encode("ERL_DIST_HELLO"));
+  const { value: echoed } = await gr.read();
+  assert.equal(new TextDecoder().decode(echoed), "ECHO:ERL_DIST_HELLO");
+  assert.deepEqual(receivedAtVmB, ["ERL_DIST_HELLO"]);
+
+  // Verify forged revocation list is rejected and does NOT tear down live link (BLOCKER-1)
+  const forgedRev = {
+    payload: {
+      v: 1,
+      clusterId: root.clusterId,
+      rootPubKeyB64: root.rootPubKeyB64,
+      epoch: 999,
+      updatedAt: Date.now(),
+      revokedNodeIds: [nB.nodeId],
+    },
+    sigB64: "AAAA",
+  };
+  assert.equal(meshA.updateRevocations(forgedRev), false, "Forged revocation list must be rejected");
+  assert.equal(meshA.getStatus().beamLinkedCount, 1, "Live link must survive forged revocation list");
+
+  // Verify forged replacement offer is ignored while authenticated DC is open (HIGH-4)
+  await meshB.handleNodeSignal(nA.nodeId, { type: "offer", sdp: "forged:bad-sdp" });
+  assert.equal(meshB.getStatus().pqcConnectedCount, 1, "Live authenticated link must survive forged offer");
+
+  // Verify legitimate signed revocation tears down mesh link & calls disconnect_peer
+  const revList = cryptoCore.signRevocationList(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    epoch: 1,
+    revokedNodeIds: [nB.nodeId],
+  });
+  assert.equal(meshA.updateRevocations(revList), true);
+  assert.equal(meshA.getStatus().beamLinkedCount, 0);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(evalLogA.some((c) => c.includes(`disconnect_peer("n_${nB.nodeId}")`)));
+
+  meshA.stop();
+  meshB.stop();
+});
+
+await runTest("19.3 Phase 2 Security Hardening: Root Pinning (Responder & Fail-Closed), Cumulative Revocation Epoch Survival, and Cert Expiry Teardown", async () => {
+  const { createClusterMesh, erlNodeFullName } = await import("../public/cluster_mesh.js");
+
+  const root = cryptoCore.generateClusterRoot();
+  const rootPub = cryptoCore.base64UrlToBytes(root.rootPubKeyB64);
+  const rootSec = cryptoCore.base64UrlToBytes(root.rootSecretKeyB64);
+  const wrongRoot = cryptoCore.generateClusterRoot();
+
+  let nA = cryptoCore.generateNodeIdentity();
+  let nB = cryptoCore.generateNodeIdentity();
+  const nC = cryptoCore.generateNodeIdentity();
+  if (nA.nodeId > nB.nodeId) [nA, nB] = [nB, nA];
+
+  const baseNow = Date.now();
+  const certA = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodeId: nA.nodeId,
+    nodePubKeyB64: nA.nodePubKeyB64,
+    role: "control",
+    variant: "blue",
+    label: "ctrl",
+    meshIp: "10.42.0.1",
+    revocationEpoch: 1,
+    now: baseNow,
+    ttlMs: 120_000,
+  });
+  const certB = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodeId: nB.nodeId,
+    nodePubKeyB64: nB.nodePubKeyB64,
+    role: "web",
+    variant: "blue",
+    label: "web",
+    meshIp: "10.42.0.2",
+    revocationEpoch: 1,
+    now: baseNow,
+    ttlMs: 120_000,
+  });
+
+  // BLOCKER-3: Responder strictly enforces expectedRootPubHash
+  const initHs = new cryptoCore.PqcHandshakeInitiator({
+    clusterId: root.clusterId,
+    nodeSecretKeyBytes: cryptoCore.base64UrlToBytes(nA.nodeSecretKeyB64),
+    cert: certA,
+    mode: "peer",
+    expectedRootPubHash: root.rootPubHash,
+    now: () => baseNow,
+  });
+  const respBadPin = new cryptoCore.PqcHandshakeResponder({
+    clusterId: root.clusterId,
+    nodeSecretKeyBytes: cryptoCore.base64UrlToBytes(nB.nodeSecretKeyB64),
+    cert: certB,
+    mode: "peer",
+    expectedRootPubHash: wrongRoot.rootPubHash,
+    now: () => baseNow,
+  });
+  assert.throws(
+    () => respBadPin.handleHello(initHs.createHello()),
+    /hash mismatch/i,
+    "PqcHandshakeResponder must enforce expectedRootPubHash"
+  );
+
+  // BLOCKER-3: mesh.start fails closed without a valid 128-hex rootPubHash
+  const failMesh = createClusterMesh({ evalElixir: async () => "OK" });
+  assert.throws(
+    () =>
+      failMesh.start({
+        clusterId: root.clusterId,
+        nodeId: nA.nodeId,
+        role: "control",
+        nodeCert: certA,
+        nodeSecretKeyB64: nA.nodeSecretKeyB64,
+        rootPubHash: "",
+      }),
+    /expectedRootPubHash/i
+  );
+
+  // BLOCKER-2 + MEDIUM-1: Revoking Node C (epoch 2) must NOT block healthy Nodes A & B (cert epoch 1),
+  // and advancing clock past cert expiry must tear down active link!
+  const revC = cryptoCore.signRevocationList(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    epoch: 2,
+    revokedNodeIds: [nC.nodeId],
+    updatedAt: baseNow,
+  });
+
+  const pcReg = new Map();
+  let seq = 1;
+  class Dc {
+    constructor(l) { this.label = l; this.readyState = "connecting"; this.bufferedAmount = 0; }
+    send(d) {
+      if (this.readyState !== "open" || !this.peer || this.peer.readyState !== "open") return;
+      const c = d instanceof Uint8Array ? d.slice() : new Uint8Array(d).slice();
+      setImmediate(() => this.peer?.onmessage?.({ data: c.buffer }));
+    }
+    close() {
+      if (this.readyState === "closed") return;
+      this.readyState = "closed";
+      const p = this.peer; this.peer = null; this.onclose?.();
+      if (p && p.readyState !== "closed") { p.readyState = "closed"; p.peer = null; p.onclose?.(); }
+    }
+  }
+  class Pc {
+    constructor() { this._id = `pc_${seq++}`; this.connectionState = "new"; pcReg.set(this._id, this); }
+    createDataChannel(l) { this._dc = new Dc(l); return this._dc; }
+    async createOffer() { return { type: "offer", sdp: `o:${this._id}` }; }
+    async createAnswer() { return { type: "answer", sdp: `a:${this._id}` }; }
+    async setLocalDescription() {}
+    async setRemoteDescription(d) {
+      if (d.type === "offer") {
+        const init = pcReg.get(d.sdp.slice(2));
+        const rdc = new Dc(init._dc.label);
+        init._dc.peer = rdc; rdc.peer = init._dc; this._dc = rdc;
+        setImmediate(() => {
+          this.ondatachannel?.({ channel: rdc });
+          init._dc.readyState = "open"; rdc.readyState = "open";
+          init._dc.onopen?.(); rdc.onopen?.();
+        });
+      }
+    }
+    async addIceCandidate() {}
+    close() { this.connectionState = "closed"; this._dc?.close(); }
+  }
+
+  let fakeNow = baseNow;
+  let mA; let mB;
+  mA = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    now: () => fakeNow,
+    evalElixir: async (c) => {
+      if (c.includes("ensure_distributed")) return `MESH_BOOT_OK:${erlNodeFullName(nA.nodeId)}`;
+      if (c.includes("connect_peer")) return `MESH_LINKED:n_${nB.nodeId}`;
+      return `MESH_PREPARED:n_${nB.nodeId}`;
+    },
+    sendNodeSignal: (t, p) => { if (t === nB.nodeId) void mB.handleNodeSignal(nA.nodeId, p); },
+  });
+  mB = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    now: () => fakeNow,
+    evalElixir: async (c) => {
+      if (c.includes("ensure_distributed")) return `MESH_BOOT_OK:${erlNodeFullName(nB.nodeId)}`;
+      if (c.includes("status()")) return `MESH_STATUS:true:${erlNodeFullName(nB.nodeId)}:${erlNodeFullName(nA.nodeId)}`;
+      return `MESH_PREPARED:n_${nA.nodeId}`;
+    },
+    sendNodeSignal: (t, p) => { if (t === nA.nodeId) void mA.handleNodeSignal(nB.nodeId, p); },
+  });
+
+  mA.start({
+    clusterId: root.clusterId,
+    nodeId: nA.nodeId,
+    role: "control",
+    nodeCert: certA,
+    nodeSecretKeyB64: nA.nodeSecretKeyB64,
+    rootPubHash: root.rootPubHash,
+    revocationList: revC,
+  });
+  mB.start({
+    clusterId: root.clusterId,
+    nodeId: nB.nodeId,
+    role: "web",
+    nodeCert: certB,
+    nodeSecretKeyB64: nB.nodeSecretKeyB64,
+    rootPubHash: root.rootPubHash,
+    revocationList: revC,
+  });
+  mA.syncTopology([{ nodeId: nA.nodeId }, { nodeId: nB.nodeId }]);
+  mB.syncTopology([{ nodeId: nA.nodeId }, { nodeId: nB.nodeId }]);
+
+  const t0 = Date.now();
+  while (Date.now() - t0 < 4000) {
+    if (mA.getStatus().beamLinkedCount === 1 && mB.getStatus().pqcConnectedCount === 1) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(mA.getStatus().beamLinkedCount, 1, "Healthy Nodes A & B must link even after Node C was revoked at epoch 2");
+  assert.equal(mA.isActiveFor(root.clusterId, nA.nodeId), true);
+
+  // MEDIUM-1: Advancing clock past cert expiry must tear down link on next AEAD activity
+  fakeNow = baseNow + 300_000;
+  await mB.rebootstrapGuestBeam(); // sends MESH_MSG_BEAM_READY AEAD frame to mA
+  const t1 = Date.now();
+  while (Date.now() - t1 < 2000) {
+    if (mA.getStatus().pqcConnectedCount === 0) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(mA.getStatus().pqcConnectedCount, 0, "Expired peer certificate must be torn down on active link");
+
+  mA.stop();
+  mB.stop();
 });
 
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);

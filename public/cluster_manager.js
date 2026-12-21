@@ -593,6 +593,7 @@ export function createClusterManager({
   ideOrigin = null,
   store = null,
   createP2pHost = null,
+  createClusterMesh = null,
   WebSocketImpl = null,
   RTCPeerConnectionImpl = null,
   locksImpl = null,
@@ -643,6 +644,7 @@ export function createClusterManager({
 
   let currentVm = null;
   let p2pHost = null;
+  let clusterMesh = null;
   let localViewerCount = 0;
 
   const activeInvites = new Map();
@@ -819,6 +821,7 @@ export function createClusterManager({
       revokedNodeIds: activeSummary?.revokedNodeIds || [],
       activeInvite: getFirstActiveInviteSummary(),
       pendingEnrollments: getPendingApprovalsList(),
+      mesh: clusterMesh ? clusterMesh.getStatus() : null,
       vaultStatus: typeof vault.getVaultStatus === "function" ? vault.getVaultStatus() : { mode: "ram", locked: false, hasEncryptedVault: false },
     };
   }
@@ -851,10 +854,49 @@ export function createClusterManager({
     return await refreshCacheFromStore();
   }
 
+  function ensureClusterMeshInstance() {
+    if (clusterMesh) return clusterMesh;
+    if (typeof createClusterMesh !== "function") return null;
+    clusterMesh = createClusterMesh({
+      getVm: () => currentVm,
+      RTCPeerConnectionImpl: PcCtor,
+      sendNodeSignal: (targetNodeId, payload) =>
+        sendClusterWs({ type: "signal", target: targetNodeId, payload }),
+      onMeshStateChange: () => {
+        emitState();
+      },
+      onStatusLog: (line) => log(line),
+    });
+    return clusterMesh;
+  }
+
+  function resolveRecordRootPubHash(rec) {
+    if (!rec) return "";
+    if (rec.rootKeypair?.rootPubHash) return rec.rootKeypair.rootPubHash;
+    if (rec.rootPubHash) return rec.rootPubHash;
+    const rootPubB64 = rec.nodeCert?.payload?.rootPubKeyB64 || rec.nodeCert?.rootPubKeyB64;
+    if (rootPubB64) {
+      try {
+        return sha512Hex(base64UrlToBytes(rootPubB64));
+      } catch {}
+    }
+    return "";
+  }
+
   function setVm(nextVm) {
+    const changed = currentVm !== nextVm;
     currentVm = nextVm;
     if (p2pHost && typeof p2pHost.setVm === "function") {
       p2pHost.setVm(nextVm);
+    }
+    if (changed && nextVm && clusterMesh && connectionState === "connected") {
+      void clusterMesh.rebootstrapGuestBeam?.();
+    }
+  }
+
+  function notifyGuestBeamRestarted() {
+    if (clusterMesh && connectionState === "connected") {
+      void clusterMesh.rebootstrapGuestBeam?.();
     }
   }
 
@@ -1166,6 +1208,11 @@ export function createClusterManager({
         p2pHost.stop();
       } catch {}
     }
+    if (clusterMesh) {
+      try {
+        clusterMesh.stop();
+      } catch {}
+    }
     localViewerCount = 0;
     liveNodes = [];
     localDraining = false;
@@ -1209,23 +1256,29 @@ export function createClusterManager({
   }
 
   async function applyIncomingRevocationIfNewer(clusterId, incomingRevList) {
-    if (!incomingRevList || typeof incomingRevList !== "object" || !incomingRevList.payload) return;
+    if (!incomingRevList || typeof incomingRevList !== "object" || !incomingRevList.payload) return null;
     const cached = cachedClusters.find((c) => c.clusterId === clusterId);
     const cachedEpoch = cached?.revocationList?.payload?.epoch || 0;
     const incomingEpoch = incomingRevList.payload.epoch;
     // Fast-path skip without ML-DSA-87 verify or store write when epoch has not strictly increased (MEDIUM-2 / CLAUDE-12)
     if (!Number.isSafeInteger(incomingEpoch) || incomingEpoch <= cachedEpoch) {
-      return;
+      return null;
     }
 
+    const expectedRootPubHash = resolveRecordRootPubHash(cached);
+    if (!expectedRootPubHash) {
+      log("[cluster] Ignored revocation list (missing expectedRootPubHash)");
+      return null;
+    }
     const check = verifyRevocationList(incomingRevList, {
       expectedClusterId: clusterId,
+      expectedRootPubHash,
       currentEpoch: cachedEpoch,
       requireStrictlyNewer: true,
     });
     if (!check.ok) {
       log(`[cluster] Ignored invalid revocation list (${check.error})`);
-      return;
+      return null;
     }
 
     await vault.updateCluster(clusterId, (cur) => {
@@ -1234,6 +1287,7 @@ export function createClusterManager({
       return { ...cur, revocationList: incomingRevList };
     });
     cachedClusters = await vault.listClusters();
+    return incomingRevList;
   }
 
   function localViewerKeyMatchesPolicy(clusterId, viewerKey, viewerKeyPolicy) {
@@ -1461,6 +1515,12 @@ export function createClusterManager({
             clusterReconnectTimer.unref?.();
           } else {
             releaseActiveNodeLock();
+            if (p2pHost) {
+              try { p2pHost.stop(); } catch {}
+            }
+            if (clusterMesh) {
+              try { clusterMesh.stop(); } catch {}
+            }
             connectionState = "error";
             lastError = "Lost connection to cluster signaling";
             emitState();
@@ -1604,15 +1664,48 @@ export function createClusterManager({
               });
             }
 
+            // Phase 2: Start or reuse PQC Node-to-Node WebRTC Mesh SYNCHRONOUSLY before
+            // any await so early node-to-node WebRTC offers are NEVER dropped, and transient
+            // signaling WS reconnects preserve live direct BEAM links!
+            const meshInst = ensureClusterMeshInstance();
+            if (meshInst && cachedRec?.nodeIdentity?.nodeSecretKeyB64 && cachedRec?.nodeCert) {
+              try {
+                const alreadyActive =
+                  typeof meshInst.isActiveFor === "function" &&
+                  meshInst.isActiveFor(clusterId, cachedRec.nodeIdentity.nodeId);
+                if (!alreadyActive) {
+                  meshInst.start({
+                    clusterId,
+                    nodeId: cachedRec.nodeIdentity.nodeId,
+                    role: cachedRec.nodeCert?.payload?.role || "web",
+                    nodeCert: cachedRec.nodeCert,
+                    nodeSecretKeyB64: cachedRec.nodeIdentity.nodeSecretKeyB64,
+                    rootPubHash: resolveRecordRootPubHash(cachedRec),
+                    revocationList: cachedRec.revocationList || null,
+                    iceServers: activeIceServers,
+                  });
+                }
+                meshInst.syncTopology(liveNodes, activeIceServers);
+              } catch (err) {
+                log(`[cluster-mesh] Failed to start mesh (${err?.message || err})`);
+              }
+            }
+
             // Verify & persist ONLY signed policy/revocation objects (NEVER trust unsigned msg.revocationEpoch!)
             if (msg.routingPolicy) {
               await applyIncomingPolicyIfNewer(clusterId, msg.routingPolicy);
+              if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
             }
             if (msg.revocationList) {
-              await applyIncomingRevocationIfNewer(clusterId, msg.revocationList);
+              const verifiedRevList = await applyIncomingRevocationIfNewer(clusterId, msg.revocationList);
+              if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
+              if (verifiedRevList) {
+                clusterMesh?.updateRevocations?.(verifiedRevList);
+              }
             }
             if (msg.viewerKeyPolicy) {
               await applyIncomingViewerKeyPolicyIfNewer(clusterId, msg.viewerKeyPolicy);
+              if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
             }
 
             emitState();
@@ -1628,13 +1721,20 @@ export function createClusterManager({
             // MEDIUM-2 + CLAUDE-12: ignore unsigned msg.revocationEpoch; verify signed objects only when epoch strictly increases
             if (msg.routingPolicy) {
               await applyIncomingPolicyIfNewer(clusterId, msg.routingPolicy);
+              if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
             }
             if (msg.revocationList) {
-              await applyIncomingRevocationIfNewer(clusterId, msg.revocationList);
+              const verifiedRevList = await applyIncomingRevocationIfNewer(clusterId, msg.revocationList);
+              if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
+              if (verifiedRevList) {
+                clusterMesh?.updateRevocations?.(verifiedRevList);
+              }
             }
             if (msg.viewerKeyPolicy) {
               await applyIncomingViewerKeyPolicyIfNewer(clusterId, msg.viewerKeyPolicy);
+              if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
             }
+            clusterMesh?.syncTopology?.(liveNodes, activeIceServers);
             emitState();
             return;
           }
@@ -1656,6 +1756,10 @@ export function createClusterManager({
           }
 
           if (msg.type === "signal" && typeof msg.from === "string") {
+            if (NODE_ID_RE.test(msg.from)) {
+              void clusterMesh?.handleNodeSignal?.(msg.from, msg.payload);
+              return;
+            }
             if (p2pHost) {
               p2pHost.handleClusterSignal(msg.from, msg.payload);
             }
@@ -1927,6 +2031,7 @@ export function createClusterManager({
     cachedClusters = await vault.listClusters();
     if (activeClusterId === clusterId && connectionState === "connected") {
       sendClusterWs({ type: "cluster-revocation-update", revocationList: signedRevList });
+      clusterMesh?.updateRevocations?.(signedRevList);
     }
     liveNodes = liveNodes.filter((n) => n.nodeId !== nodeId);
     emitState();
@@ -3004,6 +3109,9 @@ export function createClusterManager({
       name: validateLabelOrFallback(enrollResult.clusterName, `Cluster ${clusterId.slice(0, 8)}`),
       isController: false,
       rootKeypair: null,
+      rootPubHash: enrollResult.cert?.payload?.rootPubKeyB64
+        ? sha512Hex(base64UrlToBytes(enrollResult.cert.payload.rootPubKeyB64))
+        : "",
       viewerKey: enrollResult.viewerKey,
       viewerKeyEpoch: enrollResult.viewerKeyPolicy?.payload?.keyEpoch || (enrollResult.viewerKey ? 1 : 0),
       viewerKeyPolicy: enrollResult.viewerKeyPolicy,
@@ -3268,6 +3376,9 @@ export function createClusterManager({
       name: validateLabelOrFallback(bundle.clusterName, `Cluster ${clusterId.slice(0, 8)}`),
       isController: false,
       rootKeypair: null,
+      rootPubHash: cert?.payload?.rootPubKeyB64
+        ? sha512Hex(base64UrlToBytes(cert.payload.rootPubKeyB64))
+        : "",
       viewerKey: webAllowed ? bundle.viewerKey : null,
       viewerKeyEpoch: webAllowed ? (bundle.viewerKeyPolicy?.payload?.keyEpoch || 1) : 0,
       viewerKeyPolicy: webAllowed ? (bundle.viewerKeyPolicy || null) : null,
@@ -3318,6 +3429,7 @@ export function createClusterManager({
     init,
     getState,
     setVm,
+    notifyGuestBeamRestarted,
     selectCluster,
     createCluster,
     connectCluster,

@@ -1788,6 +1788,7 @@ export function createClusterConsole({
 
     nodesCountPill.textContent = `${live.length} online`;
 
+    const mesh = currentState.mesh || null;
     const fp = JSON.stringify({
       selfId: active.nodeId,
       isCtrl: active.isController,
@@ -1797,6 +1798,8 @@ export function createClusterConsole({
       mode: pol.mode || "blue-green",
       weights: pol.weights || null,
       pinnedNodeId: pol.pinnedNodeId || "",
+      meshBeamReady: Boolean(mesh?.beamReady),
+      meshErlNode: mesh?.erlNode || "",
       nodes: displayNodes.map((n) => [
         n.nodeId,
         n.label,
@@ -1806,6 +1809,8 @@ export function createClusterConsole({
         n.expiresAt || n.certExpiresAt || 0,
         Boolean(n.draining),
         Boolean(n.offlineLocal),
+        mesh?.peers?.[n.nodeId]?.pqcState || "",
+        Boolean(mesh?.peers?.[n.nodeId]?.beamLinked),
         inFlightActions.has(`revoke:${n.nodeId}`),
       ]),
     });
@@ -1834,6 +1839,22 @@ export function createClusterConsole({
       titleRow.appendChild(el(doc, "span", "cc-node-label", node.label || node.nodeId));
       if (isSelf) {
         titleRow.appendChild(el(doc, "span", "cc-self-tag", "This tab"));
+      }
+      if (isSelf && mesh?.beamReady) {
+        const beamBadge = el(doc, "span", "cc-mesh-pill is-linked", "BEAM");
+        if (mesh.erlNode) beamBadge.title = `Distributed Erlang node ${mesh.erlNode}`;
+        titleRow.appendChild(beamBadge);
+      } else if (!isSelf && mesh?.peers?.[node.nodeId]) {
+        const mp = mesh.peers[node.nodeId];
+        if (mp.beamLinked) {
+          const beamBadge = el(doc, "span", "cc-mesh-pill is-linked", "BEAM linked");
+          beamBadge.title = `Connected via Erlang Node.connect (${mp.erlNode || node.nodeId})`;
+          titleRow.appendChild(beamBadge);
+        } else if (mp.pqcState === "pqc_ready") {
+          titleRow.appendChild(el(doc, "span", "cc-mesh-pill", "PQC mesh"));
+        } else if (mp.pqcState === "connecting" || mp.pqcState === "handshaking") {
+          titleRow.appendChild(el(doc, "span", "cc-mesh-pill", "Linking"));
+        }
       }
       if (node.offlineLocal) {
         titleRow.appendChild(el(doc, "span", "cc-muted", "Offline"));

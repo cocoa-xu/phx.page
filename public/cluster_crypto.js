@@ -87,6 +87,7 @@ const DOM_PQC_TH2 = utf8Enc.encode("phx-pqc-th2-v1\0");
 const DOM_PQC_PSK = utf8Enc.encode("phx-psk-v1:");
 const DOM_PQC_SAS = utf8Enc.encode("phx-pqc-sas-v1\0");
 const DOM_PQC_FRAME = utf8Enc.encode("phx-pqc-frame-v1\0");
+const DOM_ERL_DIST_COOKIE = utf8Enc.encode("phx-erl-dist-cookie-v1");
 const DOM_BACKUP_AAD = utf8Enc.encode("phx.cluster.backup/1\0");
 
 const DIR_PREFIX_I2R = new Uint8Array([0x69, 0x32, 0x72, 0x00]); // "i2r\0"
@@ -955,7 +956,7 @@ export function signRevocationList(
 
 export function verifyRevocationList(
   revList,
-  { expectedClusterId, currentEpoch = 0, requireStrictlyNewer = false } = {}
+  { expectedClusterId, expectedRootPubHash = null, currentEpoch = 0, requireStrictlyNewer = false } = {}
 ) {
   if (!isPlainObject(revList) || !isPlainObject(revList.payload) || typeof revList.sigB64 !== "string") {
     return { ok: false, error: "Malformed revocation list envelope" };
@@ -1015,6 +1016,16 @@ export function verifyRevocationList(
   }
   if (deriveClusterId(rootPubKey) !== expectedClusterId) {
     return { ok: false, error: "Revocation list root public key does not derive expectedClusterId" };
+  }
+  if (expectedRootPubHash !== null && expectedRootPubHash !== undefined) {
+    if (typeof expectedRootPubHash !== "string" || !SHA512_HEX_RE.test(expectedRootPubHash.toLowerCase())) {
+      return { ok: false, error: "Invalid expectedRootPubHash" };
+    }
+    const actualHashBytes = sha512(rootPubKey);
+    const expectedHashBytes = hexToBytes(expectedRootPubHash.toLowerCase());
+    if (!constantTimeEqualBytes(actualHashBytes, expectedHashBytes)) {
+      return { ok: false, error: "Revocation list root public key hash mismatch" };
+    }
   }
 
   let signingInput;
@@ -1709,6 +1720,10 @@ export class PqcHandshakeInitiator {
     this._nodeSecretKey = nodeSecretKeyBytes;
     this._minEpoch = minEpoch;
     this._revokedNodeIds = revokedNodeIds;
+    this._expectedRootPubHash =
+      expectedRootPubHash !== null && expectedRootPubHash !== undefined
+        ? String(expectedRootPubHash).toLowerCase()
+        : null;
     this._maxNotBeforeSkewMs = maxNotBeforeSkewMs;
     this._requireControlRoleForEnroll = requireControlRoleForEnroll !== false;
     this._now = now;
@@ -1726,7 +1741,10 @@ export class PqcHandshakeInitiator {
       }
       this._cert = cert;
       this._pskBytes = normalizePskBytes(pskBytes, enrollSecret);
-      this._expectedRootPubHash = expectedRootPubHash ? String(expectedRootPubHash).toLowerCase() : null;
+      this._expectedRootPubHash =
+        expectedRootPubHash !== null && expectedRootPubHash !== undefined
+          ? String(expectedRootPubHash).toLowerCase()
+          : null;
       this._enrollPayload = null;
     } else {
       if (!(nodePubKeyBytes instanceof Uint8Array) || nodePubKeyBytes.length !== ML_DSA_87_PUB_BYTES) {
@@ -1954,6 +1972,7 @@ export class PqcHandshakeResponder {
     enrollSecret = null,
     minEpoch = 0,
     revokedNodeIds = null,
+    expectedRootPubHash = null,
     maxNotBeforeSkewMs = DEFAULT_MAX_NOT_BEFORE_SKEW_MS,
     now = null,
   } = {}) {
@@ -1985,6 +2004,10 @@ export class PqcHandshakeResponder {
     this._pskBytes = psk;
     this._minEpoch = minEpoch;
     this._revokedNodeIds = revokedNodeIds;
+    this._expectedRootPubHash =
+      expectedRootPubHash !== null && expectedRootPubHash !== undefined
+        ? String(expectedRootPubHash).toLowerCase()
+        : null;
     this._maxNotBeforeSkewMs = maxNotBeforeSkewMs;
     this._now = now;
     this._state = "init";
@@ -2044,6 +2067,7 @@ export class PqcHandshakeResponder {
     if (this.mode === "peer") {
       const certRes = verifyNodeCertificate(msg1.certI, {
         expectedClusterId: this.clusterId,
+        expectedRootPubHash: this._expectedRootPubHash,
         now: resolveNow(this._now),
         minEpoch: this._minEpoch,
         revokedNodeIds: this._revokedNodeIds,
@@ -2225,6 +2249,37 @@ export function createPqcHandshakePair(initiatorOpts, responderOpts) {
     initiator: new PqcHandshakeInitiator(initiatorOpts),
     responder: new PqcHandshakeResponder(responderOpts),
   };
+}
+
+/**
+ * Derive an ephemeral 256-bit per-pair Erlang Distribution cookie bound strictly
+ * to an established PQC peer handshake (ML-KEM-1024 + P-384 + ML-DSA-87).
+ * Both initiator and responder hold identical (i2rKey, r2iKey, clusterId) and
+ * derive the exact same cookie without exposing any cluster root or node keys
+ * to the guest Linux VM.
+ */
+export function derivePairErlangCookie(session) {
+  if (
+    !session ||
+    !(session.i2rKey instanceof Uint8Array) ||
+    !(session.r2iKey instanceof Uint8Array) ||
+    session.i2rKey.length !== 32 ||
+    session.r2iKey.length !== 32
+  ) {
+    throw new Error("derivePairErlangCookie requires 32-byte PQC session keys");
+  }
+  if (typeof session.clusterId !== "string" || !CLUSTER_ID_RE.test(session.clusterId)) {
+    throw new Error("derivePairErlangCookie requires valid clusterId");
+  }
+  const ikm = concatBytes(session.i2rKey, session.r2iKey);
+  const salt = utf8Enc.encode(session.clusterId);
+  const derived = hkdf(sha512, ikm, salt, DOM_ERL_DIST_COOKIE, 32);
+  try {
+    return `c_${bytesToHex(derived)}`;
+  } finally {
+    ikm.fill(0);
+    derived.fill(0);
+  }
 }
 
 // ----------------------------------------------------------------------------

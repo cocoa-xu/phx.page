@@ -56,6 +56,7 @@ export const STATIC_SHELL_EXACT_PATHS = Object.freeze([
   "/cluster_crypto.js",
   "/cluster_store.js",
   "/cluster_manager.js",
+  "/cluster_mesh.js",
   "/cluster_console.js",
   "/vendor/pqc_core.min.mjs",
 ]);

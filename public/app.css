@@ -6327,6 +6327,21 @@ body.stage-fullscreen .stage-fs-btn:hover {
   background: currentColor;
   flex-shrink: 0;
 }
+.cc-mesh-pill {
+  font-family: var(--mono);
+  font-size: 10px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.cc-mesh-pill.is-linked {
+  border-color: rgba(167, 139, 250, 0.42);
+  background: rgba(167, 139, 250, 0.13);
+  color: #c4b5fd;
+}
 @media (max-width: 600px) {
   .cc-flow-diagram {
     grid-template-columns: 1fr;

@@ -6712,6 +6712,7 @@ function afterPhoenixServerReload(ok, errMsg = "", nifHint = null) {
     if (dbViewerInstance && dock?.isPanelVisible("database")) {
       dbViewerInstance.refresh().catch(() => {});
     }
+    clusterManagerInstance?.notifyGuestBeamRestarted?.();
   } else {
     const hint = nifHint || errMsg || "Phoenix restart failed";
     logVm(`[phoenix] ${hint}`);
@@ -11370,11 +11371,12 @@ function getClusterSuite() {
   if (!clusterSuitePromise) {
     clusterSuitePromise = Promise.all([
       import("/cluster_manager.js"),
+      import("/cluster_mesh.js"),
       import("/cluster_console.js"),
       import("/p2p_host.js"),
       import("/cluster_crypto.js"),
     ])
-      .then(async ([mgrMod, consoleMod, hostMod, cryptoMod]) => {
+      .then(async ([mgrMod, meshMod, consoleMod, hostMod, cryptoMod]) => {
         const manager = mgrMod.createClusterManager({
           signalUrl: P2P_SIGNAL_URL,
           shareOrigin: P2P_SHARE_ORIGIN,
@@ -11386,6 +11388,11 @@ function getClusterSuite() {
               getVm: () => vm,
               signalUrl: P2P_SIGNAL_URL,
               shareOrigin: P2P_SHARE_ORIGIN,
+            }),
+          createClusterMesh: (opts = {}) =>
+            meshMod.createClusterMesh({
+              ...opts,
+              getVm: () => vm,
             }),
           onStateChange: (st) => {
             clusterConsoleInstance?.updateState(st);
