@@ -16,6 +16,10 @@ export function closeAllDropdowns(except = null) {
   }
 }
 
+if (typeof window !== "undefined") {
+  window.addEventListener("blur", () => closeAllDropdowns());
+}
+
 if (typeof document !== "undefined") {
   document.addEventListener("pointerdown", (ev) => {
     for (const dd of Array.from(openDropdowns)) {

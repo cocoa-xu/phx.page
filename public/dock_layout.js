@@ -28,6 +28,9 @@ export const MAX_SPLIT_RATIO = 0.85;
 export const MIN_SIDEBAR_RATIO = 0.10;
 export const MAX_SIDEBAR_RATIO = 0.35;
 export const DEFAULT_SIDEBAR_RATIO = 0.17;
+export const MIN_MOBILE_SPLIT_RATIO = 0.22;
+export const MAX_MOBILE_SPLIT_RATIO = 0.78;
+export const DEFAULT_MOBILE_SPLIT_RATIO = 0.48;
 export const MAX_TREE_DEPTH = 12;
 
 const DRAG_THRESHOLD_PX = 5;
@@ -144,6 +147,22 @@ function buildFileIcon(doc) {
   return svg;
 }
 
+function buildFilesDrawerIcon(doc) {
+  const svg = svgEl(doc, "svg", {
+    viewBox: "0 0 16 16",
+    width: 13,
+    height: 13,
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": 1.5,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  });
+  svg.appendChild(svgEl(doc, "path", { d: "M2.25 4.75A1.5 1.5 0 0 1 3.75 3.25h2.7l1.35 1.5h4.45a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-6.5z" }));
+  return svg;
+}
+
 function resolveTabIconNode(doc, iconSpec) {
   if (!iconSpec) return null;
   if (typeof iconSpec === "function") {
@@ -196,7 +215,103 @@ const BASE_CSS = `
   min-height: 0;
   background: var(--bg-0, #050507);
 }
+.dock-mobile-split-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg-0, #050507);
+}
+.dock-mobile-split-layer.dock-mobile-split-vertical {
+  flex-direction: column;
+}
+.dock-mobile-split-layer.dock-mobile-split-horizontal {
+  flex-direction: row;
+}
+.dock-mobile-split-pane {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.dock-mobile-splitter {
+  position: relative;
+  flex: 0 0 24px;
+  min-width: 24px;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-1, #0b0b0e);
+  z-index: 8;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+.dock-mobile-splitter-vertical {
+  width: 100%;
+  height: 24px;
+  cursor: row-resize;
+  border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+}
+.dock-mobile-splitter-horizontal {
+  width: 24px;
+  height: 100%;
+  cursor: col-resize;
+  border-left: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  border-right: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+}
+.dock-mobile-splitter-pill {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.28);
+  pointer-events: none;
+  transition: background-color 120ms ease;
+}
+.dock-mobile-splitter-vertical .dock-mobile-splitter-pill {
+  width: 36px;
+  height: 4px;
+}
+.dock-mobile-splitter-horizontal .dock-mobile-splitter-pill {
+  width: 4px;
+  height: 36px;
+}
+.dock-mobile-splitter:hover .dock-mobile-splitter-pill,
+.dock-mobile-splitter:focus-visible .dock-mobile-splitter-pill,
+.dock-mobile-splitter.dragging .dock-mobile-splitter-pill {
+  background: var(--accent, #52a8ff);
+}
+.dock-leaf-files-btn {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  height: 100%;
+  padding: 0 10px;
+  border: none;
+  border-right: 1px solid var(--border, rgba(255, 255, 255, 0.08));
+  background: transparent;
+  color: var(--text-dim, #9c9ca6);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex: 0 0 auto;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.dock-leaf-files-btn:active,
+.dock-leaf-files-btn:hover {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text, #ededf0);
+}
+.dock-leaf-files-btn.dock-hidden {
+  display: none !important;
+}
 .dock-maximize-layer.dock-hidden,
+.dock-mobile-split-layer.dock-hidden,
 .dock-tree.dock-hidden {
   display: none !important;
 }
@@ -1760,6 +1875,9 @@ export function createDockLayout({
   onLayoutChange = null,
   onActivePanelChange = null,
   onMaximizeChange = null,
+  onMobileSplitChange = null,
+  onMobileSplitRatioChange = null,
+  onMobileFilesToggle = null,
 } = {}) {
   if (!container) {
     throw new Error("createDockLayout requires a container element");
@@ -1797,6 +1915,8 @@ export function createDockLayout({
     DEFAULT_SIDEBAR_RATIO
   );
   let maximizedPanelId = null;
+  let maximizedTransient = false;
+  let mobileSplit = null;
   let destroyed = false;
   let lastActiveLeafId = null;
   const lastActiveLeafByKind = new Map();
@@ -1838,12 +1958,16 @@ export function createDockLayout({
   const maximizeLayerEl = doc.createElement("div");
   maximizeLayerEl.className = "dock-maximize-layer dock-hidden";
 
+  const mobileSplitLayerEl = doc.createElement("div");
+  mobileSplitLayerEl.className = "dock-mobile-split-layer dock-hidden";
+
   const parkEl = doc.createElement("div");
   parkEl.className = "dock-park";
   parkEl.setAttribute("aria-hidden", "true");
 
   container.appendChild(treeHostEl);
   container.appendChild(maximizeLayerEl);
+  container.appendChild(mobileSplitLayerEl);
   container.appendChild(parkEl);
 
   let ownPortalHostEl = null;
@@ -2065,10 +2189,25 @@ export function createDockLayout({
 
   function getActiveVisiblePanelMap() {
     const map = new Map(); // panelId -> leafId
+    if (mobileSplit) {
+      if (panelRegistry.has(mobileSplit.primaryPanelId)) {
+        const pLeaf = findLeafByPanel(tree, mobileSplit.primaryPanelId);
+        map.set(mobileSplit.primaryPanelId, pLeaf ? pLeaf.id : "mobile-split-primary");
+      }
+      if (panelRegistry.has(mobileSplit.secondaryPanelId)) {
+        const sLeaf = findLeafByPanel(tree, mobileSplit.secondaryPanelId);
+        map.set(mobileSplit.secondaryPanelId, sLeaf ? sLeaf.id : "mobile-split-secondary");
+      }
+      return map;
+    }
     if (maximizedPanelId) {
       const leaf = findLeafByPanel(tree, maximizedPanelId);
       if (leaf) {
         map.set(maximizedPanelId, leaf.id);
+        return map;
+      }
+      if (maximizedTransient && panelRegistry.has(maximizedPanelId)) {
+        map.set(maximizedPanelId, "dock-max-transient");
         return map;
       }
     }
@@ -2258,6 +2397,7 @@ export function createDockLayout({
 
   function save() {
     if (!storageKey) return false;
+    if (doc.body?.classList?.contains("mobile-mode")) return false;
     return saveLayout(storageKey, { tree, sidebarOpen, sidebarRatio }, storage);
   }
 
@@ -2515,7 +2655,9 @@ export function createDockLayout({
 
   function startTabDrag(ev, panelId, sourceLeafId, tabEl) {
     if (ev.button !== 0 || destroyed) return;
-    if (maximizedPanelId) return;
+    if (ev.pointerType === "touch") return;
+    if (doc.body?.classList?.contains("mobile-mode")) return;
+    if (maximizedPanelId || mobileSplit) return;
     if (collectPanelIds(tree).length <= 1) return;
     activeDragCleanup?.();
 
@@ -2634,6 +2776,16 @@ export function createDockLayout({
     headerEl.className = "dock-leaf-header";
     headerEl.setAttribute("data-leaf-id", leafId);
 
+    const filesBtnEl = doc.createElement("button");
+    filesBtnEl.type = "button";
+    filesBtnEl.className = "dock-leaf-files-btn dock-hidden";
+    filesBtnEl.title = "Open Files Drawer";
+    filesBtnEl.setAttribute("aria-label", "Open Files Drawer");
+    filesBtnEl.appendChild(buildFilesDrawerIcon(doc));
+    const filesLabelEl = doc.createElement("span");
+    filesLabelEl.textContent = "Files";
+    filesBtnEl.appendChild(filesLabelEl);
+
     const tabsEl = doc.createElement("div");
     tabsEl.className = "dock-tabs";
     tabsEl.setAttribute("role", "tablist");
@@ -2658,6 +2810,7 @@ export function createDockLayout({
     actionsEl.appendChild(toolsEl);
     actionsEl.appendChild(newTermBtnEl);
     actionsEl.appendChild(maxBtnEl);
+    headerEl.appendChild(filesBtnEl);
     headerEl.appendChild(tabsEl);
     headerEl.appendChild(actionsEl);
 
@@ -2682,6 +2835,7 @@ export function createDockLayout({
     const dom = {
       el: leafEl,
       headerEl,
+      filesBtnEl,
       tabsEl,
       toolsEl,
       newTermBtnEl,
@@ -2784,9 +2938,30 @@ export function createDockLayout({
         tabEl._dockSuppressClick = false;
         return;
       }
+      if (mobileSplit) {
+        const slotRole =
+          typeof tabEl.closest === "function"
+            ? tabEl.closest(".dock-mobile-split-pane")?.getAttribute("data-mobile-split-slot")
+            : null;
+        activatePanel(panelId);
+        if (
+          slotRole === "primary" &&
+          mobileSplit.primaryPanelId !== panelId &&
+          mobileSplit.secondaryPanelId !== panelId
+        ) {
+          setMobileSplit({ ...mobileSplit, primaryPanelId: panelId });
+        } else if (
+          slotRole === "secondary" &&
+          mobileSplit.secondaryPanelId !== panelId &&
+          mobileSplit.primaryPanelId !== panelId
+        ) {
+          setMobileSplit({ ...mobileSplit, secondaryPanelId: panelId });
+        }
+        return;
+      }
       if (maximizedPanelId && maximizedPanelId !== panelId) {
         activatePanel(panelId);
-        setMaximized(panelId);
+        setMaximized(panelId, { transient: maximizedTransient });
         return;
       }
       activatePanel(panelId);
@@ -2802,9 +2977,30 @@ export function createDockLayout({
     tabEl.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" || ev.key === " ") {
         ev.preventDefault();
+        if (mobileSplit) {
+          const slotRole =
+            typeof tabEl.closest === "function"
+              ? tabEl.closest(".dock-mobile-split-pane")?.getAttribute("data-mobile-split-slot")
+              : null;
+          activatePanel(panelId);
+          if (
+            slotRole === "primary" &&
+            mobileSplit.primaryPanelId !== panelId &&
+            mobileSplit.secondaryPanelId !== panelId
+          ) {
+            setMobileSplit({ ...mobileSplit, primaryPanelId: panelId });
+          } else if (
+            slotRole === "secondary" &&
+            mobileSplit.secondaryPanelId !== panelId &&
+            mobileSplit.primaryPanelId !== panelId
+          ) {
+            setMobileSplit({ ...mobileSplit, secondaryPanelId: panelId });
+          }
+          return;
+        }
         if (maximizedPanelId && maximizedPanelId !== panelId) {
           activatePanel(panelId);
-          setMaximized(panelId);
+          setMaximized(panelId, { transient: maximizedTransient });
           return;
         }
         activatePanel(panelId);
@@ -2814,13 +3010,30 @@ export function createDockLayout({
     return tabEl;
   }
 
-  function updateLeafDom(dom, leafNode, activeContentEls, activeToolsEls, isMaximizedView = false) {
-    const activePanelId = isMaximizedView ? maximizedPanelId : leafNode.activeTab;
+  function updateLeafDom(dom, leafNode, activeContentEls, activeToolsEls, viewOpts = false) {
+    const isMaximizedView = typeof viewOpts === "boolean" ? viewOpts : Boolean(viewOpts?.isMaximizedView);
+    const isMobileSplit = typeof viewOpts === "object" && Boolean(viewOpts?.isMobileSplit);
+    const forcedActivePanelId = typeof viewOpts === "object" ? viewOpts?.forcedActivePanelId || null : null;
+    const activePanelId = forcedActivePanelId || (isMaximizedView ? maximizedPanelId : leafNode.activeTab);
     const activeDesc = panelRegistry.get(activePanelId);
+    const activeKind = inferPanelKind(activePanelId) || "";
     const totalOpen = collectPanelIds(tree).length;
 
     dom.el.setAttribute("data-leaf-id", leafNode.id);
     dom.el.setAttribute("data-active-panel", activePanelId || "");
+    dom.el.setAttribute("data-active-kind", activeKind);
+
+    const showFilesBtn =
+      typeof onMobileFilesToggle === "function" && activeKind === "file";
+    dom.filesBtnEl.classList.toggle("dock-hidden", !showFilesBtn);
+    if (showFilesBtn) {
+      dom.filesBtnEl.onclick = (ev) => {
+        ev.stopPropagation();
+        onMobileFilesToggle({ leafId: leafNode.id, activePanelId });
+      };
+    } else {
+      dom.filesBtnEl.onclick = null;
+    }
 
     // Rebuild lightweight tab strip
     dom.tabsEl.replaceChildren();
@@ -2961,7 +3174,7 @@ export function createDockLayout({
       dom.renderedPortalFor = null;
     }
 
-    if (!isMaximizedView) {
+    if (!isMaximizedView && !isMobileSplit) {
       leafDomMap.set(leafNode.id, dom);
     }
   }
@@ -3076,6 +3289,243 @@ export function createDockLayout({
   }
 
   let maximizedLeafDom = null;
+  let mobileSplitDom = null;
+  let activeMobileSplitterCleanup = null;
+
+  function buildTransientLeaf(panelId, fallbackLeafId) {
+    const realLeaf = findLeafByPanel(tree, panelId);
+    const kind = inferPanelKind(panelId);
+    if (kind === "file" || kind === "terminal") {
+      const sameKind = tree
+        ? collectPanelIds(tree).filter((tid) => inferPanelKind(tid) === kind)
+        : [];
+      const tabs = sameKind.includes(panelId) ? sameKind : [panelId, ...sameKind];
+      return {
+        id: realLeaf ? realLeaf.id : fallbackLeafId,
+        tabs,
+        activeTab: panelId,
+      };
+    }
+    return {
+      id: realLeaf ? realLeaf.id : fallbackLeafId,
+      tabs: [panelId],
+      activeTab: panelId,
+    };
+  }
+
+  function applyMobileSplitRatioToDom(ratio) {
+    if (!mobileSplitDom) return;
+    const r = clampRatio(ratio, MIN_MOBILE_SPLIT_RATIO, MAX_MOBILE_SPLIT_RATIO, DEFAULT_MOBILE_SPLIT_RATIO);
+    mobileSplitDom.primaryPaneEl.style.flex = `${r} 1 0%`;
+    mobileSplitDom.secondaryPaneEl.style.flex = `${1 - r} 1 0%`;
+    mobileSplitDom.splitterEl.setAttribute("aria-valuenow", String(Math.round(r * 100)));
+  }
+
+  function startMobileSplitterDrag(ev) {
+    if (destroyed || !mobileSplit || !mobileSplitDom) return;
+    if (ev.pointerType === "mouse" && ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    activeMobileSplitterCleanup?.();
+
+    const { splitterEl } = mobileSplitDom;
+    const dir = mobileSplit.direction === "horizontal" ? "horizontal" : "vertical";
+    const isHoriz = dir === "horizontal";
+    const layerRect = mobileSplitLayerEl.getBoundingClientRect();
+    const splitterRect = splitterEl.getBoundingClientRect();
+    const axisStart = isHoriz ? layerRect.left : layerRect.top;
+    const splitterSize = isHoriz ? splitterRect.width : splitterRect.height;
+    const axisLen = (isHoriz ? layerRect.width : layerRect.height) - splitterSize;
+    if (axisLen <= 0) return;
+
+    const halfSplitter = splitterSize / 2;
+    const pointerId = ev.pointerId;
+    const cursorClass = isHoriz ? "resizing-col" : "resizing-row";
+
+    try {
+      splitterEl.setPointerCapture?.(pointerId);
+    } catch {
+      // Synthetic events or unsupported environments
+    }
+
+    doc.body?.classList?.add("resizing", cursorClass);
+    splitterEl.classList.add("dragging");
+
+    let finished = false;
+    let moved = false;
+
+    function onMove(moveEv) {
+      if (finished || !mobileSplit) return;
+      if (pointerId != null && moveEv.pointerId != null && moveEv.pointerId !== pointerId) return;
+      const pos = isHoriz ? moveEv.clientX : moveEv.clientY;
+      const rawRatio = (pos - axisStart - halfSplitter) / axisLen;
+      const nextRatio = clampRatio(
+        rawRatio,
+        MIN_MOBILE_SPLIT_RATIO,
+        MAX_MOBILE_SPLIT_RATIO,
+        DEFAULT_MOBILE_SPLIT_RATIO
+      );
+      if (Math.abs(nextRatio - mobileSplit.ratio) > 1e-4) {
+        mobileSplit = { ...mobileSplit, ratio: nextRatio };
+        moved = true;
+        applyMobileSplitRatioToDom(nextRatio);
+        schedulePortalSync();
+      }
+    }
+
+    function finish(endEv) {
+      if (endEv && pointerId != null && endEv.pointerId != null && endEv.pointerId !== pointerId) return;
+      if (finished) return;
+      finished = true;
+      activeMobileSplitterCleanup = null;
+
+      try {
+        if (pointerId != null && splitterEl.hasPointerCapture?.(pointerId)) {
+          splitterEl.releasePointerCapture(pointerId);
+        }
+      } catch {
+        // ignore
+      }
+
+      doc.body?.classList?.remove("resizing", cursorClass);
+      splitterEl.classList.remove("dragging");
+
+      if (win) {
+        win.removeEventListener("pointermove", onMove);
+        win.removeEventListener("pointerup", finish);
+        win.removeEventListener("pointercancel", finish);
+        win.removeEventListener("blur", finish);
+      }
+      splitterEl.removeEventListener("lostpointercapture", finish);
+
+      syncPortals();
+      if (moved && mobileSplit) {
+        onMobileSplitRatioChange?.(mobileSplit.ratio, { ...mobileSplit });
+      }
+    }
+
+    activeMobileSplitterCleanup = finish;
+    if (win) {
+      win.addEventListener("pointermove", onMove);
+      win.addEventListener("pointerup", finish);
+      win.addEventListener("pointercancel", finish);
+      win.addEventListener("blur", finish);
+    }
+    splitterEl.addEventListener("lostpointercapture", finish);
+  }
+
+  function handleMobileSplitterKeydown(ev) {
+    if (destroyed || !mobileSplit) return;
+    const isHoriz = mobileSplit.direction === "horizontal";
+    const decKey = isHoriz ? "ArrowLeft" : "ArrowUp";
+    const incKey = isHoriz ? "ArrowRight" : "ArrowDown";
+    if (ev.key !== decKey && ev.key !== incKey && ev.key !== "Home" && ev.key !== "End") return;
+    ev.preventDefault();
+
+    let targetRatio = mobileSplit.ratio;
+    if (ev.key === decKey) targetRatio -= 0.03;
+    else if (ev.key === incKey) targetRatio += 0.03;
+    else targetRatio = DEFAULT_MOBILE_SPLIT_RATIO;
+
+    const clamped = clampRatio(
+      targetRatio,
+      MIN_MOBILE_SPLIT_RATIO,
+      MAX_MOBILE_SPLIT_RATIO,
+      DEFAULT_MOBILE_SPLIT_RATIO
+    );
+    if (Math.abs(clamped - mobileSplit.ratio) > 1e-4) {
+      mobileSplit = { ...mobileSplit, ratio: clamped };
+      applyMobileSplitRatioToDom(clamped);
+      syncPortals();
+      onMobileSplitRatioChange?.(clamped, { ...mobileSplit });
+    }
+  }
+
+  function ensureMobileSplitDom() {
+    if (mobileSplitDom) return mobileSplitDom;
+
+    const primaryPaneEl = doc.createElement("div");
+    primaryPaneEl.className = "dock-mobile-split-pane dock-mobile-split-primary";
+    primaryPaneEl.setAttribute("data-mobile-split-slot", "primary");
+
+    const splitterEl = doc.createElement("div");
+    splitterEl.className = "dock-mobile-splitter dock-mobile-splitter-vertical";
+    splitterEl.setAttribute("role", "separator");
+    splitterEl.setAttribute("tabindex", "0");
+    splitterEl.setAttribute("aria-valuemin", String(Math.round(MIN_MOBILE_SPLIT_RATIO * 100)));
+    splitterEl.setAttribute("aria-valuemax", String(Math.round(MAX_MOBILE_SPLIT_RATIO * 100)));
+    splitterEl.title = "Drag to resize split panes";
+
+    const pillEl = doc.createElement("span");
+    pillEl.className = "dock-mobile-splitter-pill";
+    pillEl.setAttribute("aria-hidden", "true");
+    splitterEl.appendChild(pillEl);
+
+    const secondaryPaneEl = doc.createElement("div");
+    secondaryPaneEl.className = "dock-mobile-split-pane dock-mobile-split-secondary";
+    secondaryPaneEl.setAttribute("data-mobile-split-slot", "secondary");
+
+    const primaryLeafDom = createLeafElement("mobile-split-primary", false);
+    const secondaryLeafDom = createLeafElement("mobile-split-secondary", false);
+    primaryPaneEl.appendChild(primaryLeafDom.el);
+    secondaryPaneEl.appendChild(secondaryLeafDom.el);
+
+    mobileSplitLayerEl.appendChild(primaryPaneEl);
+    mobileSplitLayerEl.appendChild(splitterEl);
+    mobileSplitLayerEl.appendChild(secondaryPaneEl);
+
+    splitterEl.addEventListener("pointerdown", startMobileSplitterDrag);
+    splitterEl.addEventListener("dblclick", (ev) => {
+      if (destroyed || !mobileSplit) return;
+      ev.preventDefault();
+      mobileSplit = { ...mobileSplit, ratio: DEFAULT_MOBILE_SPLIT_RATIO };
+      applyMobileSplitRatioToDom(DEFAULT_MOBILE_SPLIT_RATIO);
+      syncPortals();
+      onMobileSplitRatioChange?.(mobileSplit.ratio, { ...mobileSplit });
+    });
+    splitterEl.addEventListener("keydown", handleMobileSplitterKeydown);
+
+    mobileSplitDom = {
+      primaryPaneEl,
+      splitterEl,
+      secondaryPaneEl,
+      primaryLeafDom,
+      secondaryLeafDom,
+    };
+    return mobileSplitDom;
+  }
+
+  function reconcileMobileSplitAfterRemoval(removedPanelId) {
+    if (!mobileSplit) return;
+    if (
+      mobileSplit.primaryPanelId !== removedPanelId &&
+      mobileSplit.secondaryPanelId !== removedPanelId
+    ) {
+      return;
+    }
+    const kind = inferPanelKind(removedPanelId);
+    const otherId =
+      mobileSplit.primaryPanelId === removedPanelId
+        ? mobileSplit.secondaryPanelId
+        : mobileSplit.primaryPanelId;
+    let replacement = null;
+    if (kind && tree) {
+      replacement =
+        collectPanelIds(tree).find(
+          (tid) => tid !== removedPanelId && tid !== otherId && inferPanelKind(tid) === kind && panelRegistry.has(tid)
+        ) || null;
+    }
+    if (replacement) {
+      mobileSplit =
+        mobileSplit.primaryPanelId === removedPanelId
+          ? { ...mobileSplit, primaryPanelId: replacement }
+          : { ...mobileSplit, secondaryPanelId: replacement };
+    } else {
+      activeMobileSplitterCleanup?.();
+      mobileSplit = null;
+    }
+    onMobileSplitChange?.(mobileSplit ? { ...mobileSplit } : null);
+  }
 
   function render() {
     if (destroyed) return;
@@ -3085,16 +3535,33 @@ export function createDockLayout({
     const activeContentEls = new Set();
     const activeToolsEls = new Set();
 
-    if (!tree) {
+    if (mobileSplit) {
+      const validMobileSplit =
+        panelRegistry.has(mobileSplit.primaryPanelId) &&
+        panelRegistry.has(mobileSplit.secondaryPanelId) &&
+        mobileSplit.primaryPanelId !== mobileSplit.secondaryPanelId;
+      if (!validMobileSplit) {
+        activeMobileSplitterCleanup?.();
+        mobileSplit = null;
+        onMobileSplitChange?.(null);
+      }
+    }
+
+    if (!tree && !mobileSplit && !(maximizedPanelId && maximizedTransient && panelRegistry.has(maximizedPanelId))) {
       rescueRegisteredNodesIn(treeHostEl);
       if (maximizedLeafDom) {
         rescueRegisteredNodesIn(maximizedLeafDom.el);
       }
+      if (mobileSplitDom) {
+        rescueRegisteredNodesIn(mobileSplitLayerEl);
+      }
       treeHostEl.replaceChildren();
       maximizeLayerEl.classList.add("dock-hidden");
+      mobileSplitLayerEl.classList.add("dock-hidden");
       treeHostEl.classList.remove("dock-hidden");
       if (maximizedPanelId) {
         maximizedPanelId = null;
+        maximizedTransient = false;
         onMaximizeChange?.(null);
       }
       parkInactiveElements(activeContentEls, activeToolsEls);
@@ -3104,14 +3571,53 @@ export function createDockLayout({
       return;
     }
 
-    // Ensure maximizedPanelId is still open in tree
-    if (maximizedPanelId && !findLeafByPanel(tree, maximizedPanelId)) {
-      maximizedPanelId = null;
-      onMaximizeChange?.(null);
+    // Ensure maximizedPanelId is still valid
+    if (maximizedPanelId) {
+      const inTree = Boolean(tree && findLeafByPanel(tree, maximizedPanelId));
+      const validTransient = Boolean(maximizedTransient && panelRegistry.has(maximizedPanelId));
+      if (!inTree && !validTransient) {
+        maximizedPanelId = null;
+        maximizedTransient = false;
+        onMaximizeChange?.(null);
+      }
     }
 
-    if (maximizedPanelId) {
-      const maxLeaf = findLeafByPanel(tree, maximizedPanelId);
+    if (mobileSplit) {
+      const splitDom = ensureMobileSplitDom();
+      const dir = mobileSplit.direction === "horizontal" ? "horizontal" : "vertical";
+      treeHostEl.classList.add("dock-hidden");
+      maximizeLayerEl.classList.add("dock-hidden");
+      if (maximizedLeafDom) {
+        rescueRegisteredNodesIn(maximizedLeafDom.el);
+      }
+      mobileSplitLayerEl.className = `dock-mobile-split-layer dock-mobile-split-${dir}`;
+      mobileSplitLayerEl.setAttribute("data-mobile-split-dir", dir);
+      splitDom.splitterEl.className = `dock-mobile-splitter dock-mobile-splitter-${dir}`;
+      splitDom.splitterEl.setAttribute("aria-orientation", dir === "horizontal" ? "vertical" : "horizontal");
+      applyMobileSplitRatioToDom(mobileSplit.ratio);
+
+      const primaryLeaf = buildTransientLeaf(mobileSplit.primaryPanelId, "mobile-split-primary");
+      const secondaryLeaf = buildTransientLeaf(mobileSplit.secondaryPanelId, "mobile-split-secondary");
+      updateLeafDom(splitDom.primaryLeafDom, primaryLeaf, activeContentEls, activeToolsEls, {
+        isMaximizedView: false,
+        isMobileSplit: true,
+        forcedActivePanelId: mobileSplit.primaryPanelId,
+      });
+      updateLeafDom(splitDom.secondaryLeafDom, secondaryLeaf, activeContentEls, activeToolsEls, {
+        isMaximizedView: false,
+        isMobileSplit: true,
+        forcedActivePanelId: mobileSplit.secondaryPanelId,
+      });
+    } else if (maximizedPanelId) {
+      mobileSplitLayerEl.classList.add("dock-hidden");
+      if (mobileSplitDom) {
+        rescueRegisteredNodesIn(mobileSplitLayerEl);
+      }
+      const useTransientLeaf =
+        maximizedTransient || Boolean(doc.body?.classList?.contains("mobile-mode"));
+      const maxLeaf = useTransientLeaf
+        ? buildTransientLeaf(maximizedPanelId, "dock-max-transient")
+        : findLeafByPanel(tree, maximizedPanelId);
       treeHostEl.classList.add("dock-hidden");
       maximizeLayerEl.classList.remove("dock-hidden");
 
@@ -3122,8 +3628,12 @@ export function createDockLayout({
       updateLeafDom(maximizedLeafDom, maxLeaf, activeContentEls, activeToolsEls, true);
     } else {
       maximizeLayerEl.classList.add("dock-hidden");
+      mobileSplitLayerEl.classList.add("dock-hidden");
       if (maximizedLeafDom) {
         rescueRegisteredNodesIn(maximizedLeafDom.el);
+      }
+      if (mobileSplitDom) {
+        rescueRegisteredNodesIn(mobileSplitLayerEl);
       }
       treeHostEl.classList.remove("dock-hidden");
       reconcileNode(treeHostEl, tree, activeContentEls, activeToolsEls);
@@ -3383,6 +3893,7 @@ export function createDockLayout({
       }
 
       let unmaximized = false;
+      let maxSwitched = false;
       if (focus) {
         const act = activatePanelInTree(tree, panelId);
         if (act.changed) {
@@ -3391,15 +3902,22 @@ export function createDockLayout({
         }
         finalLeafId = act.leafId || finalLeafId;
         if (maximizedPanelId && maximizedPanelId !== panelId) {
-          maximizedPanelId = null;
-          unmaximized = true;
+          if (maximizedTransient || doc.body?.classList?.contains("mobile-mode")) {
+            maximizedPanelId = panelId;
+            maxSwitched = true;
+          } else {
+            maximizedPanelId = null;
+            maximizedTransient = false;
+            unmaximized = true;
+          }
         }
         recordActiveLeaf(finalLeafId, panelId);
       }
 
-      if (changed || unmaximized) {
+      if (changed || unmaximized || maxSwitched) {
         render();
         if (unmaximized) onMaximizeChange?.(null);
+        else if (maxSwitched) onMaximizeChange?.(maximizedPanelId);
         if (changed) save();
         emitLayoutChange(changed ? (splitZone ? "move" : "activate") : "maximize");
       }
@@ -3450,9 +3968,17 @@ export function createDockLayout({
     if (!res.leafId) return null;
 
     tree = res.tree;
-    const unmaximized = Boolean(focus && maximizedPanelId && maximizedPanelId !== panelId);
-    if (unmaximized) {
-      maximizedPanelId = null;
+    let unmaximized = false;
+    let maxSwitched = false;
+    if (focus && maximizedPanelId && maximizedPanelId !== panelId) {
+      if (maximizedTransient || doc.body?.classList?.contains("mobile-mode")) {
+        maximizedPanelId = panelId;
+        maxSwitched = true;
+      } else {
+        maximizedPanelId = null;
+        maximizedTransient = false;
+        unmaximized = true;
+      }
     }
     if (focus) {
       recordActiveLeaf(res.leafId, panelId);
@@ -3460,6 +3986,7 @@ export function createDockLayout({
 
     render();
     if (unmaximized) onMaximizeChange?.(null);
+    else if (maxSwitched) onMaximizeChange?.(maximizedPanelId);
     save();
     emitLayoutChange("open");
 
@@ -3544,6 +4071,7 @@ export function createDockLayout({
     };
     updateTabsIn(treeHostEl);
     updateTabsIn(maximizeLayerEl);
+    updateTabsIn(mobileSplitLayerEl);
     return true;
   }
 
@@ -3596,6 +4124,14 @@ export function createDockLayout({
     if (maximizedLeafDom && maximizedLeafDom.renderedPortalFor === oldId) {
       maximizedLeafDom.renderedPortalFor = newId;
     }
+    if (mobileSplitDom) {
+      if (mobileSplitDom.primaryLeafDom.renderedPortalFor === oldId) {
+        mobileSplitDom.primaryLeafDom.renderedPortalFor = newId;
+      }
+      if (mobileSplitDom.secondaryLeafDom.renderedPortalFor === oldId) {
+        mobileSplitDom.secondaryLeafDom.renderedPortalFor = newId;
+      }
+    }
     if (portalLastRects.has(oldId)) {
       const rect = portalLastRects.get(oldId);
       portalLastRects.delete(oldId);
@@ -3607,6 +4143,14 @@ export function createDockLayout({
     }
     if (maximizedPanelId === oldId) {
       maximizedPanelId = newId;
+    }
+    if (mobileSplit) {
+      if (mobileSplit.primaryPanelId === oldId) {
+        mobileSplit = { ...mobileSplit, primaryPanelId: newId };
+      }
+      if (mobileSplit.secondaryPanelId === oldId) {
+        mobileSplit = { ...mobileSplit, secondaryPanelId: newId };
+      }
     }
     if (pendingDynamicIds.has(oldId)) {
       pendingDynamicIds.delete(oldId);
@@ -3713,8 +4257,10 @@ export function createDockLayout({
 
     if (maximizedPanelId === panelId) {
       maximizedPanelId = null;
+      maximizedTransient = false;
       onMaximizeChange?.(null);
     }
+    reconcileMobileSplitAfterRemoval(panelId);
     return true;
   }
 
@@ -3766,8 +4312,10 @@ export function createDockLayout({
     try {
       if (maximizedPanelId === panelId) {
         maximizedPanelId = null;
+        maximizedTransient = false;
         onMaximizeChange?.(null);
       }
+      reconcileMobileSplitAfterRemoval(panelId);
 
       if (visiblePanels.has(panelId)) {
         visiblePanels.delete(panelId);
@@ -3835,7 +4383,10 @@ export function createDockLayout({
     }
     if (maximizedPanelId === panelId) {
       maximizedPanelId = null;
+      maximizedTransient = false;
+      onMaximizeChange?.(null);
     }
+    reconcileMobileSplitAfterRemoval(panelId);
   }
 
   function ensureNonEmptyTreeAfterRestore() {
@@ -3973,19 +4524,29 @@ export function createDockLayout({
     if (!res.leafId) return false;
     tree = res.tree;
     recordActiveLeaf(res.leafId, panelId);
-    const unmaximized = Boolean(maximizedPanelId && maximizedPanelId !== panelId);
-    if (unmaximized) {
-      maximizedPanelId = null;
+    let unmaximized = false;
+    let maxSwitched = false;
+    if (maximizedPanelId && maximizedPanelId !== panelId) {
+      if (maximizedTransient || doc.body?.classList?.contains("mobile-mode")) {
+        maximizedPanelId = panelId;
+        maxSwitched = true;
+      } else {
+        maximizedPanelId = null;
+        maximizedTransient = false;
+        unmaximized = true;
+      }
     }
-    if (res.changed || !wasOpen || unmaximized) {
+    if (res.changed || !wasOpen || unmaximized || maxSwitched) {
       render();
       if (unmaximized) {
         onMaximizeChange?.(null);
+      } else if (maxSwitched) {
+        onMaximizeChange?.(maximizedPanelId);
       }
       if (res.changed || !wasOpen) {
         save();
       }
-      emitLayoutChange(wasOpen ? (unmaximized ? "maximize" : "activate") : "open");
+      emitLayoutChange(wasOpen ? (unmaximized || maxSwitched ? "maximize" : "activate") : "open");
     }
     desc?.onActivate?.({ panelId, leafId: res.leafId });
     onActivePanelChange?.({ panelId, leafId: res.leafId });
@@ -4207,8 +4768,10 @@ export function createDockLayout({
     tree = res.tree;
     if (maximizedPanelId === panelId) {
       maximizedPanelId = null;
+      maximizedTransient = false;
       onMaximizeChange?.(null);
     }
+    reconcileMobileSplitAfterRemoval(panelId);
     render();
     save();
     emitLayoutChange("close");
@@ -4244,11 +4807,12 @@ export function createDockLayout({
     return true;
   }
 
-  function setMaximized(panelId) {
+  function setMaximized(panelId, { transient = false } = {}) {
     if (destroyed) return null;
     if (panelId === null || panelId === undefined) {
       if (maximizedPanelId === null) return null;
       maximizedPanelId = null;
+      maximizedTransient = false;
       render();
       onMaximizeChange?.(null);
       emitLayoutChange("maximize");
@@ -4257,31 +4821,111 @@ export function createDockLayout({
 
     if (!panelRegistry.has(panelId)) return maximizedPanelId;
 
-    // Ensure panel is open & active in its leaf without losing tree structure
-    if (!findLeafByPanel(tree, panelId)) {
-      const opened = openPanelInTree(tree, panelId, {
-        defaultPlacement: panelRegistry.get(panelId)?.defaultPlacement ?? null,
-      });
-      if (!opened.leafId) return maximizedPanelId;
-      tree = opened.tree;
-      save();
-    } else {
-      const activated = activatePanelInTree(tree, panelId);
-      if (activated.changed) {
-        tree = activated.tree;
+    const useTransient = Boolean(transient);
+    const hadMobileSplit = mobileSplit !== null;
+    if (hadMobileSplit) {
+      activeMobileSplitterCleanup?.();
+      mobileSplit = null;
+    }
+
+    if (!useTransient) {
+      // Ensure panel is open and active in its leaf without losing tree structure
+      if (!findLeafByPanel(tree, panelId)) {
+        const opened = openPanelInTree(tree, panelId, {
+          defaultPlacement: panelRegistry.get(panelId)?.defaultPlacement ?? null,
+        });
+        if (!opened.leafId) return maximizedPanelId;
+        tree = opened.tree;
         save();
+      } else {
+        const activated = activatePanelInTree(tree, panelId);
+        if (activated.changed) {
+          tree = activated.tree;
+          save();
+        }
       }
     }
 
-    if (maximizedPanelId === panelId) return maximizedPanelId;
+    const alreadySame =
+      maximizedPanelId === panelId &&
+      maximizedTransient === useTransient &&
+      !hadMobileSplit;
+    if (alreadySame) return maximizedPanelId;
+
     maximizedPanelId = panelId;
+    maximizedTransient = useTransient;
     render();
+    if (hadMobileSplit) {
+      onMobileSplitChange?.(null);
+    }
     onMaximizeChange?.(maximizedPanelId);
     emitLayoutChange("maximize");
     const leaf = findLeafByPanel(tree, panelId);
     if (leaf) recordActiveLeaf(leaf.id, panelId);
     panelRegistry.get(panelId)?.onActivate?.({ panelId, leafId: leaf?.id || null });
     return maximizedPanelId;
+  }
+
+  function setMobileSplit(spec) {
+    if (destroyed) return null;
+    if (spec === null || spec === undefined) {
+      if (mobileSplit === null) return null;
+      activeMobileSplitterCleanup?.();
+      mobileSplit = null;
+      render();
+      onMobileSplitChange?.(null);
+      emitLayoutChange("mobile-split");
+      return null;
+    }
+
+    if (!isPlainObject(spec)) return mobileSplit ? { ...mobileSplit } : null;
+    const direction = spec.direction === "horizontal" ? "horizontal" : "vertical";
+    const primaryPanelId = isValidIdString(spec.primaryPanelId) ? spec.primaryPanelId : null;
+    const secondaryPanelId = isValidIdString(spec.secondaryPanelId) ? spec.secondaryPanelId : null;
+    if (
+      !primaryPanelId ||
+      !secondaryPanelId ||
+      primaryPanelId === secondaryPanelId ||
+      !panelRegistry.has(primaryPanelId) ||
+      !panelRegistry.has(secondaryPanelId)
+    ) {
+      return mobileSplit ? { ...mobileSplit } : null;
+    }
+
+    const ratio = clampRatio(
+      spec.ratio,
+      MIN_MOBILE_SPLIT_RATIO,
+      MAX_MOBILE_SPLIT_RATIO,
+      DEFAULT_MOBILE_SPLIT_RATIO
+    );
+    const prevPrimary = mobileSplit?.primaryPanelId || null;
+    const prevSecondary = mobileSplit?.secondaryPanelId || null;
+    const hadMaximized = maximizedPanelId !== null;
+    if (hadMaximized) {
+      maximizedPanelId = null;
+      maximizedTransient = false;
+    }
+
+    mobileSplit = { direction, primaryPanelId, secondaryPanelId, ratio };
+    render();
+    if (hadMaximized) {
+      onMaximizeChange?.(null);
+    }
+    if (primaryPanelId !== prevPrimary && primaryPanelId !== prevSecondary) {
+      const pLeaf = findLeafByPanel(tree, primaryPanelId);
+      panelRegistry.get(primaryPanelId)?.onActivate?.({ panelId: primaryPanelId, leafId: pLeaf?.id || "mobile-split-primary" });
+    }
+    if (secondaryPanelId !== prevSecondary && secondaryPanelId !== prevPrimary) {
+      const sLeaf = findLeafByPanel(tree, secondaryPanelId);
+      panelRegistry.get(secondaryPanelId)?.onActivate?.({ panelId: secondaryPanelId, leafId: sLeaf?.id || "mobile-split-secondary" });
+    }
+    onMobileSplitChange?.({ ...mobileSplit });
+    emitLayoutChange("mobile-split");
+    return { ...mobileSplit };
+  }
+
+  function getMobileSplit() {
+    return mobileSplit ? { ...mobileSplit } : null;
   }
 
   function toggleMaximized(panelId) {
@@ -4344,10 +4988,17 @@ export function createDockLayout({
     sidebarOpen = normalized.sidebarOpen;
     sidebarRatio = normalized.sidebarRatio;
     const wasMax = maximizedPanelId !== null;
+    const wasMobileSplit = mobileSplit !== null;
     maximizedPanelId = null;
+    maximizedTransient = false;
+    if (wasMobileSplit) {
+      activeMobileSplitterCleanup?.();
+      mobileSplit = null;
+    }
     reconcileDynamicPanelsForTree(tree);
     render();
     if (wasMax) onMaximizeChange?.(null);
+    if (wasMobileSplit) onMobileSplitChange?.(null);
     if (persist) save();
     emitLayoutChange("reset");
     return true;
@@ -4400,6 +5051,7 @@ export function createDockLayout({
     destroyed = true;
 
     activeSplitterCleanup?.();
+    activeMobileSplitterCleanup?.();
     activeDragCleanup?.();
     closeTabContextMenu();
 
@@ -4427,6 +5079,7 @@ export function createDockLayout({
     // Rescue regular panels & tools before removing dock scaffolding
     rescueRegisteredNodesIn(treeHostEl);
     rescueRegisteredNodesIn(maximizeLayerEl);
+    rescueRegisteredNodesIn(mobileSplitLayerEl);
 
     // Clean up dynamically owned portal elements
     for (const desc of panelRegistry.values()) {
@@ -4439,6 +5092,7 @@ export function createDockLayout({
     dragGhostEl.remove();
     treeHostEl.remove();
     maximizeLayerEl.remove();
+    mobileSplitLayerEl.remove();
     parkEl.remove();
     if (ownPortalHostEl) {
       ownPortalHostEl.remove();
@@ -4510,6 +5164,8 @@ export function createDockLayout({
     setMaximized,
     toggleMaximized,
     getMaximized: () => maximizedPanelId,
+    setMobileSplit,
+    getMobileSplit,
     setSidebarState,
     getSidebarState,
     updatePanelMeta,

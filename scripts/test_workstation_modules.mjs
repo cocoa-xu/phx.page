@@ -96,6 +96,13 @@ import {
   guestHttpRequest,
 } from "../public/bridge.js";
 
+import {
+  createDockLayout,
+  MIN_MOBILE_SPLIT_RATIO,
+  MAX_MOBILE_SPLIT_RATIO,
+  DEFAULT_MOBILE_SPLIT_RATIO,
+} from "../public/dock_layout.js";
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
 
@@ -12128,6 +12135,755 @@ await test("22.11 Phase 3 Cold Red Team Remediation (HIGH-3..6 & MEDIUM-7) in wo
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
+});
+
+console.log("\n=== 24. 4-Mode Mobile, Foldable, and Tablet Responsive IDE Tests ===");
+
+function makeMockDockDom() {
+  const createClassList = (el) => {
+    const getSet = () =>
+      new Set(
+        String(el._className || "")
+          .split(/\s+/)
+          .filter(Boolean)
+      );
+    const writeSet = (s) => {
+      el._className = Array.from(s).join(" ");
+    };
+    return {
+      add(...cls) {
+        const s = getSet();
+        for (const c of cls) if (c) s.add(c);
+        writeSet(s);
+      },
+      remove(...cls) {
+        const s = getSet();
+        for (const c of cls) s.delete(c);
+        writeSet(s);
+      },
+      toggle(c, force) {
+        const s = getSet();
+        const next = force === undefined ? !s.has(c) : Boolean(force);
+        if (next) s.add(c);
+        else s.delete(c);
+        writeSet(s);
+        return next;
+      },
+      contains(c) {
+        return getSet().has(c);
+      },
+    };
+  };
+
+  function matchesSimpleSelector(el, sel) {
+    if (!el || !sel) return false;
+    const trimmed = sel.trim();
+    if (trimmed.startsWith(".")) {
+      return el.classList.contains(trimmed.slice(1));
+    }
+    const attrM = /^([a-z0-9_-]*)\[([^=\]]+)(?:="([^"]*)")?\]$/i.exec(trimmed);
+    if (attrM) {
+      const [, tag, attr, val] = attrM;
+      if (tag && el.tagName.toLowerCase() !== tag.toLowerCase()) return false;
+      const actual = el.getAttribute(attr);
+      return val === undefined ? actual !== null : actual === val;
+    }
+    return el.tagName.toLowerCase() === trimmed.toLowerCase();
+  }
+
+  function makeEl(tag, ownerDocument) {
+    const listeners = new Map();
+    const attrs = new Map();
+    const captured = new Set();
+    const el = {
+      tagName: String(tag).toUpperCase(),
+      ownerDocument,
+      parentNode: null,
+      get parentElement() {
+        return this.parentNode;
+      },
+      childNodes: [],
+      get children() {
+        return this.childNodes;
+      },
+      get firstChild() {
+        return this.childNodes[0] || null;
+      },
+      get firstElementChild() {
+        return this.childNodes[0] || null;
+      },
+      _className: "",
+      get className() {
+        return this._className;
+      },
+      set className(v) {
+        this._className = String(v || "");
+      },
+      style: {},
+      textContent: "",
+      title: "",
+      disabled: false,
+      onclick: null,
+      clientWidth: 360,
+      scrollWidth: 360,
+      scrollLeft: 0,
+      offsetLeft: 0,
+      offsetWidth: 80,
+      get isConnected() {
+        let cur = this;
+        while (cur) {
+          if (cur === ownerDocument.body || cur === ownerDocument.head) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      setAttribute(k, v) {
+        attrs.set(String(k), String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(String(k)) ? attrs.get(String(k)) : null;
+      },
+      removeAttribute(k) {
+        attrs.delete(String(k));
+      },
+      appendChild(child) {
+        if (!child) return child;
+        if (child.parentNode && child.parentNode !== this) {
+          const idx = child.parentNode.childNodes.indexOf(child);
+          if (idx >= 0) child.parentNode.childNodes.splice(idx, 1);
+        }
+        const existingIdx = this.childNodes.indexOf(child);
+        if (existingIdx >= 0) this.childNodes.splice(existingIdx, 1);
+        child.parentNode = this;
+        this.childNodes.push(child);
+        return child;
+      },
+      insertBefore(child, ref) {
+        if (!ref) return this.appendChild(child);
+        if (child.parentNode) {
+          const idx = child.parentNode.childNodes.indexOf(child);
+          if (idx >= 0) child.parentNode.childNodes.splice(idx, 1);
+        }
+        const refIdx = this.childNodes.indexOf(ref);
+        child.parentNode = this;
+        if (refIdx < 0) this.childNodes.push(child);
+        else this.childNodes.splice(refIdx, 0, child);
+        return child;
+      },
+      remove() {
+        if (!this.parentNode) return;
+        const idx = this.parentNode.childNodes.indexOf(this);
+        if (idx >= 0) this.parentNode.childNodes.splice(idx, 1);
+        this.parentNode = null;
+      },
+      replaceChildren(...nodes) {
+        for (const c of this.childNodes.slice()) c.parentNode = null;
+        this.childNodes = [];
+        for (const n of nodes) this.appendChild(n);
+      },
+      contains(target) {
+        let cur = target;
+        while (cur) {
+          if (cur === this) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          if (matchesSimpleSelector(cur, sel)) return cur;
+          cur = cur.parentNode;
+        }
+        return null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (node) => {
+          for (const c of node.childNodes) {
+            if (matchesSimpleSelector(c, sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(ev) {
+        const eventObj = {
+          preventDefault() {},
+          stopPropagation() {},
+          target: this,
+          ...ev,
+        };
+        if (ev.type === "click" && typeof this.onclick === "function") {
+          this.onclick(eventObj);
+        }
+        for (const fn of Array.from(listeners.get(ev.type) || [])) {
+          fn(eventObj);
+        }
+      },
+      setPointerCapture(id) {
+        captured.add(id);
+      },
+      hasPointerCapture(id) {
+        return captured.has(id);
+      },
+      releasePointerCapture(id) {
+        captured.delete(id);
+      },
+      getBoundingClientRect() {
+        if (this.classList.contains("dock-mobile-splitter")) {
+          return { left: 0, top: 200, width: 20, height: 20, right: 20, bottom: 220 };
+        }
+        if (this.classList.contains("dock-mobile-split-layer")) {
+          return { left: 0, top: 0, width: 420, height: 620, right: 420, bottom: 620 };
+        }
+        if (this.classList.contains("dock-portal-slot")) {
+          return { left: 10, top: 40, width: 340, height: 260, right: 350, bottom: 300 };
+        }
+        return { left: 0, top: 0, width: 360, height: 640, right: 360, bottom: 640 };
+      },
+    };
+    el.classList = createClassList(el);
+    return el;
+  }
+
+  const winListeners = new Map();
+  const win = {
+    innerWidth: 390,
+    innerHeight: 844,
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      const eventObj = { preventDefault() {}, stopPropagation() {}, ...ev };
+      for (const fn of Array.from(winListeners.get(ev.type) || [])) {
+        fn(eventObj);
+      }
+    },
+  };
+
+  const doc = {
+    defaultView: win,
+    head: null,
+    body: null,
+    createElement(tag) {
+      return makeEl(tag, doc);
+    },
+    createElementNS(_ns, tag) {
+      return makeEl(tag, doc);
+    },
+    querySelector(sel) {
+      return doc.head.querySelector(sel) || doc.body.querySelector(sel);
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  doc.head = makeEl("head", doc);
+  doc.body = makeEl("body", doc);
+  return { doc, win };
+}
+
+await test("24.1 dock_layout.js setMobileSplit (vertical & horizontal), portal visibility, mutual exclusion, touch drag guard, and zero persistence mutation", () => {
+  const { doc, win } = makeMockDockDom();
+  const container = doc.createElement("div");
+  const portalHost = doc.createElement("div");
+  doc.body.appendChild(container);
+  doc.body.appendChild(portalHost);
+
+  const previewPortal = doc.createElement("div");
+  const debuggerPortal = doc.createElement("div");
+  const agentEl = doc.createElement("div");
+  const logsEl = doc.createElement("div");
+  const dbEl = doc.createElement("div");
+  portalHost.appendChild(previewPortal);
+  portalHost.appendChild(debuggerPortal);
+
+  const storeMap = new Map();
+  const memStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => {
+      storeMap.set(k, String(v));
+    },
+    removeItem: (k) => {
+      storeMap.delete(k);
+    },
+  };
+
+  const visEvents = [];
+  const mobileSplitEvents = [];
+  const ratioEvents = [];
+  const maxEvents = [];
+  let filesToggleCount = 0;
+
+  const dock = createDockLayout({
+    container,
+    portalHost,
+    storageKey: "test_mobile_dock_v1",
+    storage: memStorage,
+    sidebarOpen: true,
+    sidebarRatio: 0.22,
+    onMobileSplitChange: (spec) => mobileSplitEvents.push(spec),
+    onMobileSplitRatioChange: (r) => ratioEvents.push(r),
+    onMaximizeChange: (id) => maxEvents.push(id),
+    onMobileFilesToggle: () => {
+      filesToggleCount += 1;
+    },
+    defaultLayoutFactory: () => ({
+      type: "split",
+      id: "root",
+      dir: "row",
+      ratio: 0.5,
+      first: { type: "leaf", id: "leaf-left", tabs: ["agent"], activeTab: "agent" },
+      second: { type: "leaf", id: "leaf-right", tabs: ["preview", "debugger", "logs"], activeTab: "preview" },
+    }),
+    panels: {
+      preview: {
+        title: "Live Preview",
+        portalEl: previewPortal,
+        closable: false,
+        onVisibilityChange: (v) => visEvents.push(["preview", v]),
+      },
+      debugger: {
+        title: "LiveDebugger",
+        portalEl: debuggerPortal,
+        closable: true,
+        onVisibilityChange: (v) => visEvents.push(["debugger", v]),
+      },
+      agent: {
+        title: "AI Agent",
+        el: agentEl,
+        closable: true,
+        onVisibilityChange: (v) => visEvents.push(["agent", v]),
+      },
+      logs: {
+        title: "Logs",
+        el: logsEl,
+        closable: true,
+        onVisibilityChange: (v) => visEvents.push(["logs", v]),
+      },
+      database: {
+        title: "Database",
+        el: dbEl,
+        closable: true,
+        onVisibilityChange: (v) => visEvents.push(["database", v]),
+      },
+    },
+  });
+
+  // Register a dynamic file portal panel and persist baseline desktop layout
+  const filePortal = doc.createElement("div");
+  dock.openDynamicPanel({
+    id: "file:lib/demo_web/live/home_live.ex",
+    title: "home_live.ex",
+    kind: "file",
+    contentEl: filePortal,
+    onVisibilityChange: (v) => visEvents.push(["file", v]),
+  });
+  dock.save();
+  const savedBefore = memStorage.getItem("test_mobile_dock_v1");
+  assert.ok(savedBefore && savedBefore.includes('"sidebarRatio":0.22'), "Baseline desktop layout must persist cleanly");
+
+  // 1. Vertical mobile split (Top / Bottom)
+  const vSplit = dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "preview",
+    secondaryPanelId: "file:lib/demo_web/live/home_live.ex",
+    ratio: 0.48,
+  });
+  assert.deepEqual(vSplit, {
+    direction: "vertical",
+    primaryPanelId: "preview",
+    secondaryPanelId: "file:lib/demo_web/live/home_live.ex",
+    ratio: 0.48,
+  });
+  assert.deepEqual(dock.getMobileSplit(), vSplit);
+  assert.equal(dock.isPanelVisible("preview"), true);
+  assert.equal(dock.isPanelVisible("file:lib/demo_web/live/home_live.ex"), true);
+  assert.equal(dock.isPanelVisible("debugger"), false);
+  assert.equal(previewPortal.classList.contains("dock-portal-visible"), true);
+  assert.equal(filePortal.classList.contains("dock-portal-visible"), true);
+  assert.equal(debuggerPortal.classList.contains("dock-portal-hidden"), true);
+  assert.notEqual(debuggerPortal.style.display, "none", "Hidden iframe portal must NEVER use display:none");
+
+  const splitLayer = container.querySelector(".dock-mobile-split-layer");
+  assert.ok(splitLayer && !splitLayer.classList.contains("dock-hidden"));
+  assert.equal(splitLayer.classList.contains("dock-mobile-split-vertical"), true);
+
+  // Clicking Files button in mobile split file header triggers onMobileFilesToggle
+  const primaryPane = splitLayer.querySelector(".dock-mobile-split-primary");
+  const secondaryPane = splitLayer.querySelector(".dock-mobile-split-secondary");
+  const previewFilesBtn = primaryPane.querySelector(".dock-leaf-files-btn");
+  const codeFilesBtn = secondaryPane.querySelector(".dock-leaf-files-btn");
+  assert.equal(previewFilesBtn.classList.contains("dock-hidden"), true, "Preview pane must hide Files drawer button");
+  assert.ok(codeFilesBtn && !codeFilesBtn.classList.contains("dock-hidden"), "Code pane must expose Files drawer button");
+  codeFilesBtn.dispatchEvent({ type: "click" });
+  assert.equal(filesToggleCount, 1);
+
+  // 2. Horizontal mobile split (Side by Side) + ratio clamping + pointer drag
+  const hSplit = dock.setMobileSplit({
+    direction: "horizontal",
+    primaryPanelId: "database",
+    secondaryPanelId: "preview",
+    ratio: 0.99,
+  });
+  assert.equal(hSplit.direction, "horizontal");
+  assert.equal(hSplit.ratio, MAX_MOBILE_SPLIT_RATIO);
+  assert.equal(splitLayer.classList.contains("dock-mobile-split-horizontal"), true);
+  assert.equal(dock.isPanelVisible("database"), true);
+  assert.equal(dock.isPanelVisible("preview"), true);
+  assert.equal(dock.isPanelVisible("file:lib/demo_web/live/home_live.ex"), false);
+
+  const splitterEl = splitLayer.querySelector(".dock-mobile-splitter");
+  assert.ok(splitterEl, "Mobile split layer must include draggable splitter handle");
+  splitterEl.dispatchEvent({ type: "pointerdown", pointerType: "touch", pointerId: 11, button: 0, clientX: 200, clientY: 100 });
+  win.dispatchEvent({ type: "pointermove", pointerType: "touch", pointerId: 11, clientX: 150, clientY: 100 });
+  win.dispatchEvent({ type: "pointerup", pointerType: "touch", pointerId: 11, clientX: 150, clientY: 100 });
+  assert.ok(ratioEvents.length >= 1, "Dragging mobile splitter must invoke onMobileSplitRatioChange");
+  assert.ok(
+    ratioEvents.at(-1) >= MIN_MOBILE_SPLIT_RATIO && ratioEvents.at(-1) <= MAX_MOBILE_SPLIT_RATIO,
+    "Dragged mobile split ratio must remain clamped to 0.22..0.78"
+  );
+
+  // 3. Mutual exclusion between setMaximized and setMobileSplit
+  dock.setMaximized("logs", { transient: true });
+  assert.equal(dock.getMaximized(), "logs");
+  assert.equal(dock.getMobileSplit(), null, "setMaximized must clear active mobileSplit");
+  assert.equal(mobileSplitEvents.at(-1), null);
+  assert.equal(dock.isPanelVisible("logs"), true);
+  assert.equal(dock.isPanelVisible("preview"), false);
+
+  const minSplit = dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "preview",
+    secondaryPanelId: "agent",
+    ratio: 0.05,
+  });
+  assert.equal(minSplit.ratio, MIN_MOBILE_SPLIT_RATIO);
+  assert.equal(dock.getMaximized(), null, "setMobileSplit must clear active maximizedPanelId");
+  assert.equal(maxEvents.at(-1), null);
+
+  // 4. Clearing mobileSplit restores desktop tree
+  dock.setMobileSplit(null);
+  assert.equal(dock.getMobileSplit(), null);
+  assert.equal(splitLayer.classList.contains("dock-hidden"), true);
+  assert.equal(container.querySelector(".dock-tree").classList.contains("dock-hidden"), false);
+
+  // 5. ZERO persistence mutation for mobileSplit or transient maximizedPanelId
+  const savedAfter = memStorage.getItem("test_mobile_dock_v1");
+  assert.equal(savedAfter, savedBefore, "Transient mobileSplit and mobile maximize must NEVER overwrite desktop layout");
+  assert.equal(savedAfter.includes("mobileSplit"), false);
+  assert.equal(savedAfter.includes("maximizedPanelId"), false);
+
+  // 6. Touch drag guard (pointerType === "touch" and body.mobile-mode)
+  const anyTab = container.querySelector(".dock-tree").querySelector(".dock-tab");
+  assert.ok(anyTab, "Desktop tree must render tabs");
+  anyTab.dispatchEvent({ type: "pointerdown", button: 0, pointerType: "touch", pointerId: 21, clientX: 20, clientY: 12 });
+  assert.equal(doc.body.classList.contains("dock-drag-pending"), false, "Touch pointerdown must NOT start tab drag");
+
+  anyTab.dispatchEvent({ type: "pointerdown", button: 0, pointerType: "mouse", pointerId: 22, clientX: 20, clientY: 12 });
+  assert.equal(doc.body.classList.contains("dock-drag-pending"), true, "Desktop mouse pointerdown must still start tab drag");
+  win.dispatchEvent({ type: "pointerup", pointerId: 22, clientX: 20, clientY: 12 });
+  assert.equal(doc.body.classList.contains("dock-drag-pending"), false);
+
+  doc.body.classList.add("mobile-mode");
+  anyTab.dispatchEvent({ type: "pointerdown", button: 0, pointerType: "mouse", pointerId: 23, clientX: 20, clientY: 12 });
+  assert.equal(doc.body.classList.contains("dock-drag-pending"), false, "body.mobile-mode must block tab drag");
+  assert.equal(dock.save(), false, "dock.save() must refuse persisting while body.mobile-mode is active");
+
+  dock.destroy();
+  assert.equal(DEFAULT_MOBILE_SPLIT_RATIO, 0.48);
+});
+
+await test("24.2 ide.html has viewport-fit=cover, mobile sheets and tabbar, zero banned punctuation, and zero XSS sinks", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  assert.ok(
+    htmlSrc.includes('content="width=device-width, initial-scale=1.0, viewport-fit=cover"'),
+    "ide.html viewport meta must include viewport-fit=cover"
+  );
+  for (const id of [
+    'id="mobile-tabbar"',
+    'id="mobile-tools-sheet"',
+    'id="mobile-menu-sheet"',
+    'id="mobile-sheet-backdrop"',
+    'id="btn-mobile-more-menu"',
+    'id="mp-mobile-layout-tile"',
+    'id="btn-mp-mobile-layout"',
+    'id="btn-mobile-close-explorer"',
+  ]) {
+    assert.ok(htmlSrc.includes(id), `ide.html must include ${id}`);
+  }
+  for (const mode of ['data-layout-mode="single"', 'data-layout-mode="split-v"', 'data-layout-mode="split-h"', 'data-layout-mode="desktop"']) {
+    assert.ok(htmlSrc.includes(mode), `ide.html must expose layout mode ${mode}`);
+  }
+  for (const panel of ['data-mobile-panel="database"', 'data-mobile-panel="env"', 'data-mobile-panel="logs"', 'data-mobile-panel="debugger"', 'data-mobile-panel="terminal"', 'data-mobile-panel="agent"']) {
+    assert.ok(htmlSrc.includes(panel), `ide.html mobile tools sheet must list ${panel}`);
+  }
+
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(dockSrc), false, "dock_layout.js must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
+});
+
+await test("24.3 app.css has 100dvh, safe-area-inset-bottom, 16px SQL parity inputs, and bottom-sheet modals", () => {
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+
+  assert.ok(cssSrc.includes("100dvh"), "app.css must use 100dvh root heights");
+  assert.ok(cssSrc.includes("calc(52px + env(safe-area-inset-bottom))"), "app.css must size #mobile-tabbar with safe-area-inset-bottom");
+  assert.ok(cssSrc.includes("width: min(300px, 84vw)"), "app.css must style mobile slide-over Explorer drawer width");
+  assert.ok(cssSrc.includes("touch-action: pan-x"), "app.css must keep horizontally scrollable dock tabs on mobile");
+
+  assert.match(
+    cssSrc,
+    /\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,120}font-size:\s*16px;/,
+    "app.css must bump BOTH .dbv-sql-input and .dbv-sql-highlight identically to 16px on mobile"
+  );
+  for (const selector of [
+    "#agent-prompt",
+    ".preview-url-input",
+    ".ai-field-input",
+    ".modal-input",
+    ".cdd-custom-input",
+    ".env-input",
+    ".hex-search-input",
+    ".p2p-url-row",
+    ".ai-format-grid",
+    ".cc-bg-row",
+    ".cc-form-row",
+    ".env-form-row",
+    ".p2p-knock-toast",
+    ".cdd-menu.cdd-menu-portaled",
+  ]) {
+    assert.ok(cssSrc.includes(selector), `app.css must include mobile rules for ${selector}`);
+  }
+});
+
+await test("24.4 app.js wires 4 layout modes, visualViewport listener, breakpoints, and zero desktop sidebar mutation", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  for (const token of [
+    'MOBILE_LAYOUT_STORAGE_KEY = "phx_mobile_layout_mode"',
+    'MOBILE_SPLIT_RATIO_STORAGE_KEY = "phx_mobile_split_ratio"',
+    'new Set(["single", "split-v", "split-h", "desktop"])',
+    'matchMedia("(max-width: 768px)")',
+    'matchMedia("(max-width: 1024px)")',
+    'window.visualViewport?.addEventListener("resize"',
+    "dock.setMobileSplit(",
+    "transient: true",
+    "onMobileFilesToggle",
+    "onMobileSplitRatioChange",
+    "btnMpMobileLayout",
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must wire ${token}`);
+  }
+
+  // Verify toggleExplorerSidebar returns early in mobile mode before dock.setSidebarState
+  assert.match(
+    appSrc,
+    /function toggleExplorerSidebar\(\)\s*\{[\s\S]{0,220}if\s*\(isMobileModeActive\(\)\)\s*\{\s*setMobileExplorerOpen\(!mobileExplorerOpen\);\s*return;\s*\}[\s\S]{0,180}dock\.setSidebarState\(/,
+    "toggleExplorerSidebar must NOT mutate dock.setSidebarState while mobile mode is active"
+  );
+
+  // Verify resolveEffectiveMobileLayoutMode returns desktop above 1024px without deleting saved preference
+  assert.match(
+    appSrc,
+    /function resolveEffectiveMobileLayoutMode\(\)\s*\{\s*if\s*\(!isCompactViewport\(\)\)\s*return "desktop";/,
+    "Viewport > 1024px must always return desktop without erasing saved mobile preference"
+  );
+});
+
+await test("24.5 prunePendingPanel fires onMaximizeChange(null) when pruning the maximized pending panel", async () => {
+  const { doc } = makeMockDockDom();
+  const container = doc.createElement("div");
+  const portalHost = doc.createElement("div");
+  doc.body.appendChild(container);
+  doc.body.appendChild(portalHost);
+
+  const previewPortal = doc.createElement("div");
+  const agentEl = doc.createElement("div");
+  portalHost.appendChild(previewPortal);
+
+  const maxEvents = [];
+  const dock = createDockLayout({
+    container,
+    portalHost,
+    onMaximizeChange: (id) => maxEvents.push(id),
+    defaultLayoutFactory: () => ({
+      type: "split",
+      id: "root",
+      dir: "row",
+      ratio: 0.5,
+      first: { type: "leaf", id: "leaf-files", tabs: ["file:lib/deleted_file.ex"], activeTab: "file:lib/deleted_file.ex" },
+      second: { type: "leaf", id: "leaf-stage", tabs: ["preview", "agent"], activeTab: "preview" },
+    }),
+    panels: {
+      preview: { title: "Live Preview", portalEl: previewPortal, closable: false },
+      agent: { title: "AI Agent", el: agentEl, closable: true },
+    },
+  });
+
+  assert.deepEqual(dock.getPendingDynamicPanelIds(), ["file:lib/deleted_file.ex"]);
+  dock.setMaximized("file:lib/deleted_file.ex", { transient: true });
+  assert.equal(dock.getMaximized(), "file:lib/deleted_file.ex");
+  assert.equal(maxEvents.at(-1), "file:lib/deleted_file.ex");
+
+  const res = await dock.restorePendingDynamicPanels(() => null);
+  assert.deepEqual(res.pruned, ["file:lib/deleted_file.ex"]);
+  assert.equal(dock.getMaximized(), null);
+  assert.equal(maxEvents.at(-1), null, "prunePendingPanel must invoke onMaximizeChange(null) when pruning maximized panel");
+
+  // Also verify full 24px touch target on .dock-mobile-splitter without occluded ::before overhang
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-splitter\s*\{[\s\S]{0,160}flex:\s*0 0 24px;[\s\S]{0,120}min-width:\s*24px;[\s\S]{0,120}min-height:\s*24px;/,
+    "dock_layout.js must size .dock-mobile-splitter to a full 24px touch zone"
+  );
+  assert.equal(dockSrc.includes(".dock-mobile-splitter::before"), false, "Occluded splitter ::before overhang must be removed");
+
+  dock.destroy();
+});
+
+await test("24.6 adversarial mobile audit fixes (stacking, Full IDE escape hatch, fullscreen split guard, blur, kbd, landscape 16px)", () => {
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const ddSrc = fs.readFileSync(path.join(ROOT, "public", "ui_dropdown.js"), "utf8");
+
+  // BLOCKER-1 .topbar must NOT create a z-index 40 stacking context trapping #machine-popover
+  const topbarBlock = /\.topbar\s*\{([^}]*)\}/.exec(cssSrc);
+  assert.ok(topbarBlock, "app.css must define .topbar");
+  assert.equal(/\bz-index\s*:\s*40\b/.test(topbarBlock[1]), false, ".topbar must not set z-index 40");
+  assert.equal(/\bz-index\s*:\s*\d+/.test(topbarBlock[1]), false, ".topbar must not create a numeric z-index stacking context");
+
+  // BLOCKER-2 #btn-mobile-more-menu stays accessible on <= 1024px even outside body.mobile-mode
+  assert.match(
+    cssSrc,
+    /@media\s*\(max-width:\s*1024px\)\s*\{[\s\S]{0,160}#btn-mobile-more-menu\s*\{[\s\S]{0,80}display:\s*inline-flex;/,
+    "app.css must keep #btn-mobile-more-menu visible under max-width 1024px even in Full IDE"
+  );
+  assert.match(
+    cssSrc,
+    /body:not\(\.mobile-mode\)\s+#btn-shortcuts,\s*body:not\(\.mobile-mode\)\s+\.brand-ext,\s*body:not\(\.mobile-mode\)\s+#cluster-btn-label\s*\{\s*display:\s*none;/,
+    "app.css must compact Full IDE topbar on narrow phones"
+  );
+  assert.match(
+    appSrc,
+    /function setMobileMenuSheetOpen\(open\)\s*\{\s*const next = Boolean\(open\) && isCompactViewport\(\);/,
+    "setMobileMenuSheetOpen must allow opening on any compact viewport even outside mobile-mode"
+  );
+
+  // BLOCKER-3 setStageFullscreen wraps setMaximized in mobileApplyingLayout and onMobileSplitChange guards stage-fullscreen
+  assert.match(
+    appSrc,
+    /function setStageFullscreen[\s\S]{0,650}mobileApplyingLayout = true;\s*try\s*\{\s*dock\?\.setMaximized\(target,\s*\{\s*transient:\s*isMobileModeActive\(\)\s*\}\);\s*\}\s*finally\s*\{\s*mobileApplyingLayout = false;\s*\}/,
+    "setStageFullscreen(true) must wrap dock.setMaximized with mobileApplyingLayout"
+  );
+  assert.match(
+    appSrc,
+    /onMobileSplitChange:\s*\(spec\)\s*=>\s*\{[\s\S]{0,700}!document\.body\.classList\.contains\("stage-fullscreen"\)/,
+    "onMobileSplitChange must not overwrite fullscreen when stage-fullscreen is active"
+  );
+
+  // HIGH-1 & HIGH-2 scrollable .dbv-topbar and #preview-addr-bar narrow split-h fixes
+  assert.match(
+    cssSrc,
+    /\.dbv-topbar\s*\{[\s\S]{0,160}overflow-x:\s*auto;[\s\S]{0,120}scrollbar-width:\s*none;/,
+    "app.css must make .dbv-topbar horizontally scrollable without visible scrollbar on phones"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.preview-addr-bar\s*\{[\s\S]{0,200}overflow-x:\s*auto;[\s\S]{0,120}scrollbar-width:\s*none;/,
+    "app.css must make mobile .preview-addr-bar scrollable"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.preview-url-form\s*\{[\s\S]{0,80}min-width:\s*88px;/,
+    "app.css must enforce min-width 88px on mobile .preview-url-form"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+#preview-share-start-label\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must collapse Share text label in narrow horizontal split"
+  );
+
+  // MEDIUM-1 ui_dropdown.js dismisses on window blur and syncMobileBackdrop covers phone #machine-popover
+  assert.match(
+    ddSrc,
+    /window\.addEventListener\("blur",\s*\(\)\s*=>\s*closeAllDropdowns\(\)\)/,
+    "ui_dropdown.js must close all dropdowns on window blur"
+  );
+  assert.match(
+    appSrc,
+    /const machineOpenMobile = \(isMobileModeActive\(\) \|\| isPhoneViewport\(\)\) && isMachinePopoverOpen\(\);/,
+    "syncMobileBackdrop must cover phone #machine-popover even in Full IDE"
+  );
+
+  // MEDIUM-2 virtual keyboard detection and safe-area-inset-top on mobile topbar
+  assert.match(
+    appSrc,
+    /document\.body\?\.classList\?\.toggle\("mobile-kbd-open",\s*kbdOpen\)/,
+    "handleMobileViewportResize must toggle mobile-kbd-open"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\.mobile-kbd-open\s+#mobile-tabbar\s*\{\s*display:\s*none\s*!important;\s*\}/,
+    "app.css must hide #mobile-tabbar when mobile-kbd-open is active"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\.mobile-kbd-open\s+\.workbench\s*\{\s*padding-bottom:\s*0\s*!important;\s*\}/,
+    "app.css must clear .workbench bottom padding when mobile-kbd-open is active"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.topbar\s*\{[\s\S]{0,200}height:\s*calc\(44px \+ env\(safe-area-inset-top\)\);[\s\S]{0,200}padding-top:\s*env\(safe-area-inset-top\);/,
+    "app.css must account for safe-area-inset-top on mobile .topbar"
+  );
+
+  // MEDIUM-4 btnResetLayout preserves mobileSinglePanelId and resets split ratio
+  assert.match(
+    appSrc,
+    /btnResetLayout\?\.addEventListener\("click",[\s\S]{0,450}saveMobileSplitRatio\(DEFAULT_MOBILE_SPLIT_RATIO\);[\s\S]{0,180}mobileApplyingLayout = true;[\s\S]{0,120}dock\.resetLayout\(\);/,
+    "btnResetLayout must reset mobile split ratio and guard dock.resetLayout with mobileApplyingLayout"
+  );
+
+  // LOW-1 More tab highlight syncs on tools sheet open and close
+  assert.match(
+    appSrc,
+    /function setMobileToolsSheetOpen\(open\)[\s\S]{0,420}syncMobileBackdrop\(\);\s*syncMobileTabBar\(\);/,
+    "setMobileToolsSheetOpen must call syncMobileTabBar()"
+  );
+  assert.match(
+    appSrc,
+    /function closeMobileSheetsAndDrawer\(\)[\s\S]{0,420}syncMobileBackdrop\(\);\s*syncMobileTabBar\(\);/,
+    "closeMobileSheetsAndDrawer must call syncMobileTabBar()"
+  );
+
+  // LOW-2 iPhone landscape coarse pointer 16px anti-zoom input and SQL overlay parity
+  assert.match(
+    cssSrc,
+    /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)\s*and\s*\(max-height:\s*500px\)\s*\{[\s\S]{0,300}\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,80}font-size:\s*16px;/,
+    "app.css must extend 16px anti-zoom and SQL highlight parity to landscape coarse pointer screens"
+  );
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

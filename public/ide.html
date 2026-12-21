@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>phx.page | Browser Sandbox for Phoenix</title>
   <meta name="description" content="Your browser tab is a Phoenix server. Run Elixir, LiveDebugger, SQLite, and PostgreSQL 17 locally with direct WebRTC P2P live sharing." />
   <meta property="og:type" content="website" />
@@ -92,6 +92,42 @@
               <span class="mp-title">Workspace</span>
             </div>
             <span id="machine-telemetry" class="mp-telemetry">Starting...</span>
+          </div>
+
+          <div id="mp-mobile-layout-tile" class="mp-tile mp-mobile-layout-tile hidden">
+            <div class="mp-tile-head">
+              <span class="mp-section-label">Layout</span>
+              <button id="btn-mp-mobile-layout" class="mp-link-btn mp-mobile-return-btn hidden" type="button">Mobile layout</button>
+            </div>
+            <div id="mp-layout-segmented" class="mobile-layout-seg mobile-layout-seg-compact" role="radiogroup" aria-label="Workspace Layout Mode">
+              <button class="mobile-layout-opt" type="button" data-layout-mode="single" role="radio" aria-checked="false">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2.25" y="2.5" width="11.5" height="11" rx="2"/>
+                </svg>
+                <span>Single</span>
+              </button>
+              <button class="mobile-layout-opt" type="button" data-layout-mode="split-v" role="radio" aria-checked="false">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2.25" y="2.5" width="11.5" height="11" rx="2"/>
+                  <path d="M2.25 8h11.5"/>
+                </svg>
+                <span>Top / Bottom</span>
+              </button>
+              <button class="mobile-layout-opt" type="button" data-layout-mode="split-h" role="radio" aria-checked="false">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2.25" y="2.5" width="11.5" height="11" rx="2"/>
+                  <path d="M8 2.5v11"/>
+                </svg>
+                <span>Side by Side</span>
+              </button>
+              <button class="mobile-layout-opt" type="button" data-layout-mode="desktop" role="radio" aria-checked="false">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+                  <path d="M5.5 2.5v11M5.5 8.5H14M10 2.5v6"/>
+                </svg>
+                <span>Full IDE</span>
+              </button>
+            </div>
           </div>
 
           <!-- Module 1: Compute Bento Tile -->
@@ -293,6 +329,14 @@
           </div>
         </div>
       </div>
+
+      <button id="btn-mobile-more-menu" class="icon-btn topbar-icon-btn mobile-more-btn" type="button" title="Layout and workspace menu" aria-label="Layout and workspace menu" aria-haspopup="dialog" aria-expanded="false">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true">
+          <circle cx="3.25" cy="8" r="1.3"/>
+          <circle cx="8" cy="8" r="1.3"/>
+          <circle cx="12.75" cy="8" r="1.3"/>
+        </svg>
+      </button>
     </div>
   </header>
 
@@ -349,6 +393,7 @@
             </svg>
           </button>
           <div id="project-menu-dropdown" class="explorer-menu-dd"></div>
+          <button id="btn-mobile-close-explorer" class="icon-btn xs mobile-explorer-close-btn" type="button" title="Close Explorer" aria-label="Close Explorer">×</button>
         </div>
       </div>
       <div id="file-tree" class="file-tree"></div>
@@ -569,6 +614,210 @@
       </div>
     </div>
   </main>
+
+  <!-- Mobile Bottom Navigation Bar -->
+  <nav id="mobile-tabbar" class="mobile-tabbar hidden" aria-label="Mobile workspace navigation">
+    <button id="mobile-tab-preview" class="mobile-tab-btn active" type="button" data-mobile-tab="preview" aria-pressed="true">
+      <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2" y="2.75" width="12" height="10.5" rx="2"/>
+        <path d="M6.75 6.1L10.25 8l-3.5 1.9V6.1z"/>
+      </svg>
+      <span class="mobile-tab-label">Preview</span>
+    </button>
+    <button id="mobile-tab-code" class="mobile-tab-btn" type="button" data-mobile-tab="code" aria-pressed="false">
+      <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 4.5L2 8l3.5 3.5"/>
+        <path d="M10.5 4.5L14 8l-3.5 3.5"/>
+        <path d="M9.25 3.25L6.75 12.75"/>
+      </svg>
+      <span class="mobile-tab-label">Code</span>
+    </button>
+    <button id="mobile-tab-more" class="mobile-tab-btn" type="button" data-mobile-tab="more" aria-haspopup="dialog" aria-expanded="false">
+      <svg viewBox="0 0 16 16" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.25" y="2.25" width="4.75" height="4.75" rx="1.2"/>
+        <rect x="9" y="2.25" width="4.75" height="4.75" rx="1.2"/>
+        <rect x="2.25" y="9" width="4.75" height="4.75" rx="1.2"/>
+        <rect x="9" y="9" width="4.75" height="4.75" rx="1.2"/>
+      </svg>
+      <span class="mobile-tab-label">More</span>
+      <span id="mobile-tab-more-dot" class="mobile-tab-dot hidden" aria-hidden="true"></span>
+    </button>
+  </nav>
+
+  <!-- Shared Mobile Sheet and Drawer Backdrop -->
+  <div id="mobile-sheet-backdrop" class="mobile-sheet-backdrop hidden" aria-hidden="true"></div>
+
+  <!-- Mobile Secondary Panels Sheet -->
+  <div id="mobile-tools-sheet" class="mobile-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="mobile-tools-sheet-title">
+    <div class="mobile-sheet-handle" aria-hidden="true"></div>
+    <div class="mobile-sheet-head">
+      <h3 id="mobile-tools-sheet-title" class="mobile-sheet-title">More Panels</h3>
+      <button id="btn-mobile-tools-close" class="icon-btn sm mobile-sheet-close" type="button" aria-label="Close panels sheet">×</button>
+    </div>
+    <div id="mobile-tools-list" class="mobile-tools-grid" role="list">
+      <button class="mobile-tool-item" type="button" data-mobile-panel="database">
+        <span class="mobile-tool-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <ellipse cx="8" cy="4.25" rx="4.75" ry="1.85"/>
+            <path d="M3.25 4.25v7.5c0 1.02 2.13 1.85 4.75 1.85s4.75-.83 4.75-1.85v-7.5"/>
+            <path d="M3.25 8c0 1.02 2.13 1.85 4.75 1.85s4.75-.83 4.75-1.85"/>
+          </svg>
+        </span>
+        <span class="mobile-tool-copy">
+          <span class="mobile-tool-title">Database</span>
+          <span class="mobile-tool-sub">SQLite and PostgreSQL</span>
+        </span>
+        <span class="mobile-tool-active-dot" aria-hidden="true"></span>
+      </button>
+      <button class="mobile-tool-item" type="button" data-mobile-panel="env">
+        <span class="mobile-tool-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.5 4.5h3.5M9.5 4.5h4M2.5 8h7M13 8h.5M2.5 11.5h2M8 11.5h5.5"/>
+            <circle cx="7.75" cy="4.5" r="1.5"/>
+            <circle cx="11.25" cy="8" r="1.5"/>
+            <circle cx="6.25" cy="11.5" r="1.5"/>
+          </svg>
+        </span>
+        <span class="mobile-tool-copy">
+          <span class="mobile-tool-title">Env</span>
+          <span class="mobile-tool-sub">Runtime and slot vars</span>
+        </span>
+        <span class="mobile-tool-active-dot" aria-hidden="true"></span>
+      </button>
+      <button class="mobile-tool-item" type="button" data-mobile-panel="logs">
+        <span class="mobile-tool-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4.5h10M3 8h7.5M3 11.5h5.5"/>
+          </svg>
+        </span>
+        <span class="mobile-tool-copy">
+          <span class="mobile-tool-title">Logs</span>
+          <span class="mobile-tool-sub">Phoenix server output</span>
+        </span>
+        <span class="mobile-tool-active-dot" aria-hidden="true"></span>
+      </button>
+      <button class="mobile-tool-item" type="button" data-mobile-panel="debugger">
+        <span class="mobile-tool-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 8.5h2.5l1.6-4 2.4 7 1.8-4.5 1.2 1.5H14"/>
+          </svg>
+        </span>
+        <span class="mobile-tool-copy">
+          <span class="mobile-tool-title">LiveDebugger</span>
+          <span class="mobile-tool-sub">Assigns and traces</span>
+        </span>
+        <span class="mobile-tool-active-dot" aria-hidden="true"></span>
+      </button>
+      <button class="mobile-tool-item" type="button" data-mobile-panel="terminal">
+        <span class="mobile-tool-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 5l3.25 3L3 11"/>
+            <path d="M7.75 11H13"/>
+          </svg>
+        </span>
+        <span class="mobile-tool-copy">
+          <span class="mobile-tool-title">Terminal</span>
+          <span class="mobile-tool-sub">Linux bash shell</span>
+        </span>
+        <span class="mobile-tool-active-dot" aria-hidden="true"></span>
+      </button>
+      <button class="mobile-tool-item" type="button" data-mobile-panel="agent">
+        <span class="mobile-tool-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 2.25l1.1 2.85 2.85 1.1-2.85 1.1L8 10.15l-1.1-2.85-2.85-1.1 2.85-1.1L8 2.25z"/>
+            <path d="M12.2 10.2l.45 1.15 1.15.45-1.15.45-.45 1.15-.45-1.15-1.15-.45 1.15-.45.45-1.15z"/>
+          </svg>
+        </span>
+        <span class="mobile-tool-copy">
+          <span class="mobile-tool-title">AI</span>
+          <span class="mobile-tool-sub">Tidewave code assistant</span>
+        </span>
+        <span class="mobile-tool-active-dot" aria-hidden="true"></span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Mobile Topbar Overflow Sheet with 4-Way Layout Switcher -->
+  <div id="mobile-menu-sheet" class="mobile-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="mobile-menu-sheet-title">
+    <div class="mobile-sheet-handle" aria-hidden="true"></div>
+    <div class="mobile-sheet-head">
+      <h3 id="mobile-menu-sheet-title" class="mobile-sheet-title">Layout</h3>
+      <button id="btn-mobile-menu-close" class="icon-btn sm mobile-sheet-close" type="button" aria-label="Close workspace menu">×</button>
+    </div>
+    <div id="mobile-layout-segmented" class="mobile-layout-seg" role="radiogroup" aria-label="Workspace Layout Mode">
+      <button class="mobile-layout-opt active" type="button" data-layout-mode="single" role="radio" aria-checked="true">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.25" y="2.5" width="11.5" height="11" rx="2"/>
+        </svg>
+        <span>Single</span>
+      </button>
+      <button class="mobile-layout-opt" type="button" data-layout-mode="split-v" role="radio" aria-checked="false">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.25" y="2.5" width="11.5" height="11" rx="2"/>
+          <path d="M2.25 8h11.5"/>
+        </svg>
+        <span>Top / Bottom</span>
+      </button>
+      <button class="mobile-layout-opt" type="button" data-layout-mode="split-h" role="radio" aria-checked="false">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.25" y="2.5" width="11.5" height="11" rx="2"/>
+          <path d="M8 2.5v11"/>
+        </svg>
+        <span>Side by Side</span>
+      </button>
+      <button class="mobile-layout-opt" type="button" data-layout-mode="desktop" role="radio" aria-checked="false">
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2" y="2.5" width="12" height="11" rx="2"/>
+          <path d="M5.5 2.5v11M5.5 8.5H14M10 2.5v6"/>
+        </svg>
+        <span>Full IDE</span>
+      </button>
+    </div>
+
+    <div class="mobile-sheet-section-label">Workspace</div>
+    <div class="mobile-menu-actions">
+      <button id="btn-mobile-menu-cluster" class="mobile-menu-action" type="button">
+        <span class="mobile-menu-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="3.25" r="1.75"/>
+            <circle cx="3.5" cy="12.25" r="1.75"/>
+            <circle cx="12.5" cy="12.25" r="1.75"/>
+            <path d="M7.15 4.8L4.35 10.65M8.85 4.8l2.8 5.85M5.25 12.25h5.5"/>
+          </svg>
+        </span>
+        <span class="mobile-menu-action-label">Cluster</span>
+      </button>
+      <button id="btn-mobile-menu-machine" class="mobile-menu-action" type="button">
+        <span class="mobile-menu-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 5h1.75M7.25 5H14M2 11h6.75M12.25 11H14"/>
+            <circle cx="5.5" cy="5" r="1.75"/>
+            <circle cx="10.5" cy="11" r="1.75"/>
+          </svg>
+        </span>
+        <span class="mobile-menu-action-label">VM &amp; Database</span>
+      </button>
+      <button id="btn-mobile-menu-import" class="mobile-menu-action" type="button">
+        <span class="mobile-menu-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 2.5v7.5"/>
+            <path d="M5.25 5.25L8 2.5l2.75 2.75"/>
+            <path d="M3.25 9v3.25a1.5 1.5 0 0 0 1.5 1.5h6.5a1.5 1.5 0 0 0 1.5-1.5V9"/>
+          </svg>
+        </span>
+        <span class="mobile-menu-action-label">Import / Export</span>
+      </button>
+      <button id="btn-mobile-menu-shortcuts" class="mobile-menu-action" type="button">
+        <span class="mobile-menu-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="1.75" y="3.5" width="12.5" height="9" rx="1.75"/>
+            <path d="M4.25 6.5h.75M7.25 6.5h.75M10.25 6.5h1.5M4.25 9.25h.75M6.75 9.25h3.5M11.75 9.25h.01"/>
+          </svg>
+        </span>
+        <span class="mobile-menu-action-label">Shortcuts</span>
+      </button>
+    </div>
+  </div>
 
   <!-- Frosted-Glass AI Provider Settings Modal (RAM-only BYOK + Custom Endpoints + 4 Wire Formats) -->
   <div id="ai-settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="ai-settings-title">

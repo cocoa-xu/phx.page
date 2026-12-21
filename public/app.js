@@ -6,6 +6,9 @@ import {
   DEFAULT_DOCK_STORAGE_KEY,
   MIN_SIDEBAR_RATIO,
   MAX_SIDEBAR_RATIO,
+  MIN_MOBILE_SPLIT_RATIO,
+  MAX_MOBILE_SPLIT_RATIO,
+  DEFAULT_MOBILE_SPLIT_RATIO,
 } from "/dock_layout.js";
 import { attachPkgProxy } from "/pkg_proxy.js";
 import {
@@ -183,6 +186,27 @@ const btnMountLocal = $("btn-mount-local");
 const btnUnmountLocal = $("btn-unmount-local");
 const btnToggleSidebar = $("btn-toggle-sidebar");
 const btnShortcuts = $("btn-shortcuts");
+const btnMobileMoreMenu = $("btn-mobile-more-menu");
+const mpMobileLayoutTile = $("mp-mobile-layout-tile");
+const mpLayoutSegmentedEl = $("mp-layout-segmented");
+const btnMpMobileLayout = $("btn-mp-mobile-layout");
+const btnMobileCloseExplorer = $("btn-mobile-close-explorer");
+const mobileTabbarEl = $("mobile-tabbar");
+const mobileTabPreviewBtn = $("mobile-tab-preview");
+const mobileTabCodeBtn = $("mobile-tab-code");
+const mobileTabMoreBtn = $("mobile-tab-more");
+const mobileTabMoreDot = $("mobile-tab-more-dot");
+const mobileSheetBackdropEl = $("mobile-sheet-backdrop");
+const mobileToolsSheetEl = $("mobile-tools-sheet");
+const btnMobileToolsClose = $("btn-mobile-tools-close");
+const mobileToolsListEl = $("mobile-tools-list");
+const mobileMenuSheetEl = $("mobile-menu-sheet");
+const btnMobileMenuClose = $("btn-mobile-menu-close");
+const mobileLayoutSegmentedEl = $("mobile-layout-segmented");
+const btnMobileMenuCluster = $("btn-mobile-menu-cluster");
+const btnMobileMenuMachine = $("btn-mobile-menu-machine");
+const btnMobileMenuImport = $("btn-mobile-menu-import");
+const btnMobileMenuShortcuts = $("btn-mobile-menu-shortcuts");
 
 const dbStatusTextEl = $("db-status-text");
 const mpDbProgressEl = $("mp-db-progress");
@@ -2062,7 +2086,9 @@ function setMachinePopoverOpen(open) {
   const next = Boolean(open);
   if (next) {
     closeAllDropdowns();
+    closeMobileSheetsAndDrawer();
     syncPanelToggleChips();
+    syncMobileLayoutControls();
     if (vm && workspaceDbInstance) {
       workspaceDbInstance.inspectDatabase().catch(() => {});
       if (lastDbInfo.engine === "postgres" || lastDbInfo.manualPostgresMode || lastDbInfo.postgresRunning) {
@@ -2073,6 +2099,7 @@ function setMachinePopoverOpen(open) {
   machinePopoverEl.classList.toggle("hidden", !next);
   machineControlEl.classList.toggle("open", next);
   btnMachineControl.setAttribute("aria-expanded", next ? "true" : "false");
+  syncMobileBackdrop();
 }
 
 btnMachineControl?.addEventListener("click", (ev) => {
@@ -2081,7 +2108,11 @@ btnMachineControl?.addEventListener("click", (ev) => {
 });
 
 document.addEventListener("pointerdown", (ev) => {
-  if (isMachinePopoverOpen() && !machineControlEl.contains(ev.target)) {
+  if (
+    isMachinePopoverOpen() &&
+    !machineControlEl.contains(ev.target) &&
+    !ev.target?.closest?.("#btn-mobile-menu-machine")
+  ) {
     setMachinePopoverOpen(false);
   }
 });
@@ -2355,6 +2386,490 @@ function getPostgresConfig() {
 const DOCK_STORAGE_KEY = DEFAULT_DOCK_STORAGE_KEY;
 const DEFAULT_ENTRY_FILE = "lib/demo_web/live/home_live.ex";
 const DEFAULT_ENTRY_PANEL_ID = `file:${DEFAULT_ENTRY_FILE}`;
+const MOBILE_LAYOUT_STORAGE_KEY = "phx_mobile_layout_mode";
+const MOBILE_SPLIT_RATIO_STORAGE_KEY = "phx_mobile_split_ratio";
+const VALID_MOBILE_LAYOUT_MODES = new Set(["single", "split-v", "split-h", "desktop"]);
+const MOBILE_SECONDARY_PANELS = new Set(["database", "env", "logs", "debugger", "agent"]);
+
+const mobilePhoneMql =
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(max-width: 768px)")
+    : null;
+const mobileTabletMql =
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(max-width: 1024px)")
+    : null;
+
+let mobileActiveMode = "desktop";
+let lastNonDesktopMobileMode = "single";
+let mobileSinglePanelId = "preview";
+let mobileSecondaryPanelId = DEFAULT_ENTRY_PANEL_ID;
+let lastFilePanelId = DEFAULT_ENTRY_PANEL_ID;
+let lastTermPanelId = null;
+let mobileSplitRatio = DEFAULT_MOBILE_SPLIT_RATIO;
+let mobileExplorerOpen = false;
+let mobileToolsSheetOpen = false;
+let mobileMenuSheetOpen = false;
+let mobileApplyingLayout = false;
+
+function clampMobileSplitRatio(val) {
+  const n = typeof val === "number" ? val : Number(val);
+  if (!Number.isFinite(n)) return DEFAULT_MOBILE_SPLIT_RATIO;
+  return Math.max(MIN_MOBILE_SPLIT_RATIO, Math.min(MAX_MOBILE_SPLIT_RATIO, n));
+}
+
+function readSavedMobileLayoutMode() {
+  const raw = readPref(MOBILE_LAYOUT_STORAGE_KEY, "");
+  return VALID_MOBILE_LAYOUT_MODES.has(raw) ? raw : "";
+}
+
+function saveMobileLayoutMode(mode) {
+  if (!VALID_MOBILE_LAYOUT_MODES.has(mode)) return;
+  writePref(MOBILE_LAYOUT_STORAGE_KEY, mode);
+}
+
+function readSavedMobileSplitRatio() {
+  const raw = readPref(MOBILE_SPLIT_RATIO_STORAGE_KEY, "");
+  if (!raw) return DEFAULT_MOBILE_SPLIT_RATIO;
+  return clampMobileSplitRatio(Number(raw));
+}
+
+function saveMobileSplitRatio(ratio) {
+  const clamped = clampMobileSplitRatio(ratio);
+  mobileSplitRatio = clamped;
+  writePref(MOBILE_SPLIT_RATIO_STORAGE_KEY, clamped.toFixed(4));
+}
+
+mobileSplitRatio = readSavedMobileSplitRatio();
+
+function isPhoneViewport() {
+  if (mobilePhoneMql) return Boolean(mobilePhoneMql.matches);
+  return typeof window !== "undefined" && window.innerWidth <= 768;
+}
+
+function isCompactViewport() {
+  if (mobileTabletMql) return Boolean(mobileTabletMql.matches);
+  return typeof window !== "undefined" && window.innerWidth <= 1024;
+}
+
+function isMobileModeActive() {
+  return mobileActiveMode !== "desktop";
+}
+
+function resolveEffectiveMobileLayoutMode() {
+  if (!isCompactViewport()) return "desktop";
+  const saved = readSavedMobileLayoutMode();
+  if (isPhoneViewport()) {
+    return saved || "single";
+  }
+  if (saved === "single" || saved === "split-v" || saved === "split-h") {
+    return saved;
+  }
+  return "desktop";
+}
+
+function isSecondaryMobilePanel(panelId) {
+  if (typeof panelId !== "string" || !panelId) return false;
+  return MOBILE_SECONDARY_PANELS.has(panelId) || panelId.startsWith("term:");
+}
+
+function syncMobileBackdrop() {
+  if (!mobileSheetBackdropEl) return;
+  const machineOpenMobile = (isMobileModeActive() || isPhoneViewport()) && isMachinePopoverOpen();
+  const menuOpenCompact = isCompactViewport() && mobileMenuSheetOpen;
+  const anyOverlay =
+    mobileExplorerOpen || mobileToolsSheetOpen || menuOpenCompact || machineOpenMobile;
+  mobileSheetBackdropEl.classList.toggle("hidden", !anyOverlay);
+}
+
+function setMobileExplorerOpen(open) {
+  const next = Boolean(open) && isMobileModeActive();
+  if (next) {
+    setMobileToolsSheetOpen(false);
+    setMobileMenuSheetOpen(false);
+    setMachinePopoverOpen(false);
+  }
+  mobileExplorerOpen = next;
+  document.body.classList.toggle("mobile-explorer-open", next);
+  syncMobileBackdrop();
+}
+
+function setMobileToolsSheetOpen(open) {
+  const next = Boolean(open) && isMobileModeActive();
+  if (next) {
+    setMobileExplorerOpen(false);
+    setMobileMenuSheetOpen(false);
+    setMachinePopoverOpen(false);
+    syncMobileToolsSheet();
+  }
+  mobileToolsSheetOpen = next;
+  mobileToolsSheetEl?.classList.toggle("hidden", !next);
+  mobileTabMoreBtn?.setAttribute("aria-expanded", next ? "true" : "false");
+  syncMobileBackdrop();
+  syncMobileTabBar();
+}
+
+function setMobileMenuSheetOpen(open) {
+  const next = Boolean(open) && isCompactViewport();
+  if (next) {
+    setMobileExplorerOpen(false);
+    setMobileToolsSheetOpen(false);
+    setMachinePopoverOpen(false);
+    syncMobileLayoutControls();
+  }
+  mobileMenuSheetOpen = next;
+  mobileMenuSheetEl?.classList.toggle("hidden", !next);
+  btnMobileMoreMenu?.setAttribute("aria-expanded", next ? "true" : "false");
+  syncMobileBackdrop();
+}
+
+function closeMobileSheetsAndDrawer() {
+  mobileExplorerOpen = false;
+  mobileToolsSheetOpen = false;
+  mobileMenuSheetOpen = false;
+  document.body.classList.remove("mobile-explorer-open");
+  mobileToolsSheetEl?.classList.add("hidden");
+  mobileMenuSheetEl?.classList.add("hidden");
+  mobileTabMoreBtn?.setAttribute("aria-expanded", "false");
+  btnMobileMoreMenu?.setAttribute("aria-expanded", "false");
+  syncMobileBackdrop();
+  syncMobileTabBar();
+}
+
+function resolveMobileCodePanelId() {
+  if (!dock) return lastFilePanelId;
+  if (lastFilePanelId && lastFilePanelId.startsWith("file:") && dock.isPanelOpen(lastFilePanelId)) {
+    return lastFilePanelId;
+  }
+  const openFiles = dock.getDynamicPanelIds("file:");
+  if (openFiles.length > 0) {
+    lastFilePanelId = openFiles[0];
+    return lastFilePanelId;
+  }
+  const pendingFiles = dock
+    .getPendingDynamicPanelIds()
+    .filter((id) => id.startsWith("file:"));
+  if (pendingFiles.length > 0) {
+    lastFilePanelId = pendingFiles[0];
+    return lastFilePanelId;
+  }
+  return null;
+}
+
+async function ensureMobileCodeFileOpen({ focus = true } = {}) {
+  const existing = resolveMobileCodePanelId();
+  if (existing && dock && !dock.getPendingDynamicPanelIds().includes(existing)) {
+    return existing;
+  }
+  try {
+    const wb = await getWorkbench();
+    const available = wb.getAllFiles();
+    const target = available.includes(DEFAULT_ENTRY_FILE)
+      ? DEFAULT_ENTRY_FILE
+      : available[0] || DEFAULT_ENTRY_FILE;
+    const opened = await wb.openFile(target, { focus });
+    const panelId = typeof opened === "string" && opened.startsWith("file:")
+      ? opened
+      : `file:${target}`;
+    lastFilePanelId = panelId;
+    return panelId;
+  } catch {
+    return existing || null;
+  }
+}
+
+function getActiveMobileContentPanelId() {
+  if (mobileActiveMode === "single") {
+    return mobileSinglePanelId || "preview";
+  }
+  const split = dock?.getMobileSplit?.();
+  if (split) {
+    return split.primaryPanelId === "preview" ? split.secondaryPanelId : split.primaryPanelId;
+  }
+  return mobileSecondaryPanelId || lastFilePanelId;
+}
+
+function syncMobileTabBar() {
+  if (!mobileTabbarEl) return;
+  const active = isMobileModeActive();
+  mobileTabbarEl.classList.toggle("hidden", !active);
+  if (!active) return;
+
+  const currentId = getActiveMobileContentPanelId();
+  const isSingle = mobileActiveMode === "single";
+  const previewActive = isSingle ? currentId === "preview" : false;
+  const codeActive = typeof currentId === "string" && currentId.startsWith("file:");
+  const moreActive = isSecondaryMobilePanel(currentId);
+
+  mobileTabPreviewBtn?.classList.toggle("active", previewActive || !isSingle);
+  mobileTabPreviewBtn?.setAttribute("aria-pressed", previewActive || !isSingle ? "true" : "false");
+  mobileTabCodeBtn?.classList.toggle("active", codeActive);
+  mobileTabCodeBtn?.setAttribute("aria-pressed", codeActive ? "true" : "false");
+  mobileTabMoreBtn?.classList.toggle("active", moreActive || mobileToolsSheetOpen);
+  mobileTabMoreDot?.classList.toggle("hidden", !moreActive);
+}
+
+function syncMobileToolsSheet() {
+  if (!mobileToolsListEl) return;
+  const currentId = getActiveMobileContentPanelId();
+  mobileToolsListEl.querySelectorAll(".mobile-tool-item[data-mobile-panel]").forEach((btn) => {
+    const target = btn.dataset.mobilePanel;
+    const isActive =
+      target === "terminal"
+        ? typeof currentId === "string" && currentId.startsWith("term:")
+        : currentId === target;
+    btn.classList.toggle("active", isActive);
+    btn.setAttribute("aria-current", isActive ? "true" : "false");
+  });
+}
+
+function syncMobileLayoutControls() {
+  const compact = isCompactViewport();
+  if (mpMobileLayoutTile) {
+    mpMobileLayoutTile.classList.toggle("hidden", !compact);
+  }
+  if (btnMpMobileLayout) {
+    btnMpMobileLayout.classList.toggle("hidden", !(compact && mobileActiveMode === "desktop"));
+  }
+  for (const container of [mobileLayoutSegmentedEl, mpLayoutSegmentedEl]) {
+    if (!container) continue;
+    container.querySelectorAll(".mobile-layout-opt[data-layout-mode]").forEach((btn) => {
+      const active = btn.dataset.layoutMode === mobileActiveMode;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    });
+  }
+}
+
+function scheduleMobileLayoutRefresh() {
+  requestAnimationFrame(() => {
+    dock?.syncPortals();
+    annotatorInstance?.syncCanvasSize();
+    for (const entry of terminalSessions.values()) {
+      entry?.session?.fit?.();
+    }
+  });
+}
+
+function buildMobileSplitSpec(mode, secondaryId) {
+  if (mode === "split-h") {
+    return {
+      direction: "horizontal",
+      primaryPanelId: secondaryId,
+      secondaryPanelId: "preview",
+      ratio: mobileSplitRatio,
+    };
+  }
+  return {
+    direction: "vertical",
+    primaryPanelId: "preview",
+    secondaryPanelId: secondaryId,
+    ratio: mobileSplitRatio,
+  };
+}
+
+function resolveInitialMobileSecondaryPanelId() {
+  if (
+    mobileActiveMode === "single" &&
+    mobileSinglePanelId &&
+    mobileSinglePanelId !== "preview" &&
+    (MOBILE_SECONDARY_PANELS.has(mobileSinglePanelId) ||
+      dock?.isPanelOpen(mobileSinglePanelId))
+  ) {
+    return mobileSinglePanelId;
+  }
+  if (
+    mobileSecondaryPanelId &&
+    mobileSecondaryPanelId !== "preview" &&
+    (MOBILE_SECONDARY_PANELS.has(mobileSecondaryPanelId) ||
+      dock?.isPanelOpen(mobileSecondaryPanelId))
+  ) {
+    return mobileSecondaryPanelId;
+  }
+  const openCode = resolveMobileCodePanelId();
+  if (openCode) return openCode;
+  return "agent";
+}
+
+function showMobilePanel(panelId) {
+  if (!dock || !isMobileModeActive() || !panelId) return false;
+  if (panelId.startsWith("file:")) {
+    lastFilePanelId = panelId;
+  } else if (panelId.startsWith("term:")) {
+    lastTermPanelId = panelId;
+  }
+
+  mobileApplyingLayout = true;
+  try {
+    if (mobileActiveMode === "single") {
+      mobileSinglePanelId = panelId;
+      if (panelId !== "preview") {
+        mobileSecondaryPanelId = panelId;
+      }
+      dock.setMaximized(panelId, { transient: true });
+    } else {
+      if (panelId === "preview") {
+        const cur = dock.getMobileSplit();
+        if (!cur) {
+          const sec = resolveInitialMobileSecondaryPanelId();
+          mobileSecondaryPanelId = sec;
+          dock.setMobileSplit(buildMobileSplitSpec(mobileActiveMode, sec));
+        } else {
+          dock.syncPortals();
+        }
+      } else {
+        mobileSecondaryPanelId = panelId;
+        dock.setMobileSplit(buildMobileSplitSpec(mobileActiveMode, panelId));
+      }
+    }
+  } finally {
+    mobileApplyingLayout = false;
+  }
+
+  syncMobileTabBar();
+  syncMobileToolsSheet();
+  scheduleMobileLayoutRefresh();
+  return true;
+}
+
+function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
+  const mode = VALID_MOBILE_LAYOUT_MODES.has(nextMode) ? nextMode : "desktop";
+  if (persist) {
+    saveMobileLayoutMode(mode);
+  }
+  if (mode !== "desktop") {
+    lastNonDesktopMobileMode = mode;
+  }
+
+  const prevMode = mobileActiveMode;
+  mobileActiveMode = mode;
+  closeMobileSheetsAndDrawer();
+
+  if (mode === "desktop") {
+    document.body.classList.remove(
+      "mobile-mode",
+      "mobile-mode-single",
+      "mobile-mode-split-v",
+      "mobile-mode-split-h",
+      "mobile-explorer-open",
+      "mobile-kbd-open"
+    );
+    document.documentElement.style.removeProperty("--mobile-vh");
+    mobileApplyingLayout = true;
+    try {
+      dock?.setMobileSplit(null);
+      if (!document.body.classList.contains("stage-fullscreen")) {
+        dock?.setMaximized(null);
+      }
+    } finally {
+      mobileApplyingLayout = false;
+    }
+    applySidebarFromDock();
+    syncMobileTabBar();
+    syncMobileLayoutControls();
+    scheduleMobileLayoutRefresh();
+    return;
+  }
+
+  document.body.classList.add("mobile-mode");
+  document.body.classList.toggle("mobile-mode-single", mode === "single");
+  document.body.classList.toggle("mobile-mode-split-v", mode === "split-v");
+  document.body.classList.toggle("mobile-mode-split-h", mode === "split-h");
+  if (explorerPane) {
+    explorerPane.style.width = "";
+  }
+
+  mobileApplyingLayout = true;
+  try {
+    if (mode === "single") {
+      if (prevMode === "desktop" && !mobileSinglePanelId) {
+        mobileSinglePanelId = "preview";
+      }
+      const target =
+        mobileSinglePanelId &&
+        (mobileSinglePanelId === "preview" ||
+          MOBILE_SECONDARY_PANELS.has(mobileSinglePanelId) ||
+          dock?.isPanelOpen(mobileSinglePanelId))
+          ? mobileSinglePanelId
+          : "preview";
+      mobileSinglePanelId = target;
+      dock?.setMobileSplit(null);
+      dock?.setMaximized(target, { transient: true });
+    } else {
+      const codeId = resolveMobileCodePanelId();
+      const targetSecondary =
+        prevMode === "single" &&
+        mobileSinglePanelId &&
+        mobileSinglePanelId !== "preview" &&
+        (MOBILE_SECONDARY_PANELS.has(mobileSinglePanelId) ||
+          dock?.isPanelOpen(mobileSinglePanelId))
+          ? mobileSinglePanelId
+          : mobileSecondaryPanelId &&
+              mobileSecondaryPanelId !== "preview" &&
+              (MOBILE_SECONDARY_PANELS.has(mobileSecondaryPanelId) ||
+                dock?.isPanelOpen(mobileSecondaryPanelId))
+            ? mobileSecondaryPanelId
+            : codeId || "agent";
+      mobileSecondaryPanelId = targetSecondary;
+      dock?.setMobileSplit(buildMobileSplitSpec(mode, targetSecondary));
+      if (!codeId && targetSecondary === "agent") {
+        void ensureMobileCodeFileOpen({ focus: false }).then((openedId) => {
+          if (
+            openedId &&
+            (mobileActiveMode === "split-v" || mobileActiveMode === "split-h") &&
+            mobileSecondaryPanelId === "agent"
+          ) {
+            showMobilePanel(openedId);
+          }
+        });
+      }
+    }
+  } finally {
+    mobileApplyingLayout = false;
+  }
+
+  handleMobileViewportResize();
+  syncMobileTabBar();
+  syncMobileToolsSheet();
+  syncMobileLayoutControls();
+  scheduleMobileLayoutRefresh();
+}
+
+function syncResponsiveLayoutMode() {
+  const effective = resolveEffectiveMobileLayoutMode();
+  if (effective !== mobileActiveMode || (effective !== "desktop" && !document.body.classList.contains("mobile-mode"))) {
+    applyMobileLayoutMode(effective, { persist: false });
+  } else {
+    if (!isCompactViewport() && mobileMenuSheetOpen) {
+      setMobileMenuSheetOpen(false);
+    }
+    syncMobileBackdrop();
+    syncMobileLayoutControls();
+    syncMobileTabBar();
+  }
+}
+
+function handleMobileViewportResize() {
+  if (typeof window === "undefined") return;
+  const mobileActive = isMobileModeActive();
+  const vv = window.visualViewport;
+  let kbdOpen = false;
+  if (mobileActive) {
+    if (vv && Number.isFinite(vv.height) && vv.height > 0) {
+      document.documentElement.style.setProperty("--mobile-vh", `${Math.round(vv.height)}px`);
+      const coarseOrCompact =
+        isCompactViewport() ||
+        Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
+      kbdOpen = coarseOrCompact && (window.innerHeight || 0) - vv.height > 120;
+    } else {
+      document.documentElement.style.removeProperty("--mobile-vh");
+    }
+  } else {
+    document.documentElement.style.removeProperty("--mobile-vh");
+  }
+  document.body?.classList?.toggle("mobile-kbd-open", kbdOpen);
+  scheduleMobileLayoutRefresh();
+}
 
 function createWorkstationDefaultLayout() {
   return {
@@ -2470,6 +2985,10 @@ function computeSidebarWidthPx(ratio) {
 
 function applySidebarFromDock() {
   if (!dock) return;
+  if (isMobileModeActive()) {
+    dock.syncPortals();
+    return;
+  }
   const { sidebarOpen, sidebarRatio } = dock.getSidebarState();
   explorerPane.classList.toggle("collapsed", !sidebarOpen);
   dragSidebar.classList.toggle("collapsed", !sidebarOpen);
@@ -2482,6 +3001,10 @@ function applySidebarFromDock() {
 
 function toggleExplorerSidebar() {
   if (!dock) return;
+  if (isMobileModeActive()) {
+    setMobileExplorerOpen(!mobileExplorerOpen);
+    return;
+  }
   const { sidebarOpen } = dock.getSidebarState();
   dock.setSidebarState({ sidebarOpen: !sidebarOpen });
   applySidebarFromDock();
@@ -2518,6 +3041,7 @@ function syncPanelToggleChips() {
 function setStageFullscreen(on, targetPanelId = null) {
   const active = Boolean(on);
   if (active) {
+    closeMobileSheetsAndDrawer();
     const target =
       targetPanelId ||
       (dock?.isPanelVisible("preview")
@@ -2528,14 +3052,36 @@ function setStageFullscreen(on, targetPanelId = null) {
             ? "preview"
             : dock?.getOpenPanels()[0] || "preview");
     document.body.classList.add("stage-fullscreen");
-    dock?.setMaximized(target);
+    mobileApplyingLayout = true;
+    try {
+      dock?.setMaximized(target, { transient: isMobileModeActive() });
+    } finally {
+      mobileApplyingLayout = false;
+    }
     syncFullscreenButton(true);
   } else {
+    const wasFullscreen = document.body.classList.contains("stage-fullscreen");
     document.body.classList.remove("stage-fullscreen");
+    syncFullscreenButton(false);
+    if (isMobileModeActive()) {
+      if (wasFullscreen) {
+        mobileApplyingLayout = true;
+        try {
+          applyMobileLayoutMode(mobileActiveMode, { persist: false });
+        } finally {
+          mobileApplyingLayout = false;
+        }
+      }
+      dock?.syncPortals();
+      requestAnimationFrame(() => {
+        dock?.syncPortals();
+        annotatorInstance?.syncCanvasSize();
+      });
+      return;
+    }
     if (dock?.getMaximized()) {
       dock.setMaximized(null);
     }
-    syncFullscreenButton(false);
     applySidebarFromDock();
   }
   dock?.syncPortals();
@@ -2551,6 +3097,18 @@ function toggleStageFullscreen(targetPanelId = null) {
 
 function focusEditorPanel() {
   setStageFullscreen(false);
+  if (isMobileModeActive()) {
+    closeMobileSheetsAndDrawer();
+    const codeId = resolveMobileCodePanelId();
+    if (codeId) {
+      showMobilePanel(codeId);
+    } else {
+      void ensureMobileCodeFileOpen({ focus: true }).then((openedId) => {
+        if (openedId && isMobileModeActive()) showMobilePanel(openedId);
+      });
+    }
+    return;
+  }
   const maxId = dock?.getMaximized();
   if (maxId && !maxId.startsWith("file:")) {
     dock.setMaximized(null);
@@ -2559,6 +3117,12 @@ function focusEditorPanel() {
 
 function focusAgentPanel() {
   setStageFullscreen(false);
+  if (isMobileModeActive()) {
+    closeMobileSheetsAndDrawer();
+    showMobilePanel("agent");
+    requestAnimationFrame(() => agentPromptEl?.focus());
+    return;
+  }
   if (dock?.getMaximized() && dock.getMaximized() !== "agent") {
     dock.setMaximized(null);
   }
@@ -2569,6 +3133,11 @@ function focusAgentPanel() {
 
 function focusLogsPanel() {
   setStageFullscreen(false);
+  if (isMobileModeActive()) {
+    closeMobileSheetsAndDrawer();
+    showMobilePanel("logs");
+    return;
+  }
   if (dock?.getMaximized() && dock.getMaximized() !== "logs") {
     dock.setMaximized(null);
   }
@@ -2578,6 +3147,11 @@ function focusLogsPanel() {
 
 function focusDatabasePanel() {
   setStageFullscreen(false);
+  if (isMobileModeActive()) {
+    closeMobileSheetsAndDrawer();
+    showMobilePanel("database");
+    return;
+  }
   if (dock?.getMaximized() && dock.getMaximized() !== "database") {
     dock.setMaximized(null);
   }
@@ -2587,6 +3161,11 @@ function focusDatabasePanel() {
 
 function focusEnvPanel() {
   setStageFullscreen(false);
+  if (isMobileModeActive()) {
+    closeMobileSheetsAndDrawer();
+    showMobilePanel("env");
+    return;
+  }
   if (dock?.getMaximized() && dock.getMaximized() !== "env") {
     dock.setMaximized(null);
   }
@@ -2949,6 +3528,9 @@ async function openNewTerminalPanel({
       preferredGroupKind: "terminal",
       focus,
     });
+    if (focus && isMobileModeActive()) {
+      showMobilePanel(panelId);
+    }
     requestAnimationFrame(() => {
       session.fit();
       if (focus) session.focus();
@@ -2964,9 +3546,15 @@ async function openOrFocusTerminal() {
   if (!dock) return;
   const openTermIds = dock.getDynamicPanelIds("term:");
   if (openTermIds.length > 0) {
-    const firstId = openTermIds[0];
+    const firstId =
+      lastTermPanelId && openTermIds.includes(lastTermPanelId)
+        ? lastTermPanelId
+        : openTermIds[0];
     setStageFullscreen(false);
     dock.openDynamicPanel(firstId, { focus: true });
+    if (isMobileModeActive()) {
+      showMobilePanel(firstId);
+    }
     const entry = terminalSessions.get(firstId);
     requestAnimationFrame(() => {
       entry?.session?.fit();
@@ -3020,6 +3608,36 @@ dock = createDockLayout({
     void openNewTerminalPanel({ targetLeafId, focus: true }).catch((err) =>
       logVm(`[terminal] Failed to open terminal (${err.message})`)
     );
+  },
+  onMobileFilesToggle: () => {
+    setMobileExplorerOpen(!mobileExplorerOpen);
+  },
+  onMobileSplitRatioChange: (ratio) => {
+    saveMobileSplitRatio(ratio);
+  },
+  onMobileSplitChange: (spec) => {
+    if (mobileApplyingLayout) return;
+    if (spec) {
+      const secondary =
+        spec.primaryPanelId === "preview" ? spec.secondaryPanelId : spec.primaryPanelId;
+      if (secondary && secondary !== "preview") {
+        mobileSecondaryPanelId = secondary;
+        if (secondary.startsWith("file:")) lastFilePanelId = secondary;
+        else if (secondary.startsWith("term:")) lastTermPanelId = secondary;
+      }
+      syncMobileTabBar();
+      syncMobileToolsSheet();
+      return;
+    }
+    if (
+      isMobileModeActive() &&
+      (mobileActiveMode === "split-v" || mobileActiveMode === "split-h") &&
+      !document.body.classList.contains("stage-fullscreen")
+    ) {
+      const fallback = resolveMobileCodePanelId() || "agent";
+      mobileSecondaryPanelId = fallback;
+      showMobilePanel(fallback);
+    }
   },
   panels: {
     agent: {
@@ -3095,13 +3713,42 @@ dock = createDockLayout({
     });
   },
   onActivePanelChange: ({ panelId }) => {
-    if (panelId) lastActivePanelId = panelId;
+    if (!panelId) return;
+    lastActivePanelId = panelId;
+    if (panelId.startsWith("file:")) {
+      lastFilePanelId = panelId;
+    } else if (panelId.startsWith("term:")) {
+      lastTermPanelId = panelId;
+    }
+    if (isMobileModeActive() && !mobileApplyingLayout) {
+      if (panelId.startsWith("file:")) {
+        setMobileExplorerOpen(false);
+        showMobilePanel(panelId);
+      } else if (panelId.startsWith("term:")) {
+        showMobilePanel(panelId);
+      }
+    }
   },
   onMaximizeChange: (panelId) => {
     if (!panelId && document.body.classList.contains("stage-fullscreen")) {
       document.body.classList.remove("stage-fullscreen");
       syncFullscreenButton(false);
-      applySidebarFromDock();
+      if (isMobileModeActive()) {
+        applyMobileLayoutMode(mobileActiveMode, { persist: false });
+      } else {
+        applySidebarFromDock();
+      }
+    } else if (isMobileModeActive() && mobileActiveMode === "single" && !mobileApplyingLayout) {
+      if (panelId) {
+        mobileSinglePanelId = panelId;
+        if (panelId !== "preview") mobileSecondaryPanelId = panelId;
+        syncMobileTabBar();
+        syncMobileToolsSheet();
+      } else {
+        const fallback = resolveMobileCodePanelId() || "preview";
+        mobileSinglePanelId = fallback;
+        showMobilePanel(fallback);
+      }
     }
     requestAnimationFrame(() => {
       dock?.syncPortals();
@@ -3113,6 +3760,140 @@ dock = createDockLayout({
 $("dock-initial-panels")?.remove();
 applySidebarFromDock();
 syncPanelToggleChips();
+syncResponsiveLayoutMode();
+
+if (mobilePhoneMql) {
+  if (typeof mobilePhoneMql.addEventListener === "function") {
+    mobilePhoneMql.addEventListener("change", syncResponsiveLayoutMode);
+  } else if (typeof mobilePhoneMql.addListener === "function") {
+    mobilePhoneMql.addListener(syncResponsiveLayoutMode);
+  }
+}
+if (mobileTabletMql) {
+  if (typeof mobileTabletMql.addEventListener === "function") {
+    mobileTabletMql.addEventListener("change", syncResponsiveLayoutMode);
+  } else if (typeof mobileTabletMql.addListener === "function") {
+    mobileTabletMql.addListener(syncResponsiveLayoutMode);
+  }
+}
+window.visualViewport?.addEventListener("resize", handleMobileViewportResize);
+window.visualViewport?.addEventListener("scroll", handleMobileViewportResize);
+
+mobileTabPreviewBtn?.addEventListener("click", () => {
+  closeMobileSheetsAndDrawer();
+  showMobilePanel("preview");
+});
+
+mobileTabCodeBtn?.addEventListener("click", () => {
+  closeMobileSheetsAndDrawer();
+  const codeId = resolveMobileCodePanelId();
+  if (codeId) {
+    showMobilePanel(codeId);
+  } else {
+    void ensureMobileCodeFileOpen({ focus: true }).then((openedId) => {
+      if (openedId && isMobileModeActive()) {
+        showMobilePanel(openedId);
+      }
+    });
+  }
+});
+
+mobileTabMoreBtn?.addEventListener("click", () => {
+  setMobileToolsSheetOpen(!mobileToolsSheetOpen);
+});
+
+btnMobileToolsClose?.addEventListener("click", () => {
+  setMobileToolsSheetOpen(false);
+});
+
+mobileToolsListEl?.addEventListener("click", (ev) => {
+  const btn = ev.target?.closest?.(".mobile-tool-item[data-mobile-panel]");
+  if (!btn) return;
+  const target = btn.dataset.mobilePanel;
+  setMobileToolsSheetOpen(false);
+  if (!target) return;
+  if (target === "terminal") {
+    void openOrFocusTerminal().catch((err) =>
+      logVm(`[terminal] Failed to open terminal (${err.message})`)
+    );
+    return;
+  }
+  showMobilePanel(target);
+});
+
+btnMobileMoreMenu?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  setMobileMenuSheetOpen(!mobileMenuSheetOpen);
+});
+
+btnMobileMenuClose?.addEventListener("click", () => {
+  setMobileMenuSheetOpen(false);
+});
+
+btnMobileCloseExplorer?.addEventListener("click", () => {
+  setMobileExplorerOpen(false);
+});
+
+mobileSheetBackdropEl?.addEventListener("click", () => {
+  closeMobileSheetsAndDrawer();
+  if (isMachinePopoverOpen()) {
+    setMachinePopoverOpen(false);
+  }
+});
+
+for (const segEl of [mobileLayoutSegmentedEl, mpLayoutSegmentedEl]) {
+  segEl?.addEventListener("click", (ev) => {
+    const btn = ev.target?.closest?.(".mobile-layout-opt[data-layout-mode]");
+    if (!btn) return;
+    const mode = btn.dataset.layoutMode;
+    if (!VALID_MOBILE_LAYOUT_MODES.has(mode)) return;
+    setMobileMenuSheetOpen(false);
+    setMachinePopoverOpen(false);
+    applyMobileLayoutMode(mode, { persist: true });
+  });
+}
+
+btnMpMobileLayout?.addEventListener("click", () => {
+  setMachinePopoverOpen(false);
+  const preferred =
+    lastNonDesktopMobileMode && lastNonDesktopMobileMode !== "desktop"
+      ? lastNonDesktopMobileMode
+      : isPhoneViewport()
+        ? "single"
+        : "split-h";
+  applyMobileLayoutMode(preferred, { persist: true });
+});
+
+btnMobileMenuCluster?.addEventListener("click", () => {
+  setMobileMenuSheetOpen(false);
+  btnClusterConsole?.click();
+});
+
+btnMobileMenuMachine?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  setMobileMenuSheetOpen(false);
+  setMachinePopoverOpen(true);
+});
+
+btnMobileMenuImport?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  setMobileMenuSheetOpen(false);
+  const trigger = $("export-dropdown")?.querySelector(".cdd-trigger");
+  trigger?.click();
+});
+
+btnMobileMenuShortcuts?.addEventListener("click", () => {
+  setMobileMenuSheetOpen(false);
+  btnShortcuts?.click();
+});
+
+$("file-tree")?.addEventListener("click", (ev) => {
+  if (!mobileExplorerOpen) return;
+  const row = ev.target?.closest?.(".tree-file");
+  if (!row) return;
+  if (ev.target?.closest?.(".tree-more-btn, .tree-inline-input")) return;
+  setMobileExplorerOpen(false);
+});
 if (dock?.isPanelVisible("env")) {
   void ensureEnvPanelMounted().catch(() => {});
 }
@@ -3207,8 +3988,9 @@ btnToggleSidebar.addEventListener("click", () => {
 window.addEventListener(
   "resize",
   () => {
+    syncResponsiveLayoutMode();
     applySidebarFromDock();
-    requestAnimationFrame(() => annotatorInstance?.syncCanvasSize());
+    handleMobileViewportResize();
   },
   { passive: true }
 );
@@ -3217,6 +3999,11 @@ mpPanelsGrid?.querySelectorAll(".mp-panel-chip[data-panel]").forEach((btn) => {
   btn.addEventListener("click", () => {
     const panelId = btn.dataset.panel;
     if (!panelId || !dock) return;
+    if (isMobileModeActive()) {
+      setMachinePopoverOpen(false);
+      showMobilePanel(panelId);
+      return;
+    }
     if (panelId === "preview" && dock.isPanelOpen("preview")) {
       dock.activatePanel("preview");
     } else {
@@ -3235,10 +4022,26 @@ btnMpTerminalChip?.addEventListener("click", () => {
 
 btnResetLayout?.addEventListener("click", () => {
   setStageFullscreen(false);
-  dock.resetLayout();
+  const inMobileMode = isMobileModeActive();
+  const preservedSinglePanelId = mobileSinglePanelId;
+  if (inMobileMode) {
+    saveMobileSplitRatio(DEFAULT_MOBILE_SPLIT_RATIO);
+    mobileApplyingLayout = true;
+    try {
+      dock.resetLayout();
+    } finally {
+      mobileApplyingLayout = false;
+    }
+  } else {
+    dock.resetLayout();
+  }
   applySidebarFromDock();
   syncPanelToggleChips();
   setMachinePopoverOpen(false);
+  if (inMobileMode) {
+    mobileSinglePanelId = preservedSinglePanelId || "preview";
+    applyMobileLayoutMode(mobileActiveMode, { persist: false });
+  }
   if (vm) {
     getWorkbench()
       .then(async (wb) => {
@@ -9333,6 +10136,11 @@ window.addEventListener("keydown", (ev) => {
       importModal.classList.add("hidden");
       return;
     }
+    if (mobileMenuSheetOpen || mobileToolsSheetOpen || mobileExplorerOpen) {
+      ev.preventDefault();
+      closeMobileSheetsAndDrawer();
+      return;
+    }
     if (isMachinePopoverOpen()) {
       setMachinePopoverOpen(false);
       return;
@@ -9341,7 +10149,10 @@ window.addEventListener("keydown", (ev) => {
   if (!anyModalOpen && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "f") {
     ev.preventDefault();
     toggleStageFullscreen();
-  } else if (ev.key === "Escape" && (document.body.classList.contains("stage-fullscreen") || dock?.getMaximized())) {
+  } else if (
+    ev.key === "Escape" &&
+    (document.body.classList.contains("stage-fullscreen") || (!isMobileModeActive() && dock?.getMaximized()))
+  ) {
     const ae = document.activeElement;
     const inEditable = ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable);
     if (!inEditable) setStageFullscreen(false);
