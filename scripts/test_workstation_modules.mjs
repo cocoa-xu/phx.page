@@ -14030,5 +14030,118 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   dock.destroy();
 });
 
+await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip Env and Split-H controls", () => {
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const dbSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // 1. Database viewer buttons expose explicit aria-labels when icon-only on mobile
+  for (const token of [
+    'btnAuto.setAttribute("aria-label", "Toggle auto-refresh")',
+    'btnDownload.setAttribute("aria-label", "Download database")',
+    'btnReset.setAttribute("aria-label", "Reset database")',
+    'btnDelete.setAttribute("aria-label", "Delete database")',
+    'el("span", "dbv-action-label", "Download")',
+    'el("span", "dbv-action-label", "Reset")',
+    'el("span", "dbv-action-label", "Delete")',
+  ]) {
+    assert.ok(dbSrc.includes(token), `db_viewer.js must include ${token}`);
+  }
+
+  // 2. Database mobile topbar (36px single / 32px split), icon-only actions, pager, and SQL toolbar
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-topbar\s*\{[\s\S]{0,160}height:\s*36px;[\s\S]{0,160}overflow-x:\s*auto;/,
+    "app.css must size single mobile .dbv-topbar to 36px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-actions\s+\.dbv-btn\s*\{[\s\S]{0,160}width:\s*28px;[\s\S]{0,120}height:\s*28px;[\s\S]{0,120}padding:\s*0;/,
+    "app.css must render mobile DB secondary actions as crisp 28x28 icon-only buttons"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-actions\s+\.dbv-btn\s+span\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide text labels inside mobile DB action buttons"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.dbv-topbar,\s*body\.mobile-mode-split-h\s+\.dbv-topbar\s*\{[\s\S]{0,140}height:\s*32px;/,
+    "app.css must tighten split mobile .dbv-topbar to 32px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.dbv-icon-btn,[\s\S]{0,160}body\.mobile-mode-split-h\s+\.dbv-actions\s+\.dbv-btn\s*\{[\s\S]{0,120}width:\s*26px;[\s\S]{0,80}height:\s*26px;/,
+    "app.css must tighten split DB icon buttons to 26x26"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-pager\s+\.dbv-btn\s*\{[\s\S]{0,100}height:\s*24px;/,
+    "app.css must keep mobile DB pager buttons compact inside .dbv-pager"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-sql-meta\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide desktop Cmd+Enter hint in mobile SQL toolbar"
+  );
+
+  // 3. Env panel mobile proportions and narrow split-h slot stacking
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.env-mini-btn\s*\{[\s\S]{0,120}height:\s*26px;/,
+    "app.css must size mobile .env-mini-btn to a balanced 26px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.env-slot-tab\s*\{[\s\S]{0,200}height:\s*auto;[\s\S]{0,200}flex-wrap:\s*wrap;/,
+    "app.css must allow mobile .env-slot-tab to wrap cleanly without overflowing"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.env-slot-tabs\s*\{\s*grid-template-columns:\s*1fr;\s*\}/,
+    "app.css must stack .env-slot-tabs cleanly in narrow split-h"
+  );
+
+  // 4. Explorer mobile drawer header fits all action icons plus close button inside 300px
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.sidebar-actions\s+\.icon-btn\.xs,\s*body\.mobile-mode\s+\.explorer-menu-dd\s+\.cdd-trigger\s*\{[\s\S]{0,120}width:\s*24px;[\s\S]{0,80}height:\s*26px;/,
+    "app.css must size mobile Explorer header action icons to fit inside 300px drawer"
+  );
+
+  // 5. Logs and AI icons, safe label updates, wrapping composer footer, and narrow split-h icon mode
+  for (const token of [
+    'class="key-pill-icon"',
+    'aria-label="Configure AI"',
+    'class="logs-restart-icon"',
+    'id="logs-restart-label"',
+    'aria-label="Restart Phoenix server"',
+  ]) {
+    assert.ok(htmlSrc.includes(token), `ide.html must include ${token}`);
+  }
+  assert.ok(
+    appSrc.includes('const btnRestartServerLabel = $("logs-restart-label")'),
+    "app.js must bind #logs-restart-label so icon child stays intact on restart state changes"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.composer-footer\s*\{[\s\S]{0,80}flex-wrap:\s*wrap;/,
+    "app.css must allow mobile AI .composer-footer to wrap so Send never clips"
+  );
+  assert.match(
+    cssSrc,
+    /@media\s*\(max-width:\s*520px\)\s*\{[\s\S]{0,1800}body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.logs-restart-label,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+#key-pill-label\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must collapse narrow split-h Logs restart and AI configure labels to crisp icons"
+  );
+
+  // 6. Hygiene checks across all touched files
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(dbSrc), false, "db_viewer.js must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

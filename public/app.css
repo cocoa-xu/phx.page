@@ -2201,6 +2201,10 @@ body.stage-fullscreen .workbench {
   background: rgba(255, 255, 255, 0.09);
   border-color: var(--border-hi);
 }
+.key-pill-icon {
+  display: none;
+  flex-shrink: 0;
+}
 .key-pill-dot {
   width: 6px;
   height: 6px;
@@ -3476,6 +3480,10 @@ body.stage-fullscreen .stage-fs-btn:hover {
   padding: 0 8px;
   font-size: 11px;
   border-radius: 6px;
+}
+.logs-restart-icon {
+  display: none;
+  flex-shrink: 0;
 }
 .vm-logs {
   flex: 1;
@@ -7967,31 +7975,46 @@ body.mobile-mode.mobile-explorer-open .explorer-pane.collapsed {
 }
 
 body.mobile-mode .sidebar-header {
-  height: 48px;
-  padding: 0 8px 0 12px;
+  height: 44px;
+  padding: 0 6px 0 10px;
+  gap: 4px;
 }
 
 body.mobile-mode .sidebar-title {
-  font-size: 11.5px;
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 body.mobile-mode .sidebar-actions {
-  gap: 2px;
+  gap: 1px;
+  flex-shrink: 0;
 }
 
 body.mobile-mode .sidebar-actions .icon-btn.xs,
 body.mobile-mode .explorer-menu-dd .cdd-trigger {
-  width: 32px;
-  height: 32px;
-  border-radius: 7px;
+  width: 24px;
+  min-width: 24px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+body.mobile-mode .sidebar-actions .icon-btn.xs svg,
+body.mobile-mode .explorer-menu-dd .cdd-trigger svg {
+  width: 13px;
+  height: 13px;
 }
 
 body.mobile-mode .mobile-explorer-close-btn {
   display: inline-flex;
-  width: 36px;
-  height: 36px;
-  font-size: 18px;
-  border-radius: 8px;
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  font-size: 16px;
+  border-radius: 6px;
 }
 
 body.mobile-mode .tree-row {
@@ -8073,8 +8096,24 @@ body.mobile-mode .dock-leaf[data-active-panel="debugger"] .dock-leaf-header {
 
 body.mobile-mode .dock-leaf[data-active-panel="agent"] .dock-leaf-header,
 body.mobile-mode .dock-leaf[data-active-panel="logs"] .dock-leaf-header {
-  padding: 0 10px;
+  height: 38px;
+  flex: 0 0 38px;
+  padding: 0 8px;
   justify-content: flex-end;
+}
+
+body.mobile-mode .dock-leaf[data-active-panel="agent"] .dock-leaf-header .icon-btn.sm,
+body.mobile-mode .dock-leaf[data-active-panel="logs"] .dock-leaf-header .icon-btn.sm {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  border-radius: 6px;
+}
+
+body.mobile-mode .dock-leaf[data-active-panel="agent"] .dock-leaf-header .icon-btn.sm svg,
+body.mobile-mode .dock-leaf[data-active-panel="logs"] .dock-leaf-header .icon-btn.sm svg {
+  width: 14px;
+  height: 14px;
 }
 
 body.mobile-mode .dock-leaf[data-active-kind="file"] .dock-tabs,
@@ -8140,14 +8179,14 @@ body.mobile-mode .dock-leaf-actions {
 }
 
 body.mobile-mode .dock-leaf-new-term-btn {
-  width: 36px;
-  height: 36px;
-  border-radius: 8px;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
 }
 
 body.mobile-mode .dock-leaf-new-term-btn svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
 }
 
 body.mobile-mode .dock-mobile-pane-bar {
@@ -8567,11 +8606,37 @@ body.mobile-mode-split-h #btn-preview-share-start {
   gap: 0;
 }
 
+body.mobile-mode-split-h .preview-addr-bar {
+  padding: 3px 4px;
+  gap: 3px;
+}
+
+body.mobile-mode-split-h .preview-nav-btn,
+body.mobile-mode-split-h .preview-url-copy-btn {
+  width: 24px;
+  min-width: 24px;
+  height: 26px;
+}
+
+body.mobile-mode-split-h .preview-nav-btn svg,
+body.mobile-mode-split-h .preview-url-copy-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+body.mobile-mode-split-h .preview-url-form {
+  height: 26px;
+  min-width: 0;
+  padding: 0 0 0 6px;
+}
+
+/* Database Panel Mobile Toolbar and Sub-bars */
 body.mobile-mode .dbv-topbar {
-  min-height: 44px;
-  height: auto;
-  padding: 4px 10px;
-  gap: 6px;
+  min-height: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  padding: 0 6px;
+  gap: 4px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
@@ -8583,39 +8648,474 @@ body.mobile-mode .dbv-topbar::-webkit-scrollbar {
   display: none;
 }
 
-body.mobile-mode .dbv-btn {
-  height: 36px;
-  padding: 0 10px;
-  font-size: 13px;
-  border-radius: 8px;
+body.mobile-mode .dbv-topbar-left,
+body.mobile-mode .dbv-topbar-right {
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+body.mobile-mode .dbv-topbar-left {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+body.mobile-mode .dbv-db-label,
+body.mobile-mode .dbv-divider {
+  display: none;
+}
+
+body.mobile-mode .dbv-icon-btn {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  border-radius: 6px;
+}
+
+body.mobile-mode .dbv-icon-btn svg {
+  width: 14px;
+  height: 14px;
 }
 
 body.mobile-mode .dbv-engine-pill {
+  height: 24px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11px;
+  max-width: 118px;
+}
+
+body.mobile-mode .dbv-engine-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+body.mobile-mode .dbv-btn {
   height: 28px;
   padding: 0 9px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+body.mobile-mode .dbv-auto-btn {
+  height: 26px;
+  padding: 0 7px;
+  gap: 4px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+body.mobile-mode .dbv-actions {
+  gap: 4px;
+}
+
+body.mobile-mode .dbv-actions .dbv-btn {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  gap: 0;
+  justify-content: center;
+  border-radius: 6px;
+}
+
+body.mobile-mode .dbv-actions .dbv-btn span {
+  display: none;
+}
+
+body.mobile-mode .dbv-actions .dbv-btn svg {
+  width: 13.5px;
+  height: 13.5px;
+}
+
+body.mobile-mode .dbv-main-bar {
+  height: 32px;
+  flex: 0 0 32px;
+  padding: 0 8px;
+  gap: 6px;
+}
+
+body.mobile-mode .dbv-main-bar-left {
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+body.mobile-mode .dbv-mode-tabs {
+  flex-shrink: 0;
+}
+
+body.mobile-mode .dbv-mode-tab {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+body.mobile-mode .dbv-pager {
+  height: 32px;
+  flex: 0 0 32px;
+  padding: 0 8px;
+  gap: 6px;
+}
+
+body.mobile-mode .dbv-pager .dbv-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 5px;
+}
+
+body.mobile-mode .dbv-ddl-copy {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+body.mobile-mode .dbv-sql-toolbar {
+  padding: 5px 8px;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+body.mobile-mode .dbv-sql-meta {
+  display: none;
+}
+
+body.mobile-mode .dbv-sql-toolbar .dbv-btn {
+  height: 28px;
+  padding: 0 10px;
   font-size: 12px;
 }
 
-body.mobile-mode .env-mini-btn,
-body.mobile-mode .env-panel .btn {
-  min-height: 36px;
-  height: 36px;
+body.mobile-mode .dbv-empty-actions .dbv-btn {
+  height: 32px;
   padding: 0 12px;
-  font-size: 13px;
-  border-radius: 8px;
+  font-size: 12.5px;
+  border-radius: 7px;
+}
+
+body.mobile-mode-split-v .dbv-topbar,
+body.mobile-mode-split-h .dbv-topbar {
+  min-height: 32px;
+  height: 32px;
+  flex: 0 0 32px;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+body.mobile-mode-split-v .dbv-icon-btn,
+body.mobile-mode-split-h .dbv-icon-btn,
+body.mobile-mode-split-v .dbv-actions .dbv-btn,
+body.mobile-mode-split-h .dbv-actions .dbv-btn {
+  width: 26px;
+  min-width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+body.mobile-mode-split-v .dbv-auto-btn,
+body.mobile-mode-split-h .dbv-auto-btn {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+body.mobile-mode-split-v .dbv-engine-pill,
+body.mobile-mode-split-h .dbv-engine-pill {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+body.mobile-mode-split-v .dbv-main-bar,
+body.mobile-mode-split-h .dbv-main-bar {
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 0 6px;
+  gap: 4px;
+}
+
+body.mobile-mode-split-v .dbv-mode-tab,
+body.mobile-mode-split-h .dbv-mode-tab {
+  height: 20px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+body.mobile-mode-split-v .dbv-pager,
+body.mobile-mode-split-h .dbv-pager {
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 0 6px;
+}
+
+body.mobile-mode-split-h .dbv-timing-badge,
+body.mobile-mode-split-h .dbv-pager-info {
+  display: none;
+}
+
+body.mobile-mode-split-h .dbv-pager {
+  justify-content: center;
+}
+
+body.mobile-mode-split-h .dbv-pager-page {
+  white-space: nowrap;
+}
+
+body.mobile-mode-split-v .dbv-pager .dbv-btn,
+body.mobile-mode-split-h .dbv-pager .dbv-btn {
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10.5px;
+}
+
+body.mobile-mode-split-v .dbv-sql-toolbar .dbv-btn,
+body.mobile-mode-split-h .dbv-sql-toolbar .dbv-btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+body.mobile-mode-split-v .dbv-sidebar {
+  max-height: 84px;
+}
+
+/* Env Panel Mobile Proportions */
+body.mobile-mode .env-root {
+  padding: 10px;
+  gap: 10px;
+}
+
+body.mobile-mode .env-section {
+  padding: 10px;
+  gap: 8px;
+}
+
+body.mobile-mode .env-section-head {
+  gap: 6px;
+}
+
+body.mobile-mode .env-section-pills {
+  gap: 4px;
+}
+
+body.mobile-mode .env-pill,
+body.mobile-mode .env-mono-pill {
+  font-size: 10px;
+  padding: 1.5px 6px;
+}
+
+body.mobile-mode .env-row,
+body.mobile-mode .env-db-preview {
+  padding: 7px 9px;
+  gap: 6px;
+}
+
+body.mobile-mode .env-row-actions {
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+body.mobile-mode .env-mini-btn {
+  min-height: 26px;
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+body.mobile-mode .env-panel .btn {
+  min-height: 30px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+body.mobile-mode .env-slot-tabs {
+  gap: 3px;
+  padding: 2px;
 }
 
 body.mobile-mode .env-slot-tab {
-  min-height: 36px;
-  font-size: 13px;
+  min-height: 30px;
+  height: auto;
+  min-width: 0;
+  padding: 3px 4px;
+  gap: 3px;
+  row-gap: 2px;
+  font-size: 11.5px;
+  line-height: 1.2;
+  flex-wrap: wrap;
 }
 
+body.mobile-mode .env-slot-tab .env-slot-count {
+  font-size: 9.5px;
+  padding: 0 4px;
+}
+
+body.mobile-mode .env-slot-tab .env-badge {
+  font-size: 9px;
+  padding: 1px 4px;
+  line-height: 1.15;
+}
+
+body.mobile-mode-split-v .env-root,
+body.mobile-mode-split-h .env-root {
+  padding: 8px;
+  gap: 8px;
+}
+
+body.mobile-mode-split-v .env-section,
+body.mobile-mode-split-h .env-section {
+  padding: 8px 9px;
+  gap: 7px;
+}
+
+body.mobile-mode-split-v .env-mini-btn,
+body.mobile-mode-split-h .env-mini-btn {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
+}
+
+body.mobile-mode-split-v .env-panel .btn,
+body.mobile-mode-split-h .env-panel .btn {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+body.mobile-mode-split-v .env-slot-tab,
+body.mobile-mode-split-h .env-slot-tab {
+  min-height: 28px;
+  font-size: 11px;
+}
+
+body.mobile-mode-split-h .env-slot-tabs {
+  grid-template-columns: 1fr;
+}
+
+body.mobile-mode-split-h .env-slot-tab {
+  flex-direction: row;
+  justify-content: flex-start;
+  padding: 5px 7px;
+  min-height: 28px;
+  height: auto;
+  font-size: 11px;
+}
+
+body.mobile-mode-split-h .env-slot-tab .env-badge {
+  margin-left: auto;
+}
+
+body.mobile-mode-split-h .env-row,
+body.mobile-mode-split-h .env-db-preview {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+body.mobile-mode-split-h .env-row-actions {
+  justify-content: flex-start;
+}
+
+/* Logs and AI Panel Mobile Controls */
 body.mobile-mode .logs-restart-btn,
 body.mobile-mode .key-pill {
-  height: 34px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+
+body.mobile-mode .key-pill.empty {
+  border-color: var(--border);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+body.mobile-mode .composer-footer {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body.mobile-mode .composer-pickers {
+  min-width: 0;
+  max-width: 100%;
+}
+
+body.mobile-mode .send-btn {
+  margin-left: auto;
+  height: 28px;
   padding: 0 11px;
-  font-size: 13px;
-  border-radius: 8px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+body.mobile-mode-split-v .composer-wrap {
+  padding: 6px 8px 8px;
+}
+
+body.mobile-mode-split-v .composer-card {
+  padding: 6px 8px;
+}
+
+body.mobile-mode-split-v #agent-prompt {
+  min-height: 36px;
+  padding: 4px 6px;
+}
+
+body.mobile-mode-split-h .agent-log {
+  padding: 8px;
+}
+
+body.mobile-mode-split-h .agent-empty {
+  padding: 10px;
+  font-size: 11.5px;
+}
+
+body.mobile-mode-split-h .composer-wrap {
+  padding: 5px 6px 6px;
+}
+
+body.mobile-mode-split-h .composer-card {
+  padding: 6px 7px;
+}
+
+body.mobile-mode-split-h #agent-prompt {
+  min-height: 34px;
+  padding: 4px 4px;
+}
+
+body.mobile-mode-split-h .composer-footer {
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+  padding-top: 5px;
+}
+
+body.mobile-mode-split-h .composer-pickers {
+  width: 100%;
+  min-width: 0;
+  gap: 4px;
+}
+
+body.mobile-mode-split-h .composer-pickers .cdd-trigger {
+  max-width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+body.mobile-mode-split-h .composer-pickers .cdd-label {
+  max-width: 88px;
+}
+
+body.mobile-mode-split-h .send-btn {
+  margin-left: auto;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
 }
 
 body.mobile-mode .mobile-sheet-close {
@@ -8626,16 +9126,17 @@ body.mobile-mode .mobile-sheet-close {
 }
 
 body.mobile-mode .mobile-tool-item {
-  min-height: 58px;
-  padding: 11px 12px;
+  min-height: 52px;
+  padding: 9px 10px;
+  gap: 8px;
 }
 
 body.mobile-mode .mobile-tool-title {
-  font-size: 13.5px;
+  font-size: 12.5px;
 }
 
 body.mobile-mode .mobile-tool-sub {
-  font-size: 11.5px;
+  font-size: 10.5px;
 }
 
 body.mobile-mode .mobile-menu-action {
@@ -8660,7 +9161,7 @@ body.mobile-mode-split-h .dbv-topbar {
   scrollbar-width: none;
   -webkit-overflow-scrolling: touch;
   touch-action: pan-x;
-  gap: 6px;
+  gap: 4px;
 }
 
 body.mobile-mode-split-h .dbv-topbar::-webkit-scrollbar {
@@ -8676,6 +9177,89 @@ body.mobile-mode-split-h .dbv-topbar-right {
 body.mobile-mode-split-h .dbv-db-label,
 body.mobile-mode-split-h .dbv-divider {
   display: none;
+}
+
+@media (max-width: 520px) {
+  body.mobile-mode-split-h #btn-preview-back {
+    display: none;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-bar {
+    padding: 0 3px 0 4px;
+    gap: 2px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-left {
+    gap: 2px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-picker {
+    padding: 0 4px;
+    gap: 2px;
+    font-size: 10.5px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-actions {
+    gap: 1px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-action-btn {
+    width: 19px;
+    min-width: 19px;
+    height: 22px;
+    border-radius: 5px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-tools .icon-btn.sm {
+    width: 20px;
+    min-width: 20px;
+    height: 22px;
+    border-radius: 5px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-action-btn svg,
+  body.mobile-mode-split-h .dock-mobile-pane-tools .icon-btn.sm svg {
+    width: 12px;
+    height: 12px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-tools .logs-header-tools,
+  body.mobile-mode-split-h .dock-mobile-pane-tools .agent-header-tools {
+    gap: 1px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-tools .logs-restart-btn,
+  body.mobile-mode-split-h .dock-mobile-pane-tools .key-pill {
+    width: 20px;
+    min-width: 20px;
+    height: 22px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+    border-radius: 5px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-tools .logs-restart-icon,
+  body.mobile-mode-split-h .dock-mobile-pane-tools .key-pill-icon {
+    display: block;
+    width: 12px;
+    height: 12px;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-tools .logs-restart-label,
+  body.mobile-mode-split-h .dock-mobile-pane-tools #key-pill-label {
+    display: none;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-tools .key-pill.ready {
+    border-color: rgba(69, 212, 131, 0.36);
+    background: rgba(69, 212, 131, 0.12);
+    color: #8ee6b4;
+  }
+
+  body.mobile-mode-split-h .dock-mobile-pane-tools .key-pill-dot {
+    display: none !important;
+  }
 }
 
 body.mobile-mode .preview-boot-overlay {
@@ -8950,12 +9534,15 @@ body.mobile-mode .p2p-knock-toast {
   }
 
   .dbv-topbar {
+    height: 36px;
+    min-height: 36px;
+    flex: 0 0 36px;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
     touch-action: pan-x;
-    gap: 6px;
+    gap: 4px;
     padding: 0 6px;
   }
 
@@ -8964,7 +9551,8 @@ body.mobile-mode .p2p-knock-toast {
   }
 
   .dbv-topbar-left {
-    flex: 0 0 auto;
+    flex: 1 1 auto;
+    min-width: 0;
     gap: 4px;
   }
 
@@ -8978,19 +9566,49 @@ body.mobile-mode .p2p-knock-toast {
     display: none;
   }
 
+  .dbv-icon-btn {
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    border-radius: 6px;
+  }
+
   .dbv-engine-pill {
-    padding: 0 6px;
+    height: 24px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  .dbv-auto-btn {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 11.5px;
+    border-radius: 6px;
   }
 
   .dbv-actions {
-    gap: 3px;
+    gap: 4px;
   }
 
   .dbv-btn {
-    padding: 0 6px;
-    gap: 3px;
-    font-size: 10.5px;
+    padding: 0 7px;
+    gap: 4px;
+    font-size: 11px;
     flex-shrink: 0;
+  }
+
+  .dbv-actions .dbv-btn {
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+    border-radius: 6px;
+  }
+
+  .dbv-actions .dbv-btn span {
+    display: none;
   }
 
   .dbv-body {
@@ -9000,9 +9618,17 @@ body.mobile-mode .p2p-knock-toast {
   .dbv-sidebar {
     width: 100%;
     flex: 0 0 auto;
-    max-height: 136px;
+    max-height: 116px;
     border-right: none;
     border-bottom: 1px solid var(--border);
+  }
+
+  .env-slot-tab {
+    min-width: 0;
+    padding: 3px 4px;
+    gap: 3px;
+    font-size: 11.5px;
+    flex-wrap: wrap;
   }
 
   .modal {

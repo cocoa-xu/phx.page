@@ -276,6 +276,7 @@ const agentHeaderToolsEl = $("agent-header-tools");
 const panelLogsEl = $("panel-logs");
 const logsHeaderToolsEl = $("logs-header-tools");
 const btnRestartServer = $("btn-restart-server");
+const btnRestartServerLabel = $("logs-restart-label");
 const previewHeaderToolsEl = $("preview-header-tools");
 
 const mixDepsBannerEl = $("mix-deps-banner");
@@ -8341,7 +8342,8 @@ function resetPhoenixRestartButtons() {
   }
   if (btnRestartServer) {
     btnRestartServer.disabled = false;
-    btnRestartServer.textContent = "Restart Server";
+    (btnRestartServerLabel || btnRestartServer).textContent = "Restart Server";
+    btnRestartServer.setAttribute("aria-label", "Restart Phoenix server");
   }
   if (btnMpRestartPhoenix) {
     btnMpRestartPhoenix.disabled = false;
@@ -8947,7 +8949,8 @@ async function restartPhoenixServer({
   }
   if (btnRestartServer) {
     btnRestartServer.disabled = true;
-    btnRestartServer.textContent = "Restarting...";
+    (btnRestartServerLabel || btnRestartServer).textContent = "Restarting...";
+    btnRestartServer.setAttribute("aria-label", "Restarting Phoenix server");
   }
   if (btnMpRestartPhoenix) {
     btnMpRestartPhoenix.disabled = true;

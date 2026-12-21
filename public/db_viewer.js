@@ -1690,6 +1690,7 @@ export function createDatabaseViewer(
   const btnAuto = el("button", "dbv-btn dbv-auto-btn");
   btnAuto.type = "button";
   btnAuto.title = "Auto-refresh every 4s while visible";
+  btnAuto.setAttribute("aria-label", "Toggle auto-refresh");
   btnAuto.setAttribute("aria-pressed", "false");
   const autoDot = el("span", "dbv-auto-dot");
   autoDot.setAttribute("aria-hidden", "true");
@@ -1703,20 +1704,23 @@ export function createDatabaseViewer(
   const btnDownload = el("button", "dbv-btn dbv-action-download");
   btnDownload.type = "button";
   btnDownload.title = typeof onDownloadDb === "function" ? "Download database" : "Download unavailable";
+  btnDownload.setAttribute("aria-label", "Download database");
   btnDownload.disabled = typeof onDownloadDb !== "function";
-  btnDownload.append(buildIcon("download", 12), el("span", null, "Download"));
+  btnDownload.append(buildIcon("download", 12), el("span", "dbv-action-label", "Download"));
 
   const btnReset = el("button", "dbv-btn dbv-action-reset");
   btnReset.type = "button";
   btnReset.title = typeof onResetDb === "function" ? "Reset and re-seed database" : "Reset unavailable";
+  btnReset.setAttribute("aria-label", "Reset database");
   btnReset.disabled = typeof onResetDb !== "function";
-  btnReset.append(buildIcon("reset", 12), el("span", null, "Reset"));
+  btnReset.append(buildIcon("reset", 12), el("span", "dbv-action-label", "Reset"));
 
   const btnDelete = el("button", "dbv-btn dbv-btn-danger dbv-action-delete");
   btnDelete.type = "button";
   btnDelete.title = typeof onDeleteDb === "function" ? "Delete database" : "Delete unavailable";
+  btnDelete.setAttribute("aria-label", "Delete database");
   btnDelete.disabled = typeof onDeleteDb !== "function";
-  btnDelete.append(buildIcon("delete", 12), el("span", null, "Delete"));
+  btnDelete.append(buildIcon("delete", 12), el("span", "dbv-action-label", "Delete"));
 
   actionsWrap.append(btnDownload, btnReset, btnDelete);
   topRight.append(btnRefresh, btnAuto, divider, actionsWrap);
