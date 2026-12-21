@@ -139,6 +139,7 @@ async function pruneStaleClients(force = false) {
 
 const HOST_SHELL_EXACT_PATHS = new Set(["/", "/ide.html", "/index.html", "/share", "/share.html"]);
 const IDE_SHELL_EXACT_PATHS = new Set(["/", "/ide.html", "/index.html"]);
+const PLUG_DEBUGGER_ACTION_PATH = "/__plug__/debugger/action";
 const SHARE_ROOM_HOST_RE = /^\/s\/[A-Za-z0-9_-]{12,64}\/?$/;
 const SHARE_CLUSTER_HOST_RE = /^\/c\/[a-z2-7]{26}\/?$/;
 
@@ -1760,14 +1761,18 @@ async function proxyToGuest(event, target) {
   outHeaders.set("Cross-Origin-Resource-Policy", "same-origin");
   const status = Number(resp.status) || 200;
   const isHtml = contentType.toLowerCase().includes("text/html");
+  const isRedirect =
+    (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) &&
+    outHeaders.has("location");
   const isNullBody =
     req.method === "HEAD" ||
     status === 204 ||
     status === 205 ||
     status === 304 ||
-    (status >= 100 && status < 200);
+    (status >= 100 && status < 200) ||
+    isRedirect;
 
-  if (isHtml) {
+  if (isHtml || event.request.mode === "navigate") {
     outHeaders.set("Cross-Origin-Embedder-Policy", "require-corp");
   }
 
@@ -1831,8 +1836,17 @@ async function routeNestedNavByReferrerClient(event, url) {
   if (refUrl.origin !== self.location.origin) {
     return fetch(event.request);
   }
-  // Reject origin-only referrers (e.g., referrerpolicy="origin") to prevent cross-context confusion
-  if (refUrl.pathname === "/" && !refUrl.search) {
+  const isNestedNav =
+    event.request.mode === "navigate" && event.request.destination !== "document";
+  const isBareOriginReferrer = refUrl.pathname === "/" && !refUrl.search;
+  const isPlugDebuggerActionPost =
+    isNestedNav &&
+    event.request.method === "POST" &&
+    url.pathname === PLUG_DEBUGGER_ACTION_PATH &&
+    !url.searchParams.has("__vm") &&
+    !url.searchParams.has("__dbg");
+  // Reject origin-only referrers except nested POST /__plug__/debugger/action under sole-host port 4000 isolation
+  if (isBareOriginReferrer && !isPlugDebuggerActionPost) {
     return fetch(event.request);
   }
 
@@ -1854,15 +1868,37 @@ async function routeNestedNavByReferrerClient(event, url) {
 
   const refNoHash = ref.split("#")[0];
   const matches = [];
-  for (const c of all) {
-    if (!c || !c.id) continue;
-    if (c.frameType !== "nested") continue;
-    if (hostClientIds.has(c.id)) continue;
-    if (typeof c.url !== "string" || !c.url) continue;
-    if (c.url === ref || c.url.split("#")[0] === refNoHash) {
-      // Strictly port 4000 only: never route port 4007 or synthesize debuggerToken from bare referrer,
-      // and fail closed if any untagged or non-4000 nested client shares the referrer URL.
+  if (!isBareOriginReferrer) {
+    for (const c of all) {
+      if (!c || !c.id) continue;
+      if (c.frameType !== "nested") continue;
+      if (hostClientIds.has(c.id)) continue;
+      if (typeof c.url !== "string" || !c.url) continue;
+      if (c.url === ref || c.url.split("#")[0] === refNoHash) {
+        // Strictly port 4000 only, never route port 4007 or synthesize debuggerToken from referrer,
+        // and fail closed if any untagged or non-4000 nested client shares the referrer URL.
+        const port = clientToPort.get(c.id);
+        if (port !== 4000) {
+          return fetch(event.request);
+        }
+        matches.push(c);
+      }
+    }
+  } else if (isPlugDebuggerActionPost) {
+    for (const c of all) {
+      if (!c || !c.id) continue;
+      if (c.frameType !== "nested") continue;
+      if (hostClientIds.has(c.id)) continue;
+      if (typeof c.url !== "string" || !c.url) continue;
+      let cUrl;
+      try {
+        cUrl = new URL(c.url);
+      } catch {
+        continue;
+      }
+      if (cUrl.origin !== self.location.origin) continue;
       const port = clientToPort.get(c.id);
+      if (port === 4007) continue;
       if (port !== 4000) {
         return fetch(event.request);
       }

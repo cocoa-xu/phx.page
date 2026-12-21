@@ -15038,5 +15038,994 @@ await test("24.16 UX and security audit fixes for mobile kbd lifecycle, QR popov
   }
 });
 
+// ============================================================================
+// Section 25 Plug.Debugger Form Submit Tagging, SW 3xx/COEP/Referrer Hardening,
+//             Deferred DB Refresh During OPFS Init, and Late Secret Rotation Reload
+// ============================================================================
+
+console.log("\n=== 25. Plug.Debugger Form Submit, SW 302/Referrer & Early DB Init Hardening ===");
+
+function createWsShimHarness({
+  port = 4000,
+  isTopLevel = false,
+  href = "https://phx.page/?__vm=4000&__host=host-tok-shim01",
+  hostToken = "host-tok-shim01",
+  debuggerToken = "",
+  baseURI = "",
+  baseTarget = null,
+  exposeHtmlFormElement = false,
+} = {}) {
+  const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
+  const docListeners = [];
+  const winListeners = [];
+  const locUrl = new URL(href);
+
+  class FakeElement extends EventTarget {
+    constructor(tagName, attrs = {}) {
+      super();
+      this._tagName = String(tagName || "DIV").toUpperCase();
+      this._attrs = new Map();
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null) {
+          this._attrs.set(k.toLowerCase(), String(v));
+        }
+      }
+    }
+    get tagName() {
+      return this._tagName;
+    }
+    getAttribute(name) {
+      const k = String(name).toLowerCase();
+      return this._attrs.has(k) ? this._attrs.get(k) : null;
+    }
+    setAttribute(name, val) {
+      this._attrs.set(String(name).toLowerCase(), String(val));
+    }
+    hasAttribute(name) {
+      return this._attrs.has(String(name).toLowerCase());
+    }
+    removeAttribute(name) {
+      this._attrs.delete(String(name).toLowerCase());
+    }
+  }
+
+  class FakeFormElement extends FakeElement {
+    constructor(attrs = {}) {
+      super("form", attrs);
+    }
+  }
+
+  class FakeFormData {
+    constructor(entries = []) {
+      this._entries = entries.map(([k, v]) => [String(k), String(v)]);
+    }
+    has(name) {
+      const k = String(name);
+      return this._entries.some(([ek]) => ek === k);
+    }
+    get(name) {
+      const k = String(name);
+      const found = this._entries.find(([ek]) => ek === k);
+      return found ? found[1] : null;
+    }
+    getAll(name) {
+      const k = String(name);
+      return this._entries.filter(([ek]) => ek === k).map(([, v]) => v);
+    }
+    set(name, val) {
+      const k = String(name);
+      const v = String(val);
+      const idx = this._entries.findIndex(([ek]) => ek === k);
+      if (idx >= 0) {
+        this._entries[idx] = [k, v];
+        this._entries = this._entries.filter(([ek], i) => i === idx || ek !== k);
+      } else {
+        this._entries.push([k, v]);
+      }
+    }
+  }
+
+  const baseTargetEl = baseTarget !== null ? new FakeElement("base", { target: baseTarget }) : null;
+
+  const scriptEl = {
+    dataset: {
+      targetPort: String(port),
+      ...(debuggerToken ? { debuggerToken } : {}),
+    },
+    removeAttribute(name) {
+      if (name === "data-debugger-token") delete this.dataset.debuggerToken;
+      if (name === "data-host-token") delete this.dataset.hostToken;
+    },
+  };
+
+  const docObj = {
+    currentScript: scriptEl,
+    readyState: "complete",
+    title: "Demo",
+    baseURI: baseURI || locUrl.href,
+    head: null,
+    documentElement: null,
+    visibilityState: "visible",
+    querySelector(sel) {
+      if (sel === "base[target]") return baseTargetEl;
+      return null;
+    },
+    addEventListener(type, fn, opts) {
+      const capture = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+      docListeners.push({ type, fn, capture });
+    },
+  };
+
+  const parentWin = {
+    __PHX_HOST_TOKEN__: hostToken,
+    postMessage() {},
+  };
+
+  const winObj = {
+    location: {
+      href: locUrl.href,
+      origin: locUrl.origin,
+      host: locUrl.host,
+      search: locUrl.search,
+      pathname: locUrl.pathname,
+    },
+    WebSocket: class FakeNativeWs {},
+    addEventListener(type, fn, opts) {
+      const capture = typeof opts === "boolean" ? opts : Boolean(opts && opts.capture);
+      winListeners.push({ type, fn, capture });
+    },
+  };
+  winObj.parent = isTopLevel ? winObj : parentWin;
+
+  const sandbox = {
+    window: winObj,
+    document: docObj,
+    navigator: { serviceWorker: null },
+    Element: FakeElement,
+    ...(exposeHtmlFormElement ? { HTMLFormElement: FakeFormElement } : {}),
+    EventTarget,
+    Event,
+    MessageEvent,
+    CloseEvent: typeof CloseEvent !== "undefined" ? CloseEvent : Event,
+    DOMException,
+    MessageChannel,
+    URL,
+    URLSearchParams,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Date,
+    ArrayBuffer,
+    Blob,
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(shimSrc, sandbox, { filename: "public/ws_shim.js" });
+
+  const docSubmitListeners = docListeners.filter((l) => l.type === "submit");
+  const submitListeners = winListeners.filter((l) => l.type === "submit");
+  const dispatchSubmit = (form, { submitter = null, defaultPrevented = false } = {}) => {
+    const ev = {
+      type: "submit",
+      target: form,
+      submitter,
+      defaultPrevented,
+      preventDefault() {
+        this.defaultPrevented = true;
+      },
+    };
+    // Simulate DOM bubble order (document listeners run before window bubble listeners)
+    for (const l of docListeners.filter((x) => x.type === "submit")) {
+      l.fn(ev);
+    }
+    for (const l of winListeners.filter((x) => x.type === "submit")) {
+      l.fn(ev);
+    }
+    return ev;
+  };
+  const dispatchFormData = (form, initialEntries = [], { omitFormData = false } = {}) => {
+    const fd = omitFormData ? undefined : new FakeFormData(initialEntries);
+    const ev = new Event("formdata");
+    ev.formData = fd;
+    EventTarget.prototype.dispatchEvent.call(form, ev);
+    return fd;
+  };
+
+  return {
+    FakeElement,
+    FakeFormElement,
+    FakeFormData,
+    docObj,
+    docSubmitListeners,
+    submitListeners,
+    dispatchSubmit,
+    dispatchFormData,
+  };
+}
+
+await test("25.1 ws_shim.js handles POST restore, GET formdata injection, DOM clobbering, base target, and window bubble ordering safely", async () => {
+  const h4000 = createWsShimHarness({
+    port: 4000,
+    isTopLevel: false,
+    href: "https://phx.page/?__vm=4000&__host=host-tok-shim01",
+    hostToken: "host-tok-shim01",
+  });
+  assert.equal(h4000.docSubmitListeners.length, 0, "Submit listener must NOT attach on document");
+  assert.equal(h4000.submitListeners.length, 1, "Port 4000 nested iframe must register exactly one window submit listener");
+  assert.equal(h4000.submitListeners[0].capture, false, "Window submit listener must run in bubble phase");
+
+  // 1. Native Plug.Debugger POST form gets tagged synchronously and restores action on macrotask
+  const migForm = new h4000.FakeElement("form", { action: "/__plug__/debugger/action", method: "POST" });
+  const plainBtn = new h4000.FakeElement("button", { type: "submit" });
+  plainBtn.formAction = "https://phx.page/?__vm=4000&__host=host-tok-shim01";
+  h4000.dispatchSubmit(migForm, { submitter: plainBtn });
+  assert.equal(
+    migForm.getAttribute("action"),
+    "https://phx.page/__plug__/debugger/action?__vm=4000&__host=host-tok-shim01",
+    "Plug.Debugger action form must receive __vm=4000 and validated __host synchronously"
+  );
+  assert.equal(plainBtn.hasAttribute("formaction"), false, "Plain submitter without formaction must not be mutated");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    migForm.getAttribute("action"),
+    "/__plug__/debugger/action",
+    "POST form action must be restored cleanly after macrotask"
+  );
+
+  // 1b. POST form without action attribute on clean URL tags action then removes it on macrotask
+  const hClean = createWsShimHarness({
+    port: 4000,
+    isTopLevel: false,
+    href: "https://phx.page/tasks",
+    hostToken: "host-tok-shim01",
+  });
+  const noActionPost = new hClean.FakeElement("form", { method: "POST" });
+  hClean.dispatchSubmit(noActionPost);
+  assert.equal(
+    noActionPost.getAttribute("action"),
+    "https://phx.page/tasks?__vm=4000&__host=host-tok-shim01",
+    "Actionless POST form must get tagged synchronously"
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(
+    noActionPost.hasAttribute("action"),
+    false,
+    "Actionless POST form must remove injected action attribute after macrotask"
+  );
+
+  // 1c. POST form whose action is changed by app JS before macrotask is NOT clobbered by restore
+  const mutForm = new h4000.FakeElement("form", { action: "/__plug__/debugger/action", method: "POST" });
+  h4000.dispatchSubmit(mutForm);
+  mutForm.setAttribute("action", "/user-updated");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(mutForm.getAttribute("action"), "/user-updated", "Restore timer must skip if action changed");
+
+  // 2. GET and default-method forms NEVER mutate action/formaction and inject via one-shot formdata event
+  const getForm = new h4000.FakeElement("form", { action: "/search", method: "GET" });
+  h4000.dispatchSubmit(getForm);
+  assert.equal(getForm.getAttribute("action"), "/search", "GET form action attribute must never be mutated");
+  const getFd = h4000.dispatchFormData(getForm, [["q", "phoenix"]]);
+  assert.equal(getFd.get("q"), "phoenix");
+  assert.equal(getFd.get("__vm"), "4000", "GET formdata must inject __vm=4000");
+  assert.equal(getFd.get("__host"), "host-tok-shim01", "GET formdata must inject validated __host");
+
+  // One-shot check ensuring second formdata event without another submit does not inject
+  const secondFd = h4000.dispatchFormData(getForm, [["q", "again"]]);
+  assert.equal(secondFd.has("__vm"), false, "One-shot formdata listener must not fire twice");
+
+  // Default omitted method with omitted action on tagged port-4000 page still injects via formdata
+  const implicitGetForm = new h4000.FakeElement("form");
+  h4000.dispatchSubmit(implicitGetForm);
+  assert.equal(implicitGetForm.hasAttribute("action"), false, "Implicit GET form must not gain an action attribute");
+  const implicitFd = h4000.dispatchFormData(implicitGetForm, [["filter", "open"]]);
+  assert.equal(implicitFd.get("__vm"), "4000");
+  assert.equal(implicitFd.get("__host"), "host-tok-shim01");
+
+  // GET formdata skips injection if formData already contains __vm, __dbg, or mismatched __host
+  for (const [k, v] of [["__vm", "4007"], ["__dbg", "secret12345"], ["__host", "wrong-host-token"]]) {
+    const f = new h4000.FakeElement("form", { action: "/search", method: "GET" });
+    h4000.dispatchSubmit(f);
+    const fd = h4000.dispatchFormData(f, [[k, v]]);
+    assert.equal(fd.get(k), v, `Existing ${k} in FormData must not be overwritten`);
+    if (k !== "__vm") {
+      assert.equal(fd.has("__vm"), false, `FormData with ${k} must not receive injected __vm`);
+    }
+  }
+
+  // GET formdata allows matching __host and guards missing fe.formData
+  const matchHostGet = new h4000.FakeElement("form", { action: "/search", method: "GET" });
+  h4000.dispatchSubmit(matchHostGet);
+  const matchFd = h4000.dispatchFormData(matchHostGet, [["__host", "host-tok-shim01"]]);
+  assert.equal(matchFd.get("__vm"), "4000");
+  assert.equal(matchFd.get("__host"), "host-tok-shim01");
+
+  const missingFdGet = new h4000.FakeElement("form", { action: "/search", method: "GET" });
+  h4000.dispatchSubmit(missingFdGet);
+  assert.doesNotThrow(() => h4000.dispatchFormData(missingFdGet, [], { omitFormData: true }));
+
+  // Canceled/unfired GET formdata listener cleans up after macrotask
+  const orphanGet = new h4000.FakeElement("form", { action: "/search", method: "GET" });
+  h4000.dispatchSubmit(orphanGet);
+  await new Promise((r) => setTimeout(r, 10));
+  const lateFd = h4000.dispatchFormData(orphanGet, [["q", "late"]]);
+  assert.equal(lateFd.has("__vm"), false, "Stale formdata listener must be cleaned up on macrotask");
+
+  // 3. DOM clobbering resilience (<input name="tagName">, <input name="action">, <input name="addEventListener">)
+  const clobberedForm = new h4000.FakeElement("form", { action: "/__plug__/debugger/action", method: "POST" });
+  clobberedForm.action = new h4000.FakeElement("input", { name: "action", value: "migrate" });
+  Object.defineProperty(clobberedForm, "tagName", {
+    value: new h4000.FakeElement("input", { name: "tagName" }),
+    configurable: true,
+  });
+  h4000.dispatchSubmit(clobberedForm);
+  assert.equal(
+    clobberedForm.getAttribute("action"),
+    "https://phx.page/__plug__/debugger/action?__vm=4000&__host=host-tok-shim01",
+    "Clobbered form.tagName and form.action must not defeat prototype-based form detection or tagging"
+  );
+
+  // Also verify HTMLFormElement instanceof branch when HTMLFormElement exists
+  const hDomForm = createWsShimHarness({
+    port: 4000,
+    isTopLevel: false,
+    href: "https://phx.page/?__vm=4000&__host=host-tok-shim01",
+    hostToken: "host-tok-shim01",
+    exposeHtmlFormElement: true,
+  });
+  const realForm = new hDomForm.FakeFormElement({ action: "/search", method: "GET" });
+  Object.defineProperty(realForm, "tagName", { value: "NOT_A_FORM", configurable: true });
+  Object.defineProperty(realForm, "addEventListener", { value: "clobbered", configurable: true });
+  hDomForm.dispatchSubmit(realForm);
+  const realFormFd = hDomForm.dispatchFormData(realForm, [["q", "ok"]]);
+  assert.equal(realFormFd.get("__vm"), "4000", "HTMLFormElement check and EventTarget listener must resist clobbering");
+  const fakeDivWithFormTag = new hDomForm.FakeElement("form", { action: "/tasks", method: "POST" });
+  hDomForm.dispatchSubmit(fakeDivWithFormTag);
+  assert.equal(
+    fakeDivWithFormTag.getAttribute("action"),
+    "/tasks",
+    "Non-HTMLFormElement instance must be rejected when HTMLFormElement is defined"
+  );
+
+  // 4. Submitter with formaction mutates submitter formaction ONLY and restores it after macrotask
+  const overrideForm = new h4000.FakeElement("form", { action: "/fallback", method: "POST" });
+  const overrideBtn = new h4000.FakeElement("button", { formaction: "/custom/run?step=1" });
+  h4000.dispatchSubmit(overrideForm, { submitter: overrideBtn });
+  assert.equal(overrideForm.getAttribute("action"), "/fallback", "Form action must stay untouched when submitter overrides formaction");
+  assert.equal(
+    overrideBtn.getAttribute("formaction"),
+    "https://phx.page/custom/run?step=1&__vm=4000&__host=host-tok-shim01",
+    "Submitter formaction must preserve existing query params and append __vm and __host"
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(overrideBtn.getAttribute("formaction"), "/custom/run?step=1", "Submitter formaction must restore after macrotask");
+
+  // 5. Window bubble ordering where a document listener calling preventDefault() prevents tagging
+  const hBubble = createWsShimHarness({
+    port: 4000,
+    isTopLevel: false,
+    href: "https://phx.page/?__vm=4000&__host=host-tok-shim01",
+    hostToken: "host-tok-shim01",
+  });
+  hBubble.docObj.addEventListener("submit", (e) => e.preventDefault(), false);
+  const docPreventedForm = new hBubble.FakeElement("form", { action: "/tasks", method: "POST" });
+  hBubble.dispatchSubmit(docPreventedForm);
+  assert.equal(
+    docPreventedForm.getAttribute("action"),
+    "/tasks",
+    "Document bubble listener calling preventDefault must run before window listener and prevent mutation"
+  );
+
+  // 6. Prevented submit events and LiveView phx-submit forms are NEVER mutated
+  const preventedForm = new h4000.FakeElement("form", { action: "/tasks", method: "POST" });
+  h4000.dispatchSubmit(preventedForm, { defaultPrevented: true });
+  assert.equal(preventedForm.getAttribute("action"), "/tasks", "defaultPrevented submit must never be touched");
+
+  const lvForm = new h4000.FakeElement("form", { action: "/tasks", method: "POST", "phx-submit": "add_task" });
+  h4000.dispatchSubmit(lvForm);
+  assert.equal(lvForm.getAttribute("action"), "/tasks", "LiveView phx-submit form must never be touched");
+
+  // 7. Cross-origin, non-http(s), credentialed, IDE shell, /__vm/*, /tidewave/*, share shell, and already-tagged forms stay untouched
+  const rejectedActions = [
+    "https://evil.example/steal",
+    "//evil.example/steal",
+    "/.//evil.example/steal",
+    "javascript:alert(1)",
+    "data:text/html,<script>alert(1)</script>",
+    "mailto:test@example.com",
+    "https://user:pass@phx.page/tasks",
+    "/__vm/4007/processes",
+    "/%5f%5fvm/4000/tidewave/mcp",
+    "/tidewave/mcp",
+    "/ide.html",
+    "/sw.js",
+    "/s/AbCdEfGhIjKlMnOpQr",
+    "/tasks?__vm=4000",
+    "/tasks?__dbg=secret12345",
+    "/tasks?__host=wrong-host-token",
+  ];
+  for (const act of rejectedActions) {
+    const fPost = new h4000.FakeElement("form", { action: act, method: "POST" });
+    h4000.dispatchSubmit(fPost);
+    assert.equal(fPost.getAttribute("action"), act, `Disallowed POST form action "${act}" must never be rewritten`);
+
+    const fGet = new h4000.FakeElement("form", { action: act, method: "GET" });
+    h4000.dispatchSubmit(fGet);
+    const fd = h4000.dispatchFormData(fGet, [["q", "1"]]);
+    assert.equal(fd.has("__vm"), false, `Disallowed GET form action "${act}" must never attach formdata injector`);
+  }
+
+  // 8. Non-self targets, <base target="_top">, and dialog method forms stay untouched
+  const blankTargetForm = new h4000.FakeElement("form", { action: "/tasks", method: "POST", target: "_blank" });
+  h4000.dispatchSubmit(blankTargetForm);
+  assert.equal(blankTargetForm.getAttribute("action"), "/tasks", "target=_blank form must never be tagged");
+
+  const dialogForm = new h4000.FakeElement("form", { action: "/tasks", method: "dialog" });
+  h4000.dispatchSubmit(dialogForm);
+  assert.equal(dialogForm.getAttribute("action"), "/tasks", "method=dialog form must never be tagged");
+
+  const hBaseTop = createWsShimHarness({
+    port: 4000,
+    isTopLevel: false,
+    href: "https://phx.page/?__vm=4000&__host=host-tok-shim01",
+    hostToken: "host-tok-shim01",
+    baseTarget: "_top",
+  });
+  const baseTopPost = new hBaseTop.FakeElement("form", { action: "/tasks", method: "POST" });
+  hBaseTop.dispatchSubmit(baseTopPost);
+  assert.equal(baseTopPost.getAttribute("action"), "/tasks", "Form inheriting <base target=_top> must not be tagged");
+
+  const baseTopSelfOverride = new hBaseTop.FakeElement("form", {
+    action: "/tasks",
+    method: "POST",
+    target: "_self",
+  });
+  hBaseTop.dispatchSubmit(baseTopSelfOverride);
+  assert.equal(
+    baseTopSelfOverride.getAttribute("action"),
+    "https://phx.page/tasks?__vm=4000&__host=host-tok-shim01",
+    "Explicit form target=_self must override <base target=_top>"
+  );
+
+  // 9. Malformed hostToken (fails SAFE_TOKEN_RE) appends ONLY __vm=4000 without leaking invalid __host
+  const hBadTok = createWsShimHarness({
+    port: 4000,
+    isTopLevel: false,
+    href: "https://phx.page/",
+    hostToken: "bad token!@#",
+  });
+  const badTokForm = new hBadTok.FakeElement("form", { action: "/__plug__/debugger/action", method: "POST" });
+  hBadTok.dispatchSubmit(badTokForm);
+  assert.equal(
+    badTokForm.getAttribute("action"),
+    "https://phx.page/__plug__/debugger/action?__vm=4000",
+    "Invalid hostToken must be omitted while still appending __vm=4000"
+  );
+
+  // 10. Port 4007 (LiveDebugger) and top-level host windows NEVER attach submit tagging or leak debuggerToken
+  const h4007 = createWsShimHarness({
+    port: 4007,
+    isTopLevel: false,
+    href: "https://phx.page/?__vm=4007&__host=host-tok-shim01&__dbg=dbg-secret-tok99",
+    hostToken: "host-tok-shim01",
+    debuggerToken: "dbg-secret-tok99",
+  });
+  assert.equal(h4007.submitListeners.length, 0, "Port 4007 LiveDebugger must NEVER attach form submit tagger");
+
+  const hTop = createWsShimHarness({
+    port: 4000,
+    isTopLevel: true,
+    href: "https://phx.page/ide.html",
+    hostToken: "host-tok-shim01",
+  });
+  assert.equal(hTop.submitListeners.length, 0, "Top-level host page must NEVER attach form submit tagger");
+
+  // 11. Parity check between sw.js static shell exact paths and ws_shim.js blocked form paths
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
+  const swShellMatches = [...swSrc.matchAll(/pathname === "(\/[^"]+)"/g)].map((m) => m[1]);
+  for (const shellPath of swShellMatches) {
+    assert.ok(
+      shimSrc.includes(`"${shellPath}"`),
+      `ws_shim.js BLOCKED_FORM_EXACT_PATHS must stay in parity with sw.js static shell path ${shellPath}`
+    );
+  }
+});
+
+await test("25.2 sw.js preserves 300 body vs 302 null body and enforces mutually exclusive bare-origin referrer routing", async () => {
+  const sw = createSwHarness();
+  const forwarded = [];
+  let nextResp = {
+    status: 302,
+    statusText: "Found",
+    headers: [["Location", "/"]],
+    body: new ArrayBuffer(0),
+  };
+
+  const makeHost = (id) => ({
+    id,
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-http-request") {
+        forwarded.push({ hostId: id, port: msg.port, method: msg.method, path: msg.path });
+        const replyPort = transfer[0];
+        const copyBuf = nextResp.body ? nextResp.body.slice(0) : new ArrayBuffer(0);
+        replyPort.postMessage(
+          {
+            status: nextResp.status,
+            statusText: nextResp.statusText,
+            headers: nextResp.headers,
+            body: copyBuf,
+          },
+          [copyBuf]
+        );
+      }
+    },
+  });
+
+  const host1 = makeHost("host-plug-1");
+  sw.clientMap.set(host1.id, host1);
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host-tok-plug1", debuggerToken: "dbg-tok-plug1" },
+    { source: host1 }
+  );
+
+  // Tag one port-4000 preview frame and one port-4007 LiveDebugger frame under host-1
+  const appClient = {
+    id: "app-plug-1",
+    type: "window",
+    frameType: "nested",
+    url: "https://phx.page/?__vm=4000&__host=host-tok-plug1&_t=12345",
+  };
+  const dbgClient = {
+    id: "dbg-plug-1",
+    type: "window",
+    frameType: "nested",
+    url: "https://phx.page/?__vm=4007&__host=host-tok-plug1&__dbg=dbg-tok-plug1",
+  };
+  sw.clientMap.set(appClient.id, appClient);
+  sw.clientMap.set(dbgClient.id, dbgClient);
+
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4000, hostToken: "host-tok-plug1" },
+    { source: appClient }
+  );
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4007, hostToken: "host-tok-plug1", debuggerToken: "dbg-tok-plug1" },
+    { source: dbgClient }
+  );
+
+  const makeNavReq = (urlStr, { method = "POST", referrer = "https://phx.page/", destination = "iframe" } = {}) => ({
+    url: urlStr,
+    method,
+    mode: "navigate",
+    destination,
+    referrer,
+    cache: "default",
+    headers: new Headers({ "Content-Type": "application/x-www-form-urlencoded" }),
+    body: null,
+    arrayBuffer: async () => new TextEncoder().encode("action=migrate").buffer,
+  });
+
+  // 1. Explicit tagged POST /__plug__/debugger/action?__vm=4000&__host=... -> 302 null-body + COEP require-corp
+  forwarded.length = 0;
+  const taggedRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action?__vm=4000&__host=host-tok-plug1"),
+    { clientId: "", resultingClientId: "nav-res-1" }
+  );
+  assert.equal(taggedRes.status, 302);
+  assert.equal(taggedRes.body, null, "302 redirect with Location must have null body instead of empty ArrayBuffer");
+  assert.equal(taggedRes.headers.get("Location"), "https://phx.page/?__vm=4000&__host=host-tok-plug1");
+  assert.equal(
+    taggedRes.headers.get("Cross-Origin-Embedder-Policy"),
+    "require-corp",
+    "Navigate response must include Cross-Origin-Embedder-Policy require-corp"
+  );
+  assert.equal(taggedRes.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
+  assert.equal(forwarded.length, 1);
+  assert.deepEqual(forwarded[0], {
+    hostId: "host-plug-1",
+    port: 4000,
+    method: "POST",
+    path: "/__plug__/debugger/action",
+  });
+
+  // 2. 302 with text/html content-type still returns null body, while 300 Multiple Choices preserves body
+  nextResp = {
+    status: 302,
+    statusText: "Found",
+    headers: [
+      ["Location", "/"],
+      ["Content-Type", "text/html; charset=utf-8"],
+    ],
+    body: new TextEncoder().encode("<html><body>redirecting</body></html>").buffer,
+  };
+  const htmlRedirRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action?__vm=4000&__host=host-tok-plug1"),
+    { clientId: "", resultingClientId: "nav-res-2" }
+  );
+  assert.equal(htmlRedirRes.status, 302);
+  assert.equal(htmlRedirRes.body, null, "302 with Location and HTML content-type must still return null body");
+  assert.equal(htmlRedirRes.headers.get("Cross-Origin-Embedder-Policy"), "require-corp");
+
+  nextResp = {
+    status: 300,
+    statusText: "Multiple Choices",
+    headers: [
+      ["Location", "/choice-a"],
+      ["Content-Type", "application/json"],
+    ],
+    body: new TextEncoder().encode('{"choices":["/choice-a","/choice-b"]}').buffer,
+  };
+  const choicesRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/choices?__vm=4000&__host=host-tok-plug1", { method: "GET" }),
+    { clientId: "", resultingClientId: "nav-res-300" }
+  );
+  assert.equal(choicesRes.status, 300);
+  assert.equal(
+    await choicesRes.text(),
+    '{"choices":["/choice-a","/choice-b"]}',
+    "300 Multiple Choices with Location must preserve its response body"
+  );
+
+  // 3. Bare "/" referrer fallback on nested POST /__plug__/debugger/action routes strictly to sole-host port 4000
+  nextResp = {
+    status: 302,
+    statusText: "Found",
+    headers: [["Location", "/"]],
+    body: new ArrayBuffer(0),
+  };
+  forwarded.length = 0;
+  const barePostRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-3" }
+  );
+  assert.equal(barePostRes.status, 302, "Bare-referrer nested POST /__plug__/debugger/action must route to port 4000");
+  assert.equal(barePostRes.body, null);
+  assert.equal(barePostRes.headers.get("Cross-Origin-Embedder-Policy"), "require-corp");
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].port, 4000);
+  assert.equal(forwarded[0].hostId, "host-plug-1");
+
+  // 3b. LiveDebugger (4007) at bare "/" URL must NOT break #preview-frame bare-referrer POST /__plug__/debugger/action
+  dbgClient.url = "https://phx.page/";
+  forwarded.length = 0;
+  const dbgAtRootRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-3b" }
+  );
+  assert.equal(
+    dbgAtRootRes.status,
+    302,
+    "LiveDebugger 4007 at bare root URL must not cause exact-URL mismatch on bare-origin POST /__plug__/debugger/action"
+  );
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].port, 4000);
+  dbgClient.url = "https://phx.page/?__vm=4007&__host=host-tok-plug1&__dbg=dbg-tok-plug1";
+
+  // 4. Bare "/" referrer on GET, other POST path, __dbg query, or invalid __vm query fails closed
+  forwarded.length = 0;
+  const bareGetRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action", { method: "GET", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-4" }
+  );
+  assert.equal(await bareGetRes.text(), "fallback-network", "GET with bare / referrer must not proxy");
+  assert.equal(forwarded.length, 0);
+
+  const bareOtherPost = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/tasks", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-5" }
+  );
+  assert.equal(await bareOtherPost.text(), "fallback-network", "Non-debugger POST with bare / referrer must not proxy");
+  assert.equal(forwarded.length, 0);
+
+  const bareWithDbgQuery = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action?__dbg=fake1234", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-dbgq" }
+  );
+  assert.equal(await bareWithDbgQuery.text(), "fallback-network", "POST with __dbg query on bare referrer must fail closed");
+  assert.equal(forwarded.length, 0);
+
+  const bareWithVmQuery = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action?__vm=9999", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-vmq" }
+  );
+  assert.equal(await bareWithVmQuery.text(), "fallback-network", "POST with __vm query on bare referrer must fail closed");
+  assert.equal(forwarded.length, 0);
+
+  // 5. Multi-tab isolation fails closed when a second host tab exists
+  const host2 = makeHost("host-plug-2");
+  sw.clientMap.set(host2.id, host2);
+  forwarded.length = 0;
+  const multiTabRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-6" }
+  );
+  assert.equal(await multiTabRes.text(), "fallback-network", "Multi-tab bare-referrer POST must fail closed");
+  assert.equal(forwarded.length, 0);
+  sw.clientMap.delete(host2.id);
+
+  // 6. Bare-origin ambiguity fails closed even when primary preview frame is at bare "/" and a second nested frame exists
+  const prevAppUrl = appClient.url;
+  appClient.url = "https://phx.page/";
+  const appClient2 = {
+    id: "app-plug-2",
+    type: "window",
+    frameType: "nested",
+    url: "https://phx.page/other",
+  };
+  sw.clientMap.set(appClient2.id, appClient2);
+  await sw.dispatchMessage(
+    { type: "phx-client-port", port: 4000, hostToken: "host-tok-plug1" },
+    { source: appClient2 }
+  );
+  forwarded.length = 0;
+  const twoAppRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-two-app" }
+  );
+  assert.equal(
+    await twoAppRes.text(),
+    "fallback-network",
+    "Bare-origin POST must fail closed when two port-4000 nested frames exist even if one is at bare root"
+  );
+  assert.equal(forwarded.length, 0);
+  sw.clientMap.delete(appClient2.id);
+
+  // 6b. Untagged same-origin nested iframe causes fail-closed even when preview frame is at bare "/"
+  const rogueNested = { id: "rogue-nested-1", type: "window", frameType: "nested", url: "https://phx.page/other" };
+  sw.clientMap.set(rogueNested.id, rogueNested);
+  const rogueRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-7" }
+  );
+  assert.equal(await rogueRes.text(), "fallback-network", "Untagged same-origin nested client must force fail-closed");
+  assert.equal(forwarded.length, 0);
+  sw.clientMap.delete(rogueNested.id);
+  appClient.url = prevAppUrl;
+
+  // 7. Zero port-4007 escalation when only LiveDebugger (4007) exists and no port-4000 frame is present
+  sw.clientMap.delete(appClient.id);
+  const onlyDbgRes = await sw.dispatchFetch(
+    makeNavReq("https://phx.page/__plug__/debugger/action", { method: "POST", referrer: "https://phx.page/" }),
+    { clientId: "", resultingClientId: "nav-res-8" }
+  );
+  assert.equal(await onlyDbgRes.text(), "fallback-network", "Must never route bare-referrer POST to port 4007");
+  assert.equal(forwarded.length, 0);
+});
+
+await test("25.3 app.js and db_viewer.js gate DB polling on opfsWorkspaceInitSettled, handle boot failures, avoid duplicate RPCs, and track previewInitialLoadGen", async () => {
+  // 1. Live createDatabaseViewer verification while waiting hidden vs becoming visible and offline transition
+  const { createDatabaseViewer } = await import(pathToFileURL(path.join(ROOT, "public/db_viewer.js")).href);
+  const mkNode = (tag) => {
+    const cls = new Set();
+    const attrs = new Map();
+    return {
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      children: [],
+      listeners: {},
+      style: {},
+      dataset: {},
+      textContent: "",
+      value: "",
+      disabled: false,
+      className: "",
+      classList: {
+        add: (...names) => names.forEach((n) => cls.add(n)),
+        remove: (...names) => names.forEach((n) => cls.delete(n)),
+        toggle: (n, f) => {
+          const on = f === undefined ? !cls.has(n) : Boolean(f);
+          if (on) cls.add(n);
+          else cls.delete(n);
+          return on;
+        },
+        contains: (n) => cls.has(n),
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      append(...items) {
+        for (const it of items) {
+          if (it && it.tagName === "#FRAGMENT") this.children.push(...it.children);
+          else if (it !== undefined && it !== null) this.children.push(it);
+        }
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.append(...items);
+      },
+      addEventListener(ev, fn) {
+        (this.listeners[ev] ||= []).push(fn);
+      },
+      closest() {
+        return null;
+      },
+      focus() {},
+    };
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    visibilityState: "visible",
+    createElement: (tag) => mkNode(tag),
+    createElementNS: (_ns, tag) => mkNode(tag),
+    createDocumentFragment: () => mkNode("#FRAGMENT"),
+    createTextNode: (t) => {
+      const n = mkNode("#TEXT");
+      n.textContent = String(t);
+      return n;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  let rpcCalls = 0;
+  try {
+    const mount = mkNode("div");
+    const viewer = createDatabaseViewer(mount, {
+      fetchImpl: async () => {
+        rpcCalls += 1;
+        return { ok: false, status: 503, headers: new Headers(), text: async () => "" };
+      },
+    });
+    assert.equal(rpcCalls, 0, "Freshly mounted viewer must issue zero RPCs while waiting");
+    assert.equal(viewer.getState().status, "loading", "Freshly mounted viewer must start in loading state");
+
+    viewer.setVisible(false);
+    assert.equal(rpcCalls, 0, "setVisible(false) must issue zero RPCs while waiting for OPFS init");
+
+    viewer.setVisible(true);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(rpcCalls, 1, "Becoming visible once OPFS init settles or boot fails must issue exactly one overview RPC");
+    assert.equal(viewer.getState().visible, true);
+    assert.equal(viewer.getState().status, "offline", "503 response after setVisible(true) must transition cleanly to offline");
+
+    viewer.destroy();
+
+    let stuckRpcCalls = 0;
+    const stuckMount = mkNode("div");
+    const stuckViewer = createDatabaseViewer(stuckMount, {
+      fetchImpl: async () => {
+        stuckRpcCalls += 1;
+        return { ok: false, status: 503, headers: new Headers(), text: async () => "" };
+      },
+    });
+    const wasDbVisible = Boolean(stuckViewer.getState().visible);
+    assert.equal(wasDbVisible, true, "Newly constructed viewer defaults to visible before immediate setVisible(false)");
+    stuckViewer.setVisible(true);
+    if (wasDbVisible) {
+      await stuckViewer.refresh();
+    }
+    assert.equal(stuckRpcCalls, 1, "Fallback refresh when already visible must issue one overview RPC");
+    assert.equal(stuckViewer.getState().status, "offline", "Fallback refresh on boot failure must transition viewer to offline");
+    stuckViewer.destroy();
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+
+  // 2. Static and wiring verification of HIGH-2, HIGH-3, MEDIUM-4, and LOW-4 in app.js
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // HIGH-2 opfsWorkspaceInitSettled separate from opfsWorkspaceInitDone
+  assert.match(
+    appSrc,
+    /let opfsWorkspaceInitDone = false;\s*let opfsWorkspaceInitSettled = false;/,
+    "app.js must declare opfsWorkspaceInitSettled separately from opfsWorkspaceInitDone"
+  );
+  assert.match(
+    appSrc,
+    /function scheduleDeferredDatabaseRefresh\(expectedGen = bootGen\)[\s\S]{0,650}await waitForOpfsWorkspaceReady\(expectedGen\);[\s\S]{0,450}if \(expectedGen !== bootGen \|\| !vm \|\| !opfsWorkspaceInitSettled\) return;[\s\S]{0,250}dock\?\.isPanelVisible\("database"\)[\s\S]{0,260}dbViewerInstance\.refresh\(\)/,
+    "scheduleDeferredDatabaseRefresh must gate on opfsWorkspaceInitSettled instead of opfsWorkspaceInitDone"
+  );
+  assert.match(
+    appSrc,
+    /async function ensureDatabaseViewerMounted\(triggerRefresh = false\)[\s\S]{0,600}dbViewerInstance = createDatabaseViewer\(panelDatabaseEl, \{[\s\S]{0,300}\}\);\s*dbViewerInstance\.setVisible\(false\);\s*return dbViewerInstance;/,
+    "ensureDatabaseViewerMounted must call dbViewerInstance.setVisible(false) immediately after createDatabaseViewer"
+  );
+  assert.match(
+    appSrc,
+    /async function ensureDatabaseViewerMounted\(triggerRefresh = false\)[\s\S]{0,1200}if \(\(!vm \|\| !opfsWorkspaceInitSettled\) && previewBootPhase !== "error"\)[\s\S]{0,300}dbViewerInstance\.setVisible\(false\);[\s\S]{0,250}scheduleDeferredDatabaseRefresh\(myGen\);/,
+    "ensureDatabaseViewerMounted must gate on opfsWorkspaceInitSettled and previewBootPhase !== error"
+  );
+  assert.match(
+    appSrc,
+    /function handleDatabasePanelVisibility\(visible\)[\s\S]{0,700}void ensureDatabaseViewerMounted\(false\)[\s\S]{0,450}if \(\(!vm \|\| !opfsWorkspaceInitSettled\) && previewBootPhase !== "error"\)[\s\S]{0,250}viewer\.setVisible\(false\);[\s\S]{0,200}scheduleDeferredDatabaseRefresh\(myGen\);/,
+    "handleDatabasePanelVisibility must pass false to ensureDatabaseViewerMounted and gate on opfsWorkspaceInitSettled and previewBootPhase !== error"
+  );
+  assert.match(
+    appSrc,
+    /opfsWorkspaceInitDone = false;\s*opfsWorkspaceInitSettled = false;\s*previewInitialLoadGen = 0;/,
+    "teardownActiveVm and bootPreset must reset opfsWorkspaceInitSettled and previewInitialLoadGen"
+  );
+  assert.ok(
+    appSrc.includes("if (document.visibilityState === \"hidden\" && vm && opfsWorkspaceInitDone && isPersistentOpfsActive())"),
+    "OPFS flush guard must remain strictly gated on opfsWorkspaceInitDone"
+  );
+
+  // HIGH-3 opfsWorkspaceTask finally triggers deferred DB refresh, non-Phoenix repo releases loading, bootPreset catch releases loading
+  assert.match(
+    appSrc,
+    /\} finally \{\s*if \(myGen === bootGen && vm === nextVm\) opfsWorkspaceInitSettled = true;\s*resolveOpfsInitOnly\?\.\(\);[\s\S]{0,400}dock\?\.isPanelVisible\("database"\) &&[\s\S]{0,160}dbViewerInstance &&[\s\S]{0,160}scheduleDeferredDatabaseRefresh\(myGen\);/,
+    "opfsWorkspaceTask finally must set opfsWorkspaceInitSettled before resolveOpfsInitOnly and trigger scheduleDeferredDatabaseRefresh when DB panel is visible"
+  );
+  assert.match(
+    appSrc,
+    /if \(initRes\?\.isNonPhoenixRepo\) \{[\s\S]{0,900}dock\?\.isPanelVisible\("database"\)[\s\S]{0,260}ensureDatabaseViewerMounted\(true\)/,
+    "isNonPhoenixRepo branch must release visible Database panel from loading state"
+  );
+  assert.match(
+    appSrc,
+    /\} catch \(err\) \{[\s\S]{0,450}logVm\(`BOOT ERROR[\s\S]{0,200}if \(myGen === bootGen && dock\?\.isPanelVisible\("database"\) && dbViewerInstance\) \{\s*const wasDbVisible = Boolean\(dbViewerInstance\.getState\?\.\(\)\.visible\);\s*dbViewerInstance\.setVisible\(true\);\s*if \(wasDbVisible\) \{\s*void dbViewerInstance\.refresh\(\);\s*\}\s*\}/,
+    "bootPreset catch must release Database panel via setVisible(true) and refresh when wasDbVisible is already true"
+  );
+
+  // LOW-4 no duplicate initial DB RPC from handleDatabasePanelVisibility or onActivate
+  assert.match(
+    appSrc,
+    /database:\s*\{[\s\S]{0,300}onActivate:\s*\(\) => \{\s*void ensureDatabaseViewerMounted\(false\)\.catch\(\(\) => \{\}\);\s*\}/,
+    "database panel onActivate must pass false to ensureDatabaseViewerMounted to avoid duplicate initial RPC"
+  );
+  assert.match(
+    appSrc,
+    /if \(isVisible\) \{\s*const wasVisible = Boolean\(dbViewerInstance\.getState\?\.\(\)\.visible\);\s*dbViewerInstance\.setVisible\(true\);\s*if \(!wasVisible\) \{\s*dbViewerFirstRefreshDone = true;\s*\} else if \(triggerRefresh\) \{/,
+    "ensureDatabaseViewerMounted must mark dbViewerFirstRefreshDone when transitioning from hidden to visible"
+  );
+
+  // MEDIUM-4 previewInitialLoadGen and self-removing non-blank load listener in refreshStalePlugDebuggerPreviewIfNeeded
+  assert.match(
+    appSrc,
+    /let previewInitialLoadGen = 0;[\s\S]{0,300}previewFrame\?\.addEventListener\("load", \(\) => \{[\s\S]{0,260}if \(!vm \|\| isPreviewFrameLoadedDocumentBlank\(\)\) return;[\s\S]{0,120}previewInitialLoadGen = bootGen;/,
+    "previewFrame load listener must set previewInitialLoadGen = bootGen on non-blank loads"
+  );
+  assert.match(
+    appSrc,
+    /function refreshStalePlugDebuggerPreviewIfNeeded\(expectedGen, expectedVm\) \{[\s\S]{0,600}previewInitialLoadGen !== expectedGen \|\|\s*isPreviewFrameLoadedDocumentBlank\(\) \|\|\s*readyState !== "complete";[\s\S]{0,500}const onPreviewLoad = \(\) => \{[\s\S]{0,250}if \(isPreviewFrameLoadedDocumentBlank\(\)\) \{\s*return;\s*\}\s*previewFrame\.removeEventListener\("load", onPreviewLoad\);/,
+    "refreshStalePlugDebuggerPreviewIfNeeded must track previewInitialLoadGen, check readyState !== complete, and ignore about:blank loads with a self-removing listener"
+  );
+  const refreshFnStart = appSrc.indexOf("function refreshStalePlugDebuggerPreviewIfNeeded(");
+  const refreshFnBody = appSrc.slice(refreshFnStart, refreshFnStart + 1400);
+  assert.equal(
+    refreshFnBody.includes("{ once: true }"),
+    false,
+    "refreshStalePlugDebuggerPreviewIfNeeded must not use { once: true } that can be consumed by about:blank"
+  );
+
+  assert.ok(
+    appSrc.indexOf("currentOpfsInitOnlyPromise = opfsInitOnlyPromise;") <
+      appSrc.indexOf("prePaintEntropyPromise = (async () => {"),
+    "currentOpfsInitOnlyPromise must be armed immediately after vm assignment before the 800ms pre-paint entropy race"
+  );
+  assert.match(
+    appSrc,
+    /function isPreviewShowingPlugDebuggerAction\(frameEl = previewFrame\)[\s\S]{0,350}frameEl\.contentDocument[\s\S]{0,250}form\[action\*="\/__plug__\/debugger\/action"\]/,
+    "isPreviewShowingPlugDebuggerAction must safely inspect previewFrame.contentDocument for Plug.Debugger action forms"
+  );
+  const preSecretIdx = appSrc.indexOf("nextVm.__phxPrePaintSecretRotated = prePaintSecretRotated;");
+  const lateSecretIdx = appSrc.indexOf("if (!nextVm.__phxPrePaintSecretRotated && entropyRes?.secretRotated) {\n            lateSecretRotated = true;");
+  const reloadPlugIdx = appSrc.indexOf("refreshStalePlugDebuggerPreviewIfNeeded(myGen, nextVm);");
+  assert.ok(
+    preSecretIdx > 0 && lateSecretIdx > preSecretIdx && reloadPlugIdx > lateSecretIdx,
+    "opfsWorkspaceTask must detect late secret_key_base rotation after pre-paint cap and reload stale Plug.Debugger preview"
+  );
+
+  // 3. Strict hygiene checks across all modified files
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const rel of ["public/ws_shim.js", "public/sw.js", "public/app.js"]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.equal(forbiddenSink.test(src), false, `${rel} must contain zero forbidden DOM/eval sinks`);
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

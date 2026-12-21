@@ -21,6 +21,8 @@
   if (window.__PHX_POC_WS_SHIM__) return;
   window.__PHX_POC_WS_SHIM__ = true;
 
+  const SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{8,128}$/;
+
   // Closure-private LiveDebugger capability token (port 4007 ONLY)
   const debuggerToken = (() => {
     if (TARGET_PORT !== 4007) return null;
@@ -379,5 +381,375 @@
       observedTarget = null;
       observedHead = null;
     });
+
+    // Tag same-origin native HTML form submissions on port 4000 so Safari and Firefox preserve VM routing
+    const BLOCKED_FORM_EXACT_PATHS = new Set([
+      "/ide.html",
+      "/index.html",
+      "/favicon.svg",
+      "/og-image.png",
+      "/app.js",
+      "/app.css",
+      "/bridge.js",
+      "/browser_fs.js",
+      "/annotator.js",
+      "/agent.js",
+      "/ui_dropdown.js",
+      "/dock_layout.js",
+      "/editor_workbench.js",
+      "/tm_highlight.js",
+      "/live_debugger_bridge.js",
+      "/ld_bridge.js",
+      "/expert_lsp.js",
+      "/cdp_client.js",
+      "/export_import.js",
+      "/llm_bridge.js",
+      "/opfs_snap_cache.js",
+      "/zstd_worker.js",
+      "/ws_shim.js",
+      "/sw.js",
+      "/share",
+      "/share.html",
+      "/terms",
+      "/terms.html",
+      "/share_viewer.js",
+      "/p2p_protocol.js",
+      "/p2p_host.js",
+      "/cluster_crypto.js",
+      "/cluster_store.js",
+      "/cluster_manager.js",
+      "/cluster_mesh.js",
+      "/cluster_console.js",
+      "/env_panel.js",
+      "/vendor/pqc_core.min.mjs",
+      "/qr_svg.js",
+      "/runtime_config.js",
+      "/terminal_panel.js",
+      "/hex_picker.js",
+      "/workspace_db.js",
+      "/pkg_proxy.js",
+      "/db_viewer.js",
+      "/preview_nav.js",
+    ]);
+    const BLOCKED_FORM_PREFIXES = [
+      "/__vm",
+      "/__signal",
+      "/__pkg",
+      "/__git",
+      "/unkernel",
+      "/vendor",
+      "/dist",
+      "/distros",
+    ];
+    const SHARE_ROOM_PATH_RE = /^\/s\/[a-z0-9_-]{12,64}\/?$/;
+    const SHARE_CLUSTER_PATH_RE = /^\/c\/[a-z2-7]{26}\/?$/;
+    const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+    const matchesBlockedFormPathNormalized = (rawPath) => {
+      const collapsed = String(rawPath || "")
+        .replace(/\\/g, "/")
+        .replace(/\/+/g, "/")
+        .toLowerCase();
+      const segs = collapsed
+        .split("/")
+        .filter(Boolean)
+        .map((seg) => seg.split(";")[0]);
+      const cleanPath = segs.length > 0 ? `/${segs.join("/")}` : "/";
+      if (BLOCKED_FORM_EXACT_PATHS.has(cleanPath)) return true;
+      if (SHARE_ROOM_PATH_RE.test(cleanPath) || SHARE_CLUSTER_PATH_RE.test(cleanPath)) return true;
+      for (const prefix of BLOCKED_FORM_PREFIXES) {
+        if (cleanPath === prefix || cleanPath.startsWith(`${prefix}/`)) return true;
+      }
+      for (const seg of segs) {
+        if (seg === "." || seg === ".." || seg === "tidewave") return true;
+      }
+      return false;
+    };
+
+    const isBlockedFormActionPath = (pathname) => {
+      const raw = String(pathname || "").split("?")[0].split("#")[0];
+      if (!raw.startsWith("/") || raw.startsWith("//")) return true;
+      if (matchesBlockedFormPathNormalized(raw)) return true;
+      let current = raw;
+      let converged = false;
+      for (let pass = 0; pass < 4; pass++) {
+        let next;
+        try {
+          next = decodeURIComponent(current);
+        } catch {
+          return true;
+        }
+        if (matchesBlockedFormPathNormalized(next)) return true;
+        if (next === current) {
+          converged = true;
+          break;
+        }
+        current = next;
+      }
+      if (!converged) {
+        try {
+          if (decodeURIComponent(current) !== current) return true;
+        } catch {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const tagNameGetter =
+      typeof Element !== "undefined"
+        ? Object.getOwnPropertyDescriptor(Element.prototype, "tagName")?.get
+        : null;
+    const nativeGetAttr =
+      typeof Element !== "undefined" && typeof Element.prototype.getAttribute === "function"
+        ? Element.prototype.getAttribute
+        : null;
+    const nativeSetAttr =
+      typeof Element !== "undefined" && typeof Element.prototype.setAttribute === "function"
+        ? Element.prototype.setAttribute
+        : null;
+    const nativeHasAttr =
+      typeof Element !== "undefined" && typeof Element.prototype.hasAttribute === "function"
+        ? Element.prototype.hasAttribute
+        : null;
+    const nativeRemoveAttr =
+      typeof Element !== "undefined" && typeof Element.prototype.removeAttribute === "function"
+        ? Element.prototype.removeAttribute
+        : null;
+    const nativeAddEventListener =
+      typeof EventTarget !== "undefined" && typeof EventTarget.prototype.addEventListener === "function"
+        ? EventTarget.prototype.addEventListener
+        : null;
+    const nativeRemoveEventListener =
+      typeof EventTarget !== "undefined" && typeof EventTarget.prototype.removeEventListener === "function"
+        ? EventTarget.prototype.removeEventListener
+        : null;
+    const nativeDocQuerySelector =
+      typeof Document !== "undefined" && typeof Document.prototype.querySelector === "function"
+        ? Document.prototype.querySelector
+        : null;
+
+    const getFormAttr = (el, name) => {
+      if (!el) return null;
+      if (nativeGetAttr && typeof Element !== "undefined" && el instanceof Element) {
+        return nativeGetAttr.call(el, name);
+      }
+      return typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
+    };
+
+    const setFormAttr = (el, name, val) => {
+      if (!el) return;
+      if (nativeSetAttr && typeof Element !== "undefined" && el instanceof Element) {
+        nativeSetAttr.call(el, name, val);
+        return;
+      }
+      if (typeof el.setAttribute === "function") {
+        el.setAttribute(name, val);
+      }
+    };
+
+    const hasFormAttr = (el, name) => {
+      if (!el) return false;
+      if (nativeHasAttr && typeof Element !== "undefined" && el instanceof Element) {
+        return Boolean(nativeHasAttr.call(el, name));
+      }
+      if (typeof el.hasAttribute === "function") {
+        return Boolean(el.hasAttribute(name));
+      }
+      return getFormAttr(el, name) !== null;
+    };
+
+    const removeFormAttr = (el, name) => {
+      if (!el) return;
+      if (nativeRemoveAttr && typeof Element !== "undefined" && el instanceof Element) {
+        nativeRemoveAttr.call(el, name);
+        return;
+      }
+      if (typeof el.removeAttribute === "function") {
+        el.removeAttribute(name);
+      }
+    };
+
+    const addFormListener = (el, type, fn, opts) => {
+      if (!el) return;
+      if (nativeAddEventListener && typeof EventTarget !== "undefined" && el instanceof EventTarget) {
+        nativeAddEventListener.call(el, type, fn, opts);
+        return;
+      }
+      if (typeof el.addEventListener === "function") {
+        el.addEventListener(type, fn, opts);
+      }
+    };
+
+    const removeFormListener = (el, type, fn, opts) => {
+      if (!el) return;
+      if (
+        nativeRemoveEventListener &&
+        typeof EventTarget !== "undefined" &&
+        el instanceof EventTarget
+      ) {
+        nativeRemoveEventListener.call(el, type, fn, opts);
+        return;
+      }
+      if (typeof el.removeEventListener === "function") {
+        el.removeEventListener(type, fn, opts);
+      }
+    };
+
+    // Window bubble listener runs after element and document listeners and skips prevented or LiveView phx-submit forms
+    window.addEventListener(
+      "submit",
+      (ev) => {
+        if (!ev || ev.defaultPrevented) return;
+        const form = ev.target;
+        const isFormEl =
+          typeof HTMLFormElement !== "undefined"
+            ? form instanceof HTMLFormElement
+            : String(
+                tagNameGetter && typeof Element !== "undefined" && form instanceof Element
+                  ? tagNameGetter.call(form)
+                  : form?.tagName || ""
+              ).toUpperCase() === "FORM";
+        if (!form || !isFormEl) return;
+        if (hasFormAttr(form, "phx-submit") && !hasFormAttr(form, "phx-trigger-action")) return;
+
+        const submitter = ev.submitter || null;
+        const rawMethod = (
+          (submitter ? getFormAttr(submitter, "formmethod") : null) ||
+          getFormAttr(form, "method") ||
+          "get"
+        )
+          .trim()
+          .toLowerCase();
+        if (rawMethod === "dialog") return;
+
+        const submitterTarget = submitter
+          ? String(getFormAttr(submitter, "formtarget") || "").trim()
+          : "";
+        const formTarget = String(getFormAttr(form, "target") || "").trim();
+        let rawTarget = submitterTarget || formTarget;
+        if (!rawTarget) {
+          const baseEl =
+            nativeDocQuerySelector &&
+            typeof Document !== "undefined" &&
+            document instanceof Document
+              ? nativeDocQuerySelector.call(document, "base[target]")
+              : typeof document.querySelector === "function"
+                ? document.querySelector("base[target]")
+                : null;
+          rawTarget = String(getFormAttr(baseEl, "target") || "").trim();
+        }
+        rawTarget = rawTarget.toLowerCase();
+        if (rawTarget && rawTarget !== "_self") return;
+
+        const useSubmitterAction = Boolean(submitter && hasFormAttr(submitter, "formaction"));
+        const rawAction = useSubmitterAction
+          ? getFormAttr(submitter, "formaction")
+          : getFormAttr(form, "action");
+        if (rawAction !== null && CTRL_CHAR_RE.test(String(rawAction))) return;
+
+        const trimmedAction = rawAction === null ? "" : String(rawAction).trim();
+        let resolved;
+        try {
+          if (!trimmedAction) {
+            resolved = new URL(window.location.href);
+          } else {
+            const baseHref =
+              typeof document.baseURI === "string" && document.baseURI
+                ? document.baseURI
+                : window.location.href;
+            resolved = new URL(trimmedAction, baseHref);
+          }
+        } catch {
+          return;
+        }
+
+        if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return;
+        if (resolved.origin !== window.location.origin) return;
+        if (resolved.username || resolved.password) return;
+        if (!resolved.pathname.startsWith("/") || resolved.pathname.startsWith("//")) return;
+        if (resolved.searchParams.has("__dbg")) return;
+        const existingVmParams = resolved.searchParams.getAll("__vm");
+        if (existingVmParams.length > 0) {
+          const inheritedOwnVm4000ForGet =
+            rawMethod !== "post" &&
+            !trimmedAction &&
+            existingVmParams.every((v) => v === "4000");
+          if (!inheritedOwnVm4000ForGet) return;
+        }
+        if (isBlockedFormActionPath(resolved.pathname)) return;
+
+        const rawHostToken = getHostToken();
+        const safeHostToken =
+          typeof rawHostToken === "string" && SAFE_TOKEN_RE.test(rawHostToken)
+            ? rawHostToken
+            : null;
+        const existingHostParams = resolved.searchParams.getAll("__host");
+        if (
+          existingHostParams.length > 0 &&
+          (!safeHostToken || existingHostParams.some((v) => v !== safeHostToken))
+        ) {
+          return;
+        }
+
+        if (rawMethod === "post") {
+          resolved.searchParams.set("__vm", "4000");
+          if (safeHostToken) {
+            resolved.searchParams.set("__host", safeHostToken);
+          }
+          const safePathname = "/" + resolved.pathname.replace(/^\/+/, "");
+          const taggedUrl = resolved.origin + safePathname + resolved.search + resolved.hash;
+          const targetEl = useSubmitterAction ? submitter : form;
+          const attrName = useSubmitterAction ? "formaction" : "action";
+          const hadAttr = hasFormAttr(targetEl, attrName);
+          const prevAttr = hadAttr ? getFormAttr(targetEl, attrName) : null;
+          setFormAttr(targetEl, attrName, taggedUrl);
+          setTimeout(() => {
+            try {
+              if (getFormAttr(targetEl, attrName) === taggedUrl) {
+                if (hadAttr) {
+                  setFormAttr(targetEl, attrName, prevAttr);
+                } else {
+                  removeFormAttr(targetEl, attrName);
+                }
+              }
+            } catch {}
+          }, 0);
+          return;
+        }
+
+        // GET and default-method forms serialize FormData into the query string, so inject via formdata event without mutating action
+        const canAttachFormData =
+          (nativeAddEventListener && typeof EventTarget !== "undefined" && form instanceof EventTarget) ||
+          typeof form.addEventListener === "function";
+        if (canAttachFormData) {
+          const onFormData = (fe) => {
+            try {
+              const fd = fe && fe.formData;
+              if (!fd || typeof fd.has !== "function" || typeof fd.set !== "function") return;
+              if (fd.has("__vm") || fd.has("__dbg")) return;
+              if (fd.has("__host")) {
+                const existingFdHosts =
+                  typeof fd.getAll === "function" ? fd.getAll("__host") : [fd.get?.("__host")];
+                if (!safeHostToken || existingFdHosts.some((v) => v !== safeHostToken)) {
+                  return;
+                }
+              }
+              fd.set("__vm", "4000");
+              if (safeHostToken) {
+                fd.set("__host", safeHostToken);
+              }
+            } catch {}
+          };
+          addFormListener(form, "formdata", onFormData, { once: true });
+          setTimeout(() => {
+            try {
+              removeFormListener(form, "formdata", onFormData);
+            } catch {}
+          }, 0);
+        }
+      },
+      false
+    );
   }
 })();

@@ -462,6 +462,7 @@ let currentOpfsWorkspaceGen = 0;
 let currentOpfsInitOnlyPromise = Promise.resolve();
 let currentOpfsInitOnlyGen = 0;
 let opfsWorkspaceInitDone = false;
+let opfsWorkspaceInitSettled = false;
 let activeVmState = null; // { vm, initDone }
 let activeTeardownPromise = null;
 let teardownVm = null;
@@ -1016,12 +1017,14 @@ function attachPreviewRouteObserver(frameEl) {
   }
 }
 
+let previewInitialLoadGen = 0;
+
 previewFrame?.addEventListener("load", () => {
   applyGuestOverscrollGuard(previewFrame);
   attachPreviewRouteObserver(previewFrame);
-  if (previewBootPhase === "loading" && vm && !isPreviewFrameLoadedDocumentBlank()) {
-    hidePreviewBootOverlay();
-  }
+  if (!vm || isPreviewFrameLoadedDocumentBlank()) return;
+  if (previewBootPhase === "loading") hidePreviewBootOverlay();
+  previewInitialLoadGen = bootGen;
 });
 debuggerFrame?.addEventListener("load", () => applyGuestOverscrollGuard(debuggerFrame));
 
@@ -1038,6 +1041,54 @@ function reloadPreviewFramePreservingPath() {
   } catch {}
   previewPendingNavKind = "reload";
   navigatePreviewFrame(buildGuestRouteUrl(4000, previewHistory.current(), { _t: Date.now() }));
+}
+
+function isPreviewShowingPlugDebuggerAction(frameEl = previewFrame) {
+  if (!frameEl) return false;
+  try {
+    const doc = frameEl.contentDocument;
+    if (!doc || typeof doc.querySelector !== "function") return false;
+    return Boolean(doc.querySelector('form[action*="/__plug__/debugger/action"]'));
+  } catch {
+    return false;
+  }
+}
+
+function refreshStalePlugDebuggerPreviewIfNeeded(expectedGen, expectedVm) {
+  if (!previewFrame || expectedGen !== bootGen || vm !== expectedVm) return false;
+  if (isPreviewShowingPlugDebuggerAction(previewFrame)) {
+    logVm("[security] Reloading stale Plug.Debugger preview after session secret rotation");
+    reloadPreviewFramePreservingPath();
+    return true;
+  }
+  let readyState = "";
+  try {
+    readyState = String(previewFrame.contentDocument?.readyState || "");
+  } catch {
+    readyState = "";
+  }
+  const docLoading =
+    previewInitialLoadGen !== expectedGen ||
+    isPreviewFrameLoadedDocumentBlank() ||
+    readyState !== "complete";
+  if (docLoading) {
+    const onPreviewLoad = () => {
+      if (expectedGen !== bootGen || vm !== expectedVm) {
+        previewFrame.removeEventListener("load", onPreviewLoad);
+        return;
+      }
+      if (isPreviewFrameLoadedDocumentBlank()) {
+        return;
+      }
+      previewFrame.removeEventListener("load", onPreviewLoad);
+      if (isPreviewShowingPlugDebuggerAction(previewFrame)) {
+        logVm("[security] Reloading stale Plug.Debugger preview after session secret rotation");
+        reloadPreviewFramePreservingPath();
+      }
+    };
+    previewFrame.addEventListener("load", onPreviewLoad);
+  }
+  return false;
 }
 
 let nextLdCtxId = 1;
@@ -1708,6 +1759,7 @@ let workspaceDbVm = null;
 let dbViewerInstance = null;
 let dbViewerPromise = null;
 let dbViewerFirstRefreshDone = false;
+let dbViewerDeferredRefreshGen = 0;
 let envPanelInstance = null;
 let envPanelPromise = null;
 let terminalModulePromise = null;
@@ -4114,8 +4166,34 @@ function handleEnvPanelVisibility(visible) {
 
 // ---- Lazy Database Explorer Panel ----
 
+function scheduleDeferredDatabaseRefresh(expectedGen = bootGen) {
+  if (!expectedGen || dbViewerDeferredRefreshGen === expectedGen) return;
+  dbViewerDeferredRefreshGen = expectedGen;
+  void (async () => {
+    try {
+      await waitForOpfsWorkspaceReady(expectedGen);
+    } catch {
+      return;
+    } finally {
+      if (dbViewerDeferredRefreshGen === expectedGen) {
+        dbViewerDeferredRefreshGen = 0;
+      }
+    }
+    if (expectedGen !== bootGen || !vm || !opfsWorkspaceInitSettled) return;
+    if (!dbViewerInstance) return;
+    if (!(dock?.isPanelVisible("database") ?? false)) return;
+    const wasVisible = Boolean(dbViewerInstance.getState?.().visible);
+    dbViewerInstance.setVisible(true);
+    dbViewerFirstRefreshDone = true;
+    if (wasVisible) {
+      dbViewerInstance.refresh().catch(() => {});
+    }
+  })();
+}
+
 async function ensureDatabaseViewerMounted(triggerRefresh = false) {
   if (!panelDatabaseEl) return null;
+  const myGen = bootGen;
   if (!dbViewerInstance) {
     if (!dbViewerPromise) {
       dbViewerPromise = import("/db_viewer.js")
@@ -4126,7 +4204,7 @@ async function ensureDatabaseViewerMounted(triggerRefresh = false) {
             onDeleteDb: () => handleDeleteDatabase(),
             onLog: (line) => logVm(line),
           });
-          dbViewerInstance.setVisible(dock?.isPanelVisible("database") ?? false);
+          dbViewerInstance.setVisible(false);
           return dbViewerInstance;
         })
         .catch((err) => {
@@ -4137,7 +4215,26 @@ async function ensureDatabaseViewerMounted(triggerRefresh = false) {
     }
     await dbViewerPromise;
   }
-  if (triggerRefresh && dbViewerInstance && vm) {
+  if (!dbViewerInstance || myGen !== bootGen) return dbViewerInstance;
+  const isVisible = dock?.isPanelVisible("database") ?? false;
+  if ((!vm || !opfsWorkspaceInitSettled) && previewBootPhase !== "error") {
+    // Keep viewer in loading state without hitting Tidewave until OPFS init settles
+    dbViewerInstance.setVisible(false);
+    if (vm && (triggerRefresh || isVisible)) {
+      scheduleDeferredDatabaseRefresh(myGen);
+    }
+    return dbViewerInstance;
+  }
+  if (isVisible) {
+    const wasVisible = Boolean(dbViewerInstance.getState?.().visible);
+    dbViewerInstance.setVisible(true);
+    if (!wasVisible) {
+      dbViewerFirstRefreshDone = true;
+    } else if (triggerRefresh) {
+      dbViewerFirstRefreshDone = true;
+      dbViewerInstance.refresh().catch(() => {});
+    }
+  } else if (triggerRefresh) {
     dbViewerFirstRefreshDone = true;
     dbViewerInstance.refresh().catch(() => {});
   }
@@ -4146,11 +4243,23 @@ async function ensureDatabaseViewerMounted(triggerRefresh = false) {
 
 function handleDatabasePanelVisibility(visible) {
   if (visible) {
-    void ensureDatabaseViewerMounted(!dbViewerFirstRefreshDone)
+    const myGen = bootGen;
+    void ensureDatabaseViewerMounted(false)
       .then((viewer) => {
         if (!viewer) return;
+        if (myGen !== bootGen || !(dock?.isPanelVisible("database") ?? false)) return;
+        if ((!vm || !opfsWorkspaceInitSettled) && previewBootPhase !== "error") {
+          viewer.setVisible(false);
+          if (vm) {
+            scheduleDeferredDatabaseRefresh(myGen);
+          }
+          return;
+        }
+        const wasVisible = Boolean(viewer.getState?.().visible);
         viewer.setVisible(true);
-        if (!dbViewerFirstRefreshDone && vm) {
+        if (!wasVisible) {
+          dbViewerFirstRefreshDone = true;
+        } else if (!dbViewerFirstRefreshDone) {
           dbViewerFirstRefreshDone = true;
           viewer.refresh().catch(() => {});
         }
@@ -4528,7 +4637,7 @@ dock = createDockLayout({
       closable: true,
       defaultPlacement: { anchorPanelId: "preview", position: "center" },
       onActivate: () => {
-        void ensureDatabaseViewerMounted(!dbViewerFirstRefreshDone).catch(() => {});
+        void ensureDatabaseViewerMounted(false).catch(() => {});
       },
       onVisibilityChange: (visible) => {
         handleDatabasePanelVisibility(visible);
@@ -6537,8 +6646,12 @@ async function teardownActiveVm({ skipOpfsFlush = false } = {}) {
     vm = null;
     activeVmState = null;
     opfsWorkspaceInitDone = false;
+    opfsWorkspaceInitSettled = false;
+    previewInitialLoadGen = 0;
     currentOpfsWorkspaceTask = Promise.resolve();
     currentOpfsInitOnlyPromise = Promise.resolve();
+    dbViewerInstance?.setVisible(false);
+    dbViewerDeferredRefreshGen = 0;
     p2pHostInstance?.setVm(null);
     clusterManagerInstance?.setLocalPgProvider?.({ active: false });
     clusterManagerInstance?.setVm(null);
@@ -7260,6 +7373,8 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   currentOpfsInitOnlyPromise = Promise.resolve();
   currentOpfsInitOnlyGen = myGen;
   opfsWorkspaceInitDone = false;
+  opfsWorkspaceInitSettled = false;
+  previewInitialLoadGen = 0;
 
   annotatorInstance?.clear();
   activeMount = null;
@@ -7277,8 +7392,10 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   if (prevSavedDockLayout && pendingReopenFilePaths && pendingReopenFilePaths.length > 0) {
     writePref(DOCK_STORAGE_KEY, prevSavedDockLayout);
   }
+  dbViewerInstance?.setVisible(false);
   dbViewerInstance?.resetSession();
   dbViewerFirstRefreshDone = false;
+  dbViewerDeferredRefreshGen = 0;
   lastDbInfo = {
     ...lastDbInfo,
     engine: "sqlite",
@@ -7488,6 +7605,8 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   );
 
   let rawSnap = null;
+  let resolveOpfsInitOnly = null;
+  let opfsInitTaskStarted = false;
 
   try {
     if (myGen !== bootGen || bootSignal.aborted) return;
@@ -7816,6 +7935,11 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
 
     vm = nextVm;
     activeVmState = { vm: nextVm, initDone: false };
+    const opfsInitOnlyPromise = new Promise((resolve) => {
+      resolveOpfsInitOnly = resolve;
+    });
+    currentOpfsInitOnlyPromise = opfsInitOnlyPromise;
+    currentOpfsInitOnlyGen = myGen;
     previewPendingNavKind = null;
     previewHistory.reset("/");
     syncPreviewAddressBarUi({ forceInput: true });
@@ -7900,6 +8024,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       });
       // Rotate per-session entropy & DemoWeb.Endpoint secret_key_base BEFORE initial :4000 paint (~35ms, 800ms cap)
       let prePaintEntropyOk = false;
+      let prePaintSecretRotated = false;
       let prePaintEntropyPromise = null;
       if (sessionEntropy.entropyB64 || sessionEntropy.secretKeyBase) {
         prePaintEntropyPromise = (async () => {
@@ -7914,12 +8039,14 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
           prePaintEntropyPromise,
           new Promise((r) => setTimeout(() => r(null), 800)),
         ]);
+        prePaintSecretRotated = Boolean(earlyRes && earlyRes.secretRotated);
         prePaintEntropyOk = Boolean(
           earlyRes && earlyRes.kernelMixed && earlyRes.beamReseeded && earlyRes.secretRotated
         );
       }
       if (myGen !== bootGen || vm !== nextVm) return;
       nextVm.__phxPrePaintEntropyDone = prePaintEntropyOk;
+      nextVm.__phxPrePaintSecretRotated = prePaintSecretRotated;
       nextVm.__phxPrePaintEntropyPromise = prePaintEntropyPromise;
       setPreviewBootState({
         title: "Loading LiveView preview...",
@@ -7961,15 +8088,10 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     }
 
     // Q2: Mount /data + OPFS workspace restore, file tree hydrate, memory probe, and URL import IN PARALLEL in background
-    let resolveOpfsInitOnly = null;
-    const opfsInitOnlyPromise = new Promise((resolve) => {
-      resolveOpfsInitOnly = resolve;
-    });
-    currentOpfsInitOnlyPromise = opfsInitOnlyPromise;
-    currentOpfsInitOnlyGen = myGen;
-
+    opfsInitTaskStarted = true;
     const opfsWorkspaceTask = (async () => {
       let initRes = null;
+      let lateSecretRotated = false;
       try {
         await execInVm(`
           set -e
@@ -8013,6 +8135,9 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
               };
             }
           }
+          if (!nextVm.__phxPrePaintSecretRotated && entropyRes?.secretRotated) {
+            lateSecretRotated = true;
+          }
           if ((!entropyRes?.beamReseeded || !entropyRes?.secretRotated || !entropyRes?.kernelMixed) && myGen === bootGen) {
             logVm("[security] BEAM session entropy rotation deferred until Phoenix restart");
           }
@@ -8053,14 +8178,35 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         if (err?.code === "WORKSPACE_DISPOSED" || myGen !== bootGen) return;
         logVm(`OPFS workspace warning (${err.message})`);
       } finally {
+        if (myGen === bootGen && vm === nextVm) opfsWorkspaceInitSettled = true;
         resolveOpfsInitOnly?.();
-        // Rebind terminals strictly AFTER /data mount & /tmp/phx_env.sh creation
+        // Rebind terminals AFTER /data mount & /tmp/phx_env.sh
         if (myGen === bootGen && vm === nextVm) {
           rebindAllTerminals({ forceRespawn: true });
+          if (
+            dock?.isPanelVisible("database") &&
+            dbViewerInstance &&
+            !dbViewerFirstRefreshDone &&
+            !dbViewerInstance.getState?.().visible
+          ) {
+            scheduleDeferredDatabaseRefresh(myGen);
+          }
         }
       }
 
       if (myGen !== bootGen || vm !== nextVm) return;
+
+      // Refresh stale Plug.Debugger 503 page if secret_key_base rotated after the preboot 800ms cap
+      if (
+        lateSecretRotated &&
+        !usePgPreboot &&
+        !initRes?.isNonPhoenixRepo &&
+        !initRes?.needsRecompile &&
+        !initRes?.needsRestart &&
+        !(initRes?.restoredExisting || initRes?.dbRebound)
+      ) {
+        refreshStalePlugDebuggerPreviewIfNeeded(myGen, nextVm);
+      }
 
       // On PG preboot hot-rebind, reveal :4000 immediately once initOpfsWorkspace completes
       // instead of blocking behind file-tree and dock restoration.
@@ -8119,6 +8265,15 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         logVm(`[repo] ${nonPhxMsg}`);
         addAgentLog("status", nonPhxMsg);
         await openOrFocusTerminal().catch(() => {});
+        if (
+          myGen === bootGen &&
+          vm === nextVm &&
+          dock?.isPanelVisible("database") &&
+          (!dbViewerFirstRefreshDone || !dbViewerInstance?.getState?.().visible) &&
+          dbViewerDeferredRefreshGen !== myGen
+        ) {
+          void ensureDatabaseViewerMounted(true).catch(() => {});
+        }
       } else if (initRes?.needsRecompile || initRes?.needsRestart) {
         const fetchDeps = Boolean(initRes.mixExsChanged && initRes.needsRecompile);
         const needCompile = initRes.appBuildCached
@@ -8132,7 +8287,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
           skipWaitWorkspaceInit: true,
         });
         if (myGen !== bootGen || vm !== nextVm) return;
-        if (dock?.isPanelVisible("database") && !dbViewerInstance) {
+        if (dock?.isPanelVisible("database")) {
           void ensureDatabaseViewerMounted(true).catch(() => {});
         }
       } else if (initRes?.restoredExisting || initRes?.dbRebound) {
@@ -8160,7 +8315,13 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
           navigatePreviewFrame(buildGuestFrameUrl(4000, { _t: Date.now() }));
           handlePhoenixServerState("ready", "Ready");
         }
-        if (myGen === bootGen && vm === nextVm && dock?.isPanelVisible("database")) {
+        if (
+          myGen === bootGen &&
+          vm === nextVm &&
+          dock?.isPanelVisible("database") &&
+          (!dbViewerFirstRefreshDone || !dbViewerInstance?.getState?.().visible) &&
+          dbViewerDeferredRefreshGen !== myGen
+        ) {
           void ensureDatabaseViewerMounted(true).catch(() => {});
         }
       }
@@ -8225,6 +8386,17 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     setStatus(`Boot failed (${err.message})`, "err", "Boot failed");
     showPreviewBootError(formatFriendlyBootError(err));
     logVm(`BOOT ERROR (${err.stack || err.message})`);
+    if (myGen === bootGen && dock?.isPanelVisible("database") && dbViewerInstance) {
+      const wasDbVisible = Boolean(dbViewerInstance.getState?.().visible);
+      dbViewerInstance.setVisible(true);
+      if (wasDbVisible) {
+        void dbViewerInstance.refresh();
+      }
+    }
+  } finally {
+    if (!opfsInitTaskStarted) {
+      resolveOpfsInitOnly?.();
+    }
   }
 }
 
