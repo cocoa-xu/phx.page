@@ -88,6 +88,34 @@ export const DEFAULT_ICE_SERVERS = [
 
 const utf8Encoder = new TextEncoder();
 
+const CLUSTER_BASE_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function parseClusterSubdomainBaseHost(val) {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 220 || !CLUSTER_BASE_HOST_RE.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function hasClusterSubdomainBaseHostConfig(env) {
+  return (
+    typeof env?.CLUSTER_SUBDOMAIN_BASE_HOST === "string" &&
+    env.CLUSTER_SUBDOMAIN_BASE_HOST.trim().length > 0
+  );
+}
+
+export function isAllowedClusterViewerSubdomainOrigin(rawOrigin, clusterId, env) {
+  if (typeof rawOrigin !== "string" || typeof clusterId !== "string") return false;
+  if (!CLUSTER_ID_RE.test(clusterId)) return false;
+  const baseHost = parseClusterSubdomainBaseHost(env?.CLUSTER_SUBDOMAIN_BASE_HOST);
+  if (!baseHost) return false;
+  // Require exact canonical lowercase origin string without port, path, userinfo, or extra labels.
+  return rawOrigin.trim() === `https://${clusterId}.${baseHost}`;
+}
+
 export function parseCsvSet(val, fallback = []) {
   const raw = typeof val === "string" ? val : "";
   const items = raw
@@ -1086,13 +1114,25 @@ function resolveCtxNow(ctx, deps = null) {
   return Date.now();
 }
 
-function parseSignalRoute(url, env, origin, baseHeaders = { "X-Robots-Tag": "noindex, nofollow" }) {
+function parseSignalRoute(
+  url,
+  env,
+  rawOrigin,
+  baseHeaders = { "X-Robots-Tag": "noindex, nofollow" }
+) {
+  const origin = typeof rawOrigin === "string" ? rawOrigin.trim().toLowerCase() : "";
   const hasRoom = url.searchParams.has("room");
   const hasCluster = url.searchParams.has("cluster");
   const hasEnroll = url.searchParams.has("enroll");
   const modeCount = (hasRoom ? 1 : 0) + (hasCluster ? 1 : 0) + (hasEnroll ? 1 : 0);
 
-  if (modeCount > 1) {
+  if (
+    modeCount > 1 ||
+    url.searchParams.getAll("room").length > 1 ||
+    url.searchParams.getAll("cluster").length > 1 ||
+    url.searchParams.getAll("enroll").length > 1 ||
+    url.searchParams.getAll("role").length > 1
+  ) {
     return {
       ok: false,
       response: new Response("Conflicting signaling query parameters", {
@@ -1130,6 +1170,16 @@ function parseSignalRoute(url, env, origin, baseHeaders = { "X-Robots-Tag": "noi
         return {
           ok: false,
           response: new Response("Forbidden host origin", {
+            status: 403,
+            headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+          }),
+        };
+      }
+    } else if (hasClusterSubdomainBaseHostConfig(env)) {
+      if (!isAllowedClusterViewerSubdomainOrigin(rawOrigin, clusterId, env)) {
+        return {
+          ok: false,
+          response: new Response("Forbidden origin", {
             status: 403,
             headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
           }),
@@ -1211,6 +1261,36 @@ function parseSignalRoute(url, env, origin, baseHeaders = { "X-Robots-Tag": "noi
   return { ok: true, mode: "room", roomId, roleHint, doName: roomId };
 }
 
+export function isAllowedSignalOrigin(url, env, rawOrigin) {
+  const trimmedOrigin = typeof rawOrigin === "string" ? rawOrigin.trim() : "";
+  if (!trimmedOrigin) return false;
+  const originLower = trimmedOrigin.toLowerCase();
+  const allowedOrigins = parseCsvSet(env?.ALLOWED_ORIGINS, DEFAULT_ALLOWED_ORIGINS);
+  const useSubdomainClusterLock = hasClusterSubdomainBaseHostConfig(env);
+
+  if (!useSubdomainClusterLock) {
+    return allowedOrigins.has(originLower);
+  }
+
+  const hasRoom = url.searchParams.has("room");
+  const hasCluster = url.searchParams.has("cluster");
+  const hasEnroll = url.searchParams.has("enroll");
+  const clusterParams = url.searchParams.getAll("cluster");
+  const roleParams = url.searchParams.getAll("role");
+  const rawRole = roleParams.length === 1 ? roleParams[0].trim().toLowerCase() : "";
+
+  if (hasCluster && !hasRoom && !hasEnroll && roleParams.length === 1 && rawRole === "viewer") {
+    if (clusterParams.length !== 1) return false;
+    const rawClusterId = clusterParams[0];
+    if (!CLUSTER_ID_RE.test(rawClusterId)) return false;
+    // When CLUSTER_SUBDOMAIN_BASE_HOST is configured, cluster viewers MUST use
+    // their exact cluster-bound subdomain origin and NEVER ALLOWED_ORIGINS.
+    return isAllowedClusterViewerSubdomainOrigin(trimmedOrigin, rawClusterId, env);
+  }
+
+  return allowedOrigins.has(originLower);
+}
+
 async function schedulePendingAlarmIfNeeded(ctx, now, delayMs) {
   if (typeof ctx?.storage?.setAlarm !== "function") return;
   try {
@@ -1243,16 +1323,16 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
   }
 
   const url = new URL(request.url);
-  const allowedOrigins = parseCsvSet(env?.ALLOWED_ORIGINS, DEFAULT_ALLOWED_ORIGINS);
-  const origin = (request.headers.get("Origin") || "").trim().toLowerCase();
-  if (!origin || !allowedOrigins.has(origin)) {
+  const rawOrigin = (request.headers.get("Origin") || "").trim();
+  const origin = rawOrigin.toLowerCase();
+  if (!isAllowedSignalOrigin(url, env, rawOrigin)) {
     return new Response("Forbidden origin", {
       status: 403,
       headers: { "X-Robots-Tag": "noindex, nofollow" },
     });
   }
 
-  const route = parseSignalRoute(url, env, origin);
+  const route = parseSignalRoute(url, env, rawOrigin);
   if (!route.ok) {
     return route.response;
   }
@@ -2325,6 +2405,18 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
         message: "Socket role query parameter does not allow viewer join",
       });
       markClosedAndClose(ctx, ws, 1008, "Role mismatch", { now });
+      return;
+    }
+    if (
+      hasClusterSubdomainBaseHostConfig(env) &&
+      !isAllowedClusterViewerSubdomainOrigin(att.origin, clusterId, env)
+    ) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "forbidden_origin",
+        message: "Origin is not allowed to join this cluster as a viewer",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Forbidden viewer origin", { now });
       return;
     }
     if (typeof att.connectedAt === "number" && now - att.connectedAt > CLUSTER_AUTH_TIMEOUT_MS) {
@@ -3463,16 +3555,15 @@ export async function handleWorkerFetch(request, env) {
     });
   }
 
-  const allowedOrigins = parseCsvSet(env?.ALLOWED_ORIGINS, DEFAULT_ALLOWED_ORIGINS);
-  const origin = (request.headers.get("Origin") || "").trim().toLowerCase();
-  if (!origin || !allowedOrigins.has(origin)) {
+  const rawOrigin = (request.headers.get("Origin") || "").trim();
+  if (!isAllowedSignalOrigin(url, env, rawOrigin)) {
     return new Response("Forbidden origin", {
       status: 403,
       headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
     });
   }
 
-  const route = parseSignalRoute(url, env, origin, baseHeaders);
+  const route = parseSignalRoute(url, env, rawOrigin, baseHeaders);
   if (!route.ok) {
     return route.response;
   }

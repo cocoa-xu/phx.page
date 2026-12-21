@@ -6961,5 +6961,112 @@ await runTest("19.8 Delta Security & Correctness Regressions (NEW-H1, NEW-M1..M5
   }
 });
 
+await runTest("19.9 Wildcard phx.direct subdomain share URL emission, parsing, and fail-closed validation", async () => {
+  const cid = clusterRoot.clusterId;
+  const otherCid = otherRoot.clusterId;
+  const key = clusterRoot.viewerKey;
+
+  // 1. parseClusterShareLocation with clusterShareBaseHost: "phx.direct"
+  assert.deepEqual(
+    cryptoCore.parseClusterShareLocation(`https://${cid}.phx.direct/#k=${key}`, {
+      clusterShareBaseHost: "phx.direct",
+    }),
+    {
+      mode: "cluster",
+      clusterId: cid,
+      roomId: "",
+      viewerKey: key,
+      requestedVariant: null,
+      urlStyle: "subdomain",
+    }
+  );
+  assert.deepEqual(
+    cryptoCore.parseClusterShareLocation(`https://${cid}.phx.direct/?variant=green#k=${key}`, {
+      clusterShareBaseHost: "phx.direct",
+    }),
+    {
+      mode: "cluster",
+      clusterId: cid,
+      roomId: "",
+      viewerKey: key,
+      requestedVariant: "green",
+      urlStyle: "subdomain",
+    }
+  );
+
+  // Subdomain mismatch, multi-level, apex, and /s/ or /c/ paths on phx.direct all fail closed
+  for (const badUrl of [
+    `https://${cid}.phx.direct/?cluster=${otherCid}#k=${key}`,
+    `https://${cid}.phx.direct/c/${cid}#k=${key}`,
+    `https://${cid}.phx.direct/s/room_abc123456789#k=${key}`,
+    `https://evil.${cid}.phx.direct/#k=${key}`,
+    `https://${cid}.evil.phx.direct/#k=${key}`,
+    `https://phx.direct/#k=${key}`,
+    `https://www.phx.direct/#k=${key}`,
+  ]) {
+    const parsed = cryptoCore.parseClusterShareLocation(badUrl, { clusterShareBaseHost: "phx.direct" });
+    assert.equal(parsed.clusterId, "", `Expected empty clusterId for ${badUrl}`);
+    assert.equal(parsed.roomId, "", `Expected empty roomId for ${badUrl}`);
+  }
+
+  // Non-phx.direct hosts keep /s/<roomId> and staging /c/<clusterId> intact
+  assert.equal(
+    cryptoCore.parseClusterShareLocation("https://live.phx.page/s/room_abc123456789#k=roomSecret1234567890", {
+      clusterShareBaseHost: "phx.direct",
+    }).roomId,
+    "room_abc123456789"
+  );
+  assert.equal(
+    cryptoCore.parseClusterShareLocation(`https://live-staging.phx.page/c/${cid}#k=${key}`, {
+      clusterShareBaseHost: "phx.direct",
+    }).clusterId,
+    cid
+  );
+
+  // 2. createClusterManager emits https://<clusterId>.phx.direct/#k=<viewerKey> when clusterShareBaseHost is valid
+  const prodStore = createClusterStore({ forceMemory: true });
+  const prodMgr = createClusterManager({
+    store: prodStore,
+    signalUrl: "wss://signal.phx.page/__signal",
+    shareOrigin: "https://live.phx.page",
+    clusterShareBaseHost: "phx.direct",
+  });
+  await prodMgr.init();
+  const created = await prodMgr.createCluster({ name: "Prod Subdomain", label: "web-1" });
+  const activeShareUrl = prodMgr.getState().activeCluster.shareUrl;
+  const expectedPrefix = `https://${created.clusterId}.phx.direct/#k=`;
+  assert.ok(activeShareUrl.startsWith(expectedPrefix), `Expected ${activeShareUrl} to start with ${expectedPrefix}`);
+  assert.equal(prodMgr.getClusterShareUrl(created.clusterId), activeShareUrl);
+  assert.equal(
+    prodMgr.getClusterShareUrl(created.clusterId, { variant: "canary" }),
+    `https://${created.clusterId}.phx.direct/?variant=canary#k=${created.viewerKey}`
+  );
+  const rotated = await prodMgr.rotateViewerKey(created.clusterId);
+  assert.equal(rotated.shareUrl, `https://${created.clusterId}.phx.direct/#k=${rotated.viewerKey}`);
+  assert.equal(prodMgr.getState().activeCluster.shareUrl, rotated.shareUrl);
+  prodMgr.destroy();
+
+  // 3. Invalid or blank clusterShareBaseHost falls back cleanly to shareOrigin/c/<clusterId>
+  for (const invalidHost of ["", "*.phx.direct", "https://phx.direct", "localhost", "phx.direct:8443"]) {
+    const fbStore = createClusterStore({ forceMemory: true });
+    const fbMgr = createClusterManager({
+      store: fbStore,
+      signalUrl: "wss://signal-staging.phx.page/__signal",
+      shareOrigin: "https://live-staging.phx.page",
+      clusterShareBaseHost: invalidHost,
+    });
+    await fbMgr.init();
+    const rec = await fbMgr.createCluster({ name: "Fallback Cluster", label: "web-1" });
+    const expectedPathUrl = `https://live-staging.phx.page/c/${rec.clusterId}#k=${rec.viewerKey}`;
+    assert.equal(
+      fbMgr.getState().activeCluster.shareUrl,
+      expectedPathUrl,
+      `Expected path fallback for invalid clusterShareBaseHost=${JSON.stringify(invalidHost)}`
+    );
+    assert.equal(fbMgr.getClusterShareUrl(rec.clusterId), expectedPathUrl);
+    fbMgr.destroy();
+  }
+});
+
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);
 if (failed > 0) process.exit(1);

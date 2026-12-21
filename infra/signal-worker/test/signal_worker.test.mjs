@@ -29,6 +29,8 @@ import {
   handleRoomFetch,
   handleRoomMessage,
   handleWorkerFetch,
+  isAllowedClusterViewerSubdomainOrigin,
+  parseClusterSubdomainBaseHost,
 } from "../src/protocol.js";
 import {
   getEffectiveNodeVariant,
@@ -2283,4 +2285,199 @@ test("dynamic routingPolicy.payload.nodeSlots validates cleanly and moves live n
   assert.equal(v1.serverWs.sent.at(-1).failedNodeId, web1.nodeId);
   assert.equal(v2.serverWs.closed, false);
   assert.equal(vGreen.serverWs.closed, false);
+});
+
+test("CLUSTER_SUBDOMAIN_BASE_HOST locks prod cluster viewers exclusively to https://<clusterId>.phx.direct", async () => {
+  const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const otherFx = makeTestClusterFixture(T0 + 1);
+  const clusterId = fx.root.clusterId;
+  const otherClusterId = otherFx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+  const enrollGen = generateEnrollmentSecret();
+
+  // 1. Direct helper checks
+  assert.equal(parseClusterSubdomainBaseHost("phx.direct"), "phx.direct");
+  assert.equal(parseClusterSubdomainBaseHost("  PHX.DIRECT  "), "phx.direct");
+  assert.equal(parseClusterSubdomainBaseHost(""), null);
+  assert.equal(parseClusterSubdomainBaseHost("*.phx.direct"), null);
+  assert.equal(parseClusterSubdomainBaseHost("https://phx.direct"), null);
+  assert.equal(parseClusterSubdomainBaseHost("localhost"), null);
+  assert.equal(parseClusterSubdomainBaseHost("phx.direct:443"), null);
+
+  const prodEnv = {
+    ALLOWED_ORIGINS: "https://phx.page,https://live.phx.page",
+    HOST_ALLOWED_ORIGINS: "https://phx.page",
+    CLUSTER_SUBDOMAIN_BASE_HOST: "phx.direct",
+  };
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://${clusterId}.phx.direct`, clusterId, prodEnv), true);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://${otherClusterId}.phx.direct`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://${clusterId.toUpperCase()}.phx.direct`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://${clusterId}.PHX.DIRECT`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`http://${clusterId}.phx.direct`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://${clusterId}.phx.direct:8443`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://${clusterId}.phx.direct/`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://evil.${clusterId}.phx.direct`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin(`https://user@${clusterId}.phx.direct`, clusterId, prodEnv), false);
+  assert.equal(isAllowedClusterViewerSubdomainOrigin("https://phx.direct", clusterId, prodEnv), false);
+
+  // 2. Full worker and DO harness in prod subdomain mode
+  const h = createHarness(prodEnv, null, { startTime: T0 });
+  const control = fx.createNode({ label: "ctrl-1", role: "control", variant: "blue" });
+  await authClusterNode(h, clusterId, control, {
+    serveWeb: true,
+    viewerKnockHash,
+    origin: "https://phx.page",
+  });
+
+  // Exact matching subdomain origin succeeds for ?cluster=<id>&role=viewer and joins cluster
+  const okViewer = await h.connect({
+    clusterId,
+    role: "viewer",
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  assert.equal(okViewer.res.status, 101);
+  await h.send(okViewer.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.equal(okViewer.serverWs.sent.at(-1).type, "cluster-joined");
+  assert.equal(okViewer.serverWs.sent.at(-1).targetNodeId, control.nodeId);
+
+  // Different cluster subdomain origin is 403 Forbidden
+  const crossClusterViewer = await h.connect({
+    clusterId,
+    role: "viewer",
+    origin: `https://${otherClusterId}.phx.direct`,
+  });
+  assert.equal(crossClusterViewer.res.status, 403);
+
+  // Prod locks cluster viewers exclusively to <clusterId>.phx.direct (rejects live.phx.page and phx.page)
+  for (const disallowedProdOrigin of [
+    "https://live.phx.page",
+    "https://phx.page",
+    `https://evil.${clusterId}.phx.direct`,
+    `https://${clusterId}.evil.phx.direct`,
+    "https://phx.direct",
+    `http://${clusterId}.phx.direct`,
+    `https://${clusterId}.phx.direct:8443`,
+    `https://${clusterId}.phx.direct:443`,
+    `https://${clusterId.toUpperCase()}.phx.direct`,
+    `https://${clusterId}.PHX.DIRECT`,
+    `https://user@${clusterId}.phx.direct`,
+    `https://${clusterId}.phx.direct/`,
+  ]) {
+    const blocked = await h.connect({
+      clusterId,
+      role: "viewer",
+      origin: disallowedProdOrigin,
+    });
+    assert.equal(
+      blocked.res.status,
+      403,
+      `Expected 403 for cluster viewer from origin ${disallowedProdOrigin}`
+    );
+  }
+
+  // Subdomain origin is strictly 403 for node, enroll, room, and missing role
+  const subAsNode = await h.connect({
+    clusterId,
+    role: "node",
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  assert.equal(subAsNode.res.status, 403);
+
+  const subAsEnrollCtrl = await h.connect({
+    enrollId: enrollGen.enrollId,
+    role: "controller",
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  assert.equal(subAsEnrollCtrl.res.status, 403);
+
+  const subAsEnrollJoiner = await h.connect({
+    enrollId: enrollGen.enrollId,
+    role: "joiner",
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  assert.equal(subAsEnrollJoiner.res.status, 403);
+
+  const subAsRoomViewer = await h.connect({
+    roomId: VALID_ROOM,
+    role: "viewer",
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  assert.equal(subAsRoomViewer.res.status, 403);
+
+  const subAsRoomHost = await h.connect({
+    roomId: VALID_ROOM,
+    role: "host",
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  assert.equal(subAsRoomHost.res.status, 403);
+
+  const subNoRole = await h.connect({
+    clusterId,
+    role: null,
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  assert.equal(subNoRole.res.status, 403);
+
+  // Parameter pollution attempts with matching subdomain origin are 403 Forbidden
+  for (const pollutedQuery of [
+    `cluster=${clusterId}&cluster=${otherClusterId}&role=viewer`,
+    `cluster=${clusterId}&role=viewer&role=node`,
+    `cluster=${clusterId}&room=${VALID_ROOM}&role=viewer`,
+    `cluster=${clusterId}&enroll=${enrollGen.enrollId}&role=viewer`,
+  ]) {
+    const req = new Request(`https://signal.phx.page/__signal?${pollutedQuery}`, {
+      method: "GET",
+      headers: {
+        Upgrade: "websocket",
+        Origin: `https://${clusterId}.phx.direct`,
+      },
+    });
+    const res = await handleWorkerFetch(req, h.env);
+    assert.equal(res.status, 403, `Expected 403 for polluted query ${pollutedQuery}`);
+  }
+
+  // Single-tab room viewer on https://live.phx.page and host/enroll on https://phx.page remain intact
+  const okLiveRoomViewer = await h.connect({
+    roomId: VALID_ROOM,
+    role: "viewer",
+    origin: "https://live.phx.page",
+  });
+  assert.equal(okLiveRoomViewer.res.status, 101);
+
+  const okProdRoomHost = await h.connect({
+    roomId: VALID_ROOM,
+    role: "host",
+    origin: "https://phx.page",
+  });
+  assert.equal(okProdRoomHost.res.status, 101);
+
+  const okProdEnroll = await h.connect({
+    enrollId: enrollGen.enrollId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(okProdEnroll.res.status, 101);
+
+  // Misconfigured non-empty CLUSTER_SUBDOMAIN_BASE_HOST fails closed for all cluster viewers
+  const badCfgH = createHarness({ ...prodEnv, CLUSTER_SUBDOMAIN_BASE_HOST: "*.phx.direct" }, null, { startTime: T0 });
+  for (const origin of [`https://${clusterId}.phx.direct`, "https://live.phx.page", "https://phx.page"]) {
+    const badRes = await badCfgH.connect({ clusterId, role: "viewer", origin });
+    assert.equal(badRes.res.status, 403);
+  }
+
+  // Staging without CLUSTER_SUBDOMAIN_BASE_HOST preserves ALLOWED_ORIGINS cluster viewer access
+  const stagingH = createHarness({}, null, { startTime: T0 });
+  const stagingViewer = await stagingH.connect({
+    clusterId,
+    role: "viewer",
+    origin: "https://live-staging.phx.page",
+  });
+  assert.equal(stagingViewer.res.status, 101);
+
+  // Static config check on wrangler.prod.jsonc vs staging wrangler.jsonc
+  const prodWrangler = fs.readFileSync(path.join(__dirname, "..", "wrangler.prod.jsonc"), "utf8");
+  const stagingWrangler = fs.readFileSync(path.join(__dirname, "..", "wrangler.jsonc"), "utf8");
+  assert.ok(prodWrangler.includes('"CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct"'));
+  assert.equal(stagingWrangler.includes("CLUSTER_SUBDOMAIN_BASE_HOST"), false);
 });

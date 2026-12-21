@@ -49,6 +49,8 @@ const PURPOSE_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const NONCE_STR_RE = /^[A-Za-z0-9_-]{16,128}$/;
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 const IPV4_STRICT_RE = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+const CLUSTER_BASE_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 const BASE32_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567";
 const SAS_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // Excludes 0, O, 1, I, L
@@ -2563,7 +2565,10 @@ export function buildClusterShareUrl(
   return u.toString();
 }
 
-export function parseClusterShareLocation(locationLike, { knownPathHosts = [] } = {}) {
+export function parseClusterShareLocation(
+  locationLike,
+  { knownPathHosts = [], clusterShareBaseHost = "" } = {}
+) {
   const { hostname, pathname, search, hash } = normalizeLocationParts(locationLike);
   const searchParams = new URLSearchParams(search);
   const hashParams = new URLSearchParams(hash.replace(/^#/, ""));
@@ -2571,6 +2576,7 @@ export function parseClusterShareLocation(locationLike, { knownPathHosts = [] } 
 
   const rawVariant = (searchParams.get("variant") || "").trim().toLowerCase();
   const requestedVariant = VALID_VARIANTS.includes(rawVariant) ? rawVariant : null;
+  const clusterQuery = (searchParams.get("cluster") || "").trim();
 
   const knownSet = new Set(
     Array.isArray(knownPathHosts)
@@ -2578,7 +2584,58 @@ export function parseClusterShareLocation(locationLike, { knownPathHosts = [] } 
       : []
   );
 
-  // 1. Path-mode cluster URL: /c/<clusterId>#k=...
+  const rawBaseHost =
+    typeof clusterShareBaseHost === "string" ? clusterShareBaseHost.trim().toLowerCase() : "";
+  const normalizedBaseHost =
+    rawBaseHost && rawBaseHost.length <= 220 && CLUSTER_BASE_HOST_RE.test(rawBaseHost)
+      ? rawBaseHost
+      : "";
+
+  // 0. Strict 1-level configured base host match (<clusterId>.<clusterShareBaseHost>)
+  if (normalizedBaseHost && hostname && !knownSet.has(hostname)) {
+    if (hostname === normalizedBaseHost || hostname === `www.${normalizedBaseHost}`) {
+      return {
+        mode: "cluster",
+        clusterId: "",
+        roomId: "",
+        viewerKey: "",
+        requestedVariant: null,
+        urlStyle: "none",
+      };
+    }
+    if (hostname.endsWith(`.${normalizedBaseHost}`)) {
+      const subLabel = hostname.slice(0, -(normalizedBaseHost.length + 1));
+      const isForbiddenSubPath =
+        pathname === "/s" ||
+        pathname.startsWith("/s/") ||
+        pathname === "/c" ||
+        pathname.startsWith("/c/");
+      if (
+        !CLUSTER_ID_RE.test(subLabel) ||
+        isForbiddenSubPath ||
+        (clusterQuery && clusterQuery !== subLabel)
+      ) {
+        return {
+          mode: "cluster",
+          clusterId: "",
+          roomId: "",
+          viewerKey: "",
+          requestedVariant: null,
+          urlStyle: "none",
+        };
+      }
+      return {
+        mode: "cluster",
+        clusterId: subLabel,
+        roomId: "",
+        viewerKey,
+        requestedVariant,
+        urlStyle: "subdomain",
+      };
+    }
+  }
+
+  // 1. Path-mode cluster URL (/c/<clusterId>#k=...)
   const clusterPathMatch = /^\/c\/([a-z2-7]{26})\/?$/.exec(pathname);
   if (clusterPathMatch) {
     return {
@@ -2591,8 +2648,7 @@ export function parseClusterShareLocation(locationLike, { knownPathHosts = [] } 
     };
   }
 
-  // 2. Query-mode cluster URL: ?cluster=<clusterId>#k=...
-  const clusterQuery = (searchParams.get("cluster") || "").trim();
+  // 2. Query-mode cluster URL (?cluster=<clusterId>#k=...)
   if (CLUSTER_ID_RE.test(clusterQuery)) {
     return {
       mode: "cluster",
@@ -2604,10 +2660,10 @@ export function parseClusterShareLocation(locationLike, { knownPathHosts = [] } 
     };
   }
 
-  // 3. Subdomain-mode cluster URL: <clusterId>.<host>/#k=...
+  // 3. Fallback 1-level subdomain-mode cluster URL (<clusterId>.<host>/#k=...)
   if (hostname && !knownSet.has(hostname)) {
     const labels = hostname.split(".");
-    const isSubdomainHost = labels.length >= 3 || (labels.length === 2 && labels[1] === "localhost");
+    const isSubdomainHost = labels.length === 3 || (labels.length === 2 && labels[1] === "localhost");
     if (isSubdomainHost && CLUSTER_ID_RE.test(labels[0])) {
       return {
         mode: "cluster",
@@ -2620,7 +2676,7 @@ export function parseClusterShareLocation(locationLike, { knownPathHosts = [] } 
     }
   }
 
-  // 4. Legacy / single-host room URL: /s/<roomId>#k=... or ?room=<roomId>#k=...
+  // 4. Legacy / single-host room URL (/s/<roomId>#k=... or ?room=<roomId>#k=...)
   let roomId = "";
   let urlStyle = "none";
   const roomPathMatch = /^\/s\/([^/?#]+)\/?$/.exec(pathname);

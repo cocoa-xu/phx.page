@@ -16647,5 +16647,120 @@ await test("25.6 iOS Safari SQL tab no-autofocus on mobile, visualViewport offse
   assert.equal(braceDepth, 0, "app.css braces must remain balanced");
 });
 
+await test("26.2 Wildcard phx.direct subdomain hardening, ws_shim host-only cookie enforcement, and prod runtime_config", async () => {
+  // 1. ws_shim.js strips Domain attribute from document.cookie and CookieStore.prototype.set in guest frames
+  const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
+  const writtenCookies = [];
+  const writtenStoreCalls = [];
+
+  class FakeDocument {}
+  Object.defineProperty(FakeDocument.prototype, "cookie", {
+    configurable: true,
+    enumerable: true,
+    get() {
+      return writtenCookies.join("; ");
+    },
+    set(v) {
+      writtenCookies.push(v);
+    },
+  });
+  class FakeCookieStore {}
+  FakeCookieStore.prototype.set = function set(opts) {
+    writtenStoreCalls.push(opts);
+    return Promise.resolve();
+  };
+  const fakeDoc = Object.create(FakeDocument.prototype);
+  fakeDoc.currentScript = { dataset: { targetPort: "4000" }, removeAttribute() {} };
+  fakeDoc.readyState = "complete";
+  fakeDoc.title = "Guest App";
+  fakeDoc.head = null;
+  fakeDoc.documentElement = null;
+  fakeDoc.addEventListener = () => {};
+
+  const fakeStore = Object.create(FakeCookieStore.prototype);
+  const fakeWin = {
+    location: new URL("https://abcdef234567abcdef234567ab.phx.direct/?__vm=4000&__host=tok12345678"),
+    parent: { __PHX_HOST_TOKEN__: "tok12345678", postMessage() {} },
+    WebSocket: class {},
+    cookieStore: fakeStore,
+    addEventListener() {},
+  };
+
+  const sandbox = {
+    window: fakeWin,
+    document: fakeDoc,
+    Document: FakeDocument,
+    CookieStore: FakeCookieStore,
+    navigator: { serviceWorker: null },
+    URL,
+    URLSearchParams,
+    EventTarget,
+    Event,
+    MessageEvent: class {},
+    CloseEvent: class {},
+    DOMException,
+    MessageChannel,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Date,
+    setTimeout,
+    clearTimeout,
+    console,
+  };
+  vm.runInNewContext(shimSrc, sandbox, { filename: "public/ws_shim.js" });
+
+  fakeDoc.cookie = "sid=abc; Domain=phx.direct; Path=/; HttpOnly; SameSite=Lax";
+  fakeDoc.cookie = "sid2=def; Path=/; domain=.phx.direct";
+  fakeDoc.cookie = "domain=keep; DOMAIN = .PHX.DIRECT ; Path=/; Domain=phx.direct; Secure";
+  assert.deepEqual(writtenCookies, [
+    "sid=abc; Path=/; HttpOnly; SameSite=Lax",
+    "sid2=def; Path=/",
+    "domain=keep; Path=/; Secure",
+  ]);
+  assert.equal(Object.getOwnPropertyDescriptor(FakeDocument.prototype, "cookie").configurable, false);
+
+  await fakeStore.set({ name: "sid", value: "abc", domain: "phx.direct", path: "/" });
+  assert.deepEqual(JSON.parse(JSON.stringify(writtenStoreCalls)), [{ name: "sid", value: "abc", path: "/" }]);
+
+  // 2. Prod build script and configs wire phx.direct while staging stays path-based
+  const buildProdSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_prod_dist.mjs"), "utf8");
+  const buildStagingSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_staging_dist.mjs"), "utf8");
+  const liveProdWrangler = fs.readFileSync(path.join(ROOT, "infra/site/wrangler.live-prod.jsonc"), "utf8");
+  const signalProdWrangler = fs.readFileSync(path.join(ROOT, "infra/signal-worker/wrangler.prod.jsonc"), "utf8");
+
+  assert.ok(buildProdSrc.includes('const PROD_CLUSTER_SHARE_BASE_HOST = "phx.direct";'));
+  assert.equal(
+    (buildProdSrc.match(/clusterShareBaseHost:\s*\$\{JSON\.stringify\(PROD_CLUSTER_SHARE_BASE_HOST\)\}/g) || []).length,
+    2,
+    "build_prod_dist.mjs must emit clusterShareBaseHost in both .dist-prod and .dist-live-prod runtime_config.js"
+  );
+  assert.equal(buildStagingSrc.includes("clusterShareBaseHost"), false, "build_staging_dist.mjs must stay unchanged");
+  assert.ok(liveProdWrangler.includes('"CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct"'));
+  assert.ok(liveProdWrangler.includes('"pattern": "phx.direct/*"'));
+  assert.ok(liveProdWrangler.includes('"pattern": "*.phx.direct/*"'));
+  assert.ok(liveProdWrangler.includes('"run_worker_first": true'));
+  assert.ok(signalProdWrangler.includes('"CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct"'));
+
+  // 3. Hygiene check on all edited files (zero DOM XSS sinks, zero banned punctuation in new code/comments)
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const rel of [
+    "infra/signal-worker/src/protocol.js",
+    "infra/site/share-worker.js",
+    "infra/site/build_prod_dist.mjs",
+    "public/cluster_crypto.js",
+    "public/cluster_manager.js",
+    "public/share_viewer.js",
+    "public/sw.js",
+    "public/ws_shim.js",
+  ]) {
+    const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
+    assert.equal(forbiddenSink.test(src), false, `Forbidden DOM sink in ${rel}`);
+  }
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

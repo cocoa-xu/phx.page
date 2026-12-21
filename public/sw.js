@@ -142,6 +142,75 @@ const IDE_SHELL_EXACT_PATHS = new Set(["/", "/ide.html", "/index.html"]);
 const PLUG_DEBUGGER_ACTION_PATH = "/__plug__/debugger/action";
 const SHARE_ROOM_HOST_RE = /^\/s\/[A-Za-z0-9_-]{12,64}\/?$/;
 const SHARE_CLUSTER_HOST_RE = /^\/c\/[a-z2-7]{26}\/?$/;
+const CLUSTER_SUBDOMAIN_LABEL_RE = /^[a-z2-7]{26}$/;
+
+function isClusterSubdomainHostname(hostname) {
+  const labels = String(hostname || "").trim().toLowerCase().split(".");
+  return (
+    (labels.length === 3 || (labels.length === 2 && labels[1] === "localhost")) &&
+    CLUSTER_SUBDOMAIN_LABEL_RE.test(labels[0])
+  );
+}
+
+function isRootPathNormalized(rawPathname) {
+  const collapsed = String(rawPathname || "")
+    .replace(/\\/g, "/")
+    .replace(/\/+/g, "/");
+  const segs = collapsed
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => seg.split(";")[0])
+    .filter(Boolean);
+  const resolved = [];
+  for (const seg of segs) {
+    if (seg === ".") continue;
+    if (seg === "..") {
+      resolved.pop();
+      continue;
+    }
+    resolved.push(seg);
+  }
+  return resolved.length === 0;
+}
+
+function isRootShellPath(rawPathname, { failClosed = true } = {}) {
+  const raw = String(rawPathname || "").split("?")[0].split("#")[0];
+  if (isRootPathNormalized(raw)) return true;
+  let current = raw;
+  let converged = false;
+  for (let pass = 0; pass < 4; pass++) {
+    let next;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return failClosed;
+    }
+    if (isRootPathNormalized(next)) return true;
+    if (next === current) {
+      converged = true;
+      break;
+    }
+    current = next;
+  }
+  if (!converged) {
+    try {
+      if (decodeURIComponent(current) !== current) return failClosed;
+    } catch {
+      return failClosed;
+    }
+  }
+  return false;
+}
+
+function nestedRootShellForbiddenResponse() {
+  return new Response("Forbidden (Host shell path cannot load in nested frame)", {
+    status: 403,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cross-Origin-Resource-Policy": "same-origin",
+    },
+  });
+}
 
 function matchesShareShellNormalized(rawPathname, { caseInsensitive = false } = {}) {
   const collapsed = String(rawPathname || "")
@@ -227,6 +296,7 @@ function isIdeShellHostClient(client) {
     return false;
   }
   if (parsed.origin !== self.location.origin) return false;
+  if (isClusterSubdomainHostname(parsed.hostname)) return false;
   if (parsed.searchParams.has("__vm")) return false;
   if (parsed.searchParams.has("__dbg")) return false;
   if (parsed.pathname.startsWith("/__vm/")) return false;
@@ -1380,6 +1450,13 @@ function resolveTarget(url, event) {
 const PREVIEW_MOBILE_INPUT_GUARD_STYLE =
   '<style id="phx-mobile-input-guard">@media (hover: none) and (pointer: coarse) { :is(input:not([type="checkbox" i], [type="radio" i], [type="range" i], [type="button" i], [type="submit" i], [type="reset" i], [type="file" i], [type="color" i], [type="hidden" i], [type="image" i]), textarea, select):not(.text-lg, .text-xl, .text-2xl, .text-3xl, .text-4xl, .text-5xl, .text-6xl) { font-size: max(16px, 1em); } }</style>';
 
+const HTML_WS = "[ \\t\\n\\f\\r]";
+const SAFE_OPEN_TAG_ATTRS = `(?:${HTML_WS}+[^\\x00-\\x20"'<>/=]+(?:=(?:"[^"<>]*"|'[^'<>]*'|[^\\x00-\\x20"'<>=\\x60/]+))?)*${HTML_WS}*`;
+const WS_SHIM_PREAMBLE_RE = new RegExp(
+  `^[\\uFEFF${HTML_WS.slice(1, -1)}]*(?:<!doctype(?:${HTML_WS}[^<>]*)?>${HTML_WS}*)?(?:<html${SAFE_OPEN_TAG_ATTRS}>${HTML_WS}*)?(<head${SAFE_OPEN_TAG_ATTRS}>)?`,
+  "i",
+);
+
 function injectWsShim(html, port, debuggerToken = null) {
   const dbgAttr =
     port === 4007 && typeof debuggerToken === "string" && SAFE_TOKEN_RE.test(debuggerToken)
@@ -1390,18 +1467,22 @@ function injectWsShim(html, port, debuggerToken = null) {
     tag += `\n<script src="/ld_bridge.js"${dbgAttr}></script>`;
   }
   const needsMobileInputGuard = !html.includes('id="phx-mobile-input-guard"');
-  if (/<head(?:\s[^>]*)?>/i.test(html)) {
-    let out = html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${tag}`);
+  const preambleMatch = WS_SHIM_PREAMBLE_RE.exec(html);
+  const preamble = preambleMatch ? preambleMatch[0] : "";
+  const matchedHead = Boolean(preambleMatch && preambleMatch[1]);
+  const rest = html.slice(preamble.length);
+  if (matchedHead) {
     if (needsMobileInputGuard) {
-      if (/<\/head>/i.test(out)) {
-        out = out.replace(/<\/head>/i, (m) => `${PREVIEW_MOBILE_INPUT_GUARD_STYLE}\n${m}`);
-      } else {
-        out = out.replace(tag, () => `${tag}\n${PREVIEW_MOBILE_INPUT_GUARD_STYLE}`);
+      if (/<\/head>/i.test(rest)) {
+        const patchedRest = rest.replace(/<\/head>/i, (m) => `${PREVIEW_MOBILE_INPUT_GUARD_STYLE}\n${m}`);
+        return `${preamble}\n${tag}${patchedRest}`;
       }
+      return `${preamble}\n${tag}\n${PREVIEW_MOBILE_INPUT_GUARD_STYLE}${rest}`;
     }
-    return out;
+    return `${preamble}\n${tag}${rest}`;
   }
-  return (needsMobileInputGuard ? `${tag}\n${PREVIEW_MOBILE_INPUT_GUARD_STYLE}\n` : `${tag}\n`) + html;
+  const injected = needsMobileInputGuard ? `${tag}\n${PREVIEW_MOBILE_INPUT_GUARD_STYLE}\n` : `${tag}\n`;
+  return `${preamble}${injected}${rest}`;
 }
 
 async function proxyToGuest(event, target) {
@@ -1667,8 +1748,9 @@ async function proxyToGuest(event, target) {
   let contentType = "";
 
   for (const [name, val] of resp.headers || []) {
-    const lk = name.toLowerCase();
+    const lk = String(name || "").trim().toLowerCase();
     if (
+      !lk ||
       lk === "content-length" ||
       lk === "transfer-encoding" ||
       lk === "connection" ||
@@ -1806,7 +1888,11 @@ async function proxyToGuest(event, target) {
 }
 
 async function probeAndRouteFetch(event, url) {
-  if (event.request.mode === "navigate" && event.request.destination === "document") {
+  const isTopLevelDocNav =
+    event.request.mode === "navigate" && event.request.destination === "document";
+  const isNestedNav =
+    event.request.mode === "navigate" && event.request.destination !== "document";
+  if (isTopLevelDocNav) {
     return fetch(event.request);
   }
   const probed = await probeClientForPort(event.clientId);
@@ -1821,20 +1907,25 @@ async function probeAndRouteFetch(event, url) {
       ...(probed.port === 4007 && probed.debuggerToken ? { debuggerToken: probed.debuggerToken } : {}),
     });
   }
+  if (isNestedNav && isRootShellPath(url.pathname)) {
+    return nestedRootShellForbiddenResponse();
+  }
   return fetch(event.request);
 }
 
 async function routeNestedNavByReferrerClient(event, url) {
+  const fallbackNonGuest = () =>
+    isRootShellPath(url.pathname) ? nestedRootShellForbiddenResponse() : fetch(event.request);
   const ref = event.request.referrer || "";
-  if (!ref) return fetch(event.request);
+  if (!ref) return fallbackNonGuest();
   let refUrl;
   try {
     refUrl = new URL(ref);
   } catch {
-    return fetch(event.request);
+    return fallbackNonGuest();
   }
   if (refUrl.origin !== self.location.origin) {
-    return fetch(event.request);
+    return fallbackNonGuest();
   }
   const isNestedNav =
     event.request.mode === "navigate" && event.request.destination !== "document";
@@ -1847,14 +1938,14 @@ async function routeNestedNavByReferrerClient(event, url) {
     !url.searchParams.has("__dbg");
   // Reject origin-only referrers except nested POST /__plug__/debugger/action under sole-host port 4000 isolation
   if (isBareOriginReferrer && !isPlugDebuggerActionPost) {
-    return fetch(event.request);
+    return fallbackNonGuest();
   }
 
   let all;
   try {
     all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   } catch {
-    return fetch(event.request);
+    return fallbackNonGuest();
   }
 
   // Fail closed when multiple top-level host windows exist (prevents cross-tab routing)
@@ -1862,7 +1953,7 @@ async function routeNestedNavByReferrerClient(event, url) {
     (w) => w && w.id && (isEligibleHostClient(w) || hostClientIds.has(w.id))
   );
   if (eligibleHosts.length !== 1) {
-    return fetch(event.request);
+    return fallbackNonGuest();
   }
   const soleHostId = eligibleHosts[0].id;
 
@@ -1879,7 +1970,7 @@ async function routeNestedNavByReferrerClient(event, url) {
         // and fail closed if any untagged or non-4000 nested client shares the referrer URL.
         const port = clientToPort.get(c.id);
         if (port !== 4000) {
-          return fetch(event.request);
+          return fallbackNonGuest();
         }
         matches.push(c);
       }
@@ -1900,7 +1991,7 @@ async function routeNestedNavByReferrerClient(event, url) {
       const port = clientToPort.get(c.id);
       if (port === 4007) continue;
       if (port !== 4000) {
-        return fetch(event.request);
+        return fallbackNonGuest();
       }
       matches.push(c);
     }
@@ -1908,13 +1999,13 @@ async function routeNestedNavByReferrerClient(event, url) {
 
   // Fail closed unless there is EXACTLY ONE matching port-4000 nested guest client owned by the sole host
   if (matches.length !== 1) {
-    return fetch(event.request);
+    return fallbackNonGuest();
   }
 
   const matched = matches[0];
   const hostId = clientToHost.get(matched.id) || null;
   if (!hostId || hostId !== soleHostId) {
-    return fetch(event.request);
+    return fallbackNonGuest();
   }
   const guestPath = stripVmParam(url);
   if (isInternalVmProxyPath(guestPath)) {
@@ -1982,5 +2073,9 @@ self.addEventListener("fetch", (event) => {
       return;
     }
     event.respondWith(probeAndRouteFetch(event, url));
+    return;
+  }
+  if (isNestedNav && isRootShellPath(url.pathname)) {
+    event.respondWith(nestedRootShellForbiddenResponse());
   }
 });

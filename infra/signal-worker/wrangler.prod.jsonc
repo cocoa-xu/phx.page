@@ -24,6 +24,7 @@
   "vars": {
     "ALLOWED_ORIGINS": "https://phx.page,https://live.phx.page",
     "HOST_ALLOWED_ORIGINS": "https://phx.page",
+    "CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct",
     "MAX_VIEWERS_PER_ROOM": "10"
   }
 }

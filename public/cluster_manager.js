@@ -69,6 +69,17 @@ const CLUSTER_PING_INTERVAL_MS = 25_000;
 const CLUSTER_CONNECT_TIMEOUT_MS = 15_000;
 const CLUSTER_RECONNECT_DELAYS_MS = Object.freeze([2000, 5000, 10000, 15000]);
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const CLUSTER_BASE_HOST_RE =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function normalizeClusterShareBaseHost(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 220 || !CLUSTER_BASE_HOST_RE.test(trimmed)) {
+    return "";
+  }
+  return trimmed;
+}
 
 export const MANUAL_CSR_FORMAT = "phx.cluster.csr/1";
 export const MANUAL_CERT_BUNDLE_FORMAT = "phx.cluster.cert-bundle/1";
@@ -493,6 +504,11 @@ function defaultShareOrigin() {
   return "https://live.phx.page";
 }
 
+function defaultClusterShareBaseHost() {
+  const cfg = (typeof window !== "undefined" && window.__PHX_CONFIG__) || {};
+  return normalizeClusterShareBaseHost(cfg.clusterShareBaseHost);
+}
+
 function defaultIdeOrigin() {
   if (typeof window !== "undefined" && window.location?.origin) {
     return window.location.origin.replace(/\/+$/, "");
@@ -591,6 +607,7 @@ function waitForDcDrain(dc, timeoutMs) {
 export function createClusterManager({
   signalUrl = null,
   shareOrigin = null,
+  clusterShareBaseHost = null,
   ideOrigin = null,
   store = null,
   createP2pHost = null,
@@ -621,8 +638,28 @@ export function createClusterManager({
 
   const resolvedSignalUrl = () => signalUrl || defaultSignalUrl();
   const resolvedShareOrigin = () => (shareOrigin || defaultShareOrigin()).replace(/\/+$/, "");
+  const resolvedClusterShareBaseHost = () => {
+    if (clusterShareBaseHost !== null && clusterShareBaseHost !== undefined) {
+      return normalizeClusterShareBaseHost(clusterShareBaseHost);
+    }
+    return defaultClusterShareBaseHost();
+  };
   const resolvedIdeOrigin = () => (ideOrigin || defaultIdeOrigin()).replace(/\/+$/, "");
   const resolvedDoc = () => doc || (typeof document !== "undefined" ? document : null);
+
+  function formatClusterShareUrl(clusterId, viewerKey, { variant = null, useSubdomain: subOpt } = {}) {
+    const baseHost = resolvedClusterShareBaseHost();
+    if (baseHost && subOpt !== false) {
+      return buildClusterShareUrl(`https://${baseHost}`, clusterId, viewerKey, {
+        useSubdomain: true,
+        variant: variant || null,
+      });
+    }
+    return buildClusterShareUrl(resolvedShareOrigin(), clusterId, viewerKey, {
+      useSubdomain: Boolean(subOpt ?? useSubdomain),
+      variant: variant || null,
+    });
+  }
 
   let cachedClusters = [];
   let activeClusterId = null;
@@ -739,9 +776,7 @@ export function createClusterManager({
     let shareUrl = null;
     if (canRoleServeWeb(role) && rec.viewerKey) {
       try {
-        shareUrl = buildClusterShareUrl(resolvedShareOrigin(), rec.clusterId, rec.viewerKey, {
-          useSubdomain,
-        });
+        shareUrl = formatClusterShareUrl(rec.clusterId, rec.viewerKey);
       } catch {}
     }
     return {
@@ -1183,7 +1218,7 @@ export function createClusterManager({
     }
   }
 
-  function getClusterShareUrl(clusterId = activeClusterId, { variant = null, useSubdomain: subOpt = useSubdomain } = {}) {
+  function getClusterShareUrl(clusterId = activeClusterId, { variant = null, useSubdomain: subOpt } = {}) {
     const rec = cachedClusters.find((c) => c.clusterId === clusterId);
     if (!rec) {
       throw new Error("Cluster not found");
@@ -1191,8 +1226,8 @@ export function createClusterManager({
     if (!rec.viewerKey) {
       throw new Error("This node does not hold a viewer share key");
     }
-    return buildClusterShareUrl(resolvedShareOrigin(), rec.clusterId, rec.viewerKey, {
-      useSubdomain: Boolean(subOpt),
+    return formatClusterShareUrl(rec.clusterId, rec.viewerKey, {
+      useSubdomain: subOpt,
       variant: variant || null,
     });
   }
@@ -1922,9 +1957,7 @@ export function createClusterManager({
                   clusterId,
                   secret: cachedRec.viewerKey,
                   iceServers: activeIceServers,
-                  shareUrl: buildClusterShareUrl(resolvedShareOrigin(), clusterId, cachedRec.viewerKey, {
-                    useSubdomain,
-                  }),
+                  shareUrl: formatClusterShareUrl(clusterId, cachedRec.viewerKey),
                   approvalMode: "open",
                   sendSignal: (peerId, payload) =>
                     sendClusterWs({ type: "signal", target: peerId, payload }),

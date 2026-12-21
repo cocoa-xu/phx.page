@@ -1,5 +1,23 @@
 // Multi-port WebSocket shim for Phoenix (:4000) & LiveDebugger (:4007) iframes.
 (() => {
+  "use strict";
+  // Capture native primordials before any guest code can run
+  const _fnCall = Function.prototype.call;
+  const _fnBind = Function.prototype.bind;
+  const _uncurry = _fnBind.bind(_fnCall);
+  const _call = _uncurry(_fnCall);
+  const _apply = _uncurry(Function.prototype.apply);
+  const _strIndexOf = _uncurry(String.prototype.indexOf);
+  const _strSlice = _uncurry(String.prototype.slice);
+  const _strTrim = _uncurry(String.prototype.trim);
+  const _strToLowerCase = _uncurry(String.prototype.toLowerCase);
+  const _objCreate = Object.create;
+  const _objKeys = Object.keys;
+  const _objDefineProperty = Object.defineProperty;
+  const _objGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const _objHasOwn = _uncurry(Object.prototype.hasOwnProperty);
+  const _String = String;
+
   const scriptEl = document.currentScript;
   const TARGET_PORT = Number((scriptEl && scriptEl.dataset && scriptEl.dataset.targetPort) || 4000);
   const attrDebuggerToken =
@@ -269,6 +287,119 @@
   });
 
   window.WebSocket = PocVmWebSocket;
+
+  // Enforce host-only cookies in guest frames by stripping Domain attributes from document.cookie and CookieStore
+  function stripCookieDomainAttribute(rawCookie) {
+    if (typeof rawCookie !== "string") return "";
+    const firstSemi = _strIndexOf(rawCookie, ";");
+    if (firstSemi === -1) return rawCookie;
+    let out = _strSlice(rawCookie, 0, firstSemi);
+    let pos = firstSemi + 1;
+    const len = rawCookie.length;
+    while (pos <= len) {
+      let nextSemi = _strIndexOf(rawCookie, ";", pos);
+      if (nextSemi === -1) nextSemi = len;
+      const trimmed = _strTrim(_strSlice(rawCookie, pos, nextSemi));
+      pos = nextSemi + 1;
+      if (!trimmed) continue;
+      const eqIdx = _strIndexOf(trimmed, "=");
+      const attrName = _strToLowerCase(
+        _strTrim(eqIdx === -1 ? trimmed : _strSlice(trimmed, 0, eqIdx))
+      );
+      if (attrName === "domain") continue;
+      out += "; " + trimmed;
+    }
+    return out;
+  }
+
+  function stripCookieStoreOptions(opts) {
+    if (opts !== null && (typeof opts === "object" || typeof opts === "function")) {
+      const clean = _objCreate(null);
+      const keys = _objKeys(opts);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        if (_strToLowerCase(k) === "domain") continue;
+        clean[k] = opts[k];
+      }
+      return clean;
+    }
+    return opts;
+  }
+
+  function sanitizeCookieStoreArgs(rawArgs) {
+    const len = rawArgs.length;
+    const out = _objCreate(null);
+    out.length = len;
+    for (let i = 0; i < len; i++) {
+      out[i] = i === 0 ? stripCookieStoreOptions(rawArgs[0]) : rawArgs[i];
+    }
+    return out;
+  }
+
+  if (window.parent !== window) {
+    try {
+      const docProto = typeof Document !== "undefined" ? Document.prototype : null;
+      const htmlDocProto = typeof HTMLDocument !== "undefined" ? HTMLDocument.prototype : null;
+      const docProtoDesc = docProto ? _objGetOwnPropertyDescriptor(docProto, "cookie") : null;
+      const htmlDocProtoDesc =
+        !docProtoDesc && htmlDocProto ? _objGetOwnPropertyDescriptor(htmlDocProto, "cookie") : null;
+      const cookieTarget = docProtoDesc ? docProto : htmlDocProtoDesc ? htmlDocProto : document;
+      const cookieDesc =
+        docProtoDesc || htmlDocProtoDesc || _objGetOwnPropertyDescriptor(document, "cookie");
+      if (cookieTarget && cookieDesc && cookieDesc.configurable && typeof cookieDesc.set === "function") {
+        const nativeCookieGet = cookieDesc.get;
+        const nativeCookieSet = cookieDesc.set;
+        _objDefineProperty(cookieTarget, "cookie", {
+          configurable: false,
+          enumerable: Boolean(cookieDesc.enumerable),
+          get() {
+            return nativeCookieGet ? _call(nativeCookieGet, this) : "";
+          },
+          set(val) {
+            const stripped = stripCookieDomainAttribute(_String(val));
+            return _call(nativeCookieSet, this, stripped);
+          },
+        });
+      }
+    } catch {}
+
+    const csProto = typeof CookieStore !== "undefined" ? CookieStore.prototype : null;
+    const wrapCookieStoreMethod = (methodName) => {
+      let wrappedProto = false;
+      if (csProto && typeof csProto[methodName] === "function") {
+        const nativeProtoFn = csProto[methodName];
+        _objDefineProperty(csProto, methodName, {
+          configurable: false,
+          writable: false,
+          value() {
+            return _apply(nativeProtoFn, this, sanitizeCookieStoreArgs(arguments));
+          },
+        });
+        wrappedProto = true;
+      }
+      if (
+        window.cookieStore &&
+        typeof window.cookieStore[methodName] === "function" &&
+        (!wrappedProto || _objHasOwn(window.cookieStore, methodName))
+      ) {
+        const storeInstance = window.cookieStore;
+        const nativeInstanceFn = storeInstance[methodName];
+        _objDefineProperty(storeInstance, methodName, {
+          configurable: false,
+          writable: false,
+          value() {
+            return _apply(nativeInstanceFn, storeInstance, sanitizeCookieStoreArgs(arguments));
+          },
+        });
+      }
+    };
+    try {
+      wrapCookieStoreMethod("set");
+    } catch {}
+    try {
+      wrapCookieStoreMethod("delete");
+    } catch {}
+  }
 
   // Live <title> passthrough to parent shell (port 4000 iframe ONLY, 100ms trailing throttle)
   if (TARGET_PORT === 4000 && window.parent !== window) {

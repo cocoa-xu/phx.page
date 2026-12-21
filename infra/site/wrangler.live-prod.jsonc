@@ -1,16 +1,21 @@
 {
-  // phx.page production cross-origin Live Share viewer (live.phx.page)
+  // phx.page production cross-origin Live Share and wildcard cluster viewer
   // Built into ./.dist-live-prod via `node build_prod_dist.mjs`
   "name": "phx-page-live",
   "main": "share-worker.js",
   "compatibility_date": "2026-12-01",
   "routes": [
-    { "pattern": "live.phx.page", "custom_domain": true }
+    { "pattern": "live.phx.page", "custom_domain": true },
+    { "pattern": "phx.direct/*", "zone_name": "phx.direct" },
+    { "pattern": "*.phx.direct/*", "zone_name": "phx.direct" }
   ],
+  "vars": {
+    "CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct"
+  },
   "assets": {
     "directory": "./.dist-live-prod",
     "binding": "ASSETS",
     "html_handling": "none",
-    "run_worker_first": ["/", "/index.html", "/share", "/share.html", "/s/*", "/c/*", "/terms", "/terms.html", "/__vm/*"]
+    "run_worker_first": true
   }
 }

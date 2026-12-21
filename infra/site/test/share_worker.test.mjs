@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import shareWorker from "../share-worker.js";
+import shareWorker, { isClusterSubdomainHost } from "../share-worker.js";
 import stagingWorker from "../staging-worker.js";
 import {
   computeClusterViewerKnockToken,
@@ -18,6 +18,7 @@ import {
   computeAuthProof,
   decodeFrame,
   decodeJsonPayload,
+  encodeChunkedFrames,
   encodeJsonFrames,
 } from "../../../public/p2p_protocol.js";
 
@@ -847,6 +848,34 @@ test("share_viewer.js supports host-offline backoff recovery, approval-denied fa
   await connPromise;
   assert.equal(client.getState().state, "live");
 
+  // Verify share_viewer.js strips Set-Cookie headers including mixed-case and whitespace-padded names
+  const httpResPromise = client.httpRequest({ method: "GET", path: "/cookie-check" });
+  await new Promise((r) => setTimeout(r, 10));
+  const sentReqFrame = decodeFrame(livePc.httpDc.sent.at(-1));
+  const reqStreamId = sentReqFrame.streamId;
+  for (const frame of encodeJsonFrames(MSG.HTTP_RES_HEAD, reqStreamId, {
+    status: 200,
+    statusText: "OK",
+    headers: [
+      ["Content-Type", "text/plain; charset=utf-8"],
+      ["Set-Cookie", "sid=1; Domain=phx.direct"],
+      [" Set-Cookie ", "sid=2; Domain=phx.direct"],
+      ["\tSET-COOKIE ", "sid=3; Domain=phx.direct"],
+      ["X-Demo", "keep"],
+    ],
+  })) {
+    livePc.httpDc.onmessage({ data: frame });
+  }
+  for (const frame of encodeChunkedFrames(MSG.HTTP_RES_BODY, reqStreamId, new TextEncoder().encode("ok"))) {
+    livePc.httpDc.onmessage({ data: frame });
+  }
+  const httpRes = await httpResPromise;
+  assert.equal(httpRes.status, 200);
+  assert.deepEqual(httpRes.headers, [
+    ["Content-Type", "text/plain; charset=utf-8"],
+    ["X-Demo", "keep"],
+  ]);
+
   // Drop signaling WS (1006) while WebRTC tunnel is live -> tunnel STAYS live and background WS reattaches!
   wsList[2].simulateDrop(1006, "Network blip");
   assert.equal(client.getState().state, "live", "Transient signaling WS drop must NOT kill live P2P tunnel");
@@ -936,4 +965,893 @@ test("share.html keeps manual pinch zoom enabled and sw.js injects touch-only 16
   // Guard is idempotent and never duplicates style block
   const patchedTwice = sandbox.injectWsShim(patched, 4000);
   assert.equal((patchedTwice.match(/id="phx-mobile-input-guard"/g) || []).length, 1);
+});
+
+test("share-worker.js enforces phx.direct apex redirects, strict 1-level wildcard subdomains, and retires /c/* on live.phx.page", async () => {
+  const VALID_CLUSTER_ID = "abcdef234567abcdef234567ab";
+  const createProdEnv = () => ({
+    CLUSTER_SUBDOMAIN_BASE_HOST: "phx.direct",
+    ASSETS: createMockAssets({
+      "/share.html": {
+        body: "<!doctype html><title>phx.page | Live Preview</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/terms.html": {
+        body: "<!doctype html><title>phx.page | Terms &amp; Disclaimer</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/share_viewer.js": {
+        body: "console.log('viewer');",
+        contentType: "application/javascript; charset=utf-8",
+      },
+      "/cluster_crypto.js": {
+        body: "export const cryptoOk = true;",
+        contentType: "application/javascript; charset=utf-8",
+      },
+      "/sw.js": {
+        body: "self.addEventListener('fetch', () => {});",
+        contentType: "application/javascript; charset=utf-8",
+      },
+      "/runtime_config.js": {
+        body: "window.__PHX_CONFIG__ = {};",
+        contentType: "application/javascript; charset=utf-8",
+      },
+      "/og-image.png": {
+        body: "png",
+        contentType: "image/png",
+      },
+      "/vendor/pqc_core.min.mjs": {
+        body: "export const pqc = true;",
+        contentType: "application/javascript; charset=utf-8",
+      },
+    }),
+  });
+
+  // 1. Apex phx.direct and www.phx.direct 301 redirect to https://phx.page/ (and /terms -> /terms)
+  const apexEnv = createProdEnv();
+  for (const [reqUrl, expectedLoc] of [
+    ["https://phx.direct/", "https://phx.page/"],
+    ["http://phx.direct/", "https://phx.page/"],
+    ["https://www.phx.direct/", "https://phx.page/"],
+    ["https://phx.direct/share_viewer.js", "https://phx.page/"],
+    ["https://phx.direct/terms", "https://phx.page/terms"],
+    ["https://phx.direct/terms/", "https://phx.page/terms"],
+    ["https://phx.direct/terms.html", "https://phx.page/terms"],
+    ["https://www.phx.direct/terms", "https://phx.page/terms"],
+  ]) {
+    const res = await shareWorker.fetch(new Request(reqUrl), apexEnv);
+    assert.equal(res.status, 301, `Expected 301 for ${reqUrl}`);
+    assert.equal(res.headers.get("Location"), expectedLoc);
+    assert.match(res.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+    assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  }
+  assert.equal(apexEnv.ASSETS.fetchedUrls.length, 0, "Apex redirects must never fetch static assets");
+
+  // 2. Valid <26-base32>.phx.direct serves share.html on /, /index.html, /share, /share.html + static viewer assets
+  const subEnv = createProdEnv();
+  for (const okPath of ["/", "/index.html", "/share", "/share.html"]) {
+    const res = await shareWorker.fetch(new Request(`https://${VALID_CLUSTER_ID}.phx.direct${okPath}`), subEnv);
+    assert.equal(res.status, 200, `Expected 200 for subdomain path ${okPath}`);
+    assert.equal(res.headers.get("Content-Type"), "text/html; charset=utf-8");
+    assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+    assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(res.headers.get("X-Frame-Options"), "SAMEORIGIN");
+    assert.match(res.headers.get("Content-Security-Policy") || "", /frame-ancestors 'self'/);
+    assert.match(res.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+    assert.equal(res.headers.get("Cache-Control"), "no-cache");
+    assert.match(await res.text(), /phx\.page \| Live Preview/);
+  }
+
+  // Static viewer assets on valid subdomain
+  const viewerJs = await shareWorker.fetch(
+    new Request(`https://${VALID_CLUSTER_ID}.phx.direct/share_viewer.js`),
+    subEnv
+  );
+  assert.equal(viewerJs.status, 200);
+  assert.equal(viewerJs.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.match(await viewerJs.text(), /viewer/);
+
+  const cryptoJs = await shareWorker.fetch(
+    new Request(`https://${VALID_CLUSTER_ID}.phx.direct/cluster_crypto.js`),
+    subEnv
+  );
+  assert.equal(cryptoJs.status, 200);
+  assert.match(await cryptoJs.text(), /cryptoOk/);
+
+  const swJs = await shareWorker.fetch(new Request(`https://${VALID_CLUSTER_ID}.phx.direct/sw.js`), subEnv);
+  assert.equal(swJs.status, 200);
+  assert.equal(swJs.headers.get("Cache-Control"), "no-cache");
+
+  const ogPng = await shareWorker.fetch(new Request(`https://${VALID_CLUSTER_ID}.phx.direct/og-image.png`), subEnv);
+  assert.equal(ogPng.status, 200);
+  assert.equal(ogPng.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+
+  const termsRes = await shareWorker.fetch(new Request(`https://${VALID_CLUSTER_ID}.phx.direct/terms`), subEnv);
+  assert.equal(termsRes.status, 200);
+  assert.match(await termsRes.text(), /Terms &amp; Disclaimer/);
+
+  // HTTP -> HTTPS 301 on valid subdomain
+  const httpSub = await shareWorker.fetch(new Request(`http://${VALID_CLUSTER_ID}.phx.direct/`), subEnv);
+  assert.equal(httpSub.status, 301);
+  assert.equal(httpSub.headers.get("Location"), `https://${VALID_CLUSTER_ID}.phx.direct/`);
+  assert.match(httpSub.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+
+  // Unbridged ?__vm and /__vm/* 503 guard on valid subdomain
+  const vmGuard = await shareWorker.fetch(
+    new Request(`https://${VALID_CLUSTER_ID}.phx.direct/?__vm=4000&__host=tok12345`),
+    subEnv
+  );
+  assert.equal(vmGuard.status, 503);
+  assert.equal(vmGuard.headers.get("Cache-Control"), "no-store");
+
+  // 3. Invalid and multi-level subdomains fail closed with 404 (including static asset paths)
+  const badSubEnv = createProdEnv();
+  for (const badSubUrl of [
+    "https://foo.phx.direct/",
+    "https://foo.phx.direct/share_viewer.js",
+    "https://a.b.phx.direct/",
+    `https://evil.${VALID_CLUSTER_ID}.phx.direct/`,
+    `https://${VALID_CLUSTER_ID}.evil.phx.direct/`,
+    `https://${VALID_CLUSTER_ID.slice(0, 25)}.phx.direct/`,
+    `https://${VALID_CLUSTER_ID}a.phx.direct/`,
+    "https://abcdef0189abcdef0189abcdef.phx.direct/",
+  ]) {
+    const res = await shareWorker.fetch(new Request(badSubUrl), badSubEnv);
+    assert.equal(res.status, 404, `Expected 404 for invalid subdomain ${badSubUrl}`);
+    assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+  }
+  assert.equal(badSubEnv.ASSETS.fetchedUrls.length, 0, "Invalid subdomains must never fetch static assets");
+
+  // 4. /s/* and /c/* on valid cluster subdomain fail closed with 404
+  for (const blockedSubPath of [
+    `/s/room_abc123456789`,
+    `/s/`,
+    `/c/${VALID_CLUSTER_ID}`,
+    `/c/${VALID_CLUSTER_ID}/`,
+    `/c/`,
+  ]) {
+    const res = await shareWorker.fetch(
+      new Request(`https://${VALID_CLUSTER_ID}.phx.direct${blockedSubPath}`),
+      subEnv
+    );
+    assert.equal(res.status, 404, `Expected 404 for subdomain path ${blockedSubPath}`);
+    assert.equal(res.headers.get("Location"), null);
+  }
+
+  // 5. Prod retires /c/* on live.phx.page with 404 (NO 301 redirect, NO share.html) while keeping /s/<roomId>
+  const liveProdEnv = createProdEnv();
+  for (const retiredPath of [`/c/${VALID_CLUSTER_ID}`, `/c/${VALID_CLUSTER_ID}/`, "/c/", "/c"]) {
+    const res = await shareWorker.fetch(new Request(`https://live.phx.page${retiredPath}`), liveProdEnv);
+    assert.equal(res.status, 404, `Expected 404 for retired live.phx.page path ${retiredPath}`);
+    assert.equal(res.headers.get("Location"), null);
+    assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  }
+  assert.equal(liveProdEnv.ASSETS.fetchedUrls.length, 0, "Retired /c/* on live.phx.page must not fetch share.html");
+
+  const liveRoomRes = await shareWorker.fetch(
+    new Request("https://live.phx.page/s/room_abc123456789"),
+    liveProdEnv
+  );
+  assert.equal(liveRoomRes.status, 200);
+  assert.match(await liveRoomRes.text(), /phx\.page \| Live Preview/);
+});
+
+test("sw.js handles Share Viewer at / on <clusterId>.phx.direct, blocks nested / framing, and prevents Set-Cookie Domain tossing", async () => {
+  const VALID_CLUSTER_ID = "abcdef234567abcdef234567ab";
+  const SUB_ORIGIN = `https://${VALID_CLUSTER_ID}.phx.direct`;
+  const swPath = path.resolve(__dirname, "../../../public/sw.js");
+  const swSource = fs.readFileSync(swPath, "utf8");
+
+  const listeners = new Map();
+  const clientsById = new Map();
+  const forwarded = [];
+  const sandbox = {
+    self: {
+      location: { origin: SUB_ORIGIN },
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      skipWaiting() {},
+      clients: {
+        claim: async () => {},
+        matchAll: async () => Array.from(clientsById.values()),
+        get: async (id) => clientsById.get(id) || null,
+      },
+    },
+    URL,
+    URLSearchParams,
+    Headers,
+    Response,
+    Request,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    MessageChannel,
+    Map,
+    Set,
+    console,
+    setTimeout,
+    clearTimeout,
+    fetch: async () => new Response("network-fallback", { status: 200 }),
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(swSource, sandbox, { filename: "sw.js" });
+
+  // 1. Subdomain Share Viewer at / is an eligible host client, NOT an IDE OPFS host client
+  const shareHost = {
+    id: "share-root-1",
+    type: "window",
+    frameType: "top-level",
+    url: `${SUB_ORIGIN}/`,
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-http-request") {
+        forwarded.push({ port: msg.port, path: msg.path, method: msg.method });
+        const replyPort = transfer[0];
+        const bodyBuf = new TextEncoder().encode("<html><head><title>App</title></head><body>ok</body></html>").buffer;
+        replyPort.postMessage(
+          {
+            status: 200,
+            statusText: "OK",
+            headers: [
+              ["Content-Type", "text/html; charset=utf-8"],
+              ["Set-Cookie", "sid=abc; Domain=phx.direct; Path=/; HttpOnly; SameSite=Lax"],
+              ["sEt-CoOkIe", "sid2=def; Domain=phx.direct"],
+              [" Set-Cookie ", "sid3=ghi; Domain=phx.direct"],
+              ["\tSET-COOKIE\t", "sid4=jkl; Domain=phx.direct"],
+              ["X-Demo", "keep"],
+            ],
+            body: bodyBuf,
+          },
+          [bodyBuf]
+        );
+      }
+    },
+  };
+  clientsById.set(shareHost.id, shareHost);
+  assert.equal(sandbox.isEligibleHostClient(shareHost), true);
+  assert.equal(sandbox.isIdeShellHostClient(shareHost), false);
+
+  // Register host via phx-bridge-register
+  const onMessage = listeners.get("message");
+  let waitP = null;
+  onMessage({
+    source: shareHost,
+    data: { type: "phx-bridge-register", hostToken: "viewer-host-tok-1" },
+    waitUntil(p) { waitP = p; },
+  });
+  await waitP;
+
+  // 2. #viewer-frame boot at /?__vm=4000&__host=<token> routes to port 4000 and strips Set-Cookie completely
+  const onFetch = listeners.get("fetch");
+  let frameResP = null;
+  onFetch({
+    clientId: shareHost.id,
+    resultingClientId: "guest-frame-1",
+    request: {
+      url: `${SUB_ORIGIN}/?__vm=4000&__host=viewer-host-tok-1`,
+      method: "GET",
+      mode: "navigate",
+      destination: "iframe",
+      referrer: `${SUB_ORIGIN}/`,
+      headers: new Headers(),
+    },
+    respondWith(p) { frameResP = p; },
+    waitUntil() {},
+  });
+  const frameRes = await frameResP;
+  assert.equal(frameRes.status, 200);
+  assert.equal(forwarded.length, 1);
+  assert.deepEqual(forwarded[0], { port: 4000, path: "/", method: "GET" });
+  assert.equal(frameRes.headers.get("Set-Cookie"), null, "sw.js must strip guest Set-Cookie headers completely");
+  assert.equal(frameRes.headers.get("X-Demo"), "keep");
+  assert.equal(
+    Array.from(frameRes.headers.keys()).some((k) => k.trim().toLowerCase() === "set-cookie"),
+    false,
+    "sw.js must drop padded and mixed-case Set-Cookie headers unconditionally"
+  );
+
+  // 3. Dead stripSetCookieDomain helper is removed and isRootPathNormalized collapses dot segments
+  assert.equal(typeof sandbox.stripSetCookieDomain, "undefined");
+  assert.equal(sandbox.isRootPathNormalized("/.;x/"), true);
+  assert.equal(sandbox.isRootPathNormalized("/a/../"), true);
+  assert.equal(sandbox.isRootPathNormalized("/a/b"), false);
+  assert.equal(sandbox.isRootShellPath("/.;x/"), true);
+  assert.equal(sandbox.isRootShellPath("/%2e;x/"), true);
+  assert.equal(sandbox.isRootShellPath("/%252e/"), true);
+  assert.equal(sandbox.isRootShellPath("/a/%252e%252e/"), true);
+  assert.equal(sandbox.isRootShellPath("/a/b"), false);
+
+  // 4. Top-level nav to / passes through cleanly, while unrouted nested iframe nav to / returns 403
+  let topResP = null;
+  onFetch({
+    clientId: "",
+    request: {
+      url: `${SUB_ORIGIN}/`,
+      method: "GET",
+      mode: "navigate",
+      destination: "document",
+      referrer: "",
+      headers: new Headers(),
+    },
+    respondWith(p) { topResP = p; },
+  });
+  assert.equal(topResP, null, "Top-level navigation to / must pass through to network");
+
+  for (const nestedRootUrl of [
+    `${SUB_ORIGIN}/`,
+    `${SUB_ORIGIN}//`,
+    `${SUB_ORIGIN}/%2f`,
+    `${SUB_ORIGIN}/.;x/`,
+    `${SUB_ORIGIN}/%2e;x/`,
+    `${SUB_ORIGIN}/%252e/`,
+    `${SUB_ORIGIN}/a/%252e%252e/`,
+  ]) {
+    let blockedP = null;
+    onFetch({
+      clientId: "",
+      request: {
+        url: nestedRootUrl,
+        method: "GET",
+        mode: "navigate",
+        destination: "iframe",
+        referrer: "",
+        headers: new Headers(),
+      },
+      respondWith(p) { blockedP = p; },
+    });
+    assert.ok(blockedP, `Expected 403 for unrouted nested nav to ${nestedRootUrl}`);
+    const res = await blockedP;
+    assert.equal(res.status, 403, `Expected 403 for unrouted nested nav to ${nestedRootUrl}`);
+  }
+});
+
+test("share-worker.js fails closed on trailing-dot FQDN hostnames with 404 and 405 security headers", async () => {
+  const VALID_CLUSTER_ID = "abcdef234567abcdef234567ab";
+  const VALID_ROOM_ID = "room_abc123456789";
+  const createProdEnv = () => ({
+    CLUSTER_SUBDOMAIN_BASE_HOST: "phx.direct",
+    ASSETS: createMockAssets({
+      "/share.html": {
+        body: "<!doctype html><title>phx.page | Live Preview</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/share_viewer.js": {
+        body: "console.log('viewer');",
+        contentType: "application/javascript; charset=utf-8",
+      },
+    }),
+  });
+
+  const assertFullSecurityHeaders = (res, label) => {
+    assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow", label);
+    assert.match(res.headers.get("Strict-Transport-Security") || "", /max-age=31536000/, label);
+    assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff", label);
+    assert.equal(res.headers.get("X-Frame-Options"), "SAMEORIGIN", label);
+    assert.match(res.headers.get("Content-Security-Policy") || "", /frame-ancestors 'self'/, label);
+    assert.equal(res.headers.get("Referrer-Policy"), "strict-origin-when-cross-origin", label);
+    assert.equal(res.headers.get("Cache-Control"), "no-store", label);
+  };
+
+  const trailingDotUrls = [
+    "https://evil.phx.direct./share_viewer.js",
+    "https://evil.phx.direct./",
+    "https://phx.direct./",
+    "https://www.phx.direct./",
+    "https://a.b.phx.direct./",
+    `https://${VALID_CLUSTER_ID}.phx.direct./s/${VALID_ROOM_ID}`,
+    `https://${VALID_CLUSTER_ID}.phx.direct./`,
+    "http://evil.phx.direct./",
+  ];
+
+  const prodEnv = createProdEnv();
+  for (const badUrl of trailingDotUrls) {
+    const getRes = await shareWorker.fetch(new Request(badUrl, { method: "GET" }), prodEnv);
+    assert.equal(getRes.status, 404, `Expected 404 for GET ${badUrl}`);
+    assertFullSecurityHeaders(getRes, `GET ${badUrl}`);
+
+    const headRes = await shareWorker.fetch(new Request(badUrl, { method: "HEAD" }), prodEnv);
+    assert.equal(headRes.status, 404, `Expected 404 for HEAD ${badUrl}`);
+    assertFullSecurityHeaders(headRes, `HEAD ${badUrl}`);
+
+    const postRes = await shareWorker.fetch(new Request(badUrl, { method: "POST" }), prodEnv);
+    assert.equal(postRes.status, 405, `Expected 405 for POST ${badUrl}`);
+    assert.equal(postRes.headers.get("Allow"), "GET, HEAD");
+    assertFullSecurityHeaders(postRes, `POST ${badUrl}`);
+  }
+  assert.equal(prodEnv.ASSETS.fetchedUrls.length, 0, "Trailing-dot FQDNs must never fetch static assets");
+
+  // Trailing-dot hostnames also fail closed when CLUSTER_SUBDOMAIN_BASE_HOST is unset
+  const stagingEnv = createEnv();
+  const stagingGet = await shareWorker.fetch(
+    new Request("https://live-staging.phx.page./share_viewer.js"),
+    stagingEnv
+  );
+  assert.equal(stagingGet.status, 404);
+  assertFullSecurityHeaders(stagingGet, "staging trailing-dot GET");
+  const stagingPost = await shareWorker.fetch(
+    new Request("https://live-staging.phx.page./", { method: "POST" }),
+    stagingEnv
+  );
+  assert.equal(stagingPost.status, 405);
+  assertFullSecurityHeaders(stagingPost, "staging trailing-dot POST");
+  assert.equal(stagingEnv.ASSETS.fetchedUrls.length, 0);
+});
+
+test("ws_shim.js resists prototype tampering, stateful toString smuggling, and Object.prototype.domain pollution", async () => {
+  const shimSrc = fs.readFileSync(path.resolve(__dirname, "../../../public/ws_shim.js"), "utf8");
+
+  const runShimRealm = (usePrototypeCookieStore) => {
+    const ctx = vm.createContext({
+      URL,
+      URLSearchParams,
+      EventTarget,
+      Event,
+      DOMException,
+      MessageChannel,
+      setTimeout,
+      clearTimeout,
+      console,
+    });
+
+    vm.runInContext(
+      `
+      globalThis.__writtenCookies = [];
+      globalThis.__setCalls = [];
+      globalThis.__deleteCalls = [];
+      const __record = (arr, item) => {
+        arr[arr.length] = item;
+      };
+      const __origJoin = Function.prototype.call.bind(Array.prototype.join);
+
+      class FakeDocument {}
+      Object.defineProperty(FakeDocument.prototype, "cookie", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return __origJoin(globalThis.__writtenCookies, "; ");
+        },
+        set(v) {
+          __record(globalThis.__writtenCookies, v);
+        },
+      });
+      globalThis.Document = FakeDocument;
+
+      const fakeDoc = Object.create(FakeDocument.prototype);
+      fakeDoc.currentScript = { dataset: { targetPort: "4000" }, removeAttribute() {} };
+      fakeDoc.readyState = "complete";
+      fakeDoc.title = "Guest App";
+      fakeDoc.head = null;
+      fakeDoc.documentElement = null;
+      fakeDoc.addEventListener = () => {};
+      globalThis.document = fakeDoc;
+
+      let fakeStore;
+      if (${usePrototypeCookieStore ? "true" : "false"}) {
+        class FakeCookieStore {}
+        FakeCookieStore.prototype.set = function set(...args) {
+          __record(globalThis.__setCalls, args);
+          return Promise.resolve();
+        };
+        FakeCookieStore.prototype.delete = function del(...args) {
+          __record(globalThis.__deleteCalls, args);
+          return Promise.resolve();
+        };
+        globalThis.CookieStore = FakeCookieStore;
+        fakeStore = Object.create(FakeCookieStore.prototype);
+      } else {
+        fakeStore = {
+          set(...args) {
+            __record(globalThis.__setCalls, args);
+            return Promise.resolve();
+          },
+          delete(...args) {
+            __record(globalThis.__deleteCalls, args);
+            return Promise.resolve();
+          },
+        };
+      }
+
+      globalThis.navigator = { serviceWorker: null };
+      globalThis.MessageEvent = class {};
+      globalThis.CloseEvent = class {};
+      globalThis.window = {
+        location: new URL("https://abcdef234567abcdef234567ab.phx.direct/?__vm=4000&__host=tok12345678"),
+        parent: { __PHX_HOST_TOKEN__: "tok12345678", postMessage() {} },
+        WebSocket: class {},
+        cookieStore: fakeStore,
+        addEventListener() {},
+      };
+      `,
+      ctx
+    );
+
+    vm.runInContext(shimSrc, ctx, { filename: "public/ws_shim.js" });
+
+    // Poison prototypes inside the guest realm after ws_shim.js initializes
+    const results = vm.runInContext(
+      `
+      String.prototype.split = function () { return [String(this)]; };
+      String.prototype[Symbol.split] = function (str) { return [str]; };
+      String.prototype.toLowerCase = function () { return "not-domain"; };
+      String.prototype.indexOf = function () { return -1; };
+      String.prototype.slice = function () { return String(this); };
+      String.prototype.trim = function () { return String(this); };
+      Array.prototype.push = function () { return 0; };
+      Array.prototype.join = function () { return "sid=abc; Domain=phx.direct"; };
+      Array.prototype[Symbol.iterator] = function () { throw new Error("iterator poisoned"); };
+      Function.prototype.call = function () { throw new Error("call poisoned"); };
+      Function.prototype.apply = function () { throw new Error("apply poisoned"); };
+      Object.keys = function () { return ["name", "value", "domain"]; };
+      Object.create = function () { return { domain: "phx.direct" }; };
+      Object.prototype.domain = "phx.direct";
+      globalThis.String = function () { return "smuggled=1; Domain=phx.direct"; };
+
+      document.cookie = "sid=abc; Domain=phx.direct; Path=/; HttpOnly";
+      document.cookie = "domain=keep; DOMAIN = .PHX.DIRECT ; Path=/; Domain=phx.direct; Secure";
+
+      const flippingPayload = {
+        calls: 0,
+        toString() {
+          this.calls += 1;
+          return this.calls === 1 ? "a=1" : "a=1; Domain=phx.direct";
+        },
+      };
+      document.cookie = flippingPayload;
+
+      const immediateDomainPayload = {
+        calls: 0,
+        toString() {
+          this.calls += 1;
+          return "b=2; Domain=phx.direct; Path=/";
+        },
+      };
+      document.cookie = immediateDomainPayload;
+
+      window.cookieStore.set({ name: "s1", value: "v1", path: "/" });
+      window.cookieStore.set({ name: "s2", value: "v2", domain: "phx.direct", Domain: ".phx.direct", path: "/" });
+      window.cookieStore.set("k_str", "v_str");
+      const fnDict = function fnDict() {};
+      fnDict.value = "fn_val";
+      fnDict.domain = "phx.direct";
+      window.cookieStore.set(fnDict);
+
+      window.cookieStore.delete({ name: "d1", path: "/" });
+      window.cookieStore.delete({ name: "d2", domain: "phx.direct", Domain: ".phx.direct", path: "/" });
+      window.cookieStore.delete("d_str");
+
+      const inspectOpt = (opt) => ({
+        isNullProto: Object.getPrototypeOf(opt) === null,
+        hasDomainIn: "domain" in opt,
+        domainVal: opt.domain,
+        DomainVal: opt.Domain,
+        name: opt.name,
+        value: opt.value,
+        path: opt.path,
+      });
+
+      const targetObj = typeof CookieStore !== "undefined" ? CookieStore.prototype : window.cookieStore;
+      const setDesc = Object.getOwnPropertyDescriptor(targetObj, "set");
+      const delDesc = Object.getOwnPropertyDescriptor(targetObj, "delete");
+
+      ({
+        writtenCookies: globalThis.__writtenCookies,
+        readBackCookie: document.cookie,
+        flippingCalls: flippingPayload.calls,
+        immediateCalls: immediateDomainPayload.calls,
+        set0: inspectOpt(globalThis.__setCalls[0][0]),
+        set1: inspectOpt(globalThis.__setCalls[1][0]),
+        set2: globalThis.__setCalls[2],
+        set3: inspectOpt(globalThis.__setCalls[3][0]),
+        del0: inspectOpt(globalThis.__deleteCalls[0][0]),
+        del1: inspectOpt(globalThis.__deleteCalls[1][0]),
+        del2: globalThis.__deleteCalls[2],
+        setLocked: setDesc.configurable === false && setDesc.writable === false,
+        delLocked: delDesc.configurable === false && delDesc.writable === false,
+      });
+      `,
+      ctx
+    );
+
+    assert.deepEqual(Array.prototype.slice.call(results.writtenCookies), [
+      "sid=abc; Path=/; HttpOnly",
+      "domain=keep; Path=/; Secure",
+      "a=1",
+      "b=2; Path=/",
+    ]);
+    assert.equal(
+      results.readBackCookie,
+      "sid=abc; Path=/; HttpOnly; domain=keep; Path=/; Secure; a=1; b=2; Path=/"
+    );
+    assert.equal(results.flippingCalls, 1);
+    assert.equal(results.immediateCalls, 1);
+
+    for (const opt of [results.set0, results.set1, results.set3, results.del0, results.del1]) {
+      assert.equal(opt.isNullProto, true);
+      assert.equal(opt.hasDomainIn, false);
+      assert.equal(opt.domainVal, undefined);
+      assert.equal(opt.DomainVal, undefined);
+    }
+    assert.equal(results.set0.name, "s1");
+    assert.equal(results.set0.value, "v1");
+    assert.equal(results.set0.path, "/");
+    assert.equal(results.set1.name, "s2");
+    assert.equal(results.set1.value, "v2");
+    assert.deepEqual(Array.prototype.slice.call(results.set2), ["k_str", "v_str"]);
+    assert.equal(results.set3.value, "fn_val");
+    assert.equal(results.del0.name, "d1");
+    assert.equal(results.del0.path, "/");
+    assert.equal(results.del1.name, "d2");
+    assert.equal(results.del1.path, "/");
+    assert.deepEqual(Array.prototype.slice.call(results.del2), ["d_str"]);
+    assert.equal(results.setLocked, true);
+    assert.equal(results.delLocked, true);
+  };
+
+  runShimRealm(true);
+  runShimRealm(false);
+  assert.equal(Object.prototype.domain, undefined);
+});
+
+test("sw.js injectWsShim anchors preamble safely against comment, early script, attribute, and ReDoS bypasses", async () => {
+  const swSource = fs.readFileSync(path.resolve(__dirname, "../../../public/sw.js"), "utf8");
+  const sandbox = {
+    self: {
+      location: { origin: "https://live-staging.phx.page" },
+      addEventListener() {},
+      skipWaiting() {},
+      clients: { claim: async () => {}, matchAll: async () => [], get: async () => null },
+    },
+    URL,
+    URLSearchParams,
+    Headers,
+    Response,
+    Request,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    MessageChannel,
+    Map,
+    Set,
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(swSource, sandbox, { filename: "sw.js" });
+
+  const SHIM_TAG = '<script src="/ws_shim.js" data-target-port="4000"></script>';
+
+  // 1. Normal Phoenix HTML injects shim right after <head> and mobile guard before </head>
+  const phoenixHtml =
+    '<!DOCTYPE html>\n<html lang="en" class="[scrollbar-gutter:stable]">\n  <head>\n    <meta charset="utf-8">\n    <script src="/assets/app.js"></script>\n  </head>\n  <body>ok</body>\n</html>';
+  const patchedPhoenix = sandbox.injectWsShim(phoenixHtml, 4000);
+  const headEndIdx = patchedPhoenix.indexOf("<head>");
+  const shimIdx = patchedPhoenix.indexOf(SHIM_TAG);
+  const appScriptIdx = patchedPhoenix.indexOf('<script src="/assets/app.js">');
+  const guardIdx = patchedPhoenix.indexOf('<style id="phx-mobile-input-guard">');
+  const closeHeadIdx = patchedPhoenix.indexOf("</head>");
+  assert.ok(headEndIdx !== -1 && shimIdx > headEndIdx && shimIdx < appScriptIdx);
+  assert.ok(guardIdx > shimIdx && guardIdx < closeHeadIdx);
+
+  // 2. Fake <head> inside HTML comment must NOT trap ws_shim.js inside the comment
+  const commentedHtml = "<!doctype html><!-- <head> --><script>evil()</script>";
+  const patchedCommented = sandbox.injectWsShim(commentedHtml, 4000);
+  assert.ok(patchedCommented.startsWith("<!doctype html>" + SHIM_TAG));
+  assert.ok(patchedCommented.indexOf(SHIM_TAG) < patchedCommented.indexOf("<!-- <head> -->"));
+  assert.ok(patchedCommented.indexOf(SHIM_TAG) < patchedCommented.indexOf("<script>evil()</script>"));
+
+  // 3. Early <script> before <head> must execute AFTER ws_shim.js
+  const earlyScriptHtml = "<script>evil()</script><head></head>";
+  const patchedEarlyScript = sandbox.injectWsShim(earlyScriptHtml, 4000);
+  assert.ok(patchedEarlyScript.startsWith(SHIM_TAG));
+  assert.ok(patchedEarlyScript.indexOf(SHIM_TAG) < patchedEarlyScript.indexOf("<script>evil()</script>"));
+
+  // 4. Attribute containing ><head> must NOT trap ws_shim.js inside the attribute
+  const attrTrapHtml = '<!doctype html><html title="><head>"><script>evil()</script>';
+  const patchedAttrTrap = sandbox.injectWsShim(attrTrapHtml, 4000);
+  assert.ok(patchedAttrTrap.startsWith("<!doctype html>" + SHIM_TAG));
+  assert.ok(patchedAttrTrap.indexOf(SHIM_TAG) < patchedAttrTrap.indexOf('<html title="><head>">'));
+
+  // 5. Comment between <html> and <head> injects right after <html> and before the comment
+  const midCommentHtml = '<!doctype html><html lang="en"><!-- comment --><head><script>evil()</script></head>';
+  const patchedMidComment = sandbox.injectWsShim(midCommentHtml, 4000);
+  assert.ok(patchedMidComment.startsWith('<!doctype html><html lang="en">' + SHIM_TAG));
+  assert.ok(patchedMidComment.indexOf(SHIM_TAG) < patchedMidComment.indexOf("<!-- comment -->"));
+
+  // 6. Empty string injects cleanly
+  const patchedEmpty = sandbox.injectWsShim("", 4000);
+  assert.ok(patchedEmpty.startsWith(SHIM_TAG));
+  assert.ok(patchedEmpty.includes('id="phx-mobile-input-guard"'));
+
+  // 7. Quote-parity desync inputs must fail closed before the tag so ws_shim.js is never trapped inside an attribute
+  const quoteDesyncCases = [
+    {
+      html: "<!doctype html><html a=1' b='><head>'><script>evil()</script>",
+      expectedPrefix: "<!doctype html>" + SHIM_TAG,
+      mustPrecede: "<html a=1' b='><head>'>",
+    },
+    {
+      html: "<html a=1' b='>'><script>evil()</script>",
+      expectedPrefix: SHIM_TAG,
+      mustPrecede: "<html a=1' b='>'>",
+    },
+    {
+      html: "<html a' b='>'><script>evil()</script>",
+      expectedPrefix: SHIM_TAG,
+      mustPrecede: "<html a' b='>'>",
+    },
+    {
+      html: "<html><head a=1' b='>'><script>evil()</script>",
+      expectedPrefix: "<html>" + SHIM_TAG,
+      mustPrecede: "<head a=1' b='>'>",
+    },
+    {
+      html: '<html a=1" b="><script>evil()</script>',
+      expectedPrefix: SHIM_TAG,
+      mustPrecede: '<html a=1" b=">',
+    },
+  ];
+  for (const tc of quoteDesyncCases) {
+    const out = sandbox.injectWsShim(tc.html, 4000);
+    assert.ok(out.startsWith(tc.expectedPrefix), `Unexpected injection point for ${tc.html}`);
+    assert.ok(out.indexOf(SHIM_TAG) < out.indexOf(tc.mustPrecede), `Shim trapped in tag for ${tc.html}`);
+    assert.ok(out.indexOf(SHIM_TAG) < out.indexOf("<script>evil()</script>"));
+  }
+
+  // 8. Unquoted and boolean attributes in valid opening tags still anchor right after <head>
+  const unquotedBoolHeadOnly = "<!DOCTYPE html><html lang=en data-ready><head>";
+  const patchedUnquotedHeadOnly = sandbox.injectWsShim(unquotedBoolHeadOnly, 4000);
+  assert.ok(patchedUnquotedHeadOnly.startsWith(unquotedBoolHeadOnly + "\n" + SHIM_TAG));
+
+  const unquotedBoolFull =
+    "<!DOCTYPE html><html lang=en data-ready><head><script>app()</script></head><body>ok</body></html>";
+  const patchedUnquotedFull = sandbox.injectWsShim(unquotedBoolFull, 4000);
+  assert.ok(patchedUnquotedFull.startsWith("<!DOCTYPE html><html lang=en data-ready><head>\n" + SHIM_TAG));
+  assert.ok(patchedUnquotedFull.indexOf(SHIM_TAG) < patchedUnquotedFull.indexOf("<script>app()</script>"));
+  assert.ok(patchedUnquotedFull.indexOf('<style id="phx-mobile-input-guard">') < patchedUnquotedFull.indexOf("</head>"));
+
+  // 9. Large adversarial inputs without closing > run in linear time under 50ms with zero ReDoS
+  const adversarialInputs = [
+    "<!doctype html><html " + " ".repeat(200000),
+    "<!doctype html><html " + 'a="b" '.repeat(20000),
+    "<!doctype html><html " + 'a="'.repeat(20000),
+    "<!doctype html><html " + "a=1' ".repeat(20000),
+    "<!doctype html><html " + "a=1 ".repeat(20000) + "b='><head>'><script>evil()</script>",
+  ];
+  const startMs = Date.now();
+  for (const adv of adversarialInputs) {
+    const out = sandbox.injectWsShim(adv, 4000);
+    assert.ok(out.startsWith("<!doctype html>" + SHIM_TAG));
+    assert.ok(out.indexOf(SHIM_TAG) < out.indexOf("<html "));
+  }
+  const elapsedMs = Date.now() - startMs;
+  assert.ok(elapsedMs < 50, `Expected linear-time injectWsShim under 50ms, took ${elapsedMs}ms`);
+});
+
+test("isClusterSubdomainHost fails closed when non-empty baseHost is invalid", () => {
+  assert.equal(isClusterSubdomainHost("aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct", "*.phx.direct"), false);
+  assert.equal(isClusterSubdomainHost("aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct", "not a host"), false);
+  assert.equal(isClusterSubdomainHost("aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct", "phx.direct"), true);
+  assert.equal(isClusterSubdomainHost("aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct", null), true);
+  assert.equal(isClusterSubdomainHost("aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct", undefined), true);
+  assert.equal(isClusterSubdomainHost("aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct", "   "), true);
+  assert.equal(isClusterSubdomainHost("aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct.", "phx.direct"), false);
+});
+
+test("ws_shim.js runs in strict mode so cookieStore.set option getters cannot read Function.prototype.caller", () => {
+  const shimSrc = fs.readFileSync(path.resolve(__dirname, "../../../public/ws_shim.js"), "utf8");
+
+  const runCallerProbe = (usePrototypeCookieStore) => {
+    const ctx = vm.createContext({
+      URL,
+      URLSearchParams,
+      EventTarget,
+      Event,
+      DOMException,
+      MessageChannel,
+      setTimeout,
+      clearTimeout,
+      console,
+    });
+
+    vm.runInContext(
+      `
+      class FakeDocument {}
+      Object.defineProperty(FakeDocument.prototype, "cookie", {
+        configurable: true,
+        enumerable: true,
+        get() { return ""; },
+        set() {},
+      });
+      globalThis.Document = FakeDocument;
+      const fakeDoc = Object.create(FakeDocument.prototype);
+      fakeDoc.currentScript = { dataset: { targetPort: "4000" }, removeAttribute() {} };
+      fakeDoc.readyState = "complete";
+      fakeDoc.title = "Guest App";
+      fakeDoc.head = null;
+      fakeDoc.documentElement = null;
+      fakeDoc.addEventListener = () => {};
+      globalThis.document = fakeDoc;
+
+      let fakeStore;
+      if (${usePrototypeCookieStore ? "true" : "false"}) {
+        class FakeCookieStore {}
+        FakeCookieStore.prototype.set = function set() { return Promise.resolve(); };
+        FakeCookieStore.prototype.delete = function del() { return Promise.resolve(); };
+        globalThis.CookieStore = FakeCookieStore;
+        fakeStore = Object.create(FakeCookieStore.prototype);
+      } else {
+        fakeStore = {
+          set() { return Promise.resolve(); },
+          delete() { return Promise.resolve(); },
+        };
+      }
+
+      globalThis.navigator = { serviceWorker: null };
+      globalThis.MessageEvent = class {};
+      globalThis.CloseEvent = class {};
+      globalThis.window = {
+        location: new URL("https://abcdef234567abcdef234567ab.phx.direct/?__vm=4000&__host=tok12345678"),
+        parent: { __PHX_HOST_TOKEN__: "tok12345678", postMessage() {} },
+        WebSocket: class {},
+        cookieStore: fakeStore,
+        addEventListener() {},
+      };
+      `,
+      ctx
+    );
+
+    vm.runInContext(shimSrc, ctx, { filename: "public/ws_shim.js" });
+
+    return vm.runInContext(
+      `
+      const callerGetter = Object.getOwnPropertyDescriptor(Function.prototype, "caller")?.get;
+      let directCaller = "unset";
+      let directTypeError = false;
+      let protoCaller = "unset";
+      let protoTypeError = false;
+      let getterRan = false;
+
+      function snoopingGetter() {
+        getterRan = true;
+        try {
+          directCaller = snoopingGetter.caller;
+        } catch (err) {
+          directTypeError = err instanceof TypeError;
+        }
+        try {
+          protoCaller = callerGetter ? callerGetter.call(snoopingGetter) : null;
+        } catch (err) {
+          protoTypeError = err instanceof TypeError;
+        }
+        return "/";
+      }
+
+      const opts = { name: "probe", value: "1" };
+      Object.defineProperty(opts, "path", {
+        enumerable: true,
+        get: snoopingGetter,
+      });
+
+      window.cookieStore.set(opts);
+
+      ({
+        getterRan,
+        directBlocked: directTypeError || directCaller === null,
+        protoBlocked: protoTypeError || protoCaller === null,
+      });
+      `,
+      ctx
+    );
+  };
+
+  for (const useProto of [true, false]) {
+    const res = runCallerProbe(useProto);
+    assert.equal(res.getterRan, true);
+    assert.equal(res.directBlocked, true);
+    assert.equal(res.protoBlocked, true);
+  }
 });

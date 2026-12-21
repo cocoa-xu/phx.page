@@ -896,7 +896,10 @@ export function createP2pViewerClient({
 
         const status = Number(entry.head.status) || 200;
         const statusText = String(entry.head.statusText || "");
-        const headers = Array.isArray(entry.head.headers) ? entry.head.headers : [];
+        const rawHeaders = Array.isArray(entry.head.headers) ? entry.head.headers : [];
+        const headers = rawHeaders.filter(
+          (pair) => !(Array.isArray(pair) && String(pair[0] || "").trim().toLowerCase() === "set-cookie")
+        );
 
         // Transparent ETag 304 hit from viewer cache
         if (status === 304 && entry.cacheHit) {
@@ -2010,7 +2013,12 @@ function bootShareViewerPage() {
   // Keep #k=... intact until we confirm Service Worker support so tapping
   // "Open in Safari / Browser" from an iOS/X in-app WebView preserves the key.
   const initialFullShareUrl = window.location.href;
-  const parsedLoc = parseClusterShareLocation(window.location);
+  const runtimeCfg = (typeof window !== "undefined" && window.__PHX_CONFIG__) || {};
+  const clusterShareBaseHost =
+    typeof runtimeCfg.clusterShareBaseHost === "string" && runtimeCfg.clusterShareBaseHost.trim()
+      ? runtimeCfg.clusterShareBaseHost.trim()
+      : "phx.direct";
+  const parsedLoc = parseClusterShareLocation(window.location, { clusterShareBaseHost });
   const isClusterMode = parsedLoc.mode === "cluster";
   const clusterId = isClusterMode ? parsedLoc.clusterId : "";
   const roomId = isClusterMode ? clusterId : parsedLoc.roomId;

@@ -66,6 +66,10 @@ const P2P_SHARE_ORIGIN =
   typeof RUNTIME_CFG.shareOrigin === "string" && RUNTIME_CFG.shareOrigin.trim()
     ? RUNTIME_CFG.shareOrigin.trim().replace(/\/+$/, "")
     : window.location.origin;
+const CLUSTER_SHARE_BASE_HOST =
+  typeof RUNTIME_CFG.clusterShareBaseHost === "string" && RUNTIME_CFG.clusterShareBaseHost.trim()
+    ? RUNTIME_CFG.clusterShareBaseHost.trim().toLowerCase()
+    : "";
 const PKG_MIRROR_BASE =
   typeof RUNTIME_CFG.pkgMirrorBase === "string" && RUNTIME_CFG.pkgMirrorBase.trim()
     ? RUNTIME_CFG.pkgMirrorBase.trim().replace(/\/+$/, "")
@@ -14939,6 +14943,7 @@ function getClusterSuite() {
         const manager = mgrMod.createClusterManager({
           signalUrl: P2P_SIGNAL_URL,
           shareOrigin: P2P_SHARE_ORIGIN,
+          clusterShareBaseHost: CLUSTER_SHARE_BASE_HOST,
           ideOrigin: window.location.origin,
           createP2pHost: (opts = {}) =>
             hostMod.createP2pHost({
