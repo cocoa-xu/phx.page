@@ -3653,22 +3653,39 @@ await runTest("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node T
   assert.equal(tabBtns.length, 3, "Must render 3 primary tabs (Nodes, Traffic, Keys)");
   assert.equal(ui.getActiveTab(), "nodes");
 
-  // With 1 web node: Traffic tab shows calm empty state & hides full router controls
+  // Nodes tab must NOT contain Drain button (Drain belongs in Traffic tab)
+  const nodesPaneEl = findAll(rootEl, (n) => n.classList?.contains("cc-tab-pane"))[0];
+  const drainInNodes = findAll(nodesPaneEl, (n) => n.tagName === "BUTTON" && (n.textContent === "Drain" || n.textContent === "Resume"));
+  assert.equal(drainInNodes.length, 0, "Drain button must live in Traffic tab, not Nodes tab");
+
+  // Add Node panel exposes Scale live vs Stage standby pool intent buttons
+  const poolBtns = findAll(rootEl, (n) => n.dataset?.pool === "live" || n.dataset?.pool === "standby");
+  assert.equal(poolBtns.length, 2, "Add Node must expose Scale live and Stage standby target pool selector");
+
+  // With 1 web node: Traffic tab shows live flow visualizer, Accepting traffic badge, and disables Switch when standby is empty
   ui.switchTab("traffic");
   assert.equal(ui.getActiveTab(), "traffic");
-  const trafficEmptyCards = findAll(rootEl, (n) => n.classList?.contains("cc-empty-card") && !n.classList?.contains("hidden"));
-  assert.equal(trafficEmptyCards.length, 1, "1-node cluster must show calm empty state on Traffic tab");
-  assert.ok(
-    findAll(trafficEmptyCards[0], (n) => n.textContent === "Add a 2nd web node to route traffic").length === 1,
-    "1-node Traffic empty state must prompt user to add a 2nd web node"
-  );
+  const flowEl = findAll(rootEl, (n) => n.classList?.contains("cc-flow-diagram"))[0];
+  assert.ok(flowEl && flowEl.children.length >= 2, "Traffic tab must render live traffic flow visualizer even with 1 web node");
+  const bgSwitchBtn1 = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent.includes("Stage a Green node first"))[0];
+  assert.ok(bgSwitchBtn1 && bgSwitchBtn1.disabled, "Switch to Green must be disabled when Green standby pool has 0 ready nodes");
 
-  // With 2 connected web nodes: Traffic tab reveals Blue/Green, A/B Split, Single Node & custom slot dropdowns
+  // With 2 connected web nodes: Traffic tab shows Drain on self row, enables Switch to Green (1 node), and exposes custom slot dropdowns
   const twoNodes = [
     { nodeId: rec.nodeIdentity.nodeId, label: "node-1", role: "control", variant: "blue", viewerCount: 1 },
     { nodeId: peerNode.nodeId, label: "node-2", role: "web", variant: "green", viewerCount: 0 },
   ];
   ui.updateState({ ...mgr.getState(), connectionState: "connected", nodes: twoNodes });
+
+  const trafficPaneEl = findAll(rootEl, (n) => n.classList?.contains("cc-tab-pane"))[1];
+  const drainInTraffic = findAll(trafficPaneEl, (n) => n.tagName === "BUTTON" && n.textContent === "Drain");
+  assert.equal(drainInTraffic.length, 1, "Drain button must appear in Traffic tab for connected self node");
+
+  const bgSwitchBtn2 = findAll(trafficPaneEl, (n) => n.tagName === "BUTTON" && n.textContent === "Switch to Green (1 node)")[0];
+  assert.ok(bgSwitchBtn2 && !bgSwitchBtn2.disabled, "Switch to Green must enable once Green has a ready node");
+
+  const acceptingText = findAll(flowEl, (n) => typeof n.textContent === "string" && n.textContent.includes("Accepting traffic (100%)"));
+  assert.ok(acceptingText.length >= 1, "Flow visualizer must explicitly label the Accepting traffic pool");
 
   const slotWidgets = findAll(rootEl, (n) => n.classList?.contains("cc-node-slot-dd"));
   assert.ok(slotWidgets.length >= 2, "2-node cluster must render custom slot dropdowns for web nodes");

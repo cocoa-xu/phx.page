@@ -100,6 +100,38 @@ const DEPLOYMENT_SLOT_OPTIONS = Object.freeze([
   { value: "canary", label: "Canary", shortLabel: "Canary" },
 ]);
 
+function roleDisplayLabel(role) {
+  if (role === "control") return "Control plane";
+  if (role === "worker") return "Worker";
+  if (role === "db") return "Database";
+  return "Web node";
+}
+
+function getNodeTrafficStatus(node, policy) {
+  if (node?.draining) {
+    return { state: "draining", label: "Draining", percent: 0 };
+  }
+  const pol = policy?.payload || { mode: "blue-green", activeVariant: "blue" };
+  const mode = pol.mode || "blue-green";
+  if (mode === "manual-pin") {
+    const pinned = Boolean(pol.pinnedNodeId && pol.pinnedNodeId === node?.nodeId);
+    return pinned
+      ? { state: "accepting", label: "Accepting traffic", percent: 100 }
+      : { state: "standby", label: "Standby", percent: 0 };
+  }
+  const slot = getEffectiveNodeVariant(node, policy);
+  if (mode === "ab-weighted") {
+    const weight = Number(pol.weights?.[slot]) || 0;
+    return weight > 0
+      ? { state: "accepting", label: `Accepting ${weight}%`, percent: weight }
+      : { state: "standby", label: "Standby", percent: 0 };
+  }
+  const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
+  return slot === activeSlot
+    ? { state: "accepting", label: "Accepting traffic", percent: 100 }
+    : { state: "standby", label: "Standby", percent: 0 };
+}
+
 function rolePlaceholderLabel(role) {
   if (role === "worker") return "worker-1";
   if (role === "db") return "db-1";
@@ -272,6 +304,7 @@ export function createClusterConsole({
   let showShareQr = false;
   let showDeleteConfirm = false;
   let selectedRouterTab = null;
+  let selectedInvitePool = null; // null (auto) | "live" | "standby"
   let abDraftBlue = 80;
   let abDraftGreen = 20;
   let abDraftCanary = 0;
@@ -286,6 +319,7 @@ export function createClusterConsole({
   let lastPendingApprovalsFp = "";
   let lastNodesListFp = "";
   let lastTrafficSlotsFp = "";
+  let lastTrafficFlowFp = "";
   let renderCount = 0;
   const inFlightActions = new Set();
   const activeNodeSlotDropdowns = [];
@@ -717,6 +751,7 @@ export function createClusterConsole({
     ariaLabel: "Node role",
     onChange: (nextRole) => {
       invLabelInput.placeholder = rolePlaceholderLabel(nextRole);
+      render();
     },
   });
 
@@ -724,18 +759,100 @@ export function createClusterConsole({
   inviteForm.appendChild(invLabelInput);
   addNodeSection.appendChild(inviteForm);
 
+  // Explicit deployment pool intent for new web nodes (Scale live pool vs Stage standby release)
+  const invitePoolWrap = el(doc, "div", "cc-invite-pool-wrap");
+  const invitePoolSeg = el(doc, "div", "mp-seg cc-pool-seg");
+  invitePoolSeg.setAttribute("role", "radiogroup");
+  invitePoolSeg.setAttribute("aria-label", "Target deployment pool");
+
+  const btnPoolLive = el(doc, "button", "mp-seg-btn", "Scale live (Blue)");
+  btnPoolLive.type = "button";
+  btnPoolLive.dataset.pool = "live";
+  btnPoolLive.addEventListener("click", () => {
+    selectedInvitePool = "live";
+    render();
+  });
+
+  const btnPoolStandby = el(doc, "button", "mp-seg-btn", "Stage standby (Green)");
+  btnPoolStandby.type = "button";
+  btnPoolStandby.dataset.pool = "standby";
+  btnPoolStandby.addEventListener("click", () => {
+    selectedInvitePool = "standby";
+    render();
+  });
+
+  invitePoolSeg.appendChild(btnPoolLive);
+  invitePoolSeg.appendChild(btnPoolStandby);
+  invitePoolWrap.appendChild(invitePoolSeg);
+  const invitePoolNote = el(
+    doc,
+    "p",
+    "cc-note cc-compact-note",
+    "Joins active Blue pool and shares live visitors automatically."
+  );
+  invitePoolWrap.appendChild(invitePoolNote);
+  addNodeSection.appendChild(invitePoolWrap);
+
+  function resolveInvitePoolIntent() {
+    const pol = currentState.routingPolicy?.payload || {};
+    const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
+    const standbySlot = activeSlot === "green" ? "blue" : "green";
+    if (selectedInvitePool === "live" || selectedInvitePool === "standby") {
+      return {
+        intent: selectedInvitePool,
+        activeSlot,
+        standbySlot,
+        targetSlot: selectedInvitePool === "live" ? activeSlot : standbySlot,
+      };
+    }
+    const active = currentState.activeCluster;
+    const webNodes = getDisplayNodes(active).filter((n) => {
+      const r = n.role || "web";
+      return r === "web" || r === "control";
+    });
+    const activeCount = webNodes.filter(
+      (n) => getEffectiveNodeVariant(n, currentState.routingPolicy) === activeSlot
+    ).length;
+    const standbyCount = webNodes.filter(
+      (n) => getEffectiveNodeVariant(n, currentState.routingPolicy) === standbySlot
+    ).length;
+    const defaultIntent = activeCount >= 1 && standbyCount === 0 ? "standby" : "live";
+    return {
+      intent: defaultIntent,
+      activeSlot,
+      standbySlot,
+      targetSlot: defaultIntent === "live" ? activeSlot : standbySlot,
+    };
+  }
+
+  function openAddNodeForPool(poolIntent) {
+    selectedInvitePool = poolIntent === "standby" ? "standby" : "live";
+    invRoleDropdown.setValue("web", true);
+    invLabelInput.placeholder = rolePlaceholderLabel("web");
+    switchTab("nodes");
+    invLabelInput.focus();
+  }
+
   const invActionRow = el(doc, "div", "cc-inline-actions");
   const btnGenInvite = el(doc, "button", "btn primary", "+ Add Node");
   btnGenInvite.type = "button";
   btnGenInvite.addEventListener("click", () => {
     setNotice("");
+    const role = invRoleDropdown.getValue() || "web";
+    const poolInfo = resolveInvitePoolIntent();
+    const explicitVariant = role === "web" ? poolInfo.targetSlot : undefined;
     void runExclusive("gen-invite", async () => {
       try {
         await manager.startEnrollmentInvite({
-          role: invRoleDropdown.getValue() || "web",
+          role,
+          variant: explicitVariant,
           label: invLabelInput.value.trim() || undefined,
         });
-        setNotice("1-time join invite ready. Share link or QR code with the joining tab.");
+        const slotHint =
+          role === "web"
+            ? ` (targets ${capitalizeWord(poolInfo.targetSlot)} ${poolInfo.intent === "live" ? "live" : "standby"} pool)`
+            : "";
+        setNotice(`1-time join invite ready${slotHint}. Share link or QR with the joining tab.`);
       } catch (err) {
         setNotice(err?.message || "Failed to generate enrollment invite", true);
       }
@@ -963,15 +1080,15 @@ export function createClusterConsole({
   const trafficTabPane = el(doc, "div", "cc-tab-pane hidden");
   scrollBody.appendChild(trafficTabPane);
 
-  // 2a. Calm 1-Node Empty State
+  // 2a. Calm Empty State (Only shown if cluster has zero web-capable nodes)
   const trafficEmptyCard = el(doc, "section", "cc-empty-card hidden");
-  trafficEmptyCard.appendChild(el(doc, "h4", "cc-empty-title", "Add a 2nd web node to route traffic"));
+  trafficEmptyCard.appendChild(el(doc, "h4", "cc-empty-title", "No web nodes in this cluster"));
   trafficEmptyCard.appendChild(
     el(
       doc,
       "p",
       "cc-empty-desc",
-      "Once two or more web nodes are connected, switch between Blue/Green releases, split A/B traffic, or direct all visitors to a single node."
+      "Add a web node to accept live visitors, load-balance across multiple nodes, or run Blue/Green releases."
     )
   );
   const trafficEmptyActions = el(doc, "div", "cc-inline-actions");
@@ -982,7 +1099,7 @@ export function createClusterConsole({
   trafficEmptyCard.appendChild(trafficEmptyActions);
   trafficTabPane.appendChild(trafficEmptyCard);
 
-  // 2b. Full Traffic Router Panel (2+ Connected Web Nodes)
+  // 2b. Full Traffic Router Panel (Live Flow Diagram + Mode Controls + Node Pool & Drain Controls)
   const routerSection = el(doc, "section", "cc-panel hidden");
   const routerHead = el(doc, "div", "cc-panel-head");
   routerHead.appendChild(el(doc, "span", "cc-panel-title", "Traffic Router"));
@@ -1012,40 +1129,31 @@ export function createClusterConsole({
   }
   routerSection.appendChild(routerModeSeg);
 
+  // Visual Live Traffic Flow Diagram (Visitors -> Weighted Wires -> Blue/Green/Canary Pools)
+  const trafficFlowEl = el(doc, "div", "cc-flow-diagram");
+  routerSection.appendChild(trafficFlowEl);
+
   // Blue / Green Pane
   const bgPane = el(doc, "div", "cc-router-pane");
-  const bgCardsRow = el(doc, "div", "cc-bg-row");
-  const bgActiveCard = el(doc, "div", "cc-slot-summary is-blue is-active");
-  const bgActiveBadge = el(doc, "span", "cc-slot-kicker", "Active (100%)");
-  const bgActiveTitle = el(doc, "div", "cc-slot-name", "Blue");
-  const bgActiveCount = el(doc, "div", "cc-muted", "0 web nodes");
-  bgActiveCard.appendChild(bgActiveBadge);
-  bgActiveCard.appendChild(bgActiveTitle);
-  bgActiveCard.appendChild(bgActiveCount);
-
-  const bgStandbyCard = el(doc, "div", "cc-slot-summary is-green");
-  const bgStandbyBadge = el(doc, "span", "cc-slot-kicker", "Standby (0%)");
-  const bgStandbyTitle = el(doc, "div", "cc-slot-name", "Green");
-  const bgStandbyCount = el(doc, "div", "cc-muted", "0 web nodes");
-  bgStandbyCard.appendChild(bgStandbyBadge);
-  bgStandbyCard.appendChild(bgStandbyTitle);
-  bgStandbyCard.appendChild(bgStandbyCount);
-
-  bgCardsRow.appendChild(bgActiveCard);
-  bgCardsRow.appendChild(bgStandbyCard);
-  bgPane.appendChild(bgCardsRow);
-
-  const bgActionsRow = el(doc, "div", "cc-inline-actions");
+  const bgActionsRow = el(doc, "div", "cc-inline-actions cc-bg-actions");
   const btnBgSwitch = el(doc, "button", "btn primary", "Switch to Green");
   btnBgSwitch.type = "button";
   btnBgSwitch.addEventListener("click", () => {
     setNotice("");
     const pol = currentState.routingPolicy?.payload || {};
     const targetSlot = pol.mode === "blue-green" && pol.activeVariant === "green" ? "blue" : "green";
+    const alsoMigrate = Boolean(bgMigrateWithSwitchCheckbox.checked);
     void runExclusive("router-bg", async () => {
       try {
         await manager.setBlueGreen(targetSlot);
         selectedRouterTab = "blue-green";
+        if (alsoMigrate && currentState.connectionState === "connected") {
+          try {
+            manager.triggerRerouteViewers();
+            setNotice(`Switched live traffic to ${capitalizeWord(targetSlot)} and migrated active viewers`);
+            return;
+          } catch {}
+        }
         setNotice(`Switched live traffic to 100% ${capitalizeWord(targetSlot)}`);
       } catch (err) {
         setNotice(err?.message || "Failed to update routing policy", true);
@@ -1059,21 +1167,31 @@ export function createClusterConsole({
     setNotice("");
     try {
       manager.triggerRerouteViewers();
-      setNotice("Requested active viewers to reconnect on the active slot");
+      setNotice("Requested active viewers to reconnect on the active pool");
     } catch (err) {
       setNotice(err?.message || "Failed to migrate active viewers", true);
     }
   });
+
+  const bgMigrateWithSwitchLabel = el(doc, "label", "cc-checkbox-label");
+  const bgMigrateWithSwitchCheckbox = el(doc, "input");
+  bgMigrateWithSwitchCheckbox.type = "checkbox";
+  bgMigrateWithSwitchCheckbox.checked = false;
+  bgMigrateWithSwitchLabel.appendChild(bgMigrateWithSwitchCheckbox);
+  bgMigrateWithSwitchLabel.appendChild(el(doc, "span", "", "Also migrate active viewers"));
+
   bgActionsRow.appendChild(btnBgSwitch);
   bgActionsRow.appendChild(btnBgMigrate);
+  bgActionsRow.appendChild(bgMigrateWithSwitchLabel);
   bgPane.appendChild(bgActionsRow);
 
-  // Per-node slot assignment list in Blue / Green pane
-  const trafficSlotsWrap = el(doc, "div", "cc-traffic-slots");
-  trafficSlotsWrap.appendChild(el(doc, "div", "cc-offline-title", "Deployment Slots"));
-  const trafficSlotListEl = el(doc, "div", "cc-nodes-list");
-  trafficSlotsWrap.appendChild(trafficSlotListEl);
-  bgPane.appendChild(trafficSlotsWrap);
+  const bgBriefNote = el(
+    doc,
+    "p",
+    "cc-note cc-compact-note",
+    "Nodes in the same active pool share visitors by lowest load. Stage new nodes in standby before switching."
+  );
+  bgPane.appendChild(bgBriefNote);
   routerSection.appendChild(bgPane);
 
   // A/B Split Pane
@@ -1209,6 +1327,18 @@ export function createClusterConsole({
   pinRow.appendChild(btnApplyPin);
   pinPane.appendChild(pinRow);
   routerSection.appendChild(pinPane);
+
+  // Shared Web Nodes Assignment & Drain List (Always accessible in Traffic tab)
+  const trafficSlotsWrap = el(doc, "div", "cc-traffic-slots");
+  const trafficSlotsHead = el(doc, "div", "cc-panel-head");
+  trafficSlotsHead.appendChild(el(doc, "span", "cc-offline-title", "Web Nodes & Drain"));
+  trafficSlotsHead.appendChild(
+    el(doc, "span", "cc-muted", "Drain stops new visitors without dropping active ones")
+  );
+  trafficSlotsWrap.appendChild(trafficSlotsHead);
+  const trafficSlotListEl = el(doc, "div", "cc-nodes-list");
+  trafficSlotsWrap.appendChild(trafficSlotListEl);
+  routerSection.appendChild(trafficSlotsWrap);
 
   const routerFoot = el(doc, "div", "cc-router-foot");
   const routerReadonlyNote = el(doc, "span", "cc-muted", "Signed routing policy");
@@ -1654,10 +1784,6 @@ export function createClusterConsole({
 
     const live = Array.isArray(currentState.nodes) ? currentState.nodes : [];
     const displayNodes = getDisplayNodes(active);
-    const webNodesCount = displayNodes.filter((n) => {
-      const r = n.role || "web";
-      return r === "web" || r === "control";
-    }).length;
     const pol = currentState.routingPolicy?.payload || { mode: "blue-green", activeVariant: "blue" };
 
     nodesCountPill.textContent = `${live.length} online`;
@@ -1669,7 +1795,8 @@ export function createClusterConsole({
       draining: currentState.draining,
       activeVar: pol.activeVariant || "blue",
       mode: pol.mode || "blue-green",
-      webNodesCount,
+      weights: pol.weights || null,
+      pinnedNodeId: pol.pinnedNodeId || "",
       nodes: displayNodes.map((n) => [
         n.nodeId,
         n.label,
@@ -1680,7 +1807,6 @@ export function createClusterConsole({
         Boolean(n.draining),
         Boolean(n.offlineLocal),
         inFlightActions.has(`revoke:${n.nodeId}`),
-        inFlightActions.has(`slot:${n.nodeId}`),
       ]),
     });
     if (fp === lastNodesListFp) return;
@@ -1696,7 +1822,7 @@ export function createClusterConsole({
       const role = node.role || "web";
       const isWebCapable = role === "web" || role === "control";
       const effectiveSlot = getEffectiveNodeVariant(node, currentState.routingPolicy);
-      const showSlotPicker = isWebCapable && active.isController && webNodesCount >= 2;
+      const trafficSt = isWebCapable ? getNodeTrafficStatus(node, currentState.routingPolicy) : null;
       const card = el(
         doc,
         "div",
@@ -1709,23 +1835,17 @@ export function createClusterConsole({
       if (isSelf) {
         titleRow.appendChild(el(doc, "span", "cc-self-tag", "This tab"));
       }
-      if (node.draining) {
-        titleRow.appendChild(el(doc, "span", "cc-drain-tag", "Draining"));
-      }
       if (node.offlineLocal) {
         titleRow.appendChild(el(doc, "span", "cc-muted", "Offline"));
       }
       left.appendChild(titleRow);
 
       const metaRow = el(doc, "div", "cc-node-meta");
-      metaRow.appendChild(el(doc, "span", "cc-role-badge", role));
-      if (!showSlotPicker && isWebCapable) {
-        const isActiveSlot = pol.mode === "blue-green" && effectiveSlot === (pol.activeVariant || "blue");
-        const slotText =
-          webNodesCount >= 2 && pol.mode === "blue-green"
-            ? `${capitalizeWord(effectiveSlot)} ${isActiveSlot ? "Active" : "Standby"}`
-            : capitalizeWord(effectiveSlot);
-        metaRow.appendChild(el(doc, "span", `cc-var-badge is-${effectiveSlot}`, slotText));
+      metaRow.appendChild(el(doc, "span", "cc-role-text", roleDisplayLabel(role)));
+      if (isWebCapable) {
+        metaRow.appendChild(
+          el(doc, "span", `cc-var-badge is-${effectiveSlot}`, capitalizeWord(effectiveSlot))
+        );
       }
       const vc = Number.isFinite(node.viewerCount) ? node.viewerCount : 0;
       metaRow.appendChild(el(doc, "span", "cc-muted", `${vc} ${vc === 1 ? "viewer" : "viewers"}`));
@@ -1737,19 +1857,13 @@ export function createClusterConsole({
       card.appendChild(left);
 
       const right = el(doc, "div", "cc-node-actions");
-      if (showSlotPicker) {
-        const slotWidget = createSlotWidgetForNode(node, effectiveSlot);
-        activeNodeSlotDropdowns.push(slotWidget);
-        right.appendChild(slotWidget.el);
-      }
-      if (isSelf && currentState.connectionState === "connected") {
-        const btnDrain = el(doc, "button", "btn sm", currentState.draining ? "Resume" : "Drain");
-        btnDrain.type = "button";
-        btnDrain.addEventListener("click", () => {
-          manager.toggleDrain(!currentState.draining);
-          render();
-        });
-        right.appendChild(btnDrain);
+      if (trafficSt && !node.offlineLocal) {
+        const stPill = el(doc, "span", `cc-traffic-pill is-${trafficSt.state}`);
+        const stDot = el(doc, "span", "cc-traffic-dot");
+        stDot.setAttribute("aria-hidden", "true");
+        stPill.appendChild(stDot);
+        stPill.appendChild(el(doc, "span", "", trafficSt.label));
+        right.appendChild(stPill);
       }
       if (!isSelf && active.isController) {
         const btnRevoke = el(doc, "button", "btn sm ai-delete-btn", "Revoke");
@@ -1773,13 +1887,263 @@ export function createClusterConsole({
     }
   }
 
-  function renderTrafficSlotAssignments(webNodes, isController) {
+  function renderTrafficFlowDiagram(webNodes, pol, activeModeTab, isController) {
+    const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
+    const standbySlot = activeSlot === "green" ? "blue" : "green";
+    const totalViewers = webNodes.reduce(
+      (sum, n) => sum + (Number.isFinite(n.viewerCount) ? n.viewerCount : 0),
+      0
+    );
+
+    const bySlot = { blue: [], green: [], canary: [] };
+    for (const n of webNodes) {
+      const slot = getEffectiveNodeVariant(n, currentState.routingPolicy);
+      if (bySlot[slot]) bySlot[slot].push(n);
+      else bySlot.blue.push(n);
+    }
+
+    const lanes = [];
+    if (activeModeTab === "manual-pin") {
+      const pinnedId = pol.pinnedNodeId || webNodes[0]?.nodeId || "";
+      const pinnedNode = webNodes.find((n) => n.nodeId === pinnedId) || webNodes[0] || null;
+      const otherNodes = webNodes.filter((n) => !pinnedNode || n.nodeId !== pinnedNode.nodeId);
+      const pinnedSlot = pinnedNode ? getEffectiveNodeVariant(pinnedNode, currentState.routingPolicy) : "blue";
+      lanes.push({
+        key: "pinned",
+        tone: pinnedSlot,
+        title: pinnedNode ? pinnedNode.label || pinnedNode.nodeId : "Single Node",
+        percent: pinnedNode && !pinnedNode.draining && !pinnedNode.offlineLocal ? 100 : 0,
+        nodes: pinnedNode ? [pinnedNode] : [],
+        isAccepting: Boolean(pinnedNode && !pinnedNode.draining && !pinnedNode.offlineLocal),
+        badgeText:
+          pinnedNode && !pinnedNode.draining && !pinnedNode.offlineLocal
+            ? "Accepting traffic (100%)"
+            : pinnedNode?.draining
+              ? "Draining (0%)"
+              : "Offline (0%)",
+        quickAddPool: null,
+        quickAddLabel: "",
+      });
+      if (otherNodes.length > 0) {
+        lanes.push({
+          key: "others",
+          tone: "muted",
+          title: "Other Web Nodes",
+          percent: 0,
+          nodes: otherNodes,
+          isAccepting: false,
+          badgeText: "Standby (0%)",
+          quickAddPool: null,
+          quickAddLabel: "",
+        });
+      }
+    } else if (activeModeTab === "ab-weighted") {
+      const wBlue = Number(pol.weights?.blue) || 0;
+      const wGreen = Number(pol.weights?.green) || 0;
+      const wCanary = Number(pol.weights?.canary) || 0;
+      const abSlots = [
+        ["blue", wBlue, activeSlot === "blue" ? "live" : "standby"],
+        ["green", wGreen, activeSlot === "green" ? "live" : "standby"],
+      ];
+      if (wCanary > 0 || bySlot.canary.length > 0) {
+        abSlots.push(["canary", wCanary, null]);
+      }
+      for (const [slotName, pct, addPool] of abSlots) {
+        const list = bySlot[slotName] || [];
+        const readyCount = list.filter((n) => !n.draining && !n.offlineLocal).length;
+        const accepting = pct > 0 && readyCount > 0;
+        lanes.push({
+          key: slotName,
+          tone: slotName,
+          title: capitalizeWord(slotName),
+          percent: pct,
+          nodes: list,
+          isAccepting: accepting,
+          badgeText: accepting
+            ? `Accepting traffic (${pct}%)`
+            : pct > 0
+              ? `No ready nodes (${pct}%)`
+              : "Standby (0%)",
+          quickAddPool: addPool,
+          quickAddLabel: addPool ? `+ Add to ${capitalizeWord(slotName)}` : "",
+        });
+      }
+    } else {
+      // Blue / Green mode: always show Active pool on top and Standby pool underneath
+      for (const [slotName, isPrimary] of [
+        [activeSlot, true],
+        [standbySlot, false],
+      ]) {
+        const list = bySlot[slotName] || [];
+        const readyCount = list.filter((n) => !n.draining && !n.offlineLocal).length;
+        const pct = isPrimary ? 100 : 0;
+        const accepting = isPrimary && readyCount > 0;
+        const standbyReady = !isPrimary && readyCount > 0;
+        lanes.push({
+          key: slotName,
+          tone: slotName,
+          title: capitalizeWord(slotName),
+          percent: pct,
+          nodes: list,
+          isAccepting: accepting,
+          standbyReady,
+          badgeText: accepting
+            ? "Accepting traffic (100%)"
+            : isPrimary
+              ? "No ready nodes"
+              : standbyReady
+                ? `Standby (0%) Ready to switch`
+                : "Standby (0%)",
+          quickAddPool: isPrimary ? "live" : "standby",
+          quickAddLabel: isPrimary
+            ? `+ Scale ${capitalizeWord(slotName)}`
+            : `+ Stage in ${capitalizeWord(slotName)}`,
+        });
+      }
+      if (bySlot.canary.length > 0) {
+        lanes.push({
+          key: "canary",
+          tone: "canary",
+          title: "Canary",
+          percent: 0,
+          nodes: bySlot.canary,
+          isAccepting: false,
+          badgeText: "Standby (0%)",
+          quickAddPool: null,
+          quickAddLabel: "",
+        });
+      }
+    }
+
     const fp = JSON.stringify({
+      activeModeTab,
+      isController,
+      totalViewers,
+      lanes: lanes.map((l) => [
+        l.key,
+        l.tone,
+        l.title,
+        l.percent,
+        l.isAccepting,
+        Boolean(l.standbyReady),
+        l.badgeText,
+        l.quickAddPool,
+        l.nodes.map((n) => [n.nodeId, n.label, n.viewerCount || 0, Boolean(n.draining), Boolean(n.offlineLocal)]),
+      ]),
+    });
+    if (fp === lastTrafficFlowFp) return;
+    lastTrafficFlowFp = fp;
+
+    clearChildren(trafficFlowEl);
+
+    const sourceBox = el(doc, "div", "cc-flow-source");
+    sourceBox.appendChild(el(doc, "span", "cc-flow-source-kicker", "Visitors"));
+    sourceBox.appendChild(
+      el(doc, "span", "cc-flow-source-count", `${totalViewers} ${totalViewers === 1 ? "viewer" : "viewers"}`)
+    );
+    sourceBox.appendChild(el(doc, "span", "cc-flow-source-sub", "Least-loaded per pool"));
+    trafficFlowEl.appendChild(sourceBox);
+
+    const lanesCol = el(doc, "div", "cc-flow-lanes");
+    for (const lane of lanes) {
+      const laneRow = el(doc, "div", "cc-flow-lane");
+
+      const wire = el(
+        doc,
+        "div",
+        `cc-flow-wire is-${lane.tone}${lane.isAccepting ? " is-live" : ""}`
+      );
+      wire.appendChild(el(doc, "span", "cc-flow-wire-line"));
+      wire.appendChild(el(doc, "span", "cc-flow-pct", `${lane.percent}%`));
+      wire.appendChild(el(doc, "span", "cc-flow-arrow", ">"));
+      laneRow.appendChild(wire);
+
+      const poolCard = el(
+        doc,
+        "div",
+        `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.standbyReady ? " is-ready" : ""}`
+      );
+      const poolTop = el(doc, "div", "cc-flow-pool-top");
+      const poolTitleGroup = el(doc, "div", "cc-flow-pool-title-group");
+      poolTitleGroup.appendChild(el(doc, "span", "cc-flow-pool-name", lane.title));
+      const badge = el(
+        doc,
+        "span",
+        `cc-flow-status${lane.isAccepting ? " is-accepting" : lane.standbyReady ? " is-ready" : ""}`
+      );
+      if (lane.isAccepting) {
+        const dot = el(doc, "span", "cc-traffic-dot");
+        dot.setAttribute("aria-hidden", "true");
+        badge.appendChild(dot);
+      }
+      badge.appendChild(el(doc, "span", "", lane.badgeText));
+      poolTitleGroup.appendChild(badge);
+      poolTop.appendChild(poolTitleGroup);
+
+      if (isController && lane.quickAddPool) {
+        const btnQuick = el(doc, "button", "btn xs cc-flow-add-btn", lane.quickAddLabel);
+        btnQuick.type = "button";
+        btnQuick.addEventListener("click", () => openAddNodeForPool(lane.quickAddPool));
+        poolTop.appendChild(btnQuick);
+      }
+      poolCard.appendChild(poolTop);
+
+      const chipsRow = el(doc, "div", "cc-flow-chips");
+      const readyNodes = lane.nodes.filter((n) => !n.draining && !n.offlineLocal);
+      if (lane.nodes.length === 0) {
+        chipsRow.appendChild(el(doc, "span", "cc-muted", "No nodes yet"));
+      } else {
+        for (const n of lane.nodes) {
+          const chip = el(
+            doc,
+            "span",
+            `cc-flow-node-chip${n.draining ? " is-draining" : ""}${n.offlineLocal ? " is-offline" : ""}`
+          );
+          chip.appendChild(el(doc, "span", "", n.label || n.nodeId.slice(0, 8)));
+          const vc = Number.isFinite(n.viewerCount) ? n.viewerCount : 0;
+          if (n.draining) {
+            chip.appendChild(el(doc, "span", "cc-flow-chip-sub", "draining"));
+          } else if (n.offlineLocal) {
+            chip.appendChild(el(doc, "span", "cc-flow-chip-sub", "offline"));
+          } else {
+            chip.appendChild(el(doc, "span", "cc-flow-chip-sub", String(vc)));
+          }
+          chipsRow.appendChild(chip);
+        }
+        if (lane.isAccepting && readyNodes.length >= 2) {
+          chipsRow.appendChild(
+            el(doc, "span", "cc-flow-balanced-note", `Balanced across ${readyNodes.length} nodes`)
+          );
+        }
+      }
+      poolCard.appendChild(chipsRow);
+      laneRow.appendChild(poolCard);
+      lanesCol.appendChild(laneRow);
+    }
+
+    trafficFlowEl.appendChild(lanesCol);
+  }
+
+  function renderTrafficSlotAssignments(webNodes, isController) {
+    const active = currentState.activeCluster;
+    const selfId = active?.nodeId || "";
+    const pol = currentState.routingPolicy?.payload || {};
+    const fp = JSON.stringify({
+      selfId,
       isCtrl: isController,
+      conn: currentState.connectionState,
+      draining: currentState.draining,
+      mode: pol.mode || "blue-green",
+      activeVar: pol.activeVariant || "blue",
+      weights: pol.weights || null,
+      pinnedNodeId: pol.pinnedNodeId || "",
       nodes: webNodes.map((n) => [
         n.nodeId,
         n.label || "",
         getEffectiveNodeVariant(n, currentState.routingPolicy),
+        n.viewerCount || 0,
+        Boolean(n.draining),
+        Boolean(n.offlineLocal),
         inFlightActions.has(`slot:${n.nodeId}`),
       ]),
     });
@@ -1792,12 +2156,30 @@ export function createClusterConsole({
     clearChildren(trafficSlotListEl);
 
     for (const node of webNodes) {
+      const isSelf = node.nodeId === selfId;
       const effectiveSlot = getEffectiveNodeVariant(node, currentState.routingPolicy);
-      const row = el(doc, "div", "cc-node-card cc-slot-row");
+      const trafficSt = getNodeTrafficStatus(node, currentState.routingPolicy);
+      const row = el(
+        doc,
+        "div",
+        `cc-node-card cc-slot-row${isSelf ? " is-self" : ""}${node.draining ? " is-draining" : ""}`
+      );
       const left = el(doc, "div", "cc-node-left");
       const head = el(doc, "div", "cc-node-head");
       head.appendChild(el(doc, "span", "cc-node-label", node.label || node.nodeId));
-      head.appendChild(el(doc, "span", "cc-mono-pill", node.nodeId.slice(0, 8)));
+      if (isSelf) {
+        head.appendChild(el(doc, "span", "cc-self-tag", "This tab"));
+      }
+      if (!node.offlineLocal) {
+        const stPill = el(doc, "span", `cc-traffic-pill is-${trafficSt.state}`);
+        const stDot = el(doc, "span", "cc-traffic-dot");
+        stDot.setAttribute("aria-hidden", "true");
+        stPill.appendChild(stDot);
+        stPill.appendChild(el(doc, "span", "", trafficSt.label));
+        head.appendChild(stPill);
+      }
+      const vc = Number.isFinite(node.viewerCount) ? node.viewerCount : 0;
+      head.appendChild(el(doc, "span", "cc-muted", `${vc} ${vc === 1 ? "viewer" : "viewers"}`));
       left.appendChild(head);
       row.appendChild(left);
 
@@ -1810,6 +2192,15 @@ export function createClusterConsole({
         right.appendChild(
           el(doc, "span", `cc-var-badge is-${effectiveSlot}`, capitalizeWord(effectiveSlot))
         );
+      }
+      if (isSelf && currentState.connectionState === "connected") {
+        const btnDrain = el(doc, "button", "btn sm", currentState.draining ? "Resume" : "Drain");
+        btnDrain.type = "button";
+        btnDrain.addEventListener("click", () => {
+          manager.toggleDrain(!currentState.draining);
+          render();
+        });
+        right.appendChild(btnDrain);
       }
       row.appendChild(right);
       trafficSlotListEl.appendChild(row);
@@ -2056,6 +2447,21 @@ export function createClusterConsole({
 
     // Add Node panel (Controller only; offline CSR remains accessible inside it for controllers)
     addNodeSection.classList.toggle("hidden", !isController);
+    const invRole = invRoleDropdown.getValue() || "web";
+    invitePoolWrap.classList.toggle("hidden", invRole !== "web");
+    if (invRole === "web") {
+      const poolInfo = resolveInvitePoolIntent();
+      btnPoolLive.textContent = `Scale live (${capitalizeWord(poolInfo.activeSlot)})`;
+      btnPoolStandby.textContent = `Stage standby (${capitalizeWord(poolInfo.standbySlot)})`;
+      btnPoolLive.classList.toggle("active", poolInfo.intent === "live");
+      btnPoolStandby.classList.toggle("active", poolInfo.intent === "standby");
+      btnPoolLive.setAttribute("aria-checked", poolInfo.intent === "live" ? "true" : "false");
+      btnPoolStandby.setAttribute("aria-checked", poolInfo.intent === "standby" ? "true" : "false");
+      invitePoolNote.textContent =
+        poolInfo.intent === "live"
+          ? `Joins active ${capitalizeWord(poolInfo.activeSlot)} pool and shares live visitors automatically.`
+          : `Joins standby ${capitalizeWord(poolInfo.standbySlot)} pool at 0% traffic until you switch in Traffic.`;
+    }
     btnGenInvite.disabled = inFlightActions.has("gen-invite");
     btnGenCsr.disabled = inFlightActions.has("gen-csr");
     btnSignCsr.disabled = inFlightActions.has("sign-csr");
@@ -2092,16 +2498,16 @@ export function createClusterConsole({
     }
 
     // --- TAB 2: Traffic ---
-    const connectedWebNodes = (Array.isArray(st.nodes) ? st.nodes : []).filter((n) => {
+    const trafficWebNodes = getDisplayNodes(active).filter((n) => {
       if (!n || !n.nodeId) return false;
       const r = n.role || "web";
       return r === "web" || r === "control";
     });
-    const hasMultiWeb = connectedWebNodes.length >= 2;
-    trafficEmptyCard.classList.toggle("hidden", hasMultiWeb);
-    routerSection.classList.toggle("hidden", !hasMultiWeb);
+    const hasWebNodes = trafficWebNodes.length >= 1;
+    trafficEmptyCard.classList.toggle("hidden", hasWebNodes);
+    routerSection.classList.toggle("hidden", !hasWebNodes);
 
-    if (hasMultiWeb) {
+    if (hasWebNodes) {
       const pol = st.routingPolicy?.payload || {
         policyEpoch: 1,
         mode: "blue-green",
@@ -2118,34 +2524,30 @@ export function createClusterConsole({
         btn.setAttribute("aria-selected", isAct ? "true" : "false");
       }
 
+      renderTrafficFlowDiagram(trafficWebNodes, pol, activeModeTab, isController);
+
       bgPane.classList.toggle("hidden", activeModeTab !== "blue-green");
       abPane.classList.toggle("hidden", activeModeTab !== "ab-weighted");
       pinPane.classList.toggle("hidden", activeModeTab !== "manual-pin");
 
       const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
       const standbySlot = activeSlot === "green" ? "blue" : "green";
-      const activeSlotCount = connectedWebNodes.filter(
-        (n) => getEffectiveNodeVariant(n, st.routingPolicy) === activeSlot
+      const standbyReadyCount = trafficWebNodes.filter(
+        (n) =>
+          getEffectiveNodeVariant(n, st.routingPolicy) === standbySlot &&
+          !n.draining &&
+          !n.offlineLocal
       ).length;
-      const standbySlotCount = connectedWebNodes.filter(
-        (n) => getEffectiveNodeVariant(n, st.routingPolicy) === standbySlot
-      ).length;
 
-      bgActiveCard.className = `cc-slot-summary is-${activeSlot} is-active`;
-      bgActiveBadge.textContent = "Active (100%)";
-      bgActiveTitle.textContent = capitalizeWord(activeSlot);
-      bgActiveCount.textContent = `${activeSlotCount} web ${activeSlotCount === 1 ? "node" : "nodes"}`;
-
-      bgStandbyCard.className = `cc-slot-summary is-${standbySlot}`;
-      bgStandbyBadge.textContent = "Standby (0%)";
-      bgStandbyTitle.textContent = capitalizeWord(standbySlot);
-      bgStandbyCount.textContent = `${standbySlotCount} web ${standbySlotCount === 1 ? "node" : "nodes"}`;
-
-      btnBgSwitch.textContent = `Switch to ${capitalizeWord(standbySlot)}`;
-      btnBgSwitch.disabled = !isController || inFlightActions.has("router-bg");
+      btnBgSwitch.textContent =
+        standbyReadyCount > 0
+          ? `Switch to ${capitalizeWord(standbySlot)} (${standbyReadyCount} ${standbyReadyCount === 1 ? "node" : "nodes"})`
+          : `Stage a ${capitalizeWord(standbySlot)} node first`;
+      btnBgSwitch.disabled = !isController || standbyReadyCount === 0 || inFlightActions.has("router-bg");
       btnBgMigrate.disabled = !isController || connState !== "connected";
+      bgMigrateWithSwitchCheckbox.disabled = !isController || connState !== "connected";
 
-      renderTrafficSlotAssignments(connectedWebNodes, isController);
+      renderTrafficSlotAssignments(trafficWebNodes, isController);
 
       if (doc.activeElement !== abSlider && doc.activeElement !== abCanaryInput) {
         abDraftBlue = Number(pol.weights?.blue) || 0;
@@ -2169,7 +2571,7 @@ export function createClusterConsole({
       // CLAUDE-13: Fingerprint-diff Single Node dropdown options
       const pinFp = JSON.stringify({
         pinned: pol.pinnedNodeId || "",
-        list: connectedWebNodes.map((n) => [
+        list: trafficWebNodes.map((n) => [
           n.nodeId,
           n.label || "",
           getEffectiveNodeVariant(n, st.routingPolicy),
@@ -2178,27 +2580,27 @@ export function createClusterConsole({
       if (pinFp !== lastPinSelectFp) {
         lastPinSelectFp = pinFp;
         const prevPinVal = pinNodeDropdown.getValue();
-        const nextPinVal = connectedWebNodes.some((n) => n.nodeId === prevPinVal)
+        const nextPinVal = trafficWebNodes.some((n) => n.nodeId === prevPinVal)
           ? prevPinVal
-          : connectedWebNodes.some((n) => n.nodeId === pol.pinnedNodeId)
+          : trafficWebNodes.some((n) => n.nodeId === pol.pinnedNodeId)
             ? pol.pinnedNodeId
-            : connectedWebNodes[0].nodeId;
+            : trafficWebNodes[0].nodeId;
         pinNodeDropdown.setOptions(
-          connectedWebNodes.map((n) => {
+          trafficWebNodes.map((n) => {
             const slot = getEffectiveNodeVariant(n, st.routingPolicy);
             return {
               value: n.nodeId,
               label: n.label || n.nodeId,
               shortLabel: `${n.label || n.nodeId} (${capitalizeWord(slot)})`,
-              sub: `${capitalizeWord(slot)} slot`,
+              sub: `${capitalizeWord(slot)} pool`,
             };
           }),
           nextPinVal
         );
       }
-      pinNodeDropdown.setDisabled(!isController || connectedWebNodes.length === 0);
+      pinNodeDropdown.setDisabled(!isController || trafficWebNodes.length === 0);
       btnApplyPin.disabled =
-        !isController || connectedWebNodes.length === 0 || inFlightActions.has("router-pin");
+        !isController || trafficWebNodes.length === 0 || inFlightActions.has("router-pin");
 
       routerReadonlyNote.textContent = isController
         ? "Signed ML-DSA-87 routing policy"
