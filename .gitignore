@@ -12,6 +12,9 @@ infra/site/.dist-live-prod/
 infra/**/.wrangler/
 .wrangler/
 
+# Local operator secrets and tooling
+.local-ops/
+
 # Elixir build artifacts and local databases
 app/_build/
 app/deps/

@@ -84,6 +84,7 @@ const DOM_CHALLENGE = utf8Enc.encode("phx-challenge-v1\0");
 const DOM_REVLIST = utf8Enc.encode("phx-revlist-v1\0");
 const DOM_ROUTE_POLICY = utf8Enc.encode("phx-route-policy-v1\0");
 const DOM_VIEWER_KEY_POLICY = utf8Enc.encode("phx-viewer-key-v1\0");
+const DOM_ENROLL_OPEN = utf8Enc.encode("phx-cluster-enroll-open-v1\0");
 const DOM_PQC_TH1 = utf8Enc.encode("phx-pqc-th1-v1\0");
 const DOM_PQC_TH2 = utf8Enc.encode("phx-pqc-th2-v1\0");
 const DOM_PQC_PSK = utf8Enc.encode("phx-psk-v1:");
@@ -1155,6 +1156,100 @@ export function verifyViewerKeyPolicy(
   }
 
   return { ok: true, payload: p, rootPubKey };
+}
+
+// ----------------------------------------------------------------------------
+// ML-DSA-87 Signed Enrollment Open Proof (Cryptographic clusterId Binding)
+// ----------------------------------------------------------------------------
+
+export function signEnrollOpenProof(
+  rootSecretKeyBytes,
+  rootPubKeyBytes,
+  { enrollId, enrollKnockHash, clusterId } = {}
+) {
+  if (!(rootSecretKeyBytes instanceof Uint8Array) || rootSecretKeyBytes.length !== ML_DSA_87_SEC_BYTES) {
+    throw new TypeError("Root secret key must be a 4896-byte ML-DSA-87 Uint8Array");
+  }
+  if (!(rootPubKeyBytes instanceof Uint8Array) || rootPubKeyBytes.length !== ML_DSA_87_PUB_BYTES) {
+    throw new TypeError("Root public key must be a 2592-byte ML-DSA-87 Uint8Array");
+  }
+  const derivedClusterId = deriveClusterId(rootPubKeyBytes);
+  if (clusterId !== undefined && clusterId !== derivedClusterId) {
+    throw new Error("Enrollment open clusterId does not match root public key");
+  }
+  if (typeof enrollId !== "string" || !ENROLL_ID_RE.test(enrollId)) {
+    throw new Error("Invalid enrollment enrollId");
+  }
+  if (typeof enrollKnockHash !== "string" || !SHA512_HEX_RE.test(enrollKnockHash.toLowerCase())) {
+    throw new Error("Invalid enrollment enrollKnockHash");
+  }
+  const rootPubKeyB64 = bytesToBase64Url(rootPubKeyBytes);
+  const canonical = {
+    clusterId: derivedClusterId,
+    enrollId,
+    enrollKnockHash: enrollKnockHash.toLowerCase(),
+    rootPubKeyB64,
+  };
+  const signingInput = concatBytes(DOM_ENROLL_OPEN, utf8Enc.encode(jcsStringify(canonical)));
+  const sigBytes = ml_dsa87.sign(signingInput, rootSecretKeyBytes);
+  return {
+    clusterId: derivedClusterId,
+    rootPubKeyB64,
+    enrollOpenSigB64: bytesToBase64Url(sigBytes),
+  };
+}
+
+export function verifyEnrollOpenProof(
+  { rootPubKeyB64, enrollOpenSigB64 } = {},
+  { expectedEnrollId, expectedEnrollKnockHash, expectedClusterId } = {}
+) {
+  if (typeof expectedEnrollId !== "string" || !ENROLL_ID_RE.test(expectedEnrollId)) {
+    return { ok: false, error: "Invalid expectedEnrollId" };
+  }
+  if (typeof expectedEnrollKnockHash !== "string" || !SHA512_HEX_RE.test(expectedEnrollKnockHash)) {
+    return { ok: false, error: "Invalid expectedEnrollKnockHash" };
+  }
+  if (typeof expectedClusterId !== "string" || !CLUSTER_ID_RE.test(expectedClusterId)) {
+    return { ok: false, error: "Invalid expectedClusterId" };
+  }
+  if (typeof rootPubKeyB64 !== "string" || typeof enrollOpenSigB64 !== "string") {
+    return { ok: false, error: "Missing enrollment open root key or signature" };
+  }
+  let rootPubKey;
+  let sigBytes;
+  try {
+    rootPubKey = base64UrlToBytes(rootPubKeyB64);
+    sigBytes = base64UrlToBytes(enrollOpenSigB64);
+  } catch {
+    return { ok: false, error: "Malformed enrollment open key or signature encoding" };
+  }
+  if (rootPubKey.length !== ML_DSA_87_PUB_BYTES || sigBytes.length !== ML_DSA_87_SIG_BYTES) {
+    return { ok: false, error: "Invalid ML-DSA-87 key or signature length" };
+  }
+  const derivedClusterId = deriveClusterId(rootPubKey);
+  if (derivedClusterId !== expectedClusterId) {
+    return {
+      ok: false,
+      error: "Enrollment open root public key does not derive expectedClusterId",
+      derivedClusterId,
+    };
+  }
+  const canonical = {
+    clusterId: derivedClusterId,
+    enrollId: expectedEnrollId,
+    enrollKnockHash: expectedEnrollKnockHash,
+    rootPubKeyB64,
+  };
+  let signingInput;
+  try {
+    signingInput = concatBytes(DOM_ENROLL_OPEN, utf8Enc.encode(jcsStringify(canonical)));
+  } catch {
+    return { ok: false, error: "Enrollment open payload failed canonical serialization" };
+  }
+  if (!mlDsaVerifySafe(sigBytes, signingInput, rootPubKey)) {
+    return { ok: false, error: "Enrollment open ML-DSA-87 signature verification failed" };
+  }
+  return { ok: true, derivedClusterId, rootPubKey };
 }
 
 // ----------------------------------------------------------------------------

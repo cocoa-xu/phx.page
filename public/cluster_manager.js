@@ -32,6 +32,7 @@ import {
   getEffectiveNodeVariant,
   signViewerKeyPolicy,
   verifyViewerKeyPolicy,
+  signEnrollOpenProof,
   PqcHandshakeInitiator,
   PqcHandshakeResponder,
   buildClusterShareUrl,
@@ -2577,7 +2578,7 @@ export function createClusterManager({
       ? Math.floor(validDays)
       : DEFAULT_MEMBER_CERT_DAYS;
 
-    const { record } = await requireControllerRecord(clusterId);
+    const { record, rootPubBytes, rootSecBytes } = await requireControllerRecord(clusterId);
     const freshRec = await ensureControllerCryptoState(record);
     const resolvedVariant =
       variant !== undefined && variant !== null && variant !== ""
@@ -2587,6 +2588,11 @@ export function createClusterManager({
     const cleanLabel = validateLabelOrFallback(label, autoLabel);
     const { enrollSecret, enrollId } = generateEnrollmentSecret();
     const enrollKnockHash = computeEnrollKnockHash(enrollSecret);
+    const enrollOpenProof = signEnrollOpenProof(rootSecBytes, rootPubBytes, {
+      enrollId,
+      enrollKnockHash,
+      clusterId: freshRec.clusterId,
+    });
     const joinUrl = buildEnrollmentUrl(resolvedIdeOrigin(), {
       enrollId,
       enrollSecret,
@@ -2605,6 +2611,7 @@ export function createClusterManager({
     const wsUrl = buildWsUrl(resolvedSignalUrl(), {
       enroll: enrollId,
       role: "controller",
+      clusterId: freshRec.clusterId,
     });
 
     const inv = {
@@ -2828,6 +2835,9 @@ export function createClusterManager({
           type: "enroll-open",
           enrollKnockHash,
           ttlMs: boundedTtl,
+          clusterId: freshRec.clusterId,
+          rootPubKeyB64: enrollOpenProof.rootPubKeyB64,
+          enrollOpenSigB64: enrollOpenProof.enrollOpenSigB64,
         });
       };
 
@@ -3147,6 +3157,7 @@ export function createClusterManager({
     const wsUrl = buildWsUrl(resolvedSignalUrl(), {
       enroll: enrollId,
       role: "joiner",
+      clusterId,
     });
 
     emitJoinStatus("connecting", "Connecting to enrollment signaling");
@@ -3359,6 +3370,7 @@ export function createClusterManager({
         sendEnrollWs({
           type: "enroll-join",
           enrollKnockToken,
+          clusterId,
         });
       };
 

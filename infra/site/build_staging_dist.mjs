@@ -55,6 +55,18 @@ const STAGING_HEADERS = `/*
 /terms.html
   Cache-Control: no-cache
 
+/privacy
+  Cache-Control: no-cache
+
+/privacy/
+  Cache-Control: no-cache
+
+/abuse
+  Cache-Control: no-cache
+
+/abuse/
+  Cache-Control: no-cache
+
 /sw.js
   Cache-Control: no-cache
 
@@ -88,6 +100,18 @@ const SHARE_STAGING_HEADERS = `/*
   Cache-Control: no-cache
 
 /terms.html
+  Cache-Control: no-cache
+
+/privacy
+  Cache-Control: no-cache
+
+/privacy/
+  Cache-Control: no-cache
+
+/abuse
+  Cache-Control: no-cache
+
+/abuse/
   Cache-Control: no-cache
 
 /sw.js

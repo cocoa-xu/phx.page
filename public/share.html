@@ -375,6 +375,13 @@
       color: var(--text-dim);
     }
 
+    .details-about-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
     .details-about-link {
       display: inline-flex;
       align-items: center;
@@ -628,7 +635,10 @@
       <div class="details-section details-about">
         <div class="details-about-title">Browser-hosted preview</div>
         <p class="details-about-body">Served directly from another user's browser tab via phx.page. Not affiliated with phx.page or Phoenix. Avoid entering sensitive credentials.</p>
-        <a class="details-about-link" href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Disclaimer</a>
+        <div class="details-about-links">
+          <a class="details-about-link" href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Privacy</a>
+          <a class="details-about-link" href="/abuse" target="_blank" rel="noopener noreferrer">Report abuse</a>
+        </div>
       </div>
     </div>
 

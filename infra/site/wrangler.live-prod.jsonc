@@ -12,6 +12,12 @@
   "vars": {
     "CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct"
   },
+  "kv_namespaces": [
+    {
+      "binding": "ABUSE_BLOCKLIST",
+      "id": "9fc24767a9c0440a98bbbb67945338d6"
+    }
+  ],
   "assets": {
     "directory": "./.dist-live-prod",
     "binding": "ASSETS",

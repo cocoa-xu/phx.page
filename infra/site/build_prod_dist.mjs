@@ -28,7 +28,7 @@ const PROD_CLUSTER_SHARE_BASE_HOST = "phx.direct";
 const PROD_PKG_MIRROR_BASE = "https://images.phx.page/__pkg";
 const PROD_GIT_MIRROR_BASE = "https://images.phx.page/__git";
 
-const PROD_ROBOTS_TXT = "User-agent: *\nAllow: /\n";
+const PROD_ROBOTS_TXT = "User-agent: *\nAllow: /\nDisallow: /__vm/\n";
 const SHARE_ROBOTS_TXT = "User-agent: *\nDisallow: /\n";
 
 const PROD_HEADERS = `/*
@@ -54,6 +54,18 @@ const PROD_HEADERS = `/*
   Cache-Control: no-cache
 
 /terms.html
+  Cache-Control: no-cache
+
+/privacy
+  Cache-Control: no-cache
+
+/privacy/
+  Cache-Control: no-cache
+
+/abuse
+  Cache-Control: no-cache
+
+/abuse/
   Cache-Control: no-cache
 
 /sw.js
@@ -89,6 +101,18 @@ const SHARE_PROD_HEADERS = `/*
   Cache-Control: no-cache
 
 /terms.html
+  Cache-Control: no-cache
+
+/privacy
+  Cache-Control: no-cache
+
+/privacy/
+  Cache-Control: no-cache
+
+/abuse
+  Cache-Control: no-cache
+
+/abuse/
   Cache-Control: no-cache
 
 /sw.js

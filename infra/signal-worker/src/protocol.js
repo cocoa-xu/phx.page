@@ -23,6 +23,7 @@ import {
   selectRouteTarget,
   sha512Hex,
   verifyChallenge,
+  verifyEnrollOpenProof,
   verifyNodeCertificate,
   verifyRevocationList,
   verifyRoutingPolicy,
@@ -54,7 +55,12 @@ export const ROOM_JOIN_RATE_MAX = 25;
 export const TURN_CACHE_TTL_MS = 15 * 60 * 1000;
 export const ROOM_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+export const ADMIN_REVOKE_MAX_BODY_BYTES = 1024;
+export const ADMIN_REVOKE_SECRET_MIN_LEN = 32;
+export const ABUSE_SUSPENDED_CLOSE_CODE = 4403;
+export const ABUSE_SUSPENDED_MESSAGE = "Suspended for policy violation";
 const VIEWER_SEED_HEX_RE = /^[0-9a-fA-F]{16,128}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 export const ALLOWED_SIGNAL_PAYLOAD_TYPES = new Set(["offer", "answer", "candidate"]);
 export const HOST_ONLY_SIGNAL_PAYLOAD_TYPES = new Set(["approval-pending", "approval-denied"]);
 
@@ -87,6 +93,145 @@ export const DEFAULT_ICE_SERVERS = [
 ];
 
 const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
+
+function parseBlockedCsv(raw, { lowercase = false } = {}) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const set = new Set();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    set.add(lowercase ? trimmed.toLowerCase() : trimmed);
+  }
+  return set.size > 0 ? set : null;
+}
+
+function isAbuseBlockedByEnv(env, kind, id) {
+  if (typeof id !== "string" || !id) return { blocked: false };
+  if (kind === "cluster") {
+    if (!CLUSTER_ID_RE.test(id)) return { blocked: false };
+    const set = parseBlockedCsv(env?.BLOCKED_CLUSTER_IDS, { lowercase: true });
+    if (set && set.has(id)) {
+      return { blocked: true, source: "env", key: `cluster:${id}` };
+    }
+  } else if (kind === "room") {
+    if (!ROOM_ID_RE.test(id)) return { blocked: false };
+    const set = parseBlockedCsv(env?.BLOCKED_ROOM_IDS, { lowercase: false });
+    if (set && set.has(id)) {
+      return { blocked: true, source: "env", key: `room:${id}` };
+    }
+  } else if (kind === "enroll") {
+    if (!ENROLL_ID_RE.test(id)) return { blocked: false };
+    const set = parseBlockedCsv(env?.BLOCKED_ENROLL_IDS, { lowercase: false });
+    if (set && set.has(id)) {
+      return { blocked: true, source: "env", key: `enroll:${id}` };
+    }
+  }
+  return { blocked: false };
+}
+
+export async function isAbuseBlocked(env, kind, id) {
+  if (typeof id !== "string" || !id) return { blocked: false };
+  if (
+    (kind === "cluster" && !CLUSTER_ID_RE.test(id)) ||
+    (kind === "room" && !ROOM_ID_RE.test(id)) ||
+    (kind === "enroll" && !ENROLL_ID_RE.test(id)) ||
+    (kind !== "cluster" && kind !== "room" && kind !== "enroll")
+  ) {
+    return { blocked: false };
+  }
+  const envHit = isAbuseBlockedByEnv(env, kind, id);
+  if (envHit.blocked) {
+    return envHit;
+  }
+  const kv = env?.ABUSE_BLOCKLIST;
+  if (!kv || typeof kv.get !== "function") {
+    return { blocked: false };
+  }
+  const key = `${kind}:${id}`;
+  try {
+    const val = await kv.get(key, { cacheTtl: 60 });
+    if (val !== null && val !== undefined) {
+      return { blocked: true, source: "kv", key };
+    }
+  } catch {
+    console.error("[signal-worker] abuse blocklist KV lookup failed");
+    return { blocked: false, error: true };
+  }
+  return { blocked: false };
+}
+
+function suspendedForbiddenResponse(baseHeaders = { "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store" }) {
+  return new Response(ABUSE_SUSPENDED_MESSAGE, {
+    status: 403,
+    headers: {
+      ...baseHeaders,
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+async function constantTimeEqualSecretSha256(provided, expected) {
+  if (typeof provided !== "string" || typeof expected !== "string") return false;
+  const [aBuf, bBuf] = await Promise.all([
+    crypto.subtle.digest("SHA-256", utf8Encoder.encode(provided)),
+    crypto.subtle.digest("SHA-256", utf8Encoder.encode(expected)),
+  ]);
+  const a = new Uint8Array(aBuf);
+  const b = new Uint8Array(bBuf);
+  if (a.length !== 32 || b.length !== 32) return false;
+  let diff = 0;
+  for (let i = 0; i < 32; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function readRequestBytesWithCap(request, maxBytes) {
+  const rawCl = request.headers.get("Content-Length");
+  if (rawCl !== null) {
+    const clNum = Number(rawCl.trim());
+    if (Number.isFinite(clNum) && clNum > maxBytes) {
+      return { ok: false, tooLarge: true };
+    }
+  }
+  if (request.body && typeof request.body.getReader === "function") {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || !value.byteLength) continue;
+        const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, tooLarge: true };
+        }
+        chunks.push(chunk);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+    const merged = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      merged.set(c, off);
+      off += c.byteLength;
+    }
+    return { ok: true, bytes: merged };
+  }
+  const buf = await request.arrayBuffer();
+  if (buf.byteLength > maxBytes) {
+    return { ok: false, tooLarge: true };
+  }
+  return { ok: true, bytes: new Uint8Array(buf) };
+}
 
 const CLUSTER_BASE_HOST_RE =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -377,6 +522,7 @@ async function loadEnrollState(ctx) {
     burned: false,
     enrollKnockHash: null,
     expiresAt: null,
+    clusterId: null,
   };
   if (typeof ctx?.storage?.get === "function") {
     // Propagate storage errors so callers fail closed without poisoning enrollStateCache.
@@ -389,6 +535,10 @@ async function loadEnrollState(ctx) {
           : null;
       state.expiresAt =
         Number.isSafeInteger(stored.expiresAt) && stored.expiresAt > 0 ? stored.expiresAt : null;
+      state.clusterId =
+        typeof stored.clusterId === "string" && CLUSTER_ID_RE.test(stored.clusterId)
+          ? stored.clusterId
+          : null;
     }
   }
   enrollStateCache.set(ctx, state);
@@ -400,11 +550,14 @@ async function saveEnrollState(ctx, state) {
     burned: Boolean(state.burned),
     enrollKnockHash: state.enrollKnockHash || null,
     expiresAt: state.expiresAt || null,
+    ...(typeof state.clusterId === "string" && CLUSTER_ID_RE.test(state.clusterId)
+      ? { clusterId: state.clusterId }
+      : {}),
   };
   if (typeof ctx?.storage?.put === "function") {
     await ctx.storage.put("enrollState", persisted);
   }
-  const next = { loaded: true, ...persisted };
+  const next = { loaded: true, clusterId: null, ...persisted };
   enrollStateCache.set(ctx, next);
   return next;
 }
@@ -900,20 +1053,7 @@ export function evictStalePendingSockets(ctx, now = Date.now()) {
 
 export async function handleRoomAlarm(ctx, now = Date.now()) {
   // 1. Check enrollment TTL expiration first (persisted in DO storage)
-  let enrollState = enrollStateCache.get(ctx) || null;
-  if (!enrollState && typeof ctx?.storage?.get === "function") {
-    const stored = await ctx.storage.get("enrollState");
-    if (stored && typeof stored === "object") {
-      enrollState = {
-        loaded: true,
-        burned: Boolean(stored.burned),
-        enrollKnockHash: stored.enrollKnockHash || null,
-        expiresAt:
-          Number.isSafeInteger(stored.expiresAt) && stored.expiresAt > 0 ? stored.expiresAt : null,
-      };
-      enrollStateCache.set(ctx, enrollState);
-    }
-  }
+  const enrollState = await loadEnrollState(ctx);
 
   if (enrollState && !enrollState.burned && typeof enrollState.expiresAt === "number" && now >= enrollState.expiresAt) {
     await saveEnrollState(ctx, { ...enrollState, burned: true });
@@ -1211,6 +1351,17 @@ function parseSignalRoute(
         }),
       };
     }
+    const clusterIdParams = url.searchParams.getAll("clusterId");
+    const clusterId = clusterIdParams.length === 1 ? clusterIdParams[0].trim() : "";
+    if (clusterIdParams.length !== 1 || !CLUSTER_ID_RE.test(clusterId)) {
+      return {
+        ok: false,
+        response: new Response("Missing or invalid clusterId query parameter", {
+          status: 400,
+          headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+        }),
+      };
+    }
     const hostAllowedOrigins = getHostAllowedOrigins(env);
     if (!hostAllowedOrigins.has(origin)) {
       return {
@@ -1221,7 +1372,7 @@ function parseSignalRoute(
         }),
       };
     }
-    return { ok: true, mode: "enroll", enrollId, role, doName: `enroll:${enrollId}` };
+    return { ok: true, mode: "enroll", enrollId, role, clusterId, doName: `enroll:${enrollId}` };
   }
 
   const roomId = (url.searchParams.get("room") || "").trim();
@@ -1302,7 +1453,117 @@ async function schedulePendingAlarmIfNeeded(ctx, now, delayMs) {
   } catch {}
 }
 
+async function handleInternalRoomRevoke(ctx, request) {
+  const jsonHeaders = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Robots-Tag": "noindex, nofollow",
+  };
+  let payload = null;
+  try {
+    payload = await request.json();
+  } catch {
+    return new Response(JSON.stringify({ ok: false, error: "Invalid revoke payload" }), {
+      status: 400,
+      headers: jsonHeaders,
+    });
+  }
+  const kind = payload?.kind === "cluster" || payload?.kind === "room" ? payload.kind : null;
+  const id = typeof payload?.id === "string" ? payload.id : null;
+  if (
+    !kind ||
+    !id ||
+    (kind === "cluster" && !CLUSTER_ID_RE.test(id)) ||
+    (kind === "room" && !ROOM_ID_RE.test(id))
+  ) {
+    return new Response(JSON.stringify({ ok: false, error: "Invalid revoke target" }), {
+      status: 400,
+      headers: jsonHeaders,
+    });
+  }
+
+  let closedSockets = 0;
+  const sockets = typeof ctx?.getWebSockets === "function" ? Array.from(ctx.getWebSockets()) : [];
+  for (const ws of sockets) {
+    const att = readAttachment(ws);
+    const alreadyClosed = Boolean(att?.closed);
+    try {
+      writeAttachment(ws, {
+        ...(att || {}),
+        role: null,
+        peerId: null,
+        nodeId: null,
+        targetNodeId: null,
+        closed: true,
+      });
+    } catch {}
+    if (!alreadyClosed) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "suspended",
+        message: ABUSE_SUSPENDED_MESSAGE,
+      });
+    }
+    try {
+      ws.close(ABUSE_SUSPENDED_CLOSE_CODE, ABUSE_SUSPENDED_MESSAGE);
+    } catch {}
+    if (!alreadyClosed) {
+      closedSockets += 1;
+    }
+  }
+
+  roomTurnCache.delete(ctx);
+  roomHostAuthCache.delete(ctx);
+  clusterStateCache.delete(ctx);
+  clusterMldsaRateCache.delete(ctx);
+  enrollStateCache.delete(ctx);
+
+  if (typeof ctx?.storage?.delete === "function") {
+    const keysToDelete = [
+      "turnCache",
+      "hostAuthHash",
+      "clusterRevocationList",
+      "clusterRoutingPolicy",
+      "clusterViewerKeyPolicy",
+      "clusterViewerKnockHash",
+      "enrollState",
+    ];
+    await Promise.allSettled(keysToDelete.map((k) => ctx.storage.delete(k)));
+  }
+  if (typeof ctx?.storage?.deleteAlarm === "function") {
+    try {
+      await ctx.storage.deleteAlarm();
+    } catch {}
+  }
+
+  return new Response(JSON.stringify({ ok: true, kind, id, closedSockets }), {
+    status: 200,
+    headers: jsonHeaders,
+  });
+}
+
 export async function handleRoomFetch(ctx, env, request, deps = {}) {
+  const url = new URL(request.url);
+  if (
+    request.method === "POST" &&
+    url.hostname === "internal.signal" &&
+    url.pathname === "/__internal/revoke" &&
+    request.headers.get("X-Internal-Revoke") === "1"
+  ) {
+    return handleInternalRoomRevoke(ctx, request);
+  }
+
+  if (request.headers.has("X-Internal-Revoke")) {
+    return new Response("Forbidden", {
+      status: 403,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+      },
+    });
+  }
+
   const WebSocketPairImpl = deps.WebSocketPair || globalThis.WebSocketPair;
   const createUpgradeResponse =
     deps.createUpgradeResponse ||
@@ -1322,7 +1583,6 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
     });
   }
 
-  const url = new URL(request.url);
   const rawOrigin = (request.headers.get("Origin") || "").trim();
   const origin = rawOrigin.toLowerCase();
   if (!isAllowedSignalOrigin(url, env, rawOrigin)) {
@@ -1335,6 +1595,17 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
   const route = parseSignalRoute(url, env, rawOrigin);
   if (!route.ok) {
     return route.response;
+  }
+
+  // Defense-in-depth env blocklist check when handleRoomFetch is invoked directly
+  if (
+    (route.mode === "cluster" && isAbuseBlockedByEnv(env, "cluster", route.clusterId).blocked) ||
+    (route.mode === "room" && isAbuseBlockedByEnv(env, "room", route.roomId).blocked) ||
+    (route.mode === "enroll" &&
+      (isAbuseBlockedByEnv(env, "cluster", route.clusterId).blocked ||
+        isAbuseBlockedByEnv(env, "enroll", route.enrollId).blocked))
+  ) {
+    return suspendedForbiddenResponse();
   }
 
   const now = resolveCtxNow(ctx, deps);
@@ -1466,6 +1737,7 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
       role: null,
       pendingRole: role,
       enrollId,
+      queryClusterId: route.clusterId,
       origin,
       connectedAt: now,
       closed: false,
@@ -2736,6 +3008,11 @@ async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, che
       markClosedAndClose(ctx, ws, 1008, "Forbidden host origin", { now });
       return;
     }
+    if (curAtt.opening) {
+      safeJsonSend(ws, { type: "error", code: "already_registered", message: "Enrollment open already in progress" });
+      markClosedAndClose(ctx, ws, 1008, "Already opening", { now });
+      return;
+    }
     if (findEnrollSocketByRole(ctx, "controller", ws) || enrollState.enrollKnockHash) {
       safeJsonSend(ws, {
         type: "error",
@@ -2755,6 +3032,87 @@ async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, che
       return;
     }
 
+    if (typeof msg.clusterId !== "string" || !CLUSTER_ID_RE.test(msg.clusterId)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "invalid_cluster_id",
+        message: "Missing or invalid cluster ID",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Invalid cluster ID", { now });
+      return;
+    }
+    if (!curAtt.queryClusterId || curAtt.queryClusterId !== msg.clusterId) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "cluster_mismatch",
+        message: "Cluster ID does not match enrollment query",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Cluster mismatch", { now });
+      return;
+    }
+    if (!consumeMldsaVerifyBudget(ctx, now, 1)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "rate_limited",
+        message: "Too many verification attempts",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Too many verification attempts", { now });
+      return;
+    }
+    const proofRes = verifyEnrollOpenProof(
+      {
+        rootPubKeyB64: msg.rootPubKeyB64,
+        enrollOpenSigB64: msg.enrollOpenSigB64,
+      },
+      {
+        expectedEnrollId: enrollId,
+        expectedEnrollKnockHash: msg.enrollKnockHash,
+        expectedClusterId: msg.clusterId,
+      }
+    );
+    if (!proofRes.ok) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "auth_failed",
+        message: proofRes.error,
+      });
+      markClosedAndClose(ctx, ws, 1008, "Authentication failed", { now });
+      return;
+    }
+    const enrollClusterId = proofRes.derivedClusterId;
+
+    // Lock socket synchronously before awaiting blocklist lookup
+    writeAttachment(ws, {
+      ...curAtt,
+      opening: true,
+    });
+
+    const clusterBlock = await isAbuseBlocked(env, "cluster", enrollClusterId);
+    const postBlockAtt = readAttachment(ws);
+    if (!postBlockAtt || postBlockAtt.closed || postBlockAtt.role !== null) return;
+    if (clusterBlock.blocked) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "suspended",
+        message: ABUSE_SUSPENDED_MESSAGE,
+      });
+      markClosedAndClose(ctx, ws, ABUSE_SUSPENDED_CLOSE_CODE, ABUSE_SUSPENDED_MESSAGE, {
+        notify: false,
+        now,
+      });
+      return;
+    }
+    const postBlockEnroll = await loadEnrollState(ctx);
+    if (findEnrollSocketByRole(ctx, "controller", ws) || postBlockEnroll.enrollKnockHash || isEnrollExpiredOrBurned(postBlockEnroll, now)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "enroll_exists",
+        message: "Enrollment session already initialized",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Enrollment exists", { now });
+      return;
+    }
+
     const rawTtl =
       msg.ttlMs === undefined || msg.ttlMs === null ? ENROLL_DEFAULT_TTL_MS : Number(msg.ttlMs);
     const clampedTtl = Number.isFinite(rawTtl)
@@ -2764,10 +3122,11 @@ async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, che
 
     // Bind controller synchronously before awaiting storage and ICE servers
     writeAttachment(ws, {
-      ...curAtt,
+      ...postBlockAtt,
       mode: "enroll",
       role: "controller",
       pendingRole: null,
+      opening: false,
       registeredAt: now,
     });
 
@@ -2775,6 +3134,7 @@ async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, che
       burned: false,
       enrollKnockHash: msg.enrollKnockHash,
       expiresAt,
+      clusterId: enrollClusterId,
     });
     if (typeof ctx?.storage?.setAlarm === "function") {
       try {
@@ -2851,6 +3211,54 @@ async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, che
         message: "Invalid enrollment knock proof",
       });
       markClosedAndClose(ctx, ws, 1008, "Invalid enrollment knock proof", { now });
+      return;
+    }
+    let joinClusterId = curAtt.queryClusterId || null;
+    if (msg.clusterId !== undefined && msg.clusterId !== null) {
+      if (typeof msg.clusterId !== "string" || !CLUSTER_ID_RE.test(msg.clusterId)) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "invalid_cluster_id",
+          message: "Invalid cluster ID",
+        });
+        markClosedAndClose(ctx, ws, 1008, "Invalid cluster ID", { now });
+        return;
+      }
+      if (!joinClusterId || joinClusterId !== msg.clusterId) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "cluster_mismatch",
+          message: "Cluster ID does not match enrollment query",
+        });
+        markClosedAndClose(ctx, ws, 1008, "Cluster mismatch", { now });
+        return;
+      }
+      joinClusterId = msg.clusterId;
+    }
+    if (!enrollState.clusterId || !joinClusterId || enrollState.clusterId !== joinClusterId) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "cluster_mismatch",
+        message: "Cluster ID does not match enrollment session",
+      });
+      markClosedAndClose(ctx, ws, 1008, "Cluster mismatch", { now });
+      return;
+    }
+    const clusterBlock = await isAbuseBlocked(env, "cluster", enrollState.clusterId);
+    const postBlockAtt = readAttachment(ws);
+    if (!postBlockAtt || postBlockAtt.closed || postBlockAtt.role !== null) return;
+    if (clusterBlock.blocked) {
+      const suspendedFrame = {
+        type: "error",
+        code: "suspended",
+        message: ABUSE_SUSPENDED_MESSAGE,
+      };
+      safeJsonSend(ws, suspendedFrame);
+      markClosedAndClose(ctx, ws, ABUSE_SUSPENDED_CLOSE_CODE, ABUSE_SUSPENDED_MESSAGE, {
+        notify: false,
+        now,
+      });
+      closeAllEnrollSockets(ctx, ABUSE_SUSPENDED_CLOSE_CODE, ABUSE_SUSPENDED_MESSAGE, suspendedFrame);
       return;
     }
     if (findEnrollSocketByRole(ctx, "joiner", ws)) {
@@ -3516,9 +3924,167 @@ export function handleRoomClose(ctx, ws, deps = {}) {
   safeClose(ws, 1000, "Closed");
 }
 
+async function handleAdminRevoke(request, env, baseHeaders) {
+  const configuredSecret =
+    typeof env?.ADMIN_REVOKE_SECRET === "string" ? env.ADMIN_REVOKE_SECRET.trim() : "";
+  if (
+    configuredSecret.length < ADMIN_REVOKE_SECRET_MIN_LEN ||
+    /\s/.test(configuredSecret) ||
+    CONTROL_CHAR_RE.test(configuredSecret)
+  ) {
+    return new Response("Not Found", {
+      status: 404,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  if (request.method !== "POST") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: {
+        ...baseHeaders,
+        Allow: "POST",
+        "Content-Type": "text/plain; charset=utf-8",
+      },
+    });
+  }
+
+  if (request.headers.has("Origin")) {
+    return new Response("Forbidden", {
+      status: 403,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const authHeader = (request.headers.get("Authorization") || "").trim();
+  const bearerMatch = /^Bearer\s+(\S+)$/.exec(authHeader);
+  if (!bearerMatch) {
+    return new Response("Unauthorized", {
+      status: 401,
+      headers: {
+        ...baseHeaders,
+        "WWW-Authenticate": "Bearer",
+        "Content-Type": "text/plain; charset=utf-8",
+      },
+    });
+  }
+
+  const secretOk = await constantTimeEqualSecretSha256(bearerMatch[1], configuredSecret);
+  if (!secretOk) {
+    return new Response("Unauthorized", {
+      status: 401,
+      headers: {
+        ...baseHeaders,
+        "WWW-Authenticate": "Bearer",
+        "Content-Type": "text/plain; charset=utf-8",
+      },
+    });
+  }
+
+  const bodyRead = await readRequestBytesWithCap(request, ADMIN_REVOKE_MAX_BODY_BYTES);
+  if (!bodyRead.ok) {
+    return new Response("Payload Too Large", {
+      status: 413,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(utf8Decoder.decode(bodyRead.bytes));
+  } catch {
+    return new Response("Invalid JSON body", {
+      status: 400,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return new Response("Expected JSON object", {
+      status: 400,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  const allowedKeys = new Set(["kind", "id", "reason"]);
+  for (const key of Object.keys(parsed)) {
+    if (!allowedKeys.has(key)) {
+      return new Response("Unexpected field in revoke payload", {
+        status: 400,
+        headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      });
+    }
+  }
+
+  const { kind, id, reason } = parsed;
+  if (kind !== "cluster" && kind !== "room") {
+    return new Response("Invalid kind field", {
+      status: 400,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+  if (
+    typeof id !== "string" ||
+    (kind === "cluster" && !CLUSTER_ID_RE.test(id)) ||
+    (kind === "room" && !ROOM_ID_RE.test(id))
+  ) {
+    return new Response("Invalid target id", {
+      status: 400,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+  if (reason !== undefined && reason !== null) {
+    if (typeof reason !== "string" || reason.length > 256 || CONTROL_CHAR_RE.test(reason)) {
+      return new Response("Invalid reason field", {
+        status: 400,
+        headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+      });
+    }
+  }
+
+  const doName = kind === "cluster" ? `cluster:${id}` : id;
+  const doId = env.SIGNAL_ROOMS.idFromName(doName);
+  const stub = env.SIGNAL_ROOMS.get(doId);
+  const internalReq = new Request("https://internal.signal/__internal/revoke", {
+    method: "POST",
+    headers: {
+      "X-Internal-Revoke": "1",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      kind,
+      id,
+      ...(typeof reason === "string" && reason ? { reason } : {}),
+    }),
+  });
+  const doRes = await stub.fetch(internalReq);
+  const respHeaders = new Headers(doRes.headers);
+  for (const [k, v] of Object.entries(baseHeaders)) {
+    respHeaders.set(k, v);
+  }
+  if (!respHeaders.has("Content-Type")) {
+    respHeaders.set("Content-Type", "application/json; charset=utf-8");
+  }
+  return new Response(doRes.body, {
+    status: doRes.status,
+    headers: respHeaders,
+  });
+}
+
 export async function handleWorkerFetch(request, env) {
   const url = new URL(request.url);
   const baseHeaders = { "X-Robots-Tag": "noindex, nofollow", "Cache-Control": "no-store" };
+
+  if (request.headers.has("X-Internal-Revoke")) {
+    return new Response("Forbidden", {
+      status: 403,
+      headers: { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" },
+    });
+  }
+
+  if (url.pathname === "/__admin/revoke") {
+    return handleAdminRevoke(request, env, baseHeaders);
+  }
 
   const isUpgrade = request.headers.get("Upgrade")?.toLowerCase() === "websocket";
 
@@ -3566,6 +4132,27 @@ export async function handleWorkerFetch(request, env) {
   const route = parseSignalRoute(url, env, rawOrigin, baseHeaders);
   if (!route.ok) {
     return route.response;
+  }
+
+  if (route.mode === "cluster") {
+    const blocked = await isAbuseBlocked(env, "cluster", route.clusterId);
+    if (blocked.blocked) {
+      return suspendedForbiddenResponse(baseHeaders);
+    }
+  } else if (route.mode === "room") {
+    const blocked = await isAbuseBlocked(env, "room", route.roomId);
+    if (blocked.blocked) {
+      return suspendedForbiddenResponse(baseHeaders);
+    }
+  } else if (route.mode === "enroll") {
+    const blockedCluster = await isAbuseBlocked(env, "cluster", route.clusterId);
+    if (blockedCluster.blocked) {
+      return suspendedForbiddenResponse(baseHeaders);
+    }
+    const blockedEnroll = await isAbuseBlocked(env, "enroll", route.enrollId);
+    if (blockedEnroll.blocked) {
+      return suspendedForbiddenResponse(baseHeaders);
+    }
   }
 
   const id = env.SIGNAL_ROOMS.idFromName(route.doName);

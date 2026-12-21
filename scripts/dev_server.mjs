@@ -1491,7 +1491,14 @@ const server = http.createServer(async (req, res) => {
     // Direct "/" serve of ide.html (saves 1 redirect RTT)
     if (pathname === "/") {
       pathname = "/ide.html";
-    } else if (pathname === "/terms" || pathname === "/terms/") {
+    } else if (
+      pathname === "/terms" ||
+      pathname === "/terms/" ||
+      pathname === "/privacy" ||
+      pathname === "/privacy/" ||
+      pathname === "/abuse" ||
+      pathname === "/abuse/"
+    ) {
       pathname = "/terms.html";
     } else if (
       /^\/s\/[A-Za-z0-9_-]{12,64}\/?$/.test(pathname) ||
@@ -2557,7 +2564,14 @@ function attachSignalServer(httpServer) {
       } else {
         const enrollId = (url.searchParams.get("enroll") || "").trim();
         const role = (url.searchParams.get("role") || "").trim().toLowerCase();
-        if (!ENROLL_ID_RE.test(enrollId) || (role !== "controller" && role !== "joiner")) {
+        const clusterIdParams = url.searchParams.getAll("clusterId");
+        const clusterId = clusterIdParams.length === 1 ? clusterIdParams[0].trim() : "";
+        if (
+          !ENROLL_ID_RE.test(enrollId) ||
+          (role !== "controller" && role !== "joiner") ||
+          clusterIdParams.length !== 1 ||
+          !CLUSTER_ID_RE.test(clusterId)
+        ) {
           rejectUpgrade(socket, 400, "Bad Request", "Invalid enrollment signaling parameters");
           return;
         }

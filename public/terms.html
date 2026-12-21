@@ -3,24 +3,30 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>phx.page | Terms &amp; Disclaimer</title>
+  <title>phx.page | Terms, Privacy &amp; Acceptable Use</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <style>
     :root {
       color-scheme: dark;
       --bg: #060608;
       --card: #0d0d12;
+      --surface: rgba(255, 255, 255, 0.03);
       --border: rgba(255, 255, 255, 0.08);
-      --border-hi: rgba(255, 255, 255, 0.14);
+      --border-hi: rgba(255, 255, 255, 0.16);
       --text: #ededf0;
       --text-dim: #a1a1ad;
       --text-muted: #6c6c78;
       --accent: #52a8ff;
+      --accent-soft: rgba(82, 168, 255, 0.12);
       --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Geist", "Inter", "Segoe UI", Roboto, sans-serif;
       --mono: ui-monospace, "SF Mono", "Geist Mono", Menlo, Monaco, Consolas, monospace;
     }
 
     * { box-sizing: border-box; }
+
+    html {
+      scroll-behavior: smooth;
+    }
 
     html, body {
       margin: 0;
@@ -30,7 +36,7 @@
       color: var(--text);
       font-family: var(--sans);
       font-size: 14px;
-      line-height: 1.6;
+      line-height: 1.62;
       -webkit-font-smoothing: antialiased;
       -moz-osx-font-smoothing: grayscale;
     }
@@ -39,18 +45,18 @@
       min-height: 100vh;
       min-height: 100dvh;
       display: flex;
-      align-items: center;
+      align-items: flex-start;
       justify-content: center;
-      padding: 32px 16px;
+      padding: 36px 16px 48px;
     }
 
     .card {
       width: 100%;
-      max-width: 640px;
+      max-width: 720px;
       background: var(--card);
       border: 1px solid var(--border);
       border-radius: 14px;
-      padding: 28px 30px 26px;
+      padding: 28px 32px 26px;
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 24px 60px rgba(0, 0, 0, 0.55);
     }
 
@@ -84,6 +90,12 @@
       font-weight: 500;
     }
 
+    .header-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
     .license-pill {
       font-family: var(--mono);
       font-size: 11px;
@@ -96,20 +108,59 @@
 
     h1 {
       margin: 0 0 6px;
-      font-size: 20px;
+      font-size: 21px;
       font-weight: 600;
       letter-spacing: -0.02em;
       color: var(--text);
     }
 
     .lead {
-      margin: 0 0 22px;
+      margin: 0 0 16px;
       font-size: 13.5px;
       color: var(--text-dim);
     }
 
+    .jump-nav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 0 0 24px;
+      padding: 10px 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    .jump-nav a {
+      font-size: 12px;
+      color: var(--text-dim);
+      text-decoration: none;
+      padding: 3px 9px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .jump-nav a:hover,
+    .jump-nav a:focus-visible {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.05);
+      border-color: var(--border-hi);
+      outline: none;
+    }
+
     section {
-      margin: 0 0 18px;
+      margin: 0 0 22px;
+      padding: 14px 16px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      scroll-margin-top: 20px;
+    }
+
+    section:target,
+    section.section-target {
+      background: var(--accent-soft);
+      border-color: rgba(82, 168, 255, 0.28);
     }
 
     section:last-of-type {
@@ -117,17 +168,55 @@
     }
 
     h2 {
-      margin: 0 0 4px;
-      font-size: 13px;
+      margin: 0 0 8px;
+      font-size: 14px;
       font-weight: 600;
       letter-spacing: -0.01em;
       color: var(--text);
     }
 
     p {
-      margin: 0;
+      margin: 0 0 10px;
       font-size: 13.5px;
       color: var(--text-dim);
+    }
+
+    p:last-child {
+      margin-bottom: 0;
+    }
+
+    ul {
+      margin: 8px 0 10px;
+      padding-left: 18px;
+      color: var(--text-dim);
+      font-size: 13.5px;
+    }
+
+    ul:last-child {
+      margin-bottom: 0;
+    }
+
+    li {
+      margin-bottom: 6px;
+    }
+
+    li:last-child {
+      margin-bottom: 0;
+    }
+
+    strong {
+      color: var(--text);
+      font-weight: 600;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+      text-underline-offset: 2px;
     }
 
     code {
@@ -140,11 +229,22 @@
       padding: 1px 5px;
     }
 
+    .callout {
+      margin-top: 10px;
+      padding: 10px 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 13px;
+      color: var(--text-dim);
+    }
+
     .footer {
       margin-top: 24px;
       padding-top: 16px;
       border-top: 1px solid var(--border);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
@@ -152,19 +252,24 @@
       color: var(--text-muted);
     }
 
-    .footer a {
-      color: var(--accent);
-      text-decoration: none;
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
     }
 
-    .footer a:hover {
-      text-decoration: underline;
-      text-underline-offset: 2px;
-    }
+    @media (max-width: 560px) {
+      .wrap {
+        padding: 18px 12px 32px;
+      }
 
-    @media (max-width: 520px) {
       .card {
-        padding: 22px 20px;
+        padding: 20px 18px;
+      }
+
+      section {
+        padding: 12px 10px;
       }
     }
   </style>
@@ -173,7 +278,7 @@
   <main class="wrap">
     <article class="card">
       <header class="header">
-        <span class="brand">
+        <a class="brand" href="https://phx.page/">
           <svg viewBox="0 0 32 32" width="16" height="16" fill="none" aria-hidden="true">
             <g transform="translate(0 1.5)">
               <rect x="3" y="10" width="19" height="19" rx="4.5" fill="#FF9E70"/>
@@ -182,46 +287,105 @@
             </g>
           </svg>
           <span>phx<span class="brand-ext">.page</span></span>
-        </span>
-        <span class="license-pill">Apache-2.0</span>
+        </a>
+        <div class="header-meta">
+          <span class="license-pill">Effective 2026-12-22</span>
+          <span class="license-pill">Apache-2.0</span>
+        </div>
       </header>
 
-      <h1>Terms &amp; Disclaimer</h1>
-      <p class="lead">Plain-English terms for <code>phx.page</code> and Live Share (<code>live.phx.page</code>).</p>
+      <h1>Terms, Privacy &amp; Acceptable Use</h1>
+      <p class="lead">Plain-English service terms, acceptable use policy, privacy notice, and abuse takedown procedures for <code>phx.page</code>, <code>live.phx.page</code>, <code>*.phx.direct</code>, and <code>signal.phx.page</code>.</p>
 
-      <section>
-        <h2>1. What phx.page is</h2>
-        <p><code>phx.page</code> is an open-source, zero-account, zero-analytics browser sandbox for Phoenix and Elixir. Code runs locally inside your browser, and Live Share links (<code>live.phx.page</code>) stream previews peer-to-peer directly from the host's browser tab.</p>
+      <nav class="jump-nav" aria-label="Policy sections">
+        <a href="#scope">1. Scope</a>
+        <a href="#acceptable-use">2. Acceptable Use</a>
+        <a href="#user-subdomains">3. User Subdomains</a>
+        <a href="#privacy">4. Privacy</a>
+        <a href="#abuse">5. Abuse &amp; Takedown</a>
+        <a href="#license">6. License &amp; Liability</a>
+      </nav>
+
+      <section id="scope">
+        <h2>1. Scope and Architecture</h2>
+        <p>These terms govern your use of the <code>phx.page</code> browser IDE sandbox, ephemeral single-tab peer-to-peer Live Share links on <code>live.phx.page</code>, permanent-key multi-tab peer-to-peer cluster subdomains under <code>*.phx.direct</code>, and the transient WebRTC signaling relay at <code>signal.phx.page</code>.</p>
+        <p>All Elixir, Phoenix, database, and guest application code executes exclusively inside users' local browsers on WebAssembly Linux. Shared preview traffic travels encrypted peer-to-peer between participating browsers. <code>phx.page</code> never hosts, stores, inspects, or reviews user application content on our servers.</p>
       </section>
 
-      <section>
-        <h2>2. Acceptable Use</h2>
-        <p>Do not use <code>phx.page</code> or Live Share for phishing, credential harvesting, impersonation, fraud, malware, or any illegal content.</p>
+      <section id="acceptable-use">
+        <h2>2. Acceptable Use Policy</h2>
+        <p>You are responsible for all code you run and every preview link or cluster subdomain you share. You must not use <code>phx.page</code>, <code>live.phx.page</code>, <code>*.phx.direct</code>, or <code>signal.phx.page</code> for any of the following activities.</p>
+        <ul>
+          <li><strong>Phishing and Impersonation</strong> Creating deceptive login pages, credential harvesters, payment scams, or sites impersonating another person, service, or brand.</li>
+          <li><strong>Malware and Exploitation</strong> Hosting or distributing malware, exploit kits, command-and-control infrastructure, spyware, or unauthorized cryptojacking scripts.</li>
+          <li><strong>Illegal Content and Harm</strong> Publishing or transmitting child sexual abuse material (CSAM), non-consensual intimate imagery, incitement to violence, fraud, or material that infringes copyright, trademark, or other intellectual property rights.</li>
+          <li><strong>Infrastructure and Relay Abuse</strong> Conducting denial-of-service attacks, automated spam, scraping abuse, or attempting to bypass origin restrictions, rate limits, or browser sandbox boundaries on our edge workers or signaling relay.</li>
+          <li><strong>Unauthorized Domain Ownership Claims</strong> Attempting to claim control or ownership of <code>phx.direct</code>, <code>phx.page</code>, or any parent domain on third-party platforms, search consoles, certificate authorities, or domain verification services.</li>
+        </ul>
       </section>
 
-      <section>
-        <h2>3. User-Hosted Previews &amp; Trademarks</h2>
-        <p>Shared previews are controlled solely by the person who shared the link and are not reviewed, hosted, or endorsed by <code>phx.page</code>. <code>phx.page</code> is an independent community project and is not affiliated with or endorsed by the Phoenix Framework, Dashbit, or Elixir teams.</p>
+      <section id="user-subdomains">
+        <h2>3. User-Controlled Subdomains and Non-Affiliation</h2>
+        <p>Every <code>&lt;clusterId&gt;.phx.direct</code> subdomain and every <code>live.phx.page/s/&lt;roomId&gt;</code> room is operated independently by the user who created and shared that link. <code>phx.page</code> does not endorse, verify, moderate, or assume responsibility for any user-operated preview or subdomain.</p>
+        <p><code>phx.page</code> is an independent open-source community project and is not affiliated with, sponsored by, or endorsed by Phoenix Framework, Dashbit, the Elixir team, or Cloudflare.</p>
+        <div class="callout">
+          <strong>Viewer Caution</strong> Treat shared previews as untrusted third-party web pages. Never enter sensitive passwords, banking details, API keys, or personal credentials into a preview link you do not fully trust.
+        </div>
       </section>
 
-      <section>
-        <h2>4. Ephemeral &amp; As-Is</h2>
-        <p>This software is provided "as is" under the Apache-2.0 license with no warranty of any kind. Browser VM state is ephemeral; export any files you want to keep.</p>
+      <section id="privacy">
+        <h2>4. Privacy Notice</h2>
+        <p><code>phx.page</code> is designed for minimal data collection by default. We require zero user accounts, set zero analytics or advertising cookies, and maintain zero server-side storage for your source files, terminal history, or application databases.</p>
+        <ul>
+          <li><strong>Client-Only Fragment Secrets</strong> Decryption and room access keys placed in <code>#k=</code> URL fragments remain strictly inside your browser and are never transmitted to edge workers or signaling servers.</li>
+          <li><strong>Transient Signaling Metadata</strong> Establishing peer-to-peer WebRTC connections exchanges ephemeral SDP offers, answers, ICE candidates, and cryptographic knock proofs in memory through Cloudflare Durable Objects on <code>signal.phx.page</code>.</li>
+          <li><strong>Standard Edge Transport Logs</strong> Static assets, viewer shells, and signaling connections are fronted by Cloudflare, which processes standard network transport metadata and DDoS mitigation telemetry necessary to deliver and protect the service.</li>
+          <li><strong>Optional BYOK AI Keys</strong> If you configure your own AI provider API key in the browser IDE, that key stays local to your browser and requests go directly from your browser to the provider endpoint you select.</li>
+        </ul>
       </section>
 
-      <section>
-        <h2>5. Abuse &amp; Disconnection</h2>
-        <p>Shared rooms are ephemeral and shut down immediately when the host tab closes or stops sharing. Avoid entering sensitive passwords or credentials into untrusted previews.</p>
+      <section id="abuse">
+        <h2>5. Abuse Reporting, Emergency Suspension, and Takedown</h2>
+        <p>Because preview applications run inside host browsers and stream peer-to-peer, <code>phx.page</code> does not store user site files on its servers. Single-tab shares shut down automatically when the host tab closes, and operators can immediately cut off abusive rooms or cluster subdomains at the network edge and signaling relay.</p>
+        <ul>
+          <li><strong>Abuse and Legal Takedowns</strong> Email <a href="mailto:abuse@phx.page">abuse@phx.page</a> or <a href="mailto:abuse@phx.direct">abuse@phx.direct</a> with the full offending URL (for example a <code>*.phx.direct</code> subdomain or <code>live.phx.page/s/...</code> link), a brief description of the violation, and any supporting details or DMCA notice information.</li>
+          <li><strong>Security Vulnerability Reports</strong> Email <a href="mailto:security@phx.page">security@phx.page</a> or <a href="mailto:security@phx.direct">security@phx.direct</a>, or submit a private report via <a href="https://github.com/cocoa-xu/phx.page/security/advisories/new" target="_blank" rel="noopener noreferrer">GitHub Security Advisories</a>. Machine-readable security contact metadata is published at <a href="/.well-known/security.txt">/.well-known/security.txt</a>.</li>
+        </ul>
+        <p>Upon receiving an abuse report, security alert, or valid legal or DMCA notice, operators reserve the right to immediately suspend and revoke any offending <code>&lt;clusterId&gt;</code> or <code>&lt;roomId&gt;</code> identifier without prior notice. Suspension blocks preview access at the edge with <code>HTTP 451</code>, blocks new signaling handshakes with <code>HTTP 403</code>, and immediately terminates active signaling WebSocket sessions.</p>
+      </section>
+
+      <section id="license">
+        <h2>6. License, Ephemeral State, and Limitation of Liability</h2>
+        <p><code>phx.page</code> is open-source software licensed under the Apache License, Version 2.0. Browser VM filesystems and databases are stored locally and may be cleared by browser storage eviction, reloads, or crashes; export any files or database snapshots you want to keep.</p>
+        <p>The service and software are provided "as is" and "as available" without warranties of any kind, whether express, implied, or statutory, including implied warranties of merchantability, fitness for a particular purpose, availability, or non-infringement. To the maximum extent permitted by applicable law, the maintainers and contributors are not liable for any indirect, incidental, special, consequential, or punitive damages, or for any loss of data, profits, or revenue arising from your use of the service.</p>
+        <p>Effective date <code>2026-12-22</code>. We may update these terms as the service evolves by publishing the revised text at <code>https://phx.page/terms</code>.</p>
       </section>
 
       <footer class="footer">
         <span>Zero accounts, zero tracking</span>
-        <span style="display:flex;gap:14px;align-items:center;">
+        <span class="footer-links">
+          <a href="/terms">Terms</a>
+          <a href="/privacy">Privacy</a>
+          <a href="/abuse">Abuse</a>
+          <a href="/.well-known/security.txt">security.txt</a>
           <a href="https://github.com/cocoa-xu/phx.page" target="_blank" rel="noopener noreferrer">GitHub</a>
-          <a href="https://github.com/cocoa-xu/phx.page/issues/new/choose" target="_blank" rel="noopener noreferrer">Report issue</a>
         </span>
       </footer>
     </article>
   </main>
+  <script>
+    (() => {
+      const path = window.location.pathname.replace(/\/+$/, "").toLowerCase();
+      const targetId = path === "/privacy" ? "privacy" : path === "/abuse" ? "abuse" : "";
+      if (!targetId || window.location.hash) return;
+      const el = document.getElementById(targetId);
+      if (!el) return;
+      el.classList.add("section-target");
+      const reduceMotion = Boolean(
+        window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      );
+      el.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "start" });
+    })();
+  </script>
 </body>
 </html>

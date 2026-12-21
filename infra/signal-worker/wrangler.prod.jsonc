@@ -26,5 +26,11 @@
     "HOST_ALLOWED_ORIGINS": "https://phx.page",
     "CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct",
     "MAX_VIEWERS_PER_ROOM": "10"
-  }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "ABUSE_BLOCKLIST",
+      "id": "9fc24767a9c0440a98bbbb67945338d6"
+    }
+  ]
 }

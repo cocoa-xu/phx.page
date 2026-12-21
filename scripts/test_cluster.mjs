@@ -1400,6 +1400,38 @@ await runTest("11.1 Cross-verification parity between public/cluster_crypto.js a
     false
   );
 
+  // Enrollment open proof cross-verification parity
+  const parityEnroll = cryptoCore.deriveEnrollmentIds(enrollSecret);
+  const parityEnrollOpenProof = cryptoCore.signEnrollOpenProof(rootSecBytes, rootPubBytes, {
+    enrollId: parityEnroll.enrollId,
+    enrollKnockHash: parityEnroll.enrollKnockHash,
+    clusterId: clusterRoot.clusterId,
+  });
+  assert.equal(
+    cryptoCore.verifyEnrollOpenProof(parityEnrollOpenProof, {
+      expectedEnrollId: parityEnroll.enrollId,
+      expectedEnrollKnockHash: parityEnroll.enrollKnockHash,
+      expectedClusterId: clusterRoot.clusterId,
+    }).ok,
+    true
+  );
+  assert.equal(
+    workerVerify.verifyEnrollOpenProof(parityEnrollOpenProof, {
+      expectedEnrollId: parityEnroll.enrollId,
+      expectedEnrollKnockHash: parityEnroll.enrollKnockHash,
+      expectedClusterId: clusterRoot.clusterId,
+    }).ok,
+    true
+  );
+  assert.equal(
+    workerVerify.verifyEnrollOpenProof(parityEnrollOpenProof, {
+      expectedEnrollId: parityEnroll.enrollId,
+      expectedEnrollKnockHash: "0".repeat(128),
+      expectedClusterId: clusterRoot.clusterId,
+    }).ok,
+    false
+  );
+
   // Revocation list & routing policy verification parity
   const wRevOk = workerVerify.verifyRevocationList(revListV3, {
     expectedClusterId: clusterRoot.clusterId,
@@ -1690,6 +1722,7 @@ function createMockEnrollSignaling() {
       const u = new URL(url);
       this.enrollId = u.searchParams.get("enroll");
       this.role = u.searchParams.get("role");
+      this.clusterId = u.searchParams.get("clusterId");
       queueMicrotask(() => {
         this.readyState = 1;
         this.onopen?.({});
@@ -1707,9 +1740,28 @@ function createMockEnrollSignaling() {
       if (this.readyState !== 1) return;
       const msg = JSON.parse(String(raw));
       if (msg.type === "enroll-open" && this.role === "controller") {
+        if (!this.clusterId || msg.clusterId !== this.clusterId) {
+          this._recv({ type: "error", code: "cluster_mismatch", message: "Cluster ID mismatch" });
+          queueMicrotask(() => this.close(1008, "Cluster mismatch"));
+          return;
+        }
+        const proofCheck = workerVerify.verifyEnrollOpenProof(
+          { rootPubKeyB64: msg.rootPubKeyB64, enrollOpenSigB64: msg.enrollOpenSigB64 },
+          {
+            expectedEnrollId: this.enrollId,
+            expectedEnrollKnockHash: msg.enrollKnockHash,
+            expectedClusterId: this.clusterId,
+          }
+        );
+        if (!proofCheck.ok) {
+          this._recv({ type: "error", code: "auth_failed", message: proofCheck.error });
+          queueMicrotask(() => this.close(1008, "Auth failed"));
+          return;
+        }
         const expiresAt = Date.now() + (msg.ttlMs || 300_000);
         rooms.set(this.enrollId, {
           enrollKnockHash: msg.enrollKnockHash,
+          clusterId: this.clusterId,
           burned: false,
           controllerWs: this,
           joinerWs: null,
@@ -2760,14 +2812,23 @@ await runTest("17.3 HIGH-1 and HIGH-2 Least privilege for db/worker nodes, TOCTO
   });
   const p2pProto = await import("../public/p2p_protocol.js");
   await new Promise((resolve) => {
-    const rws = new MockEnrollWebSocket(`wss://signal.example.test/__signal?enroll=${parsedToctou.enrollId}&role=joiner`);
+    const rws = new MockEnrollWebSocket(
+      `wss://signal.example.test/__signal?enroll=${parsedToctou.enrollId}&role=joiner&clusterId=${parsedToctou.clusterId}`
+    );
     let rpc = null;
     let rSession = null;
     let sid = 1;
     const sendF = (dc, type, bytes) => {
       for (const f of p2pProto.encodeChunkedFrames(type, sid++, bytes)) dc.send(f);
     };
-    rws.onopen = () => rws.send(JSON.stringify({ type: "enroll-join", enrollKnockToken: computeEnrollKnockToken(parsedToctou.enrollSecret) }));
+    rws.onopen = () =>
+      rws.send(
+        JSON.stringify({
+          type: "enroll-join",
+          enrollKnockToken: computeEnrollKnockToken(parsedToctou.enrollSecret),
+          clusterId: parsedToctou.clusterId,
+        })
+      );
     rws.onmessage = async (ev) => {
       const m = JSON.parse(ev.data);
       if (m.type === "enroll-joined") {
@@ -3534,6 +3595,19 @@ await runTest("18.1 Dynamic nodeSlots cross-verification parity, assignNodeSlot 
   const parsedInvWeb1 = cryptoCore.parseEnrollmentLocation(new URL(invWeb1.joinUrl));
   assert.equal(parsedInvWeb1.variant, "green", "Auto standby for active blue cluster must be green");
   assert.equal(parsedInvWeb1.label, "node-2", "Auto label for 2nd web node must be node-2");
+  const openMsg1 = sentEnrollPayloads.find((p) => p.type === "enroll-open");
+  assert.equal(
+    workerVerify.verifyEnrollOpenProof(
+      { rootPubKeyB64: openMsg1.rootPubKeyB64, enrollOpenSigB64: openMsg1.enrollOpenSigB64 },
+      {
+        expectedEnrollId: invWeb1.enrollId,
+        expectedEnrollKnockHash: openMsg1.enrollKnockHash,
+        expectedClusterId: rec.clusterId,
+      }
+    ).ok,
+    true,
+    "cluster_manager enroll-open must include verifiable ML-DSA-87 root proof"
+  );
   mgr.cancelEnrollmentInvite(invWeb1.enrollId);
 
   // Invite worker and db -> auto primary + worker-1 / db-1

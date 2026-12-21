@@ -1297,6 +1297,10 @@ function matchesStaticShellNormalized(rawPathname) {
     pathname === "/share.html" ||
     pathname === "/terms" ||
     pathname === "/terms.html" ||
+    pathname === "/privacy" ||
+    pathname === "/abuse" ||
+    pathname === "/robots.txt" ||
+    pathname === "/.well-known/security.txt" ||
     pathname === "/share_viewer.js" ||
     pathname === "/p2p_protocol.js" ||
     pathname === "/p2p_host.js" ||

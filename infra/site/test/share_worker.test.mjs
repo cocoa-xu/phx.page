@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
-import shareWorker, { isClusterSubdomainHost } from "../share-worker.js";
+import shareWorker, { isAbuseBlocked, isClusterSubdomainHost } from "../share-worker.js";
 import stagingWorker from "../staging-worker.js";
 import {
   computeClusterViewerKnockToken,
@@ -243,6 +243,66 @@ test("staging-worker.js serves /terms and /terms.html with 200 OK under both /te
   );
   assert.equal(postRes.status, 405);
   assert.equal(postRes.headers.get("Allow"), "GET, HEAD");
+  assert.equal(postRes.headers.get("Cache-Control"), "no-store");
+});
+
+test("staging-worker.js returns clean 304 Not Modified on conditional /terms, /privacy, and /abuse", async () => {
+  const fetchedPaths = [];
+  const cfConditionalAssets = {
+    async fetch(req) {
+      const url = new URL(req.url);
+      fetchedPaths.push(url.pathname);
+      if (url.pathname === "/terms.html") {
+        // Mirror Cloudflare Assets auto-trailing-slash 307 redirect
+        return new Response(null, {
+          status: 307,
+          headers: { Location: "/terms" },
+        });
+      }
+      if (url.pathname === "/terms") {
+        if (req.headers.get("If-None-Match") === '"terms-v1"') {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: '"terms-v1"' },
+          });
+        }
+        return new Response("<!doctype html><title>Terms</title>", {
+          status: 200,
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            ETag: '"terms-v1"',
+          },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    },
+  };
+
+  const prodEnv = { ALLOW_INDEXING: "1", ASSETS: cfConditionalAssets };
+  for (const policyPath of ["/terms", "/privacy", "/abuse"]) {
+    fetchedPaths.length = 0;
+    const condRes = await stagingWorker.fetch(
+      new Request(`https://phx.page${policyPath}`, {
+        headers: { "If-None-Match": '"terms-v1"' },
+      }),
+      prodEnv
+    );
+    assert.equal(condRes.status, 304, `Expected 304 for conditional ${policyPath}`);
+    assert.equal(condRes.headers.get("ETag"), '"terms-v1"');
+    assert.equal(condRes.headers.get("Cache-Control"), "no-cache");
+    assert.equal(condRes.headers.get("X-Content-Type-Options"), "nosniff");
+    assert.equal(condRes.headers.get("Cross-Origin-Opener-Policy"), "same-origin");
+    assert.equal(condRes.headers.get("X-Robots-Tag"), null);
+    assert.equal(await condRes.text(), "");
+    assert.deepEqual(fetchedPaths, ["/terms"], `Must not fall back to /terms.html on 304 for ${policyPath}`);
+
+    const postPolicy = await stagingWorker.fetch(
+      new Request(`https://phx.page${policyPath}`, { method: "POST" }),
+      prodEnv
+    );
+    assert.equal(postPolicy.status, 405);
+    assert.equal(postPolicy.headers.get("Cache-Control"), "no-store");
+  }
 });
 
 test("sanitizeGuestTitle strips control/bidi chars, avoids double prefix, and preserves surrogate pairs", () => {
@@ -1854,4 +1914,363 @@ test("ws_shim.js runs in strict mode so cookieStore.set option getters cannot re
     assert.equal(res.directBlocked, true);
     assert.equal(res.protoBlocked, true);
   }
+});
+
+test("staging-worker.js serves RFC 9116 security.txt, per-site robots.txt, and direct 200 OK /privacy and /abuse", async () => {
+  const makeSiteEnv = (extra = {}) => ({
+    ASSETS: createMockAssets({
+      "/terms": {
+        body: "<!doctype html><title>phx.page | Terms, Privacy &amp; Acceptable Use</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+    }),
+    ...extra,
+  });
+
+  const prodEnv = makeSiteEnv({ ALLOW_INDEXING: "1" });
+  const stagingEnv = makeSiteEnv();
+
+  // 1. /.well-known/security.txt on prod and staging
+  const prodSec = await stagingWorker.fetch(
+    new Request("https://phx.page/.well-known/security.txt"),
+    prodEnv
+  );
+  assert.equal(prodSec.status, 200);
+  assert.equal(prodSec.headers.get("Content-Type"), "text/plain; charset=utf-8");
+  assert.equal(prodSec.headers.get("Cache-Control"), "public, max-age=3600");
+  assert.equal(prodSec.headers.get("X-Robots-Tag"), null);
+  assert.match(prodSec.headers.get("Strict-Transport-Security") || "", /max-age=31536000/);
+  const secText = await prodSec.text();
+  assert.ok(secText.includes("Contact: mailto:security@phx.page\n"));
+  assert.ok(secText.includes("Contact: mailto:security@phx.direct\n"));
+  assert.ok(secText.includes("Contact: https://github.com/cocoa-xu/phx.page/security/advisories/new\n"));
+  assert.ok(secText.includes("Expires: 2027-12-22T00:00:00Z\n"));
+  assert.ok(secText.includes("Preferred-Languages: en, zh\n"));
+  assert.ok(secText.includes("Canonical: https://phx.page/.well-known/security.txt\n"));
+  assert.ok(secText.includes("Policy: https://phx.page/terms\n"));
+
+  const stagingSec = await stagingWorker.fetch(
+    new Request("https://staging.phx.page/.well-known/security.txt"),
+    stagingEnv
+  );
+  assert.equal(stagingSec.status, 200);
+  assert.equal(stagingSec.headers.get("X-Robots-Tag"), "noindex, nofollow");
+
+  const headSec = await stagingWorker.fetch(
+    new Request("https://phx.page/.well-known/security.txt", { method: "HEAD" }),
+    prodEnv
+  );
+  assert.equal(headSec.status, 200);
+  assert.equal(await headSec.text(), "");
+
+  const postSec = await stagingWorker.fetch(
+    new Request("https://phx.page/.well-known/security.txt", { method: "POST" }),
+    prodEnv
+  );
+  assert.equal(postSec.status, 405);
+  assert.equal(postSec.headers.get("Allow"), "GET, HEAD");
+
+  // 2. Per-site /robots.txt
+  const prodRobots = await stagingWorker.fetch(new Request("https://phx.page/robots.txt"), prodEnv);
+  assert.equal(prodRobots.status, 200);
+  assert.equal(prodRobots.headers.get("Content-Type"), "text/plain; charset=utf-8");
+  assert.equal(prodRobots.headers.get("Cache-Control"), "public, max-age=3600");
+  assert.equal(prodRobots.headers.get("X-Robots-Tag"), null);
+  assert.equal(await prodRobots.text(), "User-agent: *\nAllow: /\nDisallow: /__vm/\n");
+
+  const stagingRobots = await stagingWorker.fetch(
+    new Request("https://staging.phx.page/robots.txt"),
+    stagingEnv
+  );
+  assert.equal(stagingRobots.status, 200);
+  assert.equal(stagingRobots.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.equal(await stagingRobots.text(), "User-agent: *\nDisallow: /\n");
+
+  const postRobots = await stagingWorker.fetch(
+    new Request("https://phx.page/robots.txt", { method: "POST" }),
+    prodEnv
+  );
+  assert.equal(postRobots.status, 405);
+
+  // 3. Direct 200 OK for /privacy, /privacy/, /abuse, /abuse/
+  for (const p of ["/privacy", "/privacy/", "/abuse", "/abuse/"]) {
+    const prodRes = await stagingWorker.fetch(new Request(`https://phx.page${p}`), prodEnv);
+    assert.equal(prodRes.status, 200, `Expected 200 for prod ${p}`);
+    assert.equal(prodRes.headers.get("Location"), null);
+    assert.equal(prodRes.headers.get("Content-Type"), "text/html; charset=utf-8");
+    assert.equal(prodRes.headers.get("X-Robots-Tag"), null);
+    assert.match(await prodRes.text(), /Terms, Privacy/);
+
+    const stgRes = await stagingWorker.fetch(new Request(`https://staging.phx.page${p}`), stagingEnv);
+    assert.equal(stgRes.status, 200, `Expected 200 for staging ${p}`);
+    assert.equal(stgRes.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  }
+});
+
+test("share-worker.js serves RFC 9116 security.txt redirects, per-host robots.txt, policy pages, and HTTP 451 abuse enforcement", async () => {
+  const VALID_CLUSTER = "abcdef234567abcdef234567ab";
+  const BLOCKED_CLUSTER = "zyxwvu765432zyxwvu765432zy";
+  const VALID_ROOM = "room_ok_1234567890";
+  const BLOCKED_ROOM = "room_bad_123456789";
+
+  const kvCalls = [];
+  const kvStore = new Map([
+    [`cluster:${BLOCKED_CLUSTER}`, JSON.stringify({ reason: "phishing" })],
+    [`room:${BLOCKED_ROOM}`, JSON.stringify({ reason: "malware" })],
+  ]);
+  const mockKv = {
+    async get(key, opts) {
+      kvCalls.push({ key, opts });
+      return kvStore.has(key) ? kvStore.get(key) : null;
+    },
+  };
+
+  const makeShareProdEnv = (extra = {}) => ({
+    CLUSTER_SUBDOMAIN_BASE_HOST: "phx.direct",
+    ABUSE_BLOCKLIST: mockKv,
+    ASSETS: createMockAssets({
+      "/share.html": {
+        body: "<!doctype html><title>phx.page | Live Preview</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/terms.html": {
+        body: "<!doctype html><title>phx.page | Terms, Privacy &amp; Acceptable Use</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/share_viewer.js": {
+        body: "console.log('viewer');",
+        contentType: "application/javascript; charset=utf-8",
+      },
+      "/sw.js": {
+        body: "self.addEventListener('fetch', () => {});",
+        contentType: "application/javascript; charset=utf-8",
+      },
+    }),
+    ...extra,
+  });
+
+  const env = makeShareProdEnv();
+
+  // 1. /.well-known/security.txt 301 redirects on apex, valid/suspended subdomains, and live*.phx.page
+  //    while invalid subdomains fail closed with 404 (including plain HTTP)
+  for (const secUrl of [
+    "https://phx.direct/.well-known/security.txt",
+    "https://www.phx.direct/.well-known/security.txt",
+    `https://${VALID_CLUSTER}.phx.direct/.well-known/security.txt`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/.well-known/security.txt`,
+    "https://live.phx.page/.well-known/security.txt",
+    "https://live-staging.phx.page/.well-known/security.txt",
+  ]) {
+    const res = await shareWorker.fetch(new Request(secUrl), env);
+    assert.equal(res.status, 301, `Expected 301 for ${secUrl}`);
+    assert.equal(res.headers.get("Location"), "https://phx.page/.well-known/security.txt");
+    assert.equal(res.headers.get("Cache-Control"), "public, max-age=3600");
+  }
+  for (const badSubSecUrl of [
+    "https://evil.phx.direct/.well-known/security.txt",
+    "https://a.b.phx.direct/.well-known/security.txt",
+    "http://evil.phx.direct/.well-known/security.txt",
+  ]) {
+    const res = await shareWorker.fetch(new Request(badSubSecUrl), env);
+    assert.equal(res.status, 404, `Expected 404 for invalid subdomain ${badSubSecUrl}`);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+  }
+  const postSec = await shareWorker.fetch(
+    new Request("https://phx.direct/.well-known/security.txt", { method: "POST" }),
+    env
+  );
+  assert.equal(postSec.status, 405);
+  assert.equal(postSec.headers.get("Allow"), "GET, HEAD");
+
+  // 2. Apex phx.direct / www.phx.direct redirects for /privacy and /abuse plus 200 /robots.txt
+  for (const [reqUrl, expectedLoc] of [
+    ["https://phx.direct/privacy", "https://phx.page/privacy"],
+    ["https://phx.direct/privacy/", "https://phx.page/privacy"],
+    ["https://www.phx.direct/privacy", "https://phx.page/privacy"],
+    ["https://phx.direct/abuse", "https://phx.page/abuse"],
+    ["https://phx.direct/abuse/", "https://phx.page/abuse"],
+    ["https://www.phx.direct/abuse", "https://phx.page/abuse"],
+  ]) {
+    const res = await shareWorker.fetch(new Request(reqUrl), env);
+    assert.equal(res.status, 301, `Expected 301 for ${reqUrl}`);
+    assert.equal(res.headers.get("Location"), expectedLoc);
+  }
+
+  for (const robotsUrl of [
+    "https://phx.direct/robots.txt",
+    "https://www.phx.direct/robots.txt",
+    `https://${VALID_CLUSTER}.phx.direct/robots.txt`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/robots.txt`,
+    "https://live.phx.page/robots.txt",
+  ]) {
+    const res = await shareWorker.fetch(new Request(robotsUrl), env);
+    assert.equal(res.status, 200, `Expected 200 for ${robotsUrl}`);
+    assert.equal(res.headers.get("Content-Type"), "text/plain; charset=utf-8");
+    assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+    assert.equal(res.headers.get("Cache-Control"), "public, max-age=3600");
+    assert.equal(await res.text(), "User-agent: *\nDisallow: /\n");
+  }
+  const httpApexRobots = await shareWorker.fetch(new Request("http://phx.direct/robots.txt"), env);
+  assert.equal(httpApexRobots.status, 301);
+  assert.equal(httpApexRobots.headers.get("Location"), "https://phx.direct/robots.txt");
+
+  // Invalid subdomain /robots.txt MUST still return 404
+  const badSubRobots = await shareWorker.fetch(new Request("https://evil.phx.direct/robots.txt"), env);
+  assert.equal(badSubRobots.status, 404);
+
+  // 3. Direct 200 OK /privacy and /abuse on live.phx.page and valid/blocked cluster subdomains
+  for (const policyUrl of [
+    "https://live.phx.page/privacy",
+    "https://live.phx.page/abuse",
+    `https://${VALID_CLUSTER}.phx.direct/privacy`,
+    `https://${VALID_CLUSTER}.phx.direct/abuse`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/terms`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/privacy`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/abuse`,
+  ]) {
+    const res = await shareWorker.fetch(new Request(policyUrl), env);
+    assert.equal(res.status, 200, `Expected 200 for ${policyUrl}`);
+    assert.match(await res.text(), /Terms, Privacy/);
+  }
+
+  // 4. HTTP 451 enforcement on blocked cluster subdomain (all non-policy paths), clean room paths, and legacy query params
+  for (const blockedUrl of [
+    `https://${BLOCKED_CLUSTER}.phx.direct/`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/share.html`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/share_viewer.js`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/sw.js`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/?__vm=4000`,
+    `https://${BLOCKED_CLUSTER}.phx.direct/anything`,
+    `https://live.phx.page/s/${BLOCKED_ROOM}`,
+    `https://live.phx.page/s/${BLOCKED_ROOM}/`,
+    `https://live.phx.page/?room=${BLOCKED_ROOM}`,
+    `https://live.phx.page/share?room=${BLOCKED_ROOM}`,
+    `https://live.phx.page/share.html?room=${BLOCKED_ROOM}`,
+  ]) {
+    const res = await shareWorker.fetch(new Request(blockedUrl), env);
+    assert.equal(res.status, 451, `Expected 451 for ${blockedUrl}`);
+    assert.equal(res.headers.get("Content-Type"), "text/html; charset=utf-8");
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+    assert.equal(res.headers.get("X-Robots-Tag"), "noindex, nofollow");
+    assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+    const html = await res.text();
+    assert.ok(html.includes("Acceptable Use Policy violation"));
+    assert.ok(html.includes("https://phx.page/terms#abuse"));
+    assert.ok(html.includes("abuse@phx.page"));
+    assert.ok(html.includes("abuse@phx.direct"));
+  }
+  assert.ok(
+    kvCalls.some((c) => c.key === `cluster:${BLOCKED_CLUSTER}` && c.opts?.cacheTtl === 60),
+    "KV lookup must pass cacheTtl 60"
+  );
+  assert.ok(
+    kvCalls.some((c) => c.key === `room:${BLOCKED_ROOM}` && c.opts?.cacheTtl === 60),
+    "KV room lookup must pass cacheTtl 60"
+  );
+
+  const headBlocked = await shareWorker.fetch(
+    new Request(`https://${BLOCKED_CLUSTER}.phx.direct/`, { method: "HEAD" }),
+    env
+  );
+  assert.equal(headBlocked.status, 451);
+  assert.equal(await headBlocked.text(), "");
+
+  // Unblocked cluster and room still serve 200 OK
+  const okClusterRes = await shareWorker.fetch(new Request(`https://${VALID_CLUSTER}.phx.direct/`), env);
+  assert.equal(okClusterRes.status, 200);
+  const okRoomRes = await shareWorker.fetch(new Request(`https://live.phx.page/s/${VALID_ROOM}`), env);
+  assert.equal(okRoomRes.status, 200);
+
+  // 5. Staging /c/<blockedCluster> enforcement, env CSV fallback, and fail-open on transient KV outage
+  const stagingEnvBlock = makeShareProdEnv({
+    CLUSTER_SUBDOMAIN_BASE_HOST: undefined,
+    ABUSE_BLOCKLIST: undefined,
+    BLOCKED_CLUSTER_IDS: ` ${BLOCKED_CLUSTER.toUpperCase()} `,
+    BLOCKED_ROOM_IDS: `${BLOCKED_ROOM},other_room_123456`,
+  });
+  const stgBlockedCluster = await shareWorker.fetch(
+    new Request(`https://live-staging.phx.page/c/${BLOCKED_CLUSTER}`),
+    stagingEnvBlock
+  );
+  assert.equal(stgBlockedCluster.status, 451);
+  const stgBlockedClusterQuery = await shareWorker.fetch(
+    new Request(`https://live-staging.phx.page/?cluster=${BLOCKED_CLUSTER}`),
+    stagingEnvBlock
+  );
+  assert.equal(stgBlockedClusterQuery.status, 451);
+  const stgBlockedClusterShareQuery = await shareWorker.fetch(
+    new Request(`https://live-staging.phx.page/share?cluster=${BLOCKED_CLUSTER}`),
+    stagingEnvBlock
+  );
+  assert.equal(stgBlockedClusterShareQuery.status, 451);
+  const stgOkRoomQuery = await shareWorker.fetch(
+    new Request(`https://live-staging.phx.page/?room=${VALID_ROOM}`),
+    stagingEnvBlock
+  );
+  assert.equal(stgOkRoomQuery.status, 200);
+  const stgOkClusterQuery = await shareWorker.fetch(
+    new Request(`https://live-staging.phx.page/?cluster=${VALID_CLUSTER}`),
+    stagingEnvBlock
+  );
+  assert.equal(stgOkClusterQuery.status, 200);
+  const stgBlockedRoom = await shareWorker.fetch(
+    new Request(`https://live-staging.phx.page/s/${BLOCKED_ROOM}`),
+    stagingEnvBlock
+  );
+  assert.equal(stgBlockedRoom.status, 451);
+
+  const failingKvEnv = makeShareProdEnv({
+    ABUSE_BLOCKLIST: {
+      async get() {
+        throw new Error("transient KV error");
+      },
+    },
+  });
+  const failOpenCheck = await isAbuseBlocked(failingKvEnv, "cluster", VALID_CLUSTER);
+  assert.equal(failOpenCheck.blocked, false);
+  assert.equal(failOpenCheck.error, true);
+  const failOpenRes = await shareWorker.fetch(
+    new Request(`https://${VALID_CLUSTER}.phx.direct/`),
+    failingKvEnv
+  );
+  assert.equal(failOpenRes.status, 200);
+
+  // 6. Verify real public/terms.html and SECURITY.md content and strict punctuation hygiene
+  const termsHtml = fs.readFileSync(path.resolve(__dirname, "../../../public/terms.html"), "utf8");
+  for (const anchor of [
+    'id="scope"',
+    'id="acceptable-use"',
+    'id="user-subdomains"',
+    'id="privacy"',
+    'id="abuse"',
+    'id="license"',
+  ]) {
+    assert.ok(termsHtml.includes(anchor), `terms.html missing anchor ${anchor}`);
+  }
+  for (const requiredText of [
+    "abuse@phx.page",
+    "abuse@phx.direct",
+    "security@phx.page",
+    "security@phx.direct",
+    "https://github.com/cocoa-xu/phx.page/security/advisories/new",
+    "2026-12-22",
+    "HTTP 451",
+    "HTTP 403",
+  ]) {
+    assert.ok(termsHtml.includes(requiredText), `terms.html missing ${requiredText}`);
+  }
+  assert.equal(/[—–·：]/.test(termsHtml), false, "terms.html must not contain banned punctuation");
+
+  const securityMd = fs.readFileSync(path.resolve(__dirname, "../../../SECURITY.md"), "utf8");
+  for (const requiredText of [
+    "security@phx.page",
+    "security@phx.direct",
+    "abuse@phx.page",
+    "abuse@phx.direct",
+    "https://github.com/cocoa-xu/phx.page/security/advisories/new",
+    "https://phx.page/.well-known/security.txt",
+  ]) {
+    assert.ok(securityMd.includes(requiredText), `SECURITY.md missing ${requiredText}`);
+  }
+  assert.equal(/[—–·：]/.test(securityMd), false, "SECURITY.md must not contain banned punctuation");
 });

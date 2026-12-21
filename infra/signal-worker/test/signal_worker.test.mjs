@@ -4,6 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ABUSE_SUSPENDED_CLOSE_CODE,
+  ABUSE_SUSPENDED_MESSAGE,
+  ADMIN_REVOKE_MAX_BODY_BYTES,
   CLUSTER_AUTH_TIMEOUT_MS,
   CONTROL_PLANE_RATE_MAX_FRAMES,
   DEFAULT_HOST_ALLOWED_ORIGINS,
@@ -29,6 +32,7 @@ import {
   handleRoomFetch,
   handleRoomMessage,
   handleWorkerFetch,
+  isAbuseBlocked,
   isAllowedClusterViewerSubdomainOrigin,
   parseClusterSubdomainBaseHost,
 } from "../src/protocol.js";
@@ -36,6 +40,7 @@ import {
   getEffectiveNodeVariant,
   selectRouteTarget,
   verifyChallenge,
+  verifyEnrollOpenProof,
   verifyNodeCertificate,
   verifyRoutingPolicy,
   verifyViewerKeyPolicy,
@@ -51,6 +56,7 @@ import {
   jcsStringify,
   sha512Hex,
   signChallenge,
+  signEnrollOpenProof,
   signNodeCertificate,
   signRevocationList,
   signRoutingPolicy,
@@ -182,6 +188,7 @@ function createHarness(envOverrides = {}, fetchImpl = null, opts = {}) {
     roomId,
     clusterId,
     enrollId,
+    enrollClusterId,
     role = null,
     origin = "https://staging.phx.page",
     path = "/__signal",
@@ -190,6 +197,7 @@ function createHarness(envOverrides = {}, fetchImpl = null, opts = {}) {
     if (roomId !== undefined) qs.set("room", roomId);
     if (clusterId !== undefined) qs.set("cluster", clusterId);
     if (enrollId !== undefined) qs.set("enroll", enrollId);
+    if (enrollClusterId !== undefined) qs.set("clusterId", enrollClusterId);
     if (role !== null) qs.set("role", role);
     const url = `https://signal-staging.phx.page${path}${qs.toString() ? `?${qs}` : ""}`;
     const headers = new Headers({ Upgrade: "websocket" });
@@ -1567,14 +1575,22 @@ test("monotonic routing policy updates, viewer ZK knock, A/B sticky routing, ?va
 
 test("single-use enrollment relay enforces Origin, knock proof, single joiner, signal relay, burn, and TTL expiry alarm", async () => {
   const T0 = 1_780_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const enrollClusterId = fx.root.clusterId;
   const { enrollId, enrollSecret } = generateEnrollmentSecret();
   const { enrollKnockToken, enrollKnockHash } = computeEnrollKnockPair(enrollSecret);
+  const openProof1 = signEnrollOpenProof(fx.rootSec, fx.rootPub, {
+    enrollId,
+    enrollKnockHash,
+    clusterId: enrollClusterId,
+  });
   const sharedBackingStore = new Map();
   const h = createHarness({}, null, { startTime: T0, backingStore: sharedBackingStore });
 
   // 1. Both controller and joiner enforce HOST_ALLOWED_ORIGINS (viewer origin rejected with 403)
   const viewerOriginCtrl = await h.connect({
     enrollId,
+    enrollClusterId,
     role: "controller",
     origin: "https://live-staging.phx.page",
   });
@@ -1582,22 +1598,29 @@ test("single-use enrollment relay enforces Origin, knock proof, single joiner, s
 
   const viewerOriginJoiner = await h.connect({
     enrollId,
+    enrollClusterId,
     role: "joiner",
     origin: "https://live-staging.phx.page",
   });
   assert.equal(viewerOriginJoiner.res.status, 403);
 
-  const badEnrollId = await h.connect({ enrollId: "enr_INVALID", role: "controller" });
+  const badEnrollId = await h.connect({ enrollId: "enr_INVALID", enrollClusterId, role: "controller" });
   assert.equal(badEnrollId.res.status, 400);
 
+  const missingClusterId = await h.connect({ enrollId, role: "controller" });
+  assert.equal(missingClusterId.res.status, 400);
+
   // 2. Controller opens enrollment session with ttlMs clamped into 10_000..300_000
-  const ctrl = await h.connect({ enrollId, role: "controller" });
+  const ctrl = await h.connect({ enrollId, enrollClusterId, role: "controller" });
   assert.equal(ctrl.res.status, 101);
   assert.equal(h.routedRooms.at(-1), `enroll:${enrollId}`);
 
   await h.send(ctrl.serverWs, {
     type: "enroll-open",
     enrollKnockHash,
+    clusterId: enrollClusterId,
+    rootPubKeyB64: openProof1.rootPubKeyB64,
+    enrollOpenSigB64: openProof1.enrollOpenSigB64,
     ttlMs: 999_999, // clamped to ENROLL_MAX_TTL_MS = 300_000
   });
   const ready = ctrl.serverWs.sent.at(-1);
@@ -1608,21 +1631,23 @@ test("single-use enrollment relay enforces Origin, knock proof, single joiner, s
   assert.equal(h.ctx.alarmAt, T0 + ENROLL_MAX_TTL_MS);
 
   // 3. Joiner with wrong knock token is rejected (unauthorized + 1008)
-  const badJoiner = await h.connect({ enrollId, role: "joiner" });
+  const badJoiner = await h.connect({ enrollId, enrollClusterId, role: "joiner" });
   assert.equal(badJoiner.res.status, 101);
   await h.send(badJoiner.serverWs, {
     type: "enroll-join",
     enrollKnockToken: "f".repeat(128),
+    clusterId: enrollClusterId,
   });
   assert.equal(badJoiner.serverWs.sent.at(-1).code, "unauthorized");
   assert.equal(badJoiner.serverWs.closeCode, 1008);
 
   // 4. Legitimate joiner joins -> both sides notified
-  const joiner = await h.connect({ enrollId, role: "joiner" });
+  const joiner = await h.connect({ enrollId, enrollClusterId, role: "joiner" });
   assert.equal(joiner.res.status, 101);
   await h.send(joiner.serverWs, {
     type: "enroll-join",
     enrollKnockToken,
+    clusterId: enrollClusterId,
   });
   assert.deepEqual(joiner.serverWs.sent.at(-1), {
     type: "enroll-joined",
@@ -1635,10 +1660,11 @@ test("single-use enrollment relay enforces Origin, knock proof, single joiner, s
   });
 
   // Second concurrent joiner rejected (max 1 active joiner)
-  const secondJoiner = await h.connect({ enrollId, role: "joiner" });
+  const secondJoiner = await h.connect({ enrollId, enrollClusterId, role: "joiner" });
   await h.send(secondJoiner.serverWs, {
     type: "enroll-join",
     enrollKnockToken,
+    clusterId: enrollClusterId,
   });
   assert.equal(secondJoiner.serverWs.sent.at(-1).code, "enroll_full");
   assert.equal(secondJoiner.serverWs.closeCode, 1008);
@@ -1687,18 +1713,26 @@ test("single-use enrollment relay enforces Origin, knock proof, single joiner, s
 
   // 7. Permanent rejection after burn even on a fresh DO wake (cold cache, persisted storage only)
   const hCold = createHarness({}, null, { startTime: T0 + 5_000, backingStore: sharedBackingStore });
-  const afterBurn = await hCold.connect({ enrollId, role: "joiner" });
+  const afterBurn = await hCold.connect({ enrollId, enrollClusterId, role: "joiner" });
   assert.equal(afterBurn.serverWs.sent.at(-1).code, "enroll_expired");
   assert.equal(afterBurn.serverWs.closeCode, 1008);
 
   // 8. TTL alarm test on a fresh enrollment session (clamped min TTL = 10_000)
   const gen2 = generateEnrollmentSecret();
   const pair2 = computeEnrollKnockPair(gen2.enrollSecret);
+  const openProof2 = signEnrollOpenProof(fx.rootSec, fx.rootPub, {
+    enrollId: gen2.enrollId,
+    enrollKnockHash: pair2.enrollKnockHash,
+    clusterId: enrollClusterId,
+  });
   const h2 = createHarness({}, null, { startTime: T0 });
-  const ctrl2 = await h2.connect({ enrollId: gen2.enrollId, role: "controller" });
+  const ctrl2 = await h2.connect({ enrollId: gen2.enrollId, enrollClusterId, role: "controller" });
   await h2.send(ctrl2.serverWs, {
     type: "enroll-open",
     enrollKnockHash: pair2.enrollKnockHash,
+    clusterId: enrollClusterId,
+    rootPubKeyB64: openProof2.rootPubKeyB64,
+    enrollOpenSigB64: openProof2.enrollOpenSigB64,
     ttlMs: 1_000, // clamped to ENROLL_MIN_TTL_MS = 10_000
   });
   assert.equal(ctrl2.serverWs.sent.at(-1).expiresAt, T0 + ENROLL_MIN_TTL_MS);
@@ -1710,18 +1744,33 @@ test("single-use enrollment relay enforces Origin, knock proof, single joiner, s
   assert.equal(ctrl2.serverWs.sent.at(-1).code, "enroll_expired");
 
   // Reconnect after alarm expiry permanently rejected
-  const postExpiry = await h2.connect({ enrollId: gen2.enrollId, role: "controller" });
+  const postExpiry = await h2.connect({ enrollId: gen2.enrollId, enrollClusterId, role: "controller" });
   assert.equal(postExpiry.serverWs.sent.at(-1).code, "enroll_expired");
   assert.equal(postExpiry.serverWs.closeCode, 1008);
 
   // 9. Unburned joiner disconnect sends enroll-peer-left to controller so controller resets its pc
   const gen3 = generateEnrollmentSecret();
   const pair3 = computeEnrollKnockPair(gen3.enrollSecret);
+  const openProof3 = signEnrollOpenProof(fx.rootSec, fx.rootPub, {
+    enrollId: gen3.enrollId,
+    enrollKnockHash: pair3.enrollKnockHash,
+    clusterId: enrollClusterId,
+  });
   const h3 = createHarness({}, null, { startTime: T0 });
-  const ctrl3 = await h3.connect({ enrollId: gen3.enrollId, role: "controller" });
-  await h3.send(ctrl3.serverWs, { type: "enroll-open", enrollKnockHash: pair3.enrollKnockHash });
-  const join3 = await h3.connect({ enrollId: gen3.enrollId, role: "joiner" });
-  await h3.send(join3.serverWs, { type: "enroll-join", enrollKnockToken: pair3.enrollKnockToken });
+  const ctrl3 = await h3.connect({ enrollId: gen3.enrollId, enrollClusterId, role: "controller" });
+  await h3.send(ctrl3.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: pair3.enrollKnockHash,
+    clusterId: enrollClusterId,
+    rootPubKeyB64: openProof3.rootPubKeyB64,
+    enrollOpenSigB64: openProof3.enrollOpenSigB64,
+  });
+  const join3 = await h3.connect({ enrollId: gen3.enrollId, enrollClusterId, role: "joiner" });
+  await h3.send(join3.serverWs, {
+    type: "enroll-join",
+    enrollKnockToken: pair3.enrollKnockToken,
+    clusterId: enrollClusterId,
+  });
   h3.disconnect(join3.serverWs);
   assert.equal(ctrl3.serverWs.sent.at(-1).type, "enroll-peer-left");
   assert.equal(ctrl3.serverWs.sent.at(-1).enrollId, gen3.enrollId);
@@ -2110,7 +2159,11 @@ test("DO alarm expired-node eviction, storage fail-closed, per-node viewer cap, 
   const hEnrollFail = createHarness({}, null, { startTime: T0 });
   hEnrollFail.ctx.storage.get = async () => { throw new Error("Simulated storage outage"); };
   const enrollGen = generateEnrollmentSecret();
-  const enrollOutageRes = await hEnrollFail.connect({ enrollId: enrollGen.enrollId, role: "controller" });
+  const enrollOutageRes = await hEnrollFail.connect({
+    enrollId: enrollGen.enrollId,
+    enrollClusterId: clusterId,
+    role: "controller",
+  });
   assert.equal(enrollOutageRes.res.status, 503);
 });
 
@@ -2454,6 +2507,7 @@ test("CLUSTER_SUBDOMAIN_BASE_HOST locks prod cluster viewers exclusively to http
 
   const okProdEnroll = await h.connect({
     enrollId: enrollGen.enrollId,
+    enrollClusterId: clusterId,
     role: "controller",
     origin: "https://phx.page",
   });
@@ -2480,4 +2534,638 @@ test("CLUSTER_SUBDOMAIN_BASE_HOST locks prod cluster viewers exclusively to http
   const stagingWrangler = fs.readFileSync(path.join(__dirname, "..", "wrangler.jsonc"), "utf8");
   assert.ok(prodWrangler.includes('"CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct"'));
   assert.equal(stagingWrangler.includes("CLUSTER_SUBDOMAIN_BASE_HOST"), false);
+});
+
+test("signal-worker enforces KV and env abuse blocklists across cluster, room, and enroll without waking DOs", async () => {
+  const T0 = 1_785_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const blockedClusterId = fx.root.clusterId;
+  const okFx = makeTestClusterFixture(T0 + 1);
+  const okClusterId = okFx.root.clusterId;
+  const blockedRoomId = "room_suspended_123456";
+  const okRoomId = "room_allowed_1234567";
+  const enrollGen = generateEnrollmentSecret();
+  const enrollPair = computeEnrollKnockPair(enrollGen.enrollSecret);
+
+  const kvCalls = [];
+  const kvMap = new Map([
+    [`cluster:${blockedClusterId}`, JSON.stringify({ reason: "phishing" })],
+    [`room:${blockedRoomId}`, JSON.stringify({ reason: "abuse" })],
+  ]);
+  const mockKv = {
+    async get(key, opts) {
+      kvCalls.push({ key, opts });
+      return kvMap.has(key) ? kvMap.get(key) : null;
+    },
+  };
+
+  const h = createHarness(
+    {
+      ALLOWED_ORIGINS: "https://phx.page,https://live.phx.page",
+      HOST_ALLOWED_ORIGINS: "https://phx.page",
+      CLUSTER_SUBDOMAIN_BASE_HOST: "phx.direct",
+      ABUSE_BLOCKLIST: mockKv,
+    },
+    null,
+    { startTime: T0 }
+  );
+
+  // 1. Blocked cluster rejects BOTH node and viewer with 403 before DO wake
+  const blockedNode = await h.connect({
+    clusterId: blockedClusterId,
+    role: "node",
+    origin: "https://phx.page",
+  });
+  assert.equal(blockedNode.res.status, 403);
+  assert.equal(blockedNode.res.headers.get("Cache-Control"), "no-store");
+  assert.equal(await blockedNode.res.text(), ABUSE_SUSPENDED_MESSAGE);
+
+  const blockedViewer = await h.connect({
+    clusterId: blockedClusterId,
+    role: "viewer",
+    origin: `https://${blockedClusterId}.phx.direct`,
+  });
+  assert.equal(blockedViewer.res.status, 403);
+  assert.equal(await blockedViewer.res.text(), ABUSE_SUSPENDED_MESSAGE);
+
+  // 2. Blocked room rejects BOTH host and viewer with 403 before DO wake
+  const blockedHost = await h.connect({
+    roomId: blockedRoomId,
+    role: "host",
+    origin: "https://phx.page",
+  });
+  assert.equal(blockedHost.res.status, 403);
+  assert.equal(await blockedHost.res.text(), ABUSE_SUSPENDED_MESSAGE);
+
+  const blockedRoomViewer = await h.connect({
+    roomId: blockedRoomId,
+    role: "viewer",
+    origin: "https://live.phx.page",
+  });
+  assert.equal(blockedRoomViewer.res.status, 403);
+  assert.equal(await blockedRoomViewer.res.text(), ABUSE_SUSPENDED_MESSAGE);
+
+  // 3. Enroll requires valid clusterId query param (400 if missing/invalid) and blocks banned cluster pre-DO-wake (403)
+  const enrollMissingClusterRes = await h.connect({
+    enrollId: enrollGen.enrollId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(enrollMissingClusterRes.res.status, 400);
+
+  const enrollInvalidClusterRes = await h.connect({
+    enrollId: enrollGen.enrollId,
+    enrollClusterId: "NOT_VALID",
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(enrollInvalidClusterRes.res.status, 400);
+
+  const enrollDupClusterReq = new Request(
+    `https://signal.phx.page/__signal?enroll=${enrollGen.enrollId}&role=controller&clusterId=${okClusterId}&clusterId=${blockedClusterId}`,
+    {
+      method: "GET",
+      headers: { Upgrade: "websocket", Origin: "https://phx.page" },
+    }
+  );
+  const enrollDupClusterRes = await handleWorkerFetch(enrollDupClusterReq, h.env);
+  assert.equal(enrollDupClusterRes.status, 400);
+
+  const enrollBlockedQueryReq = new Request(
+    `https://signal.phx.page/__signal?enroll=${enrollGen.enrollId}&role=controller&clusterId=${blockedClusterId}`,
+    {
+      method: "GET",
+      headers: { Upgrade: "websocket", Origin: "https://phx.page" },
+    }
+  );
+  const enrollBlockedQueryRes = await handleWorkerFetch(enrollBlockedQueryReq, h.env);
+  assert.equal(enrollBlockedQueryRes.status, 403);
+  assert.equal(await enrollBlockedQueryRes.text(), ABUSE_SUSPENDED_MESSAGE);
+
+  assert.equal(h.routedRooms.length, 0, "Pre-upgrade abuse blocks and invalid enroll queries must never wake a Durable Object");
+  assert.ok(kvCalls.some((c) => c.key === `cluster:${blockedClusterId}` && c.opts?.cacheTtl === 60));
+  assert.ok(kvCalls.some((c) => c.key === `room:${blockedRoomId}` && c.opts?.cacheTtl === 60));
+
+  // 4. Cryptographic clusterId binding rejects spoofing an unblocked clusterId with a banned key or bad signature
+  const bannedKeyProof = signEnrollOpenProof(fx.rootSec, fx.rootPub, {
+    enrollId: enrollGen.enrollId,
+    enrollKnockHash: enrollPair.enrollKnockHash,
+    clusterId: blockedClusterId,
+  });
+  const okKeyProof = signEnrollOpenProof(okFx.rootSec, okFx.rootPub, {
+    enrollId: enrollGen.enrollId,
+    enrollKnockHash: enrollPair.enrollKnockHash,
+    clusterId: okClusterId,
+  });
+  assert.equal(
+    verifyEnrollOpenProof(okKeyProof, {
+      expectedEnrollId: enrollGen.enrollId,
+      expectedEnrollKnockHash: enrollPair.enrollKnockHash,
+      expectedClusterId: okClusterId,
+    }).ok,
+    true
+  );
+
+  // 4a. Spoofing unblocked clusterId while presenting banned cluster root key fails auth_failed + 1008
+  const spoofBannedKey = await h.connect({
+    enrollId: enrollGen.enrollId,
+    enrollClusterId: okClusterId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(spoofBannedKey.res.status, 101);
+  await h.send(spoofBannedKey.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: enrollPair.enrollKnockHash,
+    clusterId: okClusterId,
+    rootPubKeyB64: bannedKeyProof.rootPubKeyB64,
+    enrollOpenSigB64: bannedKeyProof.enrollOpenSigB64,
+  });
+  assert.equal(spoofBannedKey.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(spoofBannedKey.serverWs.closeCode, 1008);
+
+  // 4b. Unblocked clusterId with forged/invalid ML-DSA-87 signature fails auth_failed + 1008
+  const badSigConn = await h.connect({
+    enrollId: enrollGen.enrollId,
+    enrollClusterId: okClusterId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(badSigConn.res.status, 101);
+  await h.send(badSigConn.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: enrollPair.enrollKnockHash,
+    clusterId: okClusterId,
+    rootPubKeyB64: okKeyProof.rootPubKeyB64,
+    enrollOpenSigB64: bannedKeyProof.enrollOpenSigB64,
+  });
+  assert.equal(badSigConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(badSigConn.serverWs.closeCode, 1008);
+
+  // 4c. Missing rootPubKeyB64 or enrollOpenSigB64 fails auth_failed + 1008
+  const missingSigConn = await h.connect({
+    enrollId: enrollGen.enrollId,
+    enrollClusterId: okClusterId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(missingSigConn.res.status, 101);
+  await h.send(missingSigConn.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: enrollPair.enrollKnockHash,
+    clusterId: okClusterId,
+  });
+  assert.equal(missingSigConn.serverWs.sent.at(-1).code, "auth_failed");
+  assert.equal(missingSigConn.serverWs.closeCode, 1008);
+
+  // 4d. Cluster banned AFTER upgrade and BEFORE enroll-open is rejected with 4403
+  const raceFx = makeTestClusterFixture(T0 + 2);
+  const raceClusterId = raceFx.root.clusterId;
+  const raceEnrollGen = generateEnrollmentSecret();
+  const raceEnrollPair = computeEnrollKnockPair(raceEnrollGen.enrollSecret);
+  const raceProof = signEnrollOpenProof(raceFx.rootSec, raceFx.rootPub, {
+    enrollId: raceEnrollGen.enrollId,
+    enrollKnockHash: raceEnrollPair.enrollKnockHash,
+    clusterId: raceClusterId,
+  });
+  const hRace = createHarness(
+    {
+      ALLOWED_ORIGINS: "https://phx.page,https://live.phx.page",
+      HOST_ALLOWED_ORIGINS: "https://phx.page",
+      ABUSE_BLOCKLIST: mockKv,
+    },
+    null,
+    { startTime: T0 }
+  );
+  const raceCtrl = await hRace.connect({
+    enrollId: raceEnrollGen.enrollId,
+    enrollClusterId: raceClusterId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(raceCtrl.res.status, 101);
+  kvMap.set(`cluster:${raceClusterId}`, JSON.stringify({ reason: "banned-before-open" }));
+  await hRace.send(raceCtrl.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: raceEnrollPair.enrollKnockHash,
+    clusterId: raceClusterId,
+    rootPubKeyB64: raceProof.rootPubKeyB64,
+    enrollOpenSigB64: raceProof.enrollOpenSigB64,
+  });
+  assert.equal(raceCtrl.serverWs.sent.at(-1).code, "suspended");
+  assert.equal(raceCtrl.serverWs.closeCode, ABUSE_SUSPENDED_CLOSE_CODE);
+
+  // 5. Cluster banned AFTER enroll-open is blocked on enroll-join and closes both peers (4403)
+  const enrollGen2 = generateEnrollmentSecret();
+  const enrollPair2 = computeEnrollKnockPair(enrollGen2.enrollSecret);
+  const openProof2 = signEnrollOpenProof(okFx.rootSec, okFx.rootPub, {
+    enrollId: enrollGen2.enrollId,
+    enrollKnockHash: enrollPair2.enrollKnockHash,
+    clusterId: okClusterId,
+  });
+  const h2 = createHarness(
+    {
+      ALLOWED_ORIGINS: "https://phx.page,https://live.phx.page",
+      HOST_ALLOWED_ORIGINS: "https://phx.page",
+      ABUSE_BLOCKLIST: mockKv,
+    },
+    null,
+    { startTime: T0 }
+  );
+  const ctrl2 = await h2.connect({
+    enrollId: enrollGen2.enrollId,
+    enrollClusterId: okClusterId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(ctrl2.res.status, 101);
+  await h2.send(ctrl2.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: enrollPair2.enrollKnockHash,
+    clusterId: okClusterId,
+    rootPubKeyB64: openProof2.rootPubKeyB64,
+    enrollOpenSigB64: openProof2.enrollOpenSigB64,
+  });
+  assert.equal(ctrl2.serverWs.sent.at(-1).type, "enroll-ready");
+
+  // Joiner upgrades before ban, then okClusterId is banned mid-enrollment before enroll-join
+  const joiner2 = await h2.connect({
+    enrollId: enrollGen2.enrollId,
+    enrollClusterId: okClusterId,
+    role: "joiner",
+    origin: "https://phx.page",
+  });
+  assert.equal(joiner2.res.status, 101);
+  kvMap.set(`cluster:${okClusterId}`, JSON.stringify({ reason: "mid-enroll-ban" }));
+  await h2.send(joiner2.serverWs, {
+    type: "enroll-join",
+    enrollKnockToken: enrollPair2.enrollKnockToken,
+    clusterId: okClusterId,
+  });
+  assert.equal(joiner2.serverWs.sent.at(-1).code, "suspended");
+  assert.equal(joiner2.serverWs.closeCode, ABUSE_SUSPENDED_CLOSE_CODE);
+  assert.equal(ctrl2.serverWs.closeCode, ABUSE_SUSPENDED_CLOSE_CODE);
+
+  // 5b. DO hibernation + handleRoomAlarm rehydration preserves enrollState.clusterId for mid-enrollment ban checks
+  const hibFx = makeTestClusterFixture(T0 + 3);
+  const hibClusterId = hibFx.root.clusterId;
+  const hibEnrollGen = generateEnrollmentSecret();
+  const hibEnrollPair = computeEnrollKnockPair(hibEnrollGen.enrollSecret);
+  const hibProof = signEnrollOpenProof(hibFx.rootSec, hibFx.rootPub, {
+    enrollId: hibEnrollGen.enrollId,
+    enrollKnockHash: hibEnrollPair.enrollKnockHash,
+    clusterId: hibClusterId,
+  });
+  const hibStore = new Map();
+  const hHib1 = createHarness(
+    {
+      ALLOWED_ORIGINS: "https://phx.page,https://live.phx.page",
+      HOST_ALLOWED_ORIGINS: "https://phx.page",
+      ABUSE_BLOCKLIST: mockKv,
+    },
+    null,
+    { startTime: T0, backingStore: hibStore }
+  );
+  const hibCtrl = await hHib1.connect({
+    enrollId: hibEnrollGen.enrollId,
+    enrollClusterId: hibClusterId,
+    role: "controller",
+    origin: "https://phx.page",
+  });
+  assert.equal(hibCtrl.res.status, 101);
+  await hHib1.send(hibCtrl.serverWs, {
+    type: "enroll-open",
+    enrollKnockHash: hibEnrollPair.enrollKnockHash,
+    clusterId: hibClusterId,
+    rootPubKeyB64: hibProof.rootPubKeyB64,
+    enrollOpenSigB64: hibProof.enrollOpenSigB64,
+    ttlMs: 60_000,
+  });
+  assert.equal(hibCtrl.serverWs.sent.at(-1).type, "enroll-ready");
+  const hibJoiner = await hHib1.connect({
+    enrollId: hibEnrollGen.enrollId,
+    enrollClusterId: hibClusterId,
+    role: "joiner",
+    origin: "https://phx.page",
+  });
+  assert.equal(hibJoiner.res.status, 101);
+
+  // Cold DO wake after hibernation with same storage and reattached hibernated sockets
+  const hHib2 = createHarness(
+    {
+      ALLOWED_ORIGINS: "https://phx.page,https://live.phx.page",
+      HOST_ALLOWED_ORIGINS: "https://phx.page",
+      ABUSE_BLOCKLIST: mockKv,
+    },
+    null,
+    { startTime: T0 + 2_000, backingStore: hibStore }
+  );
+  hHib2.ctx.acceptWebSocket(hibCtrl.serverWs, ["enroll", "controller"]);
+  hHib2.ctx.acceptWebSocket(hibJoiner.serverWs, ["enroll", "pending:joiner"]);
+
+  // Alarm fires before TTL expiry and rehydrates enrollStateCache from DO storage
+  await hHib2.runAlarm();
+  assert.equal(hibCtrl.serverWs.closed, false);
+  assert.equal(hibJoiner.serverWs.closed, false);
+
+  // Ban hibClusterId and send enroll-join on cold alarm-rehydrated DO
+  kvMap.set(`cluster:${hibClusterId}`, JSON.stringify({ reason: "post-alarm-ban" }));
+  await hHib2.send(hibJoiner.serverWs, {
+    type: "enroll-join",
+    enrollKnockToken: hibEnrollPair.enrollKnockToken,
+    clusterId: hibClusterId,
+  });
+  assert.equal(hibJoiner.serverWs.sent.at(-1).code, "suspended");
+  assert.equal(hibJoiner.serverWs.closeCode, ABUSE_SUSPENDED_CLOSE_CODE);
+  assert.equal(hibCtrl.serverWs.closeCode, ABUSE_SUSPENDED_CLOSE_CODE);
+
+  // 6. Env var fallback (zero KV) and transient KV fail-open check
+  const envBlockH = createHarness(
+    {
+      BLOCKED_CLUSTER_IDS: blockedClusterId.toUpperCase(),
+      BLOCKED_ROOM_IDS: blockedRoomId,
+    },
+    null,
+    { startTime: T0 }
+  );
+  const envClusterRes = await envBlockH.connect({ clusterId: blockedClusterId, role: "node" });
+  assert.equal(envClusterRes.res.status, 403);
+  const envRoomRes = await envBlockH.connect({ roomId: blockedRoomId, role: "host" });
+  assert.equal(envRoomRes.res.status, 403);
+
+  const failingKv = {
+    async get() {
+      throw new Error("KV timeout");
+    },
+  };
+  const failOpen = await isAbuseBlocked({ ABUSE_BLOCKLIST: failingKv }, "room", okRoomId);
+  assert.equal(failOpen.blocked, false);
+  assert.equal(failOpen.error, true);
+  const failOpenH = createHarness({ ABUSE_BLOCKLIST: failingKv }, null, { startTime: T0 });
+  const allowedRoom = await failOpenH.connect({ roomId: okRoomId, role: "host" });
+  assert.equal(allowedRoom.res.status, 101);
+});
+
+test("POST /__admin/revoke enforces strict auth, origin block, size cap, spoof rejection, and kills live cluster and room sockets", async () => {
+  const T0 = 1_785_100_000_000;
+  const SECRET = "s".repeat(48);
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+  const roomId = "room_live_revoke_999999";
+
+  // 1. Missing, non-string, short (<32), or internal-whitespace ADMIN_REVOKE_SECRET returns 404 Not Found
+  for (const badSecret of [
+    undefined,
+    "",
+    "short-secret-under-32-chars",
+    " ".repeat(40),
+    `${"a".repeat(20)} ${"b".repeat(20)}`,
+    `${"a".repeat(20)}\t${"b".repeat(20)}`,
+  ]) {
+    const hUnconf = createHarness({ ADMIN_REVOKE_SECRET: badSecret }, null, { startTime: T0 });
+    const res = await handleWorkerFetch(
+      new Request("https://signal.phx.page/__admin/revoke", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${SECRET}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ kind: "room", id: roomId }),
+      }),
+      hUnconf.env
+    );
+    assert.equal(res.status, 404);
+    assert.equal(res.headers.get("Cache-Control"), "no-store");
+  }
+
+  // Trailing newline or surrounding whitespace on ADMIN_REVOKE_SECRET still authenticates Bearer token cleanly
+  const hNewlineSecret = createHarness({ ADMIN_REVOKE_SECRET: ` ${SECRET}\n` }, null, { startTime: T0 });
+  const nlRevokeRes = await handleWorkerFetch(
+    new Request("https://signal.phx.page/__admin/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${SECRET}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ kind: "room", id: roomId }),
+    }),
+    hNewlineSecret.env
+  );
+  assert.equal(nlRevokeRes.status, 200);
+  assert.deepEqual(await nlRevokeRes.json(), {
+    ok: true,
+    kind: "room",
+    id: roomId,
+    closedSockets: 0,
+  });
+
+  // 2. Active cluster with control node, web node, and viewer connected
+  const hCluster = createHarness(
+    {
+      ALLOWED_ORIGINS: "https://phx.page,https://live.phx.page",
+      HOST_ALLOWED_ORIGINS: "https://phx.page",
+      CLUSTER_SUBDOMAIN_BASE_HOST: "phx.direct",
+      ADMIN_REVOKE_SECRET: SECRET,
+    },
+    null,
+    { startTime: T0 }
+  );
+
+  // Client-supplied X-Internal-Revoke header is ALWAYS rejected with 403 on public routes
+  for (const spoofReq of [
+    new Request(`https://signal.phx.page/__signal?room=${roomId}&role=host`, {
+      method: "GET",
+      headers: { Upgrade: "websocket", Origin: "https://phx.page", "X-Internal-Revoke": "1" },
+    }),
+    new Request("https://signal.phx.page/__admin/revoke", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${SECRET}`, "X-Internal-Revoke": "1" },
+      body: JSON.stringify({ kind: "room", id: roomId }),
+    }),
+    new Request("https://signal.phx.page/__internal/revoke", {
+      method: "POST",
+      headers: { "X-Internal-Revoke": "1" },
+      body: JSON.stringify({ kind: "room", id: roomId }),
+    }),
+  ]) {
+    const spoofRes = await handleWorkerFetch(spoofReq, hCluster.env);
+    assert.equal(spoofRes.status, 403, `Spoofed X-Internal-Revoke must return 403 for ${spoofReq.url}`);
+  }
+
+  // Direct external /__internal/revoke without header returns 404
+  const extInternalRes = await handleWorkerFetch(
+    new Request("https://signal.phx.page/__internal/revoke", { method: "POST" }),
+    hCluster.env
+  );
+  assert.equal(extInternalRes.status, 404);
+
+  // Non-POST returns 405
+  const getRevoke = await handleWorkerFetch(
+    new Request("https://signal.phx.page/__admin/revoke", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${SECRET}` },
+    }),
+    hCluster.env
+  );
+  assert.equal(getRevoke.status, 405);
+  assert.equal(getRevoke.headers.get("Allow"), "POST");
+
+  // Browser Origin header returns 403 even with valid secret
+  const browserRevoke = await handleWorkerFetch(
+    new Request("https://signal.phx.page/__admin/revoke", {
+      method: "POST",
+      headers: {
+        Origin: "https://phx.page",
+        Authorization: `Bearer ${SECRET}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ kind: "cluster", id: clusterId }),
+    }),
+    hCluster.env
+  );
+  assert.equal(browserRevoke.status, 403);
+
+  // Missing or wrong Bearer token returns 401
+  for (const authHeader of [null, "", "Basic abc", "Bearer wrong-token", `Bearer ${"x".repeat(48)}`]) {
+    const headers = { "Content-Type": "application/json" };
+    if (authHeader !== null) headers.Authorization = authHeader;
+    const unauth = await handleWorkerFetch(
+      new Request("https://signal.phx.page/__admin/revoke", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ kind: "cluster", id: clusterId }),
+      }),
+      hCluster.env
+    );
+    assert.equal(unauth.status, 401);
+  }
+
+  // Oversized body (> 1024 bytes) returns 413
+  const bigBody = JSON.stringify({ kind: "cluster", id: clusterId, reason: "a".repeat(ADMIN_REVOKE_MAX_BODY_BYTES + 10) });
+  const tooBigRes = await handleWorkerFetch(
+    new Request("https://signal.phx.page/__admin/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${SECRET}`,
+        "Content-Type": "application/json",
+      },
+      body: bigBody,
+    }),
+    hCluster.env
+  );
+  assert.equal(tooBigRes.status, 413);
+
+  // Invalid payloads return 400
+  for (const badBody of [
+    "{not-json",
+    "[]",
+    JSON.stringify({ kind: "enroll", id: "enr_123456789012" }),
+    JSON.stringify({ kind: "cluster", id: "INVALID" }),
+    JSON.stringify({ kind: "room", id: "short" }),
+    JSON.stringify({ kind: "cluster", id: clusterId, extra: true }),
+    JSON.stringify({ kind: "cluster", id: clusterId, reason: "bad\nline" }),
+  ]) {
+    const badRes = await handleWorkerFetch(
+      new Request("https://signal.phx.page/__admin/revoke", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${SECRET}`,
+          "Content-Type": "application/json",
+        },
+        body: badBody,
+      }),
+      hCluster.env
+    );
+    assert.equal(badRes.status, 400, `Expected 400 for body ${badBody}`);
+  }
+
+  // Connect live cluster nodes + viewer
+  const ctrlNode = fx.createNode({ label: "ctrl-1", role: "control", variant: "blue" });
+  const webNode = fx.createNode({ label: "web-1", role: "web", variant: "blue" });
+  const ctrlConn = await authClusterNode(hCluster, clusterId, ctrlNode, {
+    serveWeb: true,
+    viewerKnockHash,
+    origin: "https://phx.page",
+  });
+  const webConn = await authClusterNode(hCluster, clusterId, webNode, {
+    serveWeb: true,
+    origin: "https://phx.page",
+  });
+  const viewerConn = await hCluster.connect({
+    clusterId,
+    role: "viewer",
+    origin: `https://${clusterId}.phx.direct`,
+  });
+  await hCluster.send(viewerConn.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.equal(viewerConn.serverWs.sent.at(-1).type, "cluster-joined");
+  assert.equal(await hCluster.ctx.storage.get("clusterViewerKnockHash"), viewerKnockHash);
+
+  // Trigger instant revoke for cluster -> hits EXACT DO name `cluster:${clusterId}`
+  const clusterRevokeRes = await handleWorkerFetch(
+    new Request("https://signal.phx.page/__admin/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${SECRET}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ kind: "cluster", id: clusterId, reason: "Phishing takedown" }),
+    }),
+    hCluster.env
+  );
+  assert.equal(clusterRevokeRes.status, 200);
+  assert.equal(clusterRevokeRes.headers.get("Cache-Control"), "no-store");
+  assert.equal(hCluster.routedRooms.at(-1), `cluster:${clusterId}`);
+  const clusterRevokeBody = await clusterRevokeRes.json();
+  assert.deepEqual(clusterRevokeBody, {
+    ok: true,
+    kind: "cluster",
+    id: clusterId,
+    closedSockets: 3,
+  });
+  for (const ws of [ctrlConn.serverWs, webConn.serverWs, viewerConn.serverWs]) {
+    assert.equal(ws.closed, true);
+    assert.equal(ws.closeCode, ABUSE_SUSPENDED_CLOSE_CODE);
+    assert.equal(ws.closeReason, ABUSE_SUSPENDED_MESSAGE);
+    assert.equal(ws.sent.at(-1).code, "suspended");
+  }
+  assert.equal(await hCluster.ctx.storage.get("clusterViewerKnockHash"), undefined);
+
+  // 3. Active single-tab share room with host + 2 viewers -> hits EXACT DO name `${roomId}`
+  const hRoom = createHarness({ ADMIN_REVOKE_SECRET: SECRET }, null, { startTime: T0 });
+  const host = await hRoom.connect({ roomId, role: "host" });
+  await hRoom.send(host.serverWs, { type: "host-open", roomId, hostToken: "a".repeat(64) });
+  assert.equal(host.serverWs.sent.at(-1).type, "room-ready");
+  assert.equal(hRoom.routedRooms.at(-1), roomId);
+
+  const v1 = await hRoom.connect({ roomId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await hRoom.send(v1.serverWs, { type: "viewer-join", roomId });
+  const v2 = await hRoom.connect({ roomId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await hRoom.send(v2.serverWs, { type: "viewer-join", roomId });
+
+  const roomRevokeRes = await handleWorkerFetch(
+    new Request("https://signal.phx.page/__admin/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${SECRET}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ kind: "room", id: roomId, reason: "Abuse report" }),
+    }),
+    hRoom.env
+  );
+  assert.equal(roomRevokeRes.status, 200);
+  assert.equal(hRoom.routedRooms.at(-1), roomId);
+  assert.deepEqual(await roomRevokeRes.json(), {
+    ok: true,
+    kind: "room",
+    id: roomId,
+    closedSockets: 3,
+  });
+  for (const ws of [host.serverWs, v1.serverWs, v2.serverWs]) {
+    assert.equal(ws.closed, true);
+    assert.equal(ws.closeCode, ABUSE_SUSPENDED_CLOSE_CODE);
+    assert.equal(ws.closeReason, ABUSE_SUSPENDED_MESSAGE);
+  }
+  assert.equal(await hRoom.ctx.storage.get("hostAuthHash"), undefined);
 });

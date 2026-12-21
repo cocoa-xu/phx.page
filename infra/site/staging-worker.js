@@ -1,13 +1,28 @@
 // ============================================================================
-// phx.page Staging IDE Worker (staging.phx.page)
+// phx.page Site IDE Worker (phx.page and staging.phx.page)
 //
 // Guards unbridged VM preview/proxy URLs (/?__vm=... and /__vm/*) before the
 // browser Service Worker claims the client, returning 503 no-store instead of
-// recursively serving ide.html inside the preview iframe. All other requests
-// are forwarded directly to Cloudflare Workers Static Assets.
+// recursively serving ide.html inside the preview iframe. Also serves policy
+// pages (/terms, /privacy, /abuse), per-site /robots.txt, and RFC 9116
+// /.well-known/security.txt directly with full security headers.
 // ============================================================================
 
 const HSTS_HEADER = "max-age=31536000; includeSubDomains; preload";
+
+const SECURITY_TXT_BODY = [
+  "Contact: mailto:security@phx.page",
+  "Contact: mailto:security@phx.direct",
+  "Contact: https://github.com/cocoa-xu/phx.page/security/advisories/new",
+  "Expires: 2027-12-22T00:00:00Z",
+  "Preferred-Languages: en, zh",
+  "Canonical: https://phx.page/.well-known/security.txt",
+  "Policy: https://phx.page/terms",
+  "",
+].join("\n");
+
+const PROD_ROBOTS_TXT_BODY = "User-agent: *\nAllow: /\nDisallow: /__vm/\n";
+const STAGING_ROBOTS_TXT_BODY = "User-agent: *\nDisallow: /\n";
 
 const GUARD_HEADERS = {
   "Content-Type": "text/plain; charset=utf-8",
@@ -65,6 +80,41 @@ function getSiteSecurityHeaders(env) {
   };
 }
 
+function isPolicyHtmlPath(pathname) {
+  return (
+    pathname === "/terms" ||
+    pathname === "/terms/" ||
+    pathname === "/terms.html" ||
+    pathname === "/privacy" ||
+    pathname === "/privacy/" ||
+    pathname === "/abuse" ||
+    pathname === "/abuse/"
+  );
+}
+
+function serveStaticPlainText(request, env, body) {
+  const secHeaders = getSiteSecurityHeaders(env);
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Method Not Allowed", {
+      status: 405,
+      headers: {
+        ...secHeaders,
+        Allow: "GET, HEAD",
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+  return new Response(request.method === "HEAD" ? null : body, {
+    status: 200,
+    headers: {
+      ...secHeaders,
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=3600",
+    },
+  });
+}
+
 async function serveTermsHtml(request, env, origin) {
   const secHeaders = getSiteSecurityHeaders(env);
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -74,6 +124,7 @@ async function serveTermsHtml(request, env, origin) {
         ...secHeaders,
         Allow: "GET, HEAD",
         "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
       },
     });
   }
@@ -87,7 +138,7 @@ async function serveTermsHtml(request, env, origin) {
       headers: request.headers,
     })
   );
-  if (assetRes.status === 404 || (assetRes.status >= 300 && assetRes.status < 400)) {
+  if (assetRes.status === 404 || (assetRes.status >= 300 && assetRes.status < 400 && assetRes.status !== 304)) {
     assetRes = await env.ASSETS.fetch(
       new Request(new URL("/terms.html", origin), {
         method: request.method,
@@ -146,7 +197,14 @@ export default {
         }
       );
     }
-    if (url.pathname === "/terms" || url.pathname === "/terms/" || url.pathname === "/terms.html") {
+    if (url.pathname === "/.well-known/security.txt") {
+      return serveStaticPlainText(request, env, SECURITY_TXT_BODY);
+    }
+    if (url.pathname === "/robots.txt") {
+      const robotsBody = env?.ALLOW_INDEXING === "1" ? PROD_ROBOTS_TXT_BODY : STAGING_ROBOTS_TXT_BODY;
+      return serveStaticPlainText(request, env, robotsBody);
+    }
+    if (isPolicyHtmlPath(url.pathname)) {
       return serveTermsHtml(request, env, url.origin);
     }
     const allowIndexing = env?.ALLOW_INDEXING === "1";
