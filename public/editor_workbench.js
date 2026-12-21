@@ -56,6 +56,7 @@ import {
   elixir,
 } from "/vendor/cm6.min.mjs";
 import { createTextMateHighlightExtension, ensureTmHighlighter } from "/tm_highlight.js";
+import { createEditorCodeSyncConflictHelper } from "./cluster_code_sync.js";
 
 const syncAnnotation = Annotation.define();
 const flashLineEffect = StateEffect.define();
@@ -1150,6 +1151,204 @@ export function createEditorWorkbench({
     return activeGroup()?.activeTab || null;
   }
 
+  function isPathOpenInTabs(relPath) {
+    const path = normalizeRelPath(relPath);
+    if (!path) return false;
+    if (useDockMode) {
+      return dockPanes.has(filePanelId(path));
+    }
+    return groups.some((g) => g.tabs.includes(path));
+  }
+
+  function applyExternalContentToDoc(path, content) {
+    const existing = docs.get(path);
+    if (existing && !existing.loading) {
+      existing.content = content;
+      existing.savedContent = content;
+      existing.dirty = false;
+      existing.contentStale = false;
+    } else {
+      docs.set(path, {
+        content,
+        savedContent: content,
+        dirty: false,
+        loading: false,
+        contentStale: false,
+      });
+    }
+    forEachViewEntry((_key, ref) => {
+      if (ref.path === path && ref.view) {
+        const cur = ref.view.state.doc.toString();
+        if (cur !== content) {
+          ref.view.dispatch({
+            changes: { from: 0, to: cur.length, insert: content },
+            annotations: syncAnnotation.of(true),
+          });
+        }
+      }
+    });
+    updateDirtyVisuals(path);
+  }
+
+  let legacyConflictBannerEl = null;
+  let legacyConflictBannerFp = "";
+  let hadAnyConflictVisuals = false;
+
+  function buildConflictBannerFp(path) {
+    if (!path || !codeSyncConflicts.isBannerVisible(path)) return "";
+    const entry = codeSyncConflicts.getConflict(path);
+    if (!entry) return "";
+    return `${entry.path}|${entry.kind}|${entry.tag}|${entry.codeEpoch}|${entry.remoteContent === null ? "n" : "t"}`;
+  }
+
+  function closeStaleNonTextPath(rawRelPath) {
+    const relPath = normalizeRelPath(rawRelPath);
+    if (!relPath) return false;
+    loadPromises.delete(relPath);
+    docs.delete(relPath);
+    codeSyncConflicts.clearPathConflict(relPath);
+    let closedAny = false;
+    if (useDockMode) {
+      for (const [pid, paneRef] of Array.from(dockPanes.entries())) {
+        if (paneRef.path !== relPath) continue;
+        dock.closeDynamicPanel(pid, { destroy: true, force: true });
+        closedAny = true;
+      }
+      if (activeFilePath === relPath) {
+        const nextPane = dockPanes.values().next().value;
+        activeFilePath = nextPane ? nextPane.path : null;
+        onActiveFileChange(activeFilePath);
+      }
+    } else {
+      for (const grp of groups.slice()) {
+        if (grp.tabs.includes(relPath)) {
+          closeTab(grp.id, relPath);
+          closedAny = true;
+        }
+      }
+    }
+    if (closedAny) {
+      renderAll();
+    }
+    return closedAny;
+  }
+
+  function syncCodeSyncConflictUi() {
+    if (!docObj || destroyed) return;
+    const conflictPaths = codeSyncConflicts.getConflictPaths();
+    const hasAnyConflicts = conflictPaths.length > 0;
+    if (!hasAnyConflicts && !hadAnyConflictVisuals) return;
+
+    if (treeEl) {
+      treeEl.querySelectorAll(".tree-file").forEach((el) => {
+        const p = el.dataset.path;
+        el.classList.toggle("has-conflict", codeSyncConflicts.hasConflict(p));
+      });
+    }
+
+    if (useDockMode) {
+      const dockTabByPanelId = new Map();
+      if (typeof docObj.querySelectorAll === "function") {
+        docObj.querySelectorAll(".dock-tab").forEach((tabEl) => {
+          const panelId = tabEl.getAttribute("data-panel-id");
+          if (panelId) {
+            if (!dockTabByPanelId.has(panelId)) dockTabByPanelId.set(panelId, []);
+            dockTabByPanelId.get(panelId).push(tabEl);
+          }
+        });
+      }
+      for (const [pid, paneRef] of dockPanes.entries()) {
+        const hasConf = codeSyncConflicts.hasConflict(paneRef.path);
+        paneRef.paneEl.classList.toggle("has-conflict", hasConf);
+        const tabEls = dockTabByPanelId.get(pid);
+        if (tabEls) {
+          for (const tabEl of tabEls) {
+            tabEl.classList.toggle("has-conflict", hasConf);
+          }
+        }
+        const nextFp = hasConf ? buildConflictBannerFp(paneRef.path) : "";
+        const prevFp = paneRef.conflictBannerFp || "";
+        if (nextFp !== prevFp) {
+          const existingBanner = paneRef.paneEl.querySelector(":scope > .ed-sync-conflict-banner");
+          if (existingBanner) existingBanner.remove();
+          if (nextFp) {
+            const banner = codeSyncConflicts.buildBannerElement(docObj, { targetPath: paneRef.path });
+            if (banner) {
+              paneRef.paneEl.insertBefore(banner, paneRef.cmHost);
+            }
+          }
+          paneRef.conflictBannerFp = nextFp;
+          paneRef.view?.requestMeasure?.();
+        }
+      }
+      hadAnyConflictVisuals = hasAnyConflicts;
+      return;
+    }
+
+    if (groupsEl) {
+      groupsEl.querySelectorAll(".ed-tab").forEach((el) => {
+        const p = el.dataset.path;
+        el.classList.toggle("has-conflict", codeSyncConflicts.hasConflict(p));
+      });
+      const activePath = getActiveFile();
+      const nextLegacyFp = activePath ? buildConflictBannerFp(activePath) : "";
+      if (nextLegacyFp !== legacyConflictBannerFp) {
+        if (legacyConflictBannerEl && legacyConflictBannerEl.parentNode) {
+          legacyConflictBannerEl.remove();
+        }
+        legacyConflictBannerEl = null;
+        if (nextLegacyFp && activePath) {
+          const banner = codeSyncConflicts.buildBannerElement(docObj, { targetPath: activePath });
+          if (banner) {
+            if (groupsEl.parentNode) {
+              groupsEl.parentNode.insertBefore(banner, groupsEl);
+            } else {
+              groupsEl.insertBefore(banner, groupsEl.firstChild || null);
+            }
+            legacyConflictBannerEl = banner;
+          }
+        }
+        legacyConflictBannerFp = nextLegacyFp;
+        forEachViewEntry((_k, ref) => {
+          ref.view?.requestMeasure?.();
+        });
+      }
+    }
+    hadAnyConflictVisuals = hasAnyConflicts;
+  }
+
+  const codeSyncConflicts = createEditorCodeSyncConflictHelper({
+    isPathOpen: (path) => isPathOpenInTabs(path),
+    getDoc: (path) => docs.get(path) || null,
+    evictClosedDoc: (path) => {
+      const existing = docs.get(path);
+      if (existing && !existing.dirty) {
+        docs.delete(path);
+      }
+    },
+    applyExternalContent: (path, content) => applyExternalContentToDoc(path, content),
+    adoptDiskBaseline: (path, remoteContent, kind) => {
+      const existing = docs.get(path);
+      if (!existing) return;
+      existing.savedContent =
+        kind === "deleted" ? null : typeof remoteContent === "string" ? remoteContent : null;
+      const curText = getDocText(path, existing);
+      existing.dirty = existing.savedContent === null ? true : curText !== existing.savedContent;
+      updateDirtyVisuals(path);
+    },
+    closeNonTextPath: (path) => closeStaleNonTextPath(path),
+    deleteOpenPath: (path) => handleDeletedPath(path, false),
+    onConflictVisualsChange: () => syncCodeSyncConflictUi(),
+  });
+
+  function showCodeSyncConflictBanner(conflicts = []) {
+    return codeSyncConflicts.showCodeSyncConflictBanner(conflicts);
+  }
+
+  function resolveCodeSyncConflict(path, action) {
+    return codeSyncConflicts.resolveCodeSyncConflict(path, action);
+  }
+
   function countViewsForPath(relPath) {
     let count = 0;
     if (useDockMode) {
@@ -1468,6 +1667,9 @@ export function createEditorWorkbench({
         const curPath = paneRef.path;
         activeFilePath = curPath;
         updateActiveTreeHighlight();
+        if (!codeSyncConflicts.reopenBannerForPath(curPath)) {
+          syncCodeSyncConflictUi();
+        }
         onActiveFileChange(curPath);
         paneRef.view?.requestMeasure();
       },
@@ -1490,6 +1692,7 @@ export function createEditorWorkbench({
           paneRef.view = null;
         }
         if (countViewsForPath(curPath) === 0) {
+          codeSyncConflicts.clearPathConflict(curPath);
           onDocClosed(curPath);
         }
         if (activeFilePath === curPath) {
@@ -1738,6 +1941,7 @@ export function createEditorWorkbench({
     }
     renderAll();
     if (countViewsForPath(path) === 0) {
+      codeSyncConflicts.clearPathConflict(path);
       onDocClosed(path);
     }
     if (grp.id === activeGroupId && grp.activeTab) onActiveFileChange(grp.activeTab);
@@ -1760,6 +1964,9 @@ export function createEditorWorkbench({
     }
     const latestText = getDocText(path, doc);
     doc.dirty = latestText !== doc.savedContent;
+    if (!doc.dirty) {
+      codeSyncConflicts.clearPathConflict(path);
+    }
     updateDirtyVisuals(path);
     onDocSaved(path, latestText);
     const timing =
@@ -1769,29 +1976,8 @@ export function createEditorWorkbench({
     onSaveMetric(`Saved ${basenameOf(path)}${timing}`, "ok");
   }
 
-  function syncExternalFile(rawPath, content) {
-    const path = normalizeRelPath(rawPath);
-    const existing = docs.get(path);
-    if (existing && !existing.loading) {
-      existing.content = content;
-      existing.savedContent = content;
-      existing.dirty = false;
-      existing.contentStale = false;
-    } else {
-      docs.set(path, { content, savedContent: content, dirty: false, loading: false, contentStale: false });
-    }
-    forEachViewEntry((_key, ref) => {
-      if (ref.path === path && ref.view) {
-        const cur = ref.view.state.doc.toString();
-        if (cur !== content) {
-          ref.view.dispatch({
-            changes: { from: 0, to: cur.length, insert: content },
-            annotations: syncAnnotation.of(true),
-          });
-        }
-      }
-    });
-    updateDirtyVisuals(path);
+  function syncExternalFile(rawPath, content, { force = false } = {}) {
+    return codeSyncConflicts.syncExternalFile(rawPath, content, { force });
   }
 
   function scrollToLine(groupId, lineNumber, colNumber = 1) {
@@ -3079,7 +3265,7 @@ export function createEditorWorkbench({
         const name = basenameOf(path);
         const meta = fileMeta(name);
         const tab = docObj.createElement("div");
-        tab.className = `ed-tab${grp.activeTab === path ? " active" : ""}${doc?.dirty ? " dirty" : ""}`;
+        tab.className = `ed-tab${grp.activeTab === path ? " active" : ""}${doc?.dirty ? " dirty" : ""}${codeSyncConflicts.hasConflict(path) ? " has-conflict" : ""}`;
         tab.dataset.path = path;
         tab.title = path;
 
@@ -3105,6 +3291,7 @@ export function createEditorWorkbench({
           if (ev.target.closest(".ed-tab-close")) return;
           grp.activeTab = path;
           activeGroupId = grp.id;
+          codeSyncConflicts.reopenBannerForPath(path);
           renderAll();
           onActiveFileChange(path);
         });
@@ -3286,6 +3473,7 @@ export function createEditorWorkbench({
     if (!useDockMode) {
       renderGroups();
     }
+    syncCodeSyncConflictUi();
   }
 
   // ==========================================================================
@@ -3477,6 +3665,9 @@ export function createEditorWorkbench({
     for (const p of Array.from(customStatusSlots.keys())) {
       if (matchPath(p)) customStatusSlots.delete(p);
     }
+    for (const p of codeSyncConflicts.getConflictPaths()) {
+      if (matchPath(p)) codeSyncConflicts.clearPathConflict(p);
+    }
 
     if (useDockMode) {
       for (const [pid, paneRef] of Array.from(dockPanes.entries())) {
@@ -3593,6 +3784,7 @@ export function createEditorWorkbench({
     }
 
     docs.clear();
+    codeSyncConflicts.clearAllConflicts();
     renderAll();
   }
 
@@ -3628,6 +3820,7 @@ export function createEditorWorkbench({
     }
     groupViews.clear();
     docs.clear();
+    codeSyncConflicts.clearAllConflicts();
   }
 
   return {
@@ -3639,6 +3832,9 @@ export function createEditorWorkbench({
     saveActive: () => savePath(getActiveFile()),
     savePath,
     syncExternalFile,
+    closeStaleNonTextPath,
+    showCodeSyncConflictBanner,
+    resolveCodeSyncConflict,
     getActiveFile,
     getAllFiles: () => allFiles.slice(),
     getDirtyFiles: () =>

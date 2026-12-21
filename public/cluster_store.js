@@ -51,6 +51,216 @@ const LEGACY_STORE_CLUSTERS = "clusters";
 const LEGACY_STORE_META = "meta";
 const TAB_NODE_PIN_PREFIX = "phx_cluster_tab_node_";
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+const PERSISTED_TAG_RE = /^[a-z][a-z0-9-]{0,23}$/;
+const PERSISTED_RESERVED_TAGS = Object.freeze(
+  new Set(["primary", "all", "none", "default", "constructor", "prototype"])
+);
+const PERSISTED_HEX64_RE = /^[0-9a-f]{64}$/;
+const PERSISTED_NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+const PERSISTED_B64URL_RE = /^[A-Za-z0-9_-]+$/;
+const MAX_PERSISTED_TAGS = 32;
+const MAX_PERSISTED_EPOCH = 1e12;
+const TAG_REBASE_MAX_TTL_MS = 600_000;
+const TAG_REBASE_PAYLOAD_KEY_SET = Object.freeze(
+  new Set([
+    "v",
+    "clusterId",
+    "rootPubKeyB64",
+    "targetTag",
+    "sourceTag",
+    "sourceCodeHash",
+    "sourceCodeEpoch",
+    "rebaseEpoch",
+    "targetCodeEpoch",
+    "controllerNodeId",
+    "issuedAtMs",
+    "expiresAtMs",
+  ])
+);
+
+function isValidStoredTag(tag) {
+  return typeof tag === "string" && PERSISTED_TAG_RE.test(tag) && !PERSISTED_RESERVED_TAGS.has(tag);
+}
+
+function sanitizePersistedTagCodeState(raw) {
+  if (!isPlainObject(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const [tag, st] of Object.entries(raw)) {
+    if (count >= MAX_PERSISTED_TAGS) break;
+    if (!isValidStoredTag(tag) || !isPlainObject(st)) continue;
+    const rebaseEpoch = st.rebaseEpoch;
+    const codeEpoch = st.codeEpoch;
+    if (
+      !Number.isSafeInteger(rebaseEpoch) ||
+      rebaseEpoch < 0 ||
+      rebaseEpoch > MAX_PERSISTED_EPOCH ||
+      !Number.isSafeInteger(codeEpoch) ||
+      codeEpoch < 0 ||
+      codeEpoch > MAX_PERSISTED_EPOCH ||
+      typeof st.codeHash !== "string" ||
+      !PERSISTED_HEX64_RE.test(st.codeHash) ||
+      typeof st.updatedByNodeId !== "string" ||
+      !PERSISTED_NODE_ID_RE.test(st.updatedByNodeId)
+    ) {
+      continue;
+    }
+    const baseCodeHash =
+      st.baseCodeHash === null || st.baseCodeHash === undefined
+        ? null
+        : typeof st.baseCodeHash === "string" && PERSISTED_HEX64_RE.test(st.baseCodeHash)
+          ? st.baseCodeHash
+          : null;
+    const lastRebaseFromTag =
+      isValidStoredTag(st.lastRebaseFromTag)
+        ? st.lastRebaseFromTag
+        : null;
+    out[tag] = {
+      tag,
+      rebaseEpoch,
+      codeEpoch,
+      codeHash: st.codeHash,
+      baseCodeHash,
+      updatedByNodeId: st.updatedByNodeId,
+      updatedAtMs: Number.isSafeInteger(st.updatedAtMs) && st.updatedAtMs >= 0 ? st.updatedAtMs : 0,
+      lastRebaseFromTag,
+    };
+    count += 1;
+  }
+  return out;
+}
+
+function comparePersistedTagVersion(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return -1;
+  if (!b) return 1;
+  return (
+    ((a.rebaseEpoch || 0) - (b.rebaseEpoch || 0)) ||
+    ((a.codeEpoch || 0) - (b.codeEpoch || 0)) ||
+    (a.updatedByNodeId < b.updatedByNodeId ? -1 : a.updatedByNodeId > b.updatedByNodeId ? 1 : 0) ||
+    (a.codeHash < b.codeHash ? -1 : a.codeHash > b.codeHash ? 1 : 0)
+  );
+}
+
+function mergePersistedTagCodeState(existing, incoming) {
+  const a = sanitizePersistedTagCodeState(existing);
+  const b = sanitizePersistedTagCodeState(incoming);
+  const out = { ...a };
+  for (const [tag, st] of Object.entries(b)) {
+    if (!Object.hasOwn(out, tag) || comparePersistedTagVersion(st, out[tag]) >= 0) {
+      out[tag] = st;
+    }
+  }
+  const keys = Object.keys(out);
+  if (keys.length > MAX_PERSISTED_TAGS) {
+    const trimmed = {};
+    for (const k of keys.slice(0, MAX_PERSISTED_TAGS)) trimmed[k] = out[k];
+    return trimmed;
+  }
+  return out;
+}
+
+export function sanitizeVerifiedRebaseCmds(raw) {
+  if (!isPlainObject(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const [tag, item] of Object.entries(raw)) {
+    if (count >= MAX_PERSISTED_TAGS) break;
+    if (!isValidStoredTag(tag) || !isPlainObject(item)) continue;
+    const p = item.payload;
+    if (!isPlainObject(p)) continue;
+    if (
+      typeof item.sigB64 !== "string" ||
+      item.sigB64.length < 64 ||
+      item.sigB64.length > 8192 ||
+      !PERSISTED_B64URL_RE.test(item.sigB64)
+    ) {
+      continue;
+    }
+    const keys = Object.keys(p);
+    if (keys.length !== TAG_REBASE_PAYLOAD_KEY_SET.size) continue;
+    let allAllowed = true;
+    for (let i = 0; i < keys.length; i++) {
+      if (!TAG_REBASE_PAYLOAD_KEY_SET.has(keys[i])) {
+        allAllowed = false;
+        break;
+      }
+    }
+    if (!allAllowed) continue;
+    if (
+      p.v !== 1 ||
+      typeof p.clusterId !== "string" ||
+      !CLUSTER_ID_RE.test(p.clusterId) ||
+      typeof p.rootPubKeyB64 !== "string" ||
+      p.rootPubKeyB64.length < 64 ||
+      p.rootPubKeyB64.length > 8192 ||
+      !PERSISTED_B64URL_RE.test(p.rootPubKeyB64) ||
+      !isValidStoredTag(p.targetTag) ||
+      p.targetTag !== tag ||
+      !isValidStoredTag(p.sourceTag) ||
+      p.sourceTag === p.targetTag ||
+      typeof p.sourceCodeHash !== "string" ||
+      !PERSISTED_HEX64_RE.test(p.sourceCodeHash) ||
+      !Number.isSafeInteger(p.sourceCodeEpoch) ||
+      p.sourceCodeEpoch < 0 ||
+      p.sourceCodeEpoch > MAX_PERSISTED_EPOCH ||
+      !Number.isSafeInteger(p.rebaseEpoch) ||
+      p.rebaseEpoch < 1 ||
+      p.rebaseEpoch > MAX_PERSISTED_EPOCH ||
+      !Number.isSafeInteger(p.targetCodeEpoch) ||
+      p.targetCodeEpoch < 1 ||
+      p.targetCodeEpoch > MAX_PERSISTED_EPOCH ||
+      typeof p.controllerNodeId !== "string" ||
+      !NODE_ID_RE.test(p.controllerNodeId) ||
+      !Number.isSafeInteger(p.issuedAtMs) ||
+      p.issuedAtMs <= 0 ||
+      !Number.isSafeInteger(p.expiresAtMs) ||
+      p.expiresAtMs <= p.issuedAtMs ||
+      p.expiresAtMs - p.issuedAtMs > TAG_REBASE_MAX_TTL_MS
+    ) {
+      continue;
+    }
+    out[tag] = {
+      payload: {
+        v: 1,
+        clusterId: p.clusterId,
+        rootPubKeyB64: p.rootPubKeyB64,
+        targetTag: p.targetTag,
+        sourceTag: p.sourceTag,
+        sourceCodeHash: p.sourceCodeHash,
+        sourceCodeEpoch: p.sourceCodeEpoch,
+        rebaseEpoch: p.rebaseEpoch,
+        targetCodeEpoch: p.targetCodeEpoch,
+        controllerNodeId: p.controllerNodeId,
+        issuedAtMs: p.issuedAtMs,
+        expiresAtMs: p.expiresAtMs,
+      },
+      sigB64: item.sigB64,
+    };
+    count += 1;
+  }
+  return out;
+}
+
+function mergeVerifiedRebaseCmds(existing, incoming) {
+  const a = sanitizeVerifiedRebaseCmds(existing);
+  const b = sanitizeVerifiedRebaseCmds(incoming);
+  const out = { ...a };
+  for (const [tag, item] of Object.entries(b)) {
+    const curEp = Object.hasOwn(out, tag) ? out[tag]?.payload?.rebaseEpoch || 0 : 0;
+    const nextEp = item.payload.rebaseEpoch || 0;
+    if (!Object.hasOwn(out, tag) || nextEp >= curEp) {
+      out[tag] = item;
+    }
+  }
+  const keys = Object.keys(out);
+  if (keys.length > MAX_PERSISTED_TAGS) {
+    const trimmed = {};
+    for (const k of keys.slice(0, MAX_PERSISTED_TAGS)) trimmed[k] = out[k];
+    return trimmed;
+  }
+  return out;
+}
 
 const DEFAULT_VAULT_SCRYPT_PARAMS = Object.freeze({ N: 1 << 14, r: 8, p: 1 });
 const MIN_SCRYPT_N = 1 << 10;
@@ -264,6 +474,15 @@ function validateClusterRecord(record, { verifyCrypto = false } = {}) {
           ? 1
           : 0;
 
+  const controllerRebaseEpoch =
+    Number.isSafeInteger(record.controllerRebaseEpoch) &&
+    record.controllerRebaseEpoch >= 0 &&
+    record.controllerRebaseEpoch <= MAX_PERSISTED_EPOCH
+      ? record.controllerRebaseEpoch
+      : 0;
+  const persistedTagCodeState = sanitizePersistedTagCodeState(record.persistedTagCodeState);
+  const verifiedRebaseCmds = sanitizeVerifiedRebaseCmds(record.verifiedRebaseCmds);
+
   return {
     clusterId,
     name: sanitizeClusterName(record.name, clusterId),
@@ -276,6 +495,9 @@ function validateClusterRecord(record, { verifyCrypto = false } = {}) {
     nodeCert: cloneRecord(nodeCert),
     routingPolicy: cloneRecord(routingPolicy),
     revocationList: cloneRecord(revocationList),
+    controllerRebaseEpoch,
+    persistedTagCodeState,
+    verifiedRebaseCmds,
     knownNodes,
     createdAt,
     updatedAt,
@@ -400,6 +622,26 @@ function mergeNodeRecordMonotonic(existing, incoming) {
     merged.isController = true;
   }
 
+  merged.controllerRebaseEpoch = Math.max(
+    Number.isSafeInteger(existing.controllerRebaseEpoch) &&
+      existing.controllerRebaseEpoch >= 0 &&
+      existing.controllerRebaseEpoch <= MAX_PERSISTED_EPOCH
+      ? existing.controllerRebaseEpoch
+      : 0,
+    Number.isSafeInteger(incoming.controllerRebaseEpoch) &&
+      incoming.controllerRebaseEpoch >= 0 &&
+      incoming.controllerRebaseEpoch <= MAX_PERSISTED_EPOCH
+      ? incoming.controllerRebaseEpoch
+      : 0
+  );
+  merged.persistedTagCodeState = mergePersistedTagCodeState(
+    existing.persistedTagCodeState,
+    incoming.persistedTagCodeState
+  );
+  merged.verifiedRebaseCmds = mergeVerifiedRebaseCmds(
+    existing.verifiedRebaseCmds,
+    incoming.verifiedRebaseCmds
+  );
   merged.knownNodes = {
     ...(isPlainObject(existing.knownNodes) ? cloneRecord(existing.knownNodes) : {}),
     ...(isPlainObject(incoming.knownNodes) ? cloneRecord(incoming.knownNodes) : {}),
@@ -430,6 +672,22 @@ function mergeRootRecordMonotonic(existingRoot, incoming) {
     viewerKeyPolicy: vk.viewerKeyPolicy,
     routingPolicy: pickMonotonicPolicy(existingRoot?.routingPolicy, incoming.routingPolicy),
     revocationList: pickMonotonicRevocation(existingRoot?.revocationList, incoming.revocationList),
+    controllerRebaseEpoch: Math.max(
+      Number.isSafeInteger(existingRoot?.controllerRebaseEpoch) &&
+        existingRoot.controllerRebaseEpoch >= 0 &&
+        existingRoot.controllerRebaseEpoch <= MAX_PERSISTED_EPOCH
+        ? existingRoot.controllerRebaseEpoch
+        : 0,
+      Number.isSafeInteger(incoming.controllerRebaseEpoch) &&
+        incoming.controllerRebaseEpoch >= 0 &&
+        incoming.controllerRebaseEpoch <= MAX_PERSISTED_EPOCH
+        ? incoming.controllerRebaseEpoch
+        : 0
+    ),
+    verifiedRebaseCmds: mergeVerifiedRebaseCmds(
+      existingRoot?.verifiedRebaseCmds,
+      incoming.verifiedRebaseCmds
+    ),
     knownNodes: {
       ...(isPlainObject(existingRoot?.knownNodes) ? cloneRecord(existingRoot.knownNodes) : {}),
       ...(isPlainObject(incoming.knownNodes) ? cloneRecord(incoming.knownNodes) : {}),
@@ -898,6 +1156,20 @@ export function createClusterStore({
       viewerKeyEpoch: vk.viewerKeyEpoch,
       viewerKeyPolicy: vk.viewerKeyPolicy,
       nodeIdentity: nodeRec.nodeIdentity,
+      controllerRebaseEpoch: Math.max(
+        Number.isSafeInteger(rootRec?.controllerRebaseEpoch) &&
+          rootRec.controllerRebaseEpoch >= 0 &&
+          rootRec.controllerRebaseEpoch <= MAX_PERSISTED_EPOCH
+          ? rootRec.controllerRebaseEpoch
+          : 0,
+        Number.isSafeInteger(nodeRec.controllerRebaseEpoch) &&
+          nodeRec.controllerRebaseEpoch >= 0 &&
+          nodeRec.controllerRebaseEpoch <= MAX_PERSISTED_EPOCH
+          ? nodeRec.controllerRebaseEpoch
+          : 0
+      ),
+      persistedTagCodeState: sanitizePersistedTagCodeState(nodeRec.persistedTagCodeState),
+      verifiedRebaseCmds: mergeVerifiedRebaseCmds(rootRec?.verifiedRebaseCmds, nodeRec.verifiedRebaseCmds),
       nodeCert: nodeRec.nodeCert,
       routingPolicy: mergedPol,
       revocationList: mergedRev,

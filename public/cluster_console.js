@@ -107,6 +107,54 @@ function roleDisplayLabel(role) {
   return "Web node";
 }
 
+function syncStatusCssClass(status) {
+  if (status === "Live") return "is-live";
+  if (status === "Synced") return "is-synced";
+  if (status === "Staged") return "is-staged";
+  if (status === "Stale") return "is-stale";
+  if (status === "Syncing...") return "is-syncing";
+  if (status === "Error") return "is-error";
+  return "is-syncing";
+}
+
+function formatCodeSyncTooltip(tagState, relStatus) {
+  const parts = [];
+  if (tagState && Number.isSafeInteger(tagState.codeEpoch)) {
+    const shortHash =
+      typeof tagState.codeHash === "string" && tagState.codeHash.length >= 8
+        ? tagState.codeHash.slice(0, 8)
+        : "";
+    parts.push(shortHash ? `rev ${tagState.codeEpoch} (${shortHash})` : `rev ${tagState.codeEpoch}`);
+    if (tagState.lastRebaseFromTag) {
+      parts.push(`from ${tagState.lastRebaseFromTag}`);
+    }
+  }
+  if (
+    relStatus?.status === "Syncing..." &&
+    Number.isFinite(relStatus.done) &&
+    Number.isFinite(relStatus.total)
+  ) {
+    parts.push(`${relStatus.done}/${relStatus.total} nodes`);
+  }
+  if (relStatus?.status === "Error" && relStatus.reason) {
+    parts.push(`reason ${relStatus.reason}`);
+  }
+  return parts.join(" ");
+}
+
+function createCodeSyncPill(doc, relStatus, tagState) {
+  if (!relStatus || !relStatus.status) return null;
+  const pill = el(
+    doc,
+    "span",
+    `cc-sync-pill ${syncStatusCssClass(relStatus.status)}`,
+    relStatus.label || relStatus.status
+  );
+  const tip = formatCodeSyncTooltip(tagState, relStatus);
+  if (tip) pill.title = tip;
+  return pill;
+}
+
 function getNodeTrafficStatus(node, policy) {
   if (node?.draining) {
     return { state: "draining", label: "Draining", percent: 0 };
@@ -312,6 +360,7 @@ export function createClusterConsole({
   let abDraftGreen = 20;
   let abDraftCanary = 0;
   let inviteCountdownTimer = null;
+  let syncStatusTickTimer = null;
   let lastRenderedInviteId = null;
   let lastRenderedShareUrl = null;
   let feedbackTimer = null;
@@ -325,8 +374,69 @@ export function createClusterConsole({
   let lastTrafficFlowFp = "";
   let renderCount = 0;
   const inFlightActions = new Set();
+  const pendingRebaseTags = new Map();
   const activeNodeSlotDropdowns = [];
+  const activeNodeSyncPills = [];
   const activeTrafficSlotDropdowns = [];
+
+  function clearSyncStatusTickTimer() {
+    if (syncStatusTickTimer) {
+      clearInterval(syncStatusTickTimer);
+      syncStatusTickTimer = null;
+    }
+  }
+
+  function syncStallTickTimer() {
+    const relMap = currentState?.tagReleaseStatus || {};
+    const anySyncing = Object.values(relMap).some((r) => r && r.status === "Syncing...");
+    if (isOpen() && anySyncing) {
+      if (!syncStatusTickTimer) {
+        syncStatusTickTimer = setInterval(() => {
+          if (!isOpen()) {
+            clearSyncStatusTickTimer();
+            return;
+          }
+          const nextSt = typeof manager.getState === "function" ? manager.getState() : null;
+          if (nextSt) {
+            currentState = nextSt;
+          }
+          render();
+        }, 1500);
+        syncStatusTickTimer.unref?.();
+      }
+    } else {
+      clearSyncStatusTickTimer();
+    }
+  }
+
+  function stableTagCodeStateForFp(codeMap) {
+    const out = {};
+    for (const [tag, st] of Object.entries(codeMap || {})) {
+      if (!st) continue;
+      out[tag] = {
+        rebaseEpoch: st.rebaseEpoch || 0,
+        codeEpoch: st.codeEpoch || 0,
+        codeHash: st.codeHash || "",
+        baseCodeHash: st.baseCodeHash || "",
+        lastRebaseFromTag: st.lastRebaseFromTag || "",
+      };
+    }
+    return out;
+  }
+
+  function stableTagReleaseStatusForFp(relMap) {
+    const out = {};
+    for (const [tag, st] of Object.entries(relMap || {})) {
+      if (!st) continue;
+      out[tag] = {
+        status: st.status || "",
+        reason: st.reason || "",
+        actionKind: st.action?.kind || "",
+        sourceTag: st.action?.sourceTag || "",
+      };
+    }
+    return out;
+  }
 
   async function runExclusive(actionKey, fn) {
     if (inFlightActions.has(actionKey)) return false;
@@ -1855,6 +1965,9 @@ export function createClusterConsole({
       return { isPgHost, isPgRemote, isNodeStale, hostDbName, remoteDbName };
     };
 
+    const tagCodeState = currentState.tagCodeState || {};
+    const tagReleaseStatus = currentState.tagReleaseStatus || {};
+
     const fp = JSON.stringify({
       selfId: active.nodeId,
       isCtrl: active.isController,
@@ -1869,13 +1982,16 @@ export function createClusterConsole({
       meshPgProviding: Boolean(mesh?.pg?.providing),
       meshPgRemote: Boolean(mesh?.pg?.remote && mesh.pg.remote.active !== false),
       slotEnvEpoch: slotEnvConfig?.epoch || 0,
+      tagCodeState: stableTagCodeStateForFp(tagCodeState),
+      tagReleaseStatus: stableTagReleaseStatusForFp(tagReleaseStatus),
       nodes: displayNodes.map((n) => {
         const badges = resolveNodeBadges(n);
+        const effSlot = getEffectiveNodeVariant(n, currentState.routingPolicy);
         return [
           n.nodeId,
           n.label,
           n.role,
-          getEffectiveNodeVariant(n, currentState.routingPolicy),
+          effSlot,
           n.viewerCount || 0,
           n.expiresAt || n.certExpiresAt || 0,
           Boolean(n.draining),
@@ -1888,15 +2004,32 @@ export function createClusterConsole({
           badges.hostDbName,
           badges.remoteDbName,
           inFlightActions.has(`revoke:${n.nodeId}`),
+          inFlightActions.has(`code-sync-retry:${effSlot}`),
         ];
       }),
     });
-    if (fp === lastNodesListFp) return;
+    if (fp === lastNodesListFp) {
+      for (const item of activeNodeSyncPills) {
+        const rel = tagReleaseStatus[item.slot] || null;
+        const st = tagCodeState[item.slot] || null;
+        if (!rel) continue;
+        const nextLabel = rel.label || rel.status || "";
+        if (item.el.textContent !== nextLabel) {
+          item.el.textContent = nextLabel;
+        }
+        const nextTip = formatCodeSyncTooltip(st, rel);
+        if (item.el.title !== nextTip) {
+          item.el.title = nextTip;
+        }
+      }
+      return;
+    }
     lastNodesListFp = fp;
 
     while (activeNodeSlotDropdowns.length > 0) {
       try { activeNodeSlotDropdowns.pop().destroy(); } catch {}
     }
+    activeNodeSyncPills.length = 0;
     clearChildren(nodesListEl);
 
     for (const node of displayNodes) {
@@ -1953,6 +2086,15 @@ export function createClusterConsole({
         stalePill.title = "Staged slot environment updates pending apply";
         titleRow.appendChild(stalePill);
       }
+      const nodeCodeRelStatus = role !== "db" ? tagReleaseStatus[effectiveSlot] || null : null;
+      const nodeCodeState = role !== "db" ? tagCodeState[effectiveSlot] || null : null;
+      if (nodeCodeRelStatus) {
+        const codePill = createCodeSyncPill(doc, nodeCodeRelStatus, nodeCodeState);
+        if (codePill) {
+          titleRow.appendChild(codePill);
+          activeNodeSyncPills.push({ el: codePill, slot: effectiveSlot });
+        }
+      }
       if (node.offlineLocal) {
         titleRow.appendChild(el(doc, "span", "cc-muted", "Offline"));
       }
@@ -1982,6 +2124,27 @@ export function createClusterConsole({
         stPill.appendChild(stDot);
         stPill.appendChild(el(doc, "span", "", trafficSt.label));
         right.appendChild(stPill);
+      }
+      if (
+        isSelf &&
+        nodeCodeRelStatus?.status === "Error" &&
+        typeof manager.retryTagCodeSync === "function"
+      ) {
+        const btnRetry = el(doc, "button", "btn sm cc-sync-retry-btn", "Retry Sync");
+        btnRetry.type = "button";
+        btnRetry.disabled = inFlightActions.has(`code-sync-retry:${effectiveSlot}`);
+        btnRetry.addEventListener("click", () => {
+          setNotice("");
+          void runExclusive(`code-sync-retry:${effectiveSlot}`, async () => {
+            try {
+              await manager.retryTagCodeSync();
+              setNotice(`Retrying code sync for ${effectiveSlot}`);
+            } catch (err) {
+              setNotice(err?.message || "Failed to retry code sync", true);
+            }
+          });
+        });
+        right.appendChild(btnRetry);
       }
       if (!isSelf && active.isController) {
         const btnRevoke = el(doc, "button", "btn sm ai-delete-btn", "Revoke");
@@ -2014,11 +2177,22 @@ export function createClusterConsole({
     );
 
     const bySlot = { blue: [], green: [], canary: [] };
+    const extraTags = [];
     for (const n of webNodes) {
       const slot = getEffectiveNodeVariant(n, currentState.routingPolicy);
-      if (bySlot[slot]) bySlot[slot].push(n);
-      else bySlot.blue.push(n);
+      if (Object.hasOwn(bySlot, slot)) {
+        bySlot[slot].push(n);
+      } else if (slot) {
+        bySlot[slot] = [n];
+        extraTags.push(slot);
+      } else {
+        bySlot.blue.push(n);
+      }
     }
+    extraTags.sort();
+
+    const tagCodeState = currentState.tagCodeState || {};
+    const tagReleaseStatus = currentState.tagReleaseStatus || {};
 
     const lanes = [];
     if (activeModeTab === "manual-pin") {
@@ -2028,6 +2202,7 @@ export function createClusterConsole({
       const pinnedSlot = pinnedNode ? getEffectiveNodeVariant(pinnedNode, currentState.routingPolicy) : "blue";
       lanes.push({
         key: "pinned",
+        tag: pinnedSlot,
         tone: pinnedSlot,
         title: pinnedNode ? pinnedNode.label || pinnedNode.nodeId : "Single Node",
         percent: pinnedNode && !pinnedNode.draining && !pinnedNode.offlineLocal ? 100 : 0,
@@ -2045,6 +2220,7 @@ export function createClusterConsole({
       if (otherNodes.length > 0) {
         lanes.push({
           key: "others",
+          tag: null,
           tone: "muted",
           title: "Other Web Nodes",
           percent: 0,
@@ -2066,12 +2242,16 @@ export function createClusterConsole({
       if (wCanary > 0 || bySlot.canary.length > 0) {
         abSlots.push(["canary", wCanary, null]);
       }
+      for (const extraTag of extraTags) {
+        abSlots.push([extraTag, Number(pol.weights?.[extraTag]) || 0, null]);
+      }
       for (const [slotName, pct, addPool] of abSlots) {
         const list = bySlot[slotName] || [];
         const readyCount = list.filter((n) => !n.draining && !n.offlineLocal).length;
         const accepting = pct > 0 && readyCount > 0;
         lanes.push({
           key: slotName,
+          tag: slotName,
           tone: slotName,
           title: capitalizeWord(slotName),
           percent: pct,
@@ -2087,7 +2267,7 @@ export function createClusterConsole({
         });
       }
     } else {
-      // Blue / Green mode: always show Active pool on top and Standby pool underneath
+      // Blue / Green mode shows Active pool on top and Standby pool underneath
       for (const [slotName, isPrimary] of [
         [activeSlot, true],
         [standbySlot, false],
@@ -2099,6 +2279,7 @@ export function createClusterConsole({
         const standbyReady = !isPrimary && readyCount > 0;
         lanes.push({
           key: slotName,
+          tag: slotName,
           tone: slotName,
           title: capitalizeWord(slotName),
           percent: pct,
@@ -2110,7 +2291,7 @@ export function createClusterConsole({
             : isPrimary
               ? "No ready nodes"
               : standbyReady
-                ? `Standby (0%) Ready to switch`
+                ? "Standby (0%) Ready to switch"
                 : "Standby (0%)",
           quickAddPool: isPrimary ? "live" : "standby",
           quickAddLabel: isPrimary
@@ -2121,6 +2302,7 @@ export function createClusterConsole({
       if (bySlot.canary.length > 0) {
         lanes.push({
           key: "canary",
+          tag: "canary",
           tone: "canary",
           title: "Canary",
           percent: 0,
@@ -2131,14 +2313,57 @@ export function createClusterConsole({
           quickAddLabel: "",
         });
       }
+      for (const extraTag of extraTags) {
+        lanes.push({
+          key: extraTag,
+          tag: extraTag,
+          tone: "canary",
+          title: capitalizeWord(extraTag),
+          percent: 0,
+          nodes: bySlot[extraTag] || [],
+          isAccepting: false,
+          badgeText: "Standby (0%)",
+          quickAddPool: null,
+          quickAddLabel: "",
+        });
+      }
+    }
+
+    const localEffectiveTag = currentState.activeCluster
+      ? getEffectiveNodeVariant(
+          {
+            nodeId: currentState.activeCluster.nodeId,
+            variant: currentState.activeCluster.variant || "blue",
+          },
+          currentState.routingPolicy
+        )
+      : "";
+
+    const nowMs = Date.now();
+    for (const [pTag, info] of Array.from(pendingRebaseTags.entries())) {
+      const curRel = tagReleaseStatus[pTag] || null;
+      const curCode = tagCodeState[pTag] || null;
+      const landed =
+        curRel?.status !== "Stale" ||
+        (curCode &&
+          ((curCode.rebaseEpoch || 0) !== info.rebaseEpoch ||
+            (curCode.codeHash || "") !== info.codeHash));
+      if (landed || nowMs - info.atMs > 15_000) {
+        pendingRebaseTags.delete(pTag);
+      }
     }
 
     const fp = JSON.stringify({
       activeModeTab,
       isController,
+      activeRole: currentState.activeCluster?.role || "",
+      localEffectiveTag,
       totalViewers,
+      tagCodeState,
+      tagReleaseStatus,
       lanes: lanes.map((l) => [
         l.key,
+        l.tag || "",
         l.tone,
         l.title,
         l.percent,
@@ -2146,6 +2371,8 @@ export function createClusterConsole({
         Boolean(l.standbyReady),
         l.badgeText,
         l.quickAddPool,
+        l.tag ? inFlightActions.has(`code-sync:${l.tag}`) || pendingRebaseTags.has(l.tag) : false,
+        l.tag ? inFlightActions.has(`code-sync-retry:${l.tag}`) : false,
         l.nodes.map((n) => [n.nodeId, n.label, n.viewerCount || 0, Boolean(n.draining), Boolean(n.offlineLocal)]),
       ]),
     });
@@ -2165,6 +2392,8 @@ export function createClusterConsole({
     const lanesCol = el(doc, "div", "cc-flow-lanes");
     for (const lane of lanes) {
       const laneRow = el(doc, "div", "cc-flow-lane");
+      const laneRelStatus = lane.tag ? tagReleaseStatus[lane.tag] || null : null;
+      const laneCodeState = lane.tag ? tagCodeState[lane.tag] || null : null;
 
       const wire = el(
         doc,
@@ -2181,9 +2410,16 @@ export function createClusterConsole({
         "div",
         `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.standbyReady ? " is-ready" : ""}`
       );
+      if (lane.tag) {
+        poolCard.dataset.tag = lane.tag;
+      }
       const poolTop = el(doc, "div", "cc-flow-pool-top");
       const poolTitleGroup = el(doc, "div", "cc-flow-pool-title-group");
       poolTitleGroup.appendChild(el(doc, "span", "cc-flow-pool-name", lane.title));
+      if (laneRelStatus) {
+        const syncPill = createCodeSyncPill(doc, laneRelStatus, laneCodeState);
+        if (syncPill) poolTitleGroup.appendChild(syncPill);
+      }
       const badge = el(
         doc,
         "span",
@@ -2198,11 +2434,81 @@ export function createClusterConsole({
       poolTitleGroup.appendChild(badge);
       poolTop.appendChild(poolTitleGroup);
 
+      const poolActions = el(doc, "div", "cc-flow-pool-actions");
+      if (
+        isController &&
+        lane.tag &&
+        laneRelStatus?.status === "Stale" &&
+        laneRelStatus?.action?.kind === "sync-from" &&
+        laneRelStatus.action.sourceTag
+      ) {
+        const sourceTag = laneRelStatus.action.sourceTag;
+        const btnSyncFrom = el(
+          doc,
+          "button",
+          "btn xs cc-sync-from-btn",
+          laneRelStatus.action.label || `Sync from ${sourceTag}`
+        );
+        btnSyncFrom.type = "button";
+        btnSyncFrom.dataset.targetTag = lane.tag;
+        btnSyncFrom.dataset.sourceTag = sourceTag;
+        btnSyncFrom.disabled =
+          inFlightActions.has(`code-sync:${lane.tag}`) ||
+          pendingRebaseTags.has(lane.tag) ||
+          laneRelStatus?.status === "Syncing...";
+        btnSyncFrom.addEventListener("click", () => {
+          setNotice("");
+          void runExclusive(`code-sync:${lane.tag}`, async () => {
+            try {
+              await manager.syncTagFrom(lane.tag, sourceTag);
+              pendingRebaseTags.set(lane.tag, {
+                rebaseEpoch: laneCodeState?.rebaseEpoch || 0,
+                codeHash: laneCodeState?.codeHash || "",
+                atMs: Date.now(),
+              });
+              setNotice(`Syncing ${lane.tag} from ${sourceTag}`);
+            } catch (err) {
+              pendingRebaseTags.delete(lane.tag);
+              setNotice(err?.message || "Failed to sync tag", true);
+            }
+          });
+        });
+        poolActions.appendChild(btnSyncFrom);
+      }
+
+      if (
+        lane.tag &&
+        currentState.activeCluster?.role !== "db" &&
+        lane.tag === localEffectiveTag &&
+        laneRelStatus?.status === "Error" &&
+        typeof manager.retryTagCodeSync === "function"
+      ) {
+        const btnRetry = el(doc, "button", "btn xs cc-sync-retry-btn", "Retry Sync");
+        btnRetry.type = "button";
+        btnRetry.disabled = inFlightActions.has(`code-sync-retry:${lane.tag}`);
+        btnRetry.addEventListener("click", () => {
+          setNotice("");
+          void runExclusive(`code-sync-retry:${lane.tag}`, async () => {
+            try {
+              await manager.retryTagCodeSync();
+              setNotice(`Retrying code sync for ${lane.tag}`);
+            } catch (err) {
+              setNotice(err?.message || "Failed to retry code sync", true);
+            }
+          });
+        });
+        poolActions.appendChild(btnRetry);
+      }
+
       if (isController && lane.quickAddPool) {
         const btnQuick = el(doc, "button", "btn xs cc-flow-add-btn", lane.quickAddLabel);
         btnQuick.type = "button";
         btnQuick.addEventListener("click", () => openAddNodeForPool(lane.quickAddPool));
-        poolTop.appendChild(btnQuick);
+        poolActions.appendChild(btnQuick);
+      }
+
+      if (poolActions.children.length > 0) {
+        poolTop.appendChild(poolActions);
       }
       poolCard.appendChild(poolTop);
 
@@ -2756,6 +3062,8 @@ export function createClusterConsole({
         ? "Signed ML-DSA-87 routing policy"
         : "Read-only member view (managed by Control Plane)";
     }
+
+    syncStallTickTimer();
   }
 
   function isOpen() {
@@ -2791,6 +3099,7 @@ export function createClusterConsole({
   }
 
   function close() {
+    clearSyncStatusTickTimer();
     closeAllDropdowns();
     modalEl.classList.add("hidden");
     onClose?.();
@@ -2801,6 +3110,9 @@ export function createClusterConsole({
   });
 
   function destroy() {
+    clearSyncStatusTickTimer();
+    pendingRebaseTags.clear();
+    activeNodeSyncPills.length = 0;
     closeAllDropdowns();
     clusterDropdown.destroy();
     backupScopeDropdown.destroy();

@@ -35,6 +35,28 @@ import {
   encodeChunkedFrames,
   sendFramesWithBackpressure,
 } from "./p2p_protocol.js";
+import {
+  CODE_SYNC_ROLES,
+  MESH_MSG_TAG_CODE_ANNOUNCE,
+  MESH_MSG_TAG_CODE_DELTA,
+  MESH_MSG_TAG_CODE_MANIFEST_REQ,
+  MESH_MSG_TAG_CODE_MANIFEST_RES,
+  MESH_MSG_TAG_CODE_FILES_REQ,
+  MESH_MSG_TAG_CODE_FILES_CHUNK,
+  MESH_MSG_TAG_CODE_REBASE_CMD,
+  TAG_CODE_PORT,
+} from "./cluster_code_sync.js";
+
+export {
+  MESH_MSG_TAG_CODE_ANNOUNCE,
+  MESH_MSG_TAG_CODE_DELTA,
+  MESH_MSG_TAG_CODE_MANIFEST_REQ,
+  MESH_MSG_TAG_CODE_MANIFEST_RES,
+  MESH_MSG_TAG_CODE_FILES_REQ,
+  MESH_MSG_TAG_CODE_FILES_CHUNK,
+  MESH_MSG_TAG_CODE_REBASE_CMD,
+  TAG_CODE_PORT,
+};
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
@@ -79,6 +101,14 @@ export const MESH_MSG_SLOT_ENV = 0x08;
 export const MESH_MSG_NODE_ENV_STATE = 0x09;
 
 const MESH_HEADER_BYTES = 7;
+const TAG_CODE_LANE_HIGH_WATER = 256 * 1024;
+const TAG_CODE_LANE_LOW_WATER = 64 * 1024;
+const MAX_TAG_CODE_LANE_QUEUE = 128;
+const TAG_CODE_BULK_TYPES = new Set([
+  MESH_MSG_TAG_CODE_DELTA,
+  MESH_MSG_TAG_CODE_MANIFEST_RES,
+  MESH_MSG_TAG_CODE_FILES_CHUNK,
+]);
 const PAIR_COOKIE_RE = /^c_[0-9a-f]{64}$/;
 const BEAM_ROLES = new Set(["control", "web", "worker"]);
 const VALID_MESH_ROLES = new Set(["control", "web", "worker", "db"]);
@@ -1216,6 +1246,8 @@ export function createClusterMesh({
   onClusterPgChange = null,
   onSlotEnvChange = null,
   onStatusLog = null,
+  onPeerPqcReady = null,
+  onPeerDisconnected = null,
   signSlotEnvEpoch = null,
   verifySlotEnvEpoch = null,
   handshakeTimeoutMs = MESH_HANDSHAKE_TIMEOUT_MS,
@@ -1270,6 +1302,9 @@ export function createClusterMesh({
   let slotEnvFallbackTimer = null;
   let slotEnvFallbackExpired = false;
   let localAppliedSlotEnv = { slot: "", epoch: 0, pgProviderNodeId: "", env: {} };
+  let tagCodeFrameHandler = null;
+  let peerPqcReadyHandler = onPeerPqcReady;
+  let peerDisconnectedHandler = onPeerDisconnected;
 
   // peerNodeId -> PeerLinkState
   const peers = new Map();
@@ -1635,14 +1670,15 @@ export function createClusterMesh({
   // Strictly encrypt INSIDE peer.sendQueue so PqcAeadChannel sequence allocation is atomic with wire send
   function enqueueEncryptedMeshFrame(peer, msgType, streamId, port, payload, entry = null) {
     if (!peer || !peer.channel || !peer.framer || peer.closed) {
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
     const plain = encodeMeshFrame(msgType, streamId, port, payload);
-    const p = peer.sendQueue.then(() => {
-      if (peer.closed || !peer.channel || !peer.framer) return;
-      if (entry && entry.closed) return;
+    const p = peer.sendQueue.then(async () => {
+      if (peer.closed || !peer.channel || !peer.framer) return false;
+      if (entry && entry.closed) return false;
       const aead = peer.channel.encrypt(plain);
-      return peer.framer.sendAead(aead);
+      await peer.framer.sendAead(aead);
+      return true;
     });
     peer.sendQueue = p.catch(() => {});
     return p;
@@ -1650,6 +1686,153 @@ export function createClusterMesh({
 
   function sendMeshControlFrame(peer, msgType, streamId, port, payload) {
     void enqueueEncryptedMeshFrame(peer, msgType, streamId, port, payload, null).catch(() => {});
+  }
+
+  function pumpTagCodeLane(peer) {
+    if (
+      !peer ||
+      peer.closed ||
+      !peer.channel ||
+      !peer.framer ||
+      !peer.dc ||
+      peer.dc.readyState === "closed" ||
+      peer.dc.readyState === "closing"
+    ) {
+      return;
+    }
+    const lane = peer.tagCodeLane;
+    if (!lane || lane.queue.length === 0 || lane.inFlight >= 1) return;
+    const buffered = Number(peer.dc.bufferedAmount) || 0;
+    if (buffered > TAG_CODE_LANE_HIGH_WATER) {
+      lane.waitingLowWater = true;
+      try {
+        const curThresh = Number(peer.dc.bufferedAmountLowThreshold) || 0;
+        if (curThresh === 0 || curThresh > TAG_CODE_LANE_LOW_WATER) {
+          peer.dc.bufferedAmountLowThreshold = TAG_CODE_LANE_LOW_WATER;
+        }
+      } catch {}
+      // Re-read bufferedAmount immediately in case it drained below low-water before threshold armed
+      const rechecked = Number(peer.dc.bufferedAmount) || 0;
+      if (rechecked > TAG_CODE_LANE_LOW_WATER) {
+        return;
+      }
+    }
+    lane.waitingLowWater = false;
+    const item = lane.queue.shift();
+    lane.inFlight += 1;
+    enqueueEncryptedMeshFrame(peer, item.msgType, item.streamId, TAG_CODE_PORT, item.payload, null)
+      .then(
+        (sent) => item.resolve(sent !== false),
+        () => item.resolve(false)
+      )
+      .finally(() => {
+        lane.inFlight = Math.max(0, lane.inFlight - 1);
+        if (!peer.closed && lane.queue.length > 0) {
+          Promise.resolve().then(() => pumpTagCodeLane(peer));
+        }
+      });
+  }
+
+  function enqueueTagCodeBulkFrame(peer, msgType, streamId, payload) {
+    if (
+      !peer ||
+      peer.closed ||
+      !peer.channel ||
+      !peer.framer ||
+      !peer.tagCodeLane ||
+      !peer.dc ||
+      peer.dc.readyState === "closed" ||
+      peer.dc.readyState === "closing"
+    ) {
+      return Promise.resolve(false);
+    }
+    if (peer.tagCodeLane.queue.length >= MAX_TAG_CODE_LANE_QUEUE) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      peer.tagCodeLane.queue.push({ msgType, streamId, payload, resolve });
+      pumpTagCodeLane(peer);
+    });
+  }
+
+  function isEligibleCodeSyncPeer(peer) {
+    if (!peer || peer.closed || !peer.channel) return false;
+    if (peer.pqcState !== "pqc_ready" && peer.pqcState !== "beam_linked") return false;
+    if (isPeerCertExpired(peer)) return false;
+    return CODE_SYNC_ROLES.has(peer.session?.peerCert?.role);
+  }
+
+  function sendTagCodeFrame(peerId, msgType, streamId, payload, { bulk } = {}) {
+    if (!active || !CODE_SYNC_ROLES.has(myRole)) return Promise.resolve(false);
+    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_REBASE_CMD) {
+      return Promise.resolve(false);
+    }
+    const peer = peers.get(peerId);
+    if (!isEligibleCodeSyncPeer(peer)) {
+      return Promise.resolve(false);
+    }
+    const useBulkLane = bulk !== undefined ? Boolean(bulk) : TAG_CODE_BULK_TYPES.has(msgType);
+    if (useBulkLane) {
+      return enqueueTagCodeBulkFrame(peer, msgType, streamId >>> 0, payload);
+    }
+    return enqueueEncryptedMeshFrame(peer, msgType, streamId >>> 0, TAG_CODE_PORT, payload, null).then(
+      (sent) => sent !== false,
+      () => false
+    );
+  }
+
+  function broadcastTagCodeFrame(msgType, payload, { filter = null, bulk } = {}) {
+    if (!active || !CODE_SYNC_ROLES.has(myRole)) return Promise.resolve([]);
+    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_REBASE_CMD) {
+      return Promise.resolve([]);
+    }
+    const sends = [];
+    for (const peer of peers.values()) {
+      if (!isEligibleCodeSyncPeer(peer)) continue;
+      const peerInfo = {
+        nodeId: peer.nodeId,
+        role: peer.session.peerCert.role,
+        variant: peer.session.peerCert.variant || "primary",
+        pqcState: peer.pqcState,
+      };
+      if (typeof filter === "function" && !filter(peer.nodeId, peerInfo)) continue;
+      sends.push(sendTagCodeFrame(peer.nodeId, msgType, 0, payload, { bulk }));
+    }
+    return Promise.all(sends);
+  }
+
+  function setTagCodeFrameHandler(fn) {
+    tagCodeFrameHandler = typeof fn === "function" ? fn : null;
+  }
+
+  function setCodeSyncPeerHandlers({ onPeerPqcReady: onReady, onPeerDisconnected: onDisc } = {}) {
+    if (onReady !== undefined) peerPqcReadyHandler = typeof onReady === "function" ? onReady : null;
+    if (onDisc !== undefined) peerDisconnectedHandler = typeof onDisc === "function" ? onDisc : null;
+  }
+
+  function getCodeSyncPeers() {
+    if (!active || !CODE_SYNC_ROLES.has(myRole)) return [];
+    const out = [];
+    for (const peer of peers.values()) {
+      if (!isEligibleCodeSyncPeer(peer)) continue;
+      out.push({
+        nodeId: peer.nodeId,
+        role: peer.session.peerCert.role,
+        variant: peer.session.peerCert.variant || "primary",
+        pqcState: peer.pqcState,
+      });
+    }
+    return out;
+  }
+
+  function getTagCodeLaneStats(peerId) {
+    const peer = peers.get(peerId);
+    if (!peer || !peer.tagCodeLane) return null;
+    return {
+      queued: peer.tagCodeLane.queue.length,
+      inFlight: peer.tagCodeLane.inFlight,
+      waitingLowWater: peer.tagCodeLane.waitingLowWater,
+    };
   }
 
   async function pumpConnToMesh(peer, streamId, entry) {
@@ -2779,6 +2962,26 @@ export function createClusterMesh({
       return;
     }
 
+    if (msgType >= MESH_MSG_TAG_CODE_ANNOUNCE && msgType <= MESH_MSG_TAG_CODE_REBASE_CMD) {
+      const peerRole = peer.session?.peerCert?.role;
+      // Strict db role exclusion before any payload parsing
+      if (!CODE_SYNC_ROLES.has(myRole) || !CODE_SYNC_ROLES.has(peerRole)) {
+        return;
+      }
+      try {
+        tagCodeFrameHandler?.({
+          peerId: peer.nodeId,
+          peerRole,
+          peerVariant: peer.session?.peerCert?.variant || "primary",
+          msgType,
+          streamId,
+          port,
+          payload,
+        });
+      } catch {}
+      return;
+    }
+
     if (msgType === MESH_MSG_OPEN) {
       void handleInboundOpen(peer, streamId, port);
       return;
@@ -2841,10 +3044,25 @@ export function createClusterMesh({
     if (!peer) return;
     if (expectedPeer && peer !== expectedPeer) return;
 
+    const wasPqcReady = peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked";
     peers.delete(peerNodeId);
     peer.closed = true;
     peer.pqcState = "closed";
     peer.beamLinked = false;
+    if (peer.tagCodeLane) {
+      if (peer.dc && peer.tagCodeLane.onBufferedAmountLow) {
+        try {
+          peer.dc.removeEventListener?.("bufferedamountlow", peer.tagCodeLane.onBufferedAmountLow);
+        } catch {}
+        peer.tagCodeLane.onBufferedAmountLow = null;
+      }
+      const pending = peer.tagCodeLane.queue.splice(0);
+      for (const item of pending) {
+        try { item.resolve(false); } catch {}
+      }
+      peer.tagCodeLane.inFlight = 0;
+      peer.tagCodeLane.waitingLowWater = false;
+    }
     const hadPgAnnouncement = Boolean(peer.pgAnnounced || pgTunnelPeer === peer);
     peer.pgAnnounced = null;
     peer.envState = null;
@@ -2915,6 +3133,11 @@ export function createClusterMesh({
     }
 
     emitMeshState();
+    if (wasPqcReady) {
+      try {
+        peerDisconnectedHandler?.(peerNodeId);
+      } catch {}
+    }
     if (hadPgAnnouncement) {
       void reconcileRemotePgProvider();
     }
@@ -2987,6 +3210,12 @@ export function createClusterMesh({
       streams: new Map(),
       nextStreamId: isInitiator ? 1 : 2,
       sendQueue: Promise.resolve(),
+      tagCodeLane: {
+        queue: [],
+        inFlight: 0,
+        waitingLowWater: false,
+        onBufferedAmountLow: null,
+      },
       connectTimer: null,
       handshakeTimer: null,
       beamConnectTimer: null,
@@ -3014,6 +3243,14 @@ export function createClusterMesh({
       if (peer.closed || peer.dc || peers.get(peer.nodeId) !== peer) return;
       peer.dc = dc;
       dc.binaryType = "arraybuffer";
+      try {
+        dc.bufferedAmountLowThreshold = TAG_CODE_LANE_LOW_WATER;
+      } catch {}
+      const onLow = () => pumpTagCodeLane(peer);
+      peer.tagCodeLane.onBufferedAmountLow = onLow;
+      try {
+        dc.addEventListener?.("bufferedamountlow", onLow);
+      } catch {}
 
       const framer = attachMeshDcFramer(
         dc,
@@ -3052,6 +3289,15 @@ export function createClusterMesh({
                 }
                 sendNodeEnvStateToPeer(peer);
                 emitMeshState();
+                if (CODE_SYNC_ROLES.has(myRole) && CODE_SYNC_ROLES.has(peer.session?.peerCert?.role)) {
+                  try {
+                    peerPqcReadyHandler?.({
+                      nodeId: peer.nodeId,
+                      role: peer.session.peerCert.role,
+                      variant: peer.session.peerCert.variant || "primary",
+                    });
+                  } catch {}
+                }
                 triggerPrepareBeamForPeer(peer);
               } else {
                 if (msg?.t === "pqc_hello") {
@@ -3082,6 +3328,15 @@ export function createClusterMesh({
                   }
                   sendNodeEnvStateToPeer(peer);
                   emitMeshState();
+                  if (CODE_SYNC_ROLES.has(myRole) && CODE_SYNC_ROLES.has(peer.session?.peerCert?.role)) {
+                    try {
+                      peerPqcReadyHandler?.({
+                        nodeId: peer.nodeId,
+                        role: peer.session.peerCert.role,
+                        variant: peer.session.peerCert.variant || "primary",
+                      });
+                    } catch {}
+                  }
                   triggerPrepareBeamForPeer(peer);
                 } else {
                   throw new Error("Unexpected PQC handshake frame");
@@ -3530,6 +3785,12 @@ export function createClusterMesh({
     setLocalEffectiveSlot,
     handleNodeSignal,
     rebootstrapGuestBeam,
+    sendTagCodeFrame,
+    broadcastTagCodeFrame,
+    setTagCodeFrameHandler,
+    setCodeSyncPeerHandlers,
+    getCodeSyncPeers,
+    getTagCodeLaneStats,
     getStatus: getMeshStatus,
   };
 }

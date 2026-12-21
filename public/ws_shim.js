@@ -554,6 +554,7 @@
       "/cluster_store.js",
       "/cluster_manager.js",
       "/cluster_mesh.js",
+      "/cluster_code_sync.js",
       "/cluster_console.js",
       "/env_panel.js",
       "/vendor/pqc_core.min.mjs",

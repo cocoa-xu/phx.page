@@ -26,6 +26,12 @@ import {
   isLikelyRepoImportInput,
   extractTarGzArchive,
 } from "../public/export_import.js";
+import {
+  classifyPostApply,
+  shouldMigrate,
+  applyOpfsGuardAfterCodeSync,
+  createEditorCodeSyncConflictHelper,
+} from "../public/cluster_code_sync.js";
 
 import {
   computeRequirement,
@@ -1659,7 +1665,7 @@ await test("MEDIUM-3: restartPhoenixServer accepts and forwards needCompile clea
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   assert.match(
     appSrc,
-    /async function restartPhoenixServer\(\{[\s\S]{0,160}needCompile = false[\s\S]{0,2400}wdb\.restartPhoenix\(\{[\s\S]{0,200}needCompile: Boolean\(needCompile \|\| fetchDeps\)/
+    /async function restartPhoenixServer(?:Unlocked)?\(\{[\s\S]{0,160}needCompile = false[\s\S]{0,2400}wdb\.restartPhoenix\(\{[\s\S]{0,200}needCompile: Boolean\(needCompile \|\| fetchDeps\)/
   );
   assert.match(
     appSrc,
@@ -5737,7 +5743,7 @@ await test("16.2 Neon MEDIUM-2 + Helium MEDIUM-2: SW blocks cross-port & /__vm/*
   // Host fetch redirect hardening in app.js, agent.js, workspace_db.js
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   const rawVm4000Fetches = appSrc.match(/fetch\("\/__vm\/4000\/"[^)]*\)/g) || [];
-  assert.equal(rawVm4000Fetches.length, 5, `Expected 5 host fetch("/__vm/4000/") calls, got ${rawVm4000Fetches.length}`);
+  assert.equal(rawVm4000Fetches.length, 6, `Expected 6 host fetch("/__vm/4000/") calls, got ${rawVm4000Fetches.length}`);
   for (const call of rawVm4000Fetches) {
     assert.ok(call.includes('redirect: "manual"'), `Host fetch must set redirect: "manual": ${call}`);
   }
@@ -17907,6 +17913,547 @@ await test("24.4 Final Cold Red Team Sign-Off Regressions (BLOCKER 1, MEDIUM 3, 
   ]) {
     assert.equal(/[—–·：]/.test(src), false, `${label} must contain zero banned punctuation`);
   }
+});
+
+test("W1. classifyPostApply full tier matrix for tag code sync", () => {
+  assert.deepEqual(classifyPostApply(["mix.exs"]), { migrate: false, tier: "restart", fetchDeps: true });
+  assert.deepEqual(classifyPostApply(["mix.lock"]), { migrate: false, tier: "restart", fetchDeps: true });
+  assert.deepEqual(classifyPostApply(["config/runtime.exs"]), { migrate: false, tier: "restart", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["config/dev.exs"]), { migrate: false, tier: "restart", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["lib/demo/application.ex"]), { migrate: false, tier: "restart", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["lib/demo_web/endpoint.ex"]), { migrate: false, tier: "restart", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["rel/overlays/bin/migrate"]), { migrate: false, tier: "restart", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["lib/demo_web/live/home_live.ex"]), { migrate: false, tier: "recompile", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["lib/demo_web/live/home_live.html.heex"]), { migrate: false, tier: "recompile", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["assets/js/app.js"]), { migrate: false, tier: "recompile", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["priv/gettext/en/LC_MESSAGES/default.po"]), { migrate: false, tier: "recompile", fetchDeps: false });
+  assert.deepEqual(
+    classifyPostApply(["priv/repo/migrations/20261221_add_tag.exs", "lib/demo/tasks/task.ex"]),
+    { migrate: true, tier: "recompile", fetchDeps: false }
+  );
+  assert.deepEqual(
+    classifyPostApply(["priv/repo/migrations/20261221_add_tag.exs", "mix.exs"]),
+    { migrate: true, tier: "restart", fetchDeps: true }
+  );
+  assert.deepEqual(classifyPostApply(["priv/static/assets/app.css"]), { migrate: false, tier: "preview", fetchDeps: false });
+  assert.deepEqual(classifyPostApply(["test/demo/tasks_test.exs", "README.md", "docs/notes.md", ".formatter.exs"]), {
+    migrate: false,
+    tier: "none",
+    fetchDeps: false,
+  });
+  // Highest tier wins across mixed batches
+  assert.deepEqual(
+    classifyPostApply(["README.md", "priv/static/a.js", "lib/demo/foo.ex", "config/prod.exs"]),
+    { migrate: false, tier: "restart", fetchDeps: false }
+  );
+});
+
+test("W2. editor_workbench.js dirty-tab conflict preservation and conflict banner actions", () => {
+  function makeStubDoc() {
+    function makeEl(tag) {
+      const attrs = new Map();
+      const listeners = new Map();
+      const children = [];
+      let textVal = "";
+      const node = {
+        tagName: String(tag).toUpperCase(),
+        className: "",
+        title: "",
+        type: "",
+        children,
+        get innerHTML() {
+          throw new Error("innerHTML access is strictly forbidden");
+        },
+        set innerHTML(_v) {
+          throw new Error("innerHTML assignment is strictly forbidden");
+        },
+        get textContent() {
+          return children.length === 0 ? textVal : children.map((c) => c.textContent).join("");
+        },
+        set textContent(v) {
+          textVal = String(v ?? "");
+          children.length = 0;
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        appendChild(ch) { children.push(ch); return ch; },
+        click() {
+          for (const fn of listeners.get("click") || []) {
+            fn({ stopPropagation() {} });
+          }
+        },
+      };
+      return node;
+    }
+    return { createElement: (t) => makeEl(t) };
+  }
+
+  const openTabs = new Set(["lib/clean.ex", "lib/dirty.ex", "lib/deleted_dirty.ex"]);
+  const docs = new Map([
+    ["lib/clean.ex", { content: "old clean", savedContent: "old clean", dirty: false }],
+    ["lib/dirty.ex", { content: "unsaved local edit", savedContent: "base", dirty: true }],
+    ["lib/deleted_dirty.ex", { content: "unsaved deleted edit", savedContent: "base", dirty: true }],
+    ["lib/closed_cached.ex", { content: "stale closed", savedContent: "stale closed", dirty: false }],
+  ]);
+  const deletedPaths = [];
+  let visualUpdates = 0;
+
+  const helper = createEditorCodeSyncConflictHelper({
+    isPathOpen: (p) => openTabs.has(p),
+    getDoc: (p) => docs.get(p) || null,
+    evictClosedDoc: (p) => {
+      const d = docs.get(p);
+      if (d && !d.dirty) docs.delete(p);
+    },
+    applyExternalContent: (p, content) => {
+      docs.set(p, { content, savedContent: content, dirty: false });
+    },
+    deleteOpenPath: (p) => {
+      openTabs.delete(p);
+      docs.delete(p);
+      deletedPaths.push(p);
+    },
+    onConflictVisualsChange: () => {
+      visualUpdates += 1;
+    },
+  });
+
+  // Clean open tab reloads silently
+  assert.equal(helper.syncExternalFile("lib/clean.ex", "new clean"), "reloaded");
+  assert.equal(docs.get("lib/clean.ex").content, "new clean");
+  assert.equal(docs.get("lib/clean.ex").dirty, false);
+
+  // Closed tab returns not_open and evicts stale cached doc
+  assert.equal(helper.syncExternalFile("lib/closed_cached.ex", "new closed"), "not_open");
+  assert.equal(docs.has("lib/closed_cached.ex"), false);
+
+  // Dirty open tab preserves unsaved buffer and returns skipped_dirty
+  assert.equal(helper.syncExternalFile("lib/dirty.ex", "remote v1"), "skipped_dirty");
+  assert.equal(docs.get("lib/dirty.ex").content, "unsaved local edit");
+  assert.equal(docs.get("lib/dirty.ex").dirty, true);
+
+  // Show conflict banner with zero innerHTML and zero banned punctuation
+  helper.showCodeSyncConflictBanner([
+    { path: "lib/dirty.ex", kind: "modified", tag: "green", remoteContent: "remote v1", codeEpoch: 14, fromNodeId: "node_a" },
+  ]);
+  assert.equal(helper.isBannerVisible(), true);
+  assert.equal(helper.hasConflict("lib/dirty.ex"), true);
+
+  // Newer sync replaces remoteContent without disturbing dirty buffer
+  helper.showCodeSyncConflictBanner([
+    { path: "lib/dirty.ex", kind: "modified", tag: "green", remoteContent: "remote v2", codeEpoch: 15, fromNodeId: "node_b" },
+  ]);
+  assert.equal(docs.get("lib/dirty.ex").content, "unsaved local edit");
+
+  const stubDoc = makeStubDoc();
+  const banner = helper.buildBannerElement(stubDoc);
+  assert.ok(banner, "Conflict banner element must render");
+  assert.equal(banner.className, "ed-sync-conflict-banner");
+  assert.equal(banner.children[0].textContent, "1 open file updated on green (rev 15)");
+  assert.equal(/[—–·：:]/.test(banner.children[0].textContent), false, "Banner copy must contain zero banned punctuation");
+
+  const btns = banner.children[1].children;
+  assert.deepEqual(
+    btns.map((b) => b.textContent),
+    ["Reload from Tag", "Keep My Version", "Dismiss"]
+  );
+
+  // Dismiss hides banner while keeping hasConflict active on tab, and reopen restores banner
+  btns[2].click();
+  assert.equal(helper.isBannerVisible(), false);
+  assert.equal(helper.hasConflict("lib/dirty.ex"), true);
+  assert.equal(helper.buildBannerElement(stubDoc), null);
+  assert.equal(helper.reopenBannerForPath("lib/dirty.ex"), true);
+  assert.equal(helper.isBannerVisible(), true);
+
+  // Reload from Tag applies remote v2 (force: true) and clears dirty & conflict
+  const banner2 = helper.buildBannerElement(stubDoc);
+  banner2.children[1].children[0].click();
+  assert.equal(docs.get("lib/dirty.ex").content, "remote v2");
+  assert.equal(docs.get("lib/dirty.ex").dirty, false);
+  assert.equal(helper.hasConflict("lib/dirty.ex"), false);
+  assert.equal(helper.isBannerVisible(), false);
+
+  // Keep My Version preserves dirty buffer and clears conflict
+  docs.get("lib/dirty.ex").content = "user v3";
+  docs.get("lib/dirty.ex").dirty = true;
+  helper.showCodeSyncConflictBanner([
+    { path: "lib/dirty.ex", kind: "modified", tag: "green", remoteContent: "remote v3", codeEpoch: 16, fromNodeId: "node_b" },
+  ]);
+  const banner3 = helper.buildBannerElement(stubDoc);
+  banner3.children[1].children[1].click();
+  assert.equal(docs.get("lib/dirty.ex").content, "user v3");
+  assert.equal(docs.get("lib/dirty.ex").dirty, true);
+  assert.equal(helper.hasConflict("lib/dirty.ex"), false);
+
+  // Reload from Tag on a deleted dirty file closes/deletes open tab cleanly
+  helper.showCodeSyncConflictBanner([
+    { path: "lib/deleted_dirty.ex", kind: "deleted", tag: "green", remoteContent: null, codeEpoch: 17, fromNodeId: "node_b" },
+  ]);
+  const banner4 = helper.buildBannerElement(stubDoc);
+  assert.equal(banner4.children[0].textContent, "1 open file removed on green (rev 17)");
+  banner4.children[1].children[0].click();
+  assert.deepEqual(deletedPaths, ["lib/deleted_dirty.ex"]);
+  assert.equal(helper.hasConflict("lib/deleted_dirty.ex"), false);
+  assert.ok(visualUpdates > 0);
+
+  // Static check on editor_workbench.js wiring and XSS safety
+  const wbSrc = fs.readFileSync(path.join(ROOT, "public", "editor_workbench.js"), "utf8");
+  assert.ok(wbSrc.includes("showCodeSyncConflictBanner"), "editor_workbench.js must export showCodeSyncConflictBanner");
+  assert.ok(wbSrc.includes("resolveCodeSyncConflict"), "editor_workbench.js must export resolveCodeSyncConflict");
+  assert.ok(wbSrc.includes("has-conflict"), "editor_workbench.js must toggle has-conflict on conflicted tabs");
+  assert.equal(/\binnerHTML\b/.test(wbSrc), false, "editor_workbench.js must contain zero innerHTML");
+  assert.equal(/[—–·：]/.test(wbSrc), false, "editor_workbench.js must contain zero banned punctuation");
+});
+
+test("W3. OPFS persistence guard syncs only on persistent primary tab with matching bootGen", () => {
+  let pressureCalls = 0;
+  const syncedBatches = [];
+
+  // Primary tab with matching bootGen syncs touched & deleted paths
+  const resPrimary = applyOpfsGuardAfterCodeSync({
+    isPersistentOpfsActive: () => true,
+    myGen: 3,
+    getBootGen: () => 3,
+    touchedPaths: ["lib/demo_web/live/home_live.ex", "lib/old.ex"],
+    onCheckStoragePressure: () => { pressureCalls += 1; },
+    scheduleSyncToOpfs: (paths) => { syncedBatches.push(paths); },
+  });
+  assert.equal(resPrimary.synced, true);
+  assert.equal(pressureCalls, 1);
+  assert.deepEqual(syncedBatches, [["lib/demo_web/live/home_live.ex", "lib/old.ex"]]);
+
+  // Ephemeral secondary tab makes 0 OPFS calls
+  pressureCalls = 0;
+  syncedBatches.length = 0;
+  const resSecondary = applyOpfsGuardAfterCodeSync({
+    isPersistentOpfsActive: () => false,
+    myGen: 3,
+    getBootGen: () => 3,
+    touchedPaths: ["lib/demo_web/live/home_live.ex"],
+    onCheckStoragePressure: () => { pressureCalls += 1; },
+    scheduleSyncToOpfs: (paths) => { syncedBatches.push(paths); },
+  });
+  assert.equal(resSecondary.synced, false);
+  assert.equal(pressureCalls, 0);
+  assert.equal(syncedBatches.length, 0);
+
+  // Mismatched bootGen makes 0 OPFS calls
+  const resStaleGen = applyOpfsGuardAfterCodeSync({
+    isPersistentOpfsActive: () => true,
+    myGen: 3,
+    getBootGen: () => 4,
+    touchedPaths: ["lib/demo_web/live/home_live.ex"],
+    onCheckStoragePressure: () => { pressureCalls += 1; },
+    scheduleSyncToOpfs: (paths) => { syncedBatches.push(paths); },
+  });
+  assert.equal(resStaleGen.synced, false);
+  assert.equal(pressureCalls, 0);
+  assert.equal(syncedBatches.length, 0);
+
+  // Static check on app.js & agent.js integration hooks
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  assert.ok(appSrc.includes("runWorkspaceExclusive"), "app.js must define runWorkspaceExclusive");
+  assert.ok(appSrc.includes("restartPhoenixServerUnlocked"), "app.js must define restartPhoenixServerUnlocked");
+  assert.ok(appSrc.includes("setCodeSyncVmAdapter"), "app.js must wire setCodeSyncVmAdapter");
+  assert.ok(appSrc.includes("applyOpfsGuardAfterCodeSync"), "app.js must invoke applyOpfsGuardAfterCodeSync");
+  assert.ok(appSrc.includes("applyingRemoteCodeSync"), "app.js must guard local notifications with applyingRemoteCodeSync");
+  assert.ok(appSrc.includes("flushLocalCodeSync"), "app.js must flush code sync on AI agent turn end");
+  assert.ok(agentSrc.includes("onTurnEnd"), "agent.js must invoke onTurnEnd in finally");
+});
+
+test("W4. shouldMigrate policy for local_sqlite, local_pg, and shared_pg", () => {
+  // local_sqlite and local unclustered Postgres always migrate on every node
+  assert.equal(
+    shouldMigrate({ dbEngine: "local_sqlite", isController: false, isLocalAuthor: false }),
+    true
+  );
+  assert.equal(
+    shouldMigrate({ dbEngine: "local_pg", isController: false, isLocalAuthor: false }),
+    true
+  );
+  assert.equal(
+    shouldMigrate({ dbEngine: "postgres", sharedDb: false, isController: false, isLocalAuthor: false }),
+    true
+  );
+  assert.equal(
+    shouldMigrate({ dbEngine: "shared_pg", sharedDb: false, isController: false, isLocalAuthor: false }),
+    true
+  );
+
+  // shared_pg migrates ONLY on Controller or verified local author (never trusting spoofed updatedByNodeId)
+  assert.equal(
+    shouldMigrate({ dbEngine: "shared_pg", sharedDb: true, isController: false, isLocalAuthor: true }),
+    true
+  );
+  assert.equal(
+    shouldMigrate({ dbEngine: "shared_pg", sharedDb: true, isController: true, isLocalAuthor: false }),
+    true
+  );
+  assert.equal(
+    shouldMigrate({
+      dbEngine: "shared_pg",
+      sharedDb: true,
+      isController: false,
+      isLocalAuthor: false,
+      updatedByNodeId: "node_self",
+      selfNodeId: "node_self",
+    }),
+    false,
+    "Spoofed remote updatedByNodeId matching selfNodeId must never trigger shared_pg migration"
+  );
+  assert.equal(
+    shouldMigrate({ dbEngine: "postgres", sharedDb: true, isController: false, isLocalAuthor: false }),
+    false
+  );
+});
+
+test("W5. Editor conflict Keep baseline adoption, per-pane scoping, non-text close, and tree CSS", () => {
+  function makeStubDocLocal() {
+    function makeEl(tag) {
+      const listeners = new Map();
+      const children = [];
+      let textVal = "";
+      return {
+        tagName: tag.toUpperCase(),
+        className: "",
+        title: "",
+        type: "",
+        children,
+        get textContent() {
+          return children.length === 0 ? textVal : children.map((c) => c.textContent).join("");
+        },
+        set textContent(v) {
+          textVal = String(v ?? "");
+          children.length = 0;
+        },
+        setAttribute() {},
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        appendChild(ch) { children.push(ch); return ch; },
+        click() {
+          for (const fn of listeners.get("click") || []) fn({ stopPropagation() {} });
+        },
+      };
+    }
+    return { createElement: (t) => makeEl(t) };
+  }
+
+  const openTabs = new Set(["lib/a.ex", "lib/b.ex", "assets/bin.dat"]);
+  const docs = new Map([
+    ["lib/a.ex", { content: "local a", savedContent: "orig a", dirty: true }],
+    ["lib/b.ex", { content: "local b", savedContent: "orig b", dirty: true }],
+    ["assets/bin.dat", { content: "old text", savedContent: "old text", dirty: true }],
+  ]);
+  const closedNonText = [];
+
+  const helper = createEditorCodeSyncConflictHelper({
+    isPathOpen: (p) => openTabs.has(p),
+    getDoc: (p) => docs.get(p) || null,
+    applyExternalContent: (p, content) => {
+      docs.set(p, { content, savedContent: content, dirty: false });
+    },
+    adoptDiskBaseline: (p, remoteContent, kind) => {
+      const d = docs.get(p);
+      if (!d) return;
+      d.savedContent = kind === "deleted" ? null : typeof remoteContent === "string" ? remoteContent : null;
+      d.dirty = d.savedContent === null ? true : d.content !== d.savedContent;
+    },
+    closeNonTextPath: (p) => {
+      openTabs.delete(p);
+      docs.delete(p);
+      closedNonText.push(p);
+    },
+  });
+
+  helper.showCodeSyncConflictBanner([
+    { path: "lib/a.ex", kind: "modified", tag: "green", remoteContent: "remote a", codeEpoch: 4, fromNodeId: "n2" },
+    { path: "lib/b.ex", kind: "modified", tag: "green", remoteContent: "remote b", codeEpoch: 4, fromNodeId: "n2" },
+    { path: "assets/bin.dat", kind: "modified", tag: "green", remoteContent: null, codeEpoch: 4, fromNodeId: "n2" },
+  ]);
+
+  // Dismissing pane A hides only pane A banner while pane B banner stays visible
+  const stubDoc = makeStubDocLocal();
+  const bannerA = helper.buildBannerElement(stubDoc, { targetPath: "lib/a.ex" });
+  assert.ok(bannerA);
+  bannerA.children[1].children[2].click();
+  assert.equal(helper.isBannerVisible("lib/a.ex"), false);
+  assert.equal(helper.isBannerVisible("lib/b.ex"), true);
+  assert.equal(helper.reopenBannerForPath("lib/a.ex"), true);
+  assert.equal(helper.isBannerVisible("lib/a.ex"), true);
+
+  // Keep My Version on pane A updates savedContent baseline to remote a and leaves pane B conflicted
+  const bannerA2 = helper.buildBannerElement(stubDoc, { targetPath: "lib/a.ex" });
+  bannerA2.children[1].children[1].click();
+  assert.equal(helper.hasConflict("lib/a.ex"), false);
+  assert.equal(helper.hasConflict("lib/b.ex"), true, "Resolving pane A must not touch pane B");
+  assert.equal(docs.get("lib/a.ex").savedContent, "remote a");
+  // Undoing back to pre-sync text keeps dirty true because savedContent is remote a
+  docs.get("lib/a.ex").content = "orig a";
+  assert.notEqual(docs.get("lib/a.ex").content, docs.get("lib/a.ex").savedContent);
+
+  // Reloading a non-text conflict closes stale text tab via closeNonTextPath
+  const bannerBin = helper.buildBannerElement(stubDoc, { targetPath: "assets/bin.dat" });
+  bannerBin.children[1].children[0].click();
+  assert.deepEqual(closedNonText, ["assets/bin.dat"]);
+  assert.equal(helper.hasConflict("assets/bin.dat"), false);
+  assert.equal(helper.hasConflict("lib/b.ex"), true);
+
+  // Static verification of per-pane banner scoping, requestMeasure, and .tree-file.has-conflict CSS
+  const wbSrc = fs.readFileSync(path.join(ROOT, "public", "editor_workbench.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  assert.ok(wbSrc.includes("targetPath: paneRef.path"), "Dock pane conflict banner must scope to paneRef.path");
+  assert.ok(wbSrc.includes("adoptDiskBaseline"), "editor_workbench.js must wire adoptDiskBaseline");
+  assert.ok(wbSrc.includes("closeStaleNonTextPath"), "editor_workbench.js must expose closeStaleNonTextPath");
+  assert.ok(wbSrc.includes("paneRef.view?.requestMeasure?.()"), "editor_workbench.js must call requestMeasure on banner toggle");
+  assert.ok(cssSrc.includes(".tree-file.has-conflict"), "app.css must style .tree-file.has-conflict");
+});
+
+test("W6. Atomic guest swap script preflight, rollback, chmod +x, GNU stat, and Pass 2 app/wdb/agent wiring", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+
+  // B-C1 VM_NOT_READY & BOOT_GEN_STALE & stage cleanup
+  assert.ok(appSrc.includes('err.code = "VM_NOT_READY"'), "app.js scanManifest must throw VM_NOT_READY");
+  assert.ok(appSrc.includes('err.code = "BOOT_GEN_STALE"'), "app.js scanManifest must throw BOOT_GEN_STALE");
+  assert.ok(appSrc.includes("rm -rf -- /workspace/.phx_sync_stage"), "app.js bootPreset must clean leftover sync stage");
+
+  // HIGH-3 / B-H4 / B-M5 / B-M6 atomic swap script checks
+  assert.ok(appSrc.includes("stat --printf \\'%s\\\\t%Y\\\\t%n\\\\n\\'"), "app.js must use GNU stat --printf with real tabs");
+  assert.ok(!appSrc.includes("stat -c \\'%s\\\\t%Y\\'"), "app.js must not use broken stat -c with backslash t");
+  assert.ok(appSrc.includes("rollback() {"), "app.js atomic swap must define rollback()");
+  assert.ok(appSrc.includes("exit 41") && appSrc.includes("exit 42"), "app.js atomic swap must preflight directories and parent collisions");
+  assert.ok(appSrc.includes("rel/overlays/bin/*"), "app.js atomic swap must preserve/set executable bit on bin scripts");
+  const delLoopIdx = appSrc.indexOf('done < "$ST/DELETES"', appSrc.indexOf("rollback() {"));
+  const movLoopIdx = appSrc.indexOf('done < "$ST/MOVES"', appSrc.indexOf("rollback() {"));
+  assert.ok(delLoopIdx > 0 && movLoopIdx > delLoopIdx, "DELETES loop must execute before MOVES loop");
+
+  // Execute the extracted atomic swap script under real /bin/sh with a GNU stat/sha256sum shim
+  const scriptBlockMatch = appSrc.match(/const applyScript = \[([\s\S]*?)\]\.join\("\\n"\);/);
+  assert.ok(scriptBlockMatch, "Could not locate applyScript block in app.js");
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "phx-atomic-swap-"));
+  try {
+    const binDir = path.join(tmpRoot, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    // Minimal GNU-compatible stat --printf and sha256sum -c shim using Node
+    fs.writeFileSync(
+      path.join(binDir, "stat"),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} -e 'const fs=require("fs");const args=process.argv.slice(1);const idx=args.indexOf("--");const p=idx>=0?args[idx+1]:args[args.length-1];const s=fs.statSync(p);process.stdout.write(s.size+"\\t"+Math.floor(s.mtimeMs/1000)+"\\t"+p+"\\n");' -- "$@"\n`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(binDir, "sha256sum"),
+      `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} -e 'const fs=require("fs"),c=require("crypto");const f=process.argv[process.argv.length-1];const lines=fs.readFileSync(f,"utf8").split(/\\r?\\n/).filter(Boolean);for(const l of lines){const m=l.match(/^([0-9a-f]{64})  (.+)$/);if(!m)process.exit(1);const h=c.createHash("sha256").update(fs.readFileSync(m[2])).digest("hex");if(h!==m[1])process.exit(1);}' "$@"\n`,
+      { mode: 0o755 }
+    );
+    const buildTestSwapSh = (appDir, stDir) => {
+      const rawArrayExpr = `[${scriptBlockMatch[1]}]`;
+      const lines = vm.runInNewContext(rawArrayExpr, {
+        shellQuote: (s) => `'${String(s).replace(/'/g, "'\\''")}'`,
+        stageDir: stDir,
+        pathGuards: "",
+      });
+      return lines.join("\n").replace("APP=/workspace/app", `APP='${appDir}'`);
+    };
+    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}` };
+
+    // Case 1: Preflight blocks directory in MOVES (exit 41) and leaves APP untouched
+    const app1 = path.join(tmpRoot, "app1");
+    const st1 = path.join(tmpRoot, "st1");
+    fs.mkdirSync(path.join(app1, "lib", "colliding"), { recursive: true });
+    fs.writeFileSync(path.join(app1, "lib", "keep.ex"), "v1");
+    fs.mkdirSync(path.join(st1, "files", "lib"), { recursive: true });
+    fs.writeFileSync(path.join(st1, "files", "lib", "keep.ex"), "v2");
+    fs.writeFileSync(path.join(st1, "files", "lib", "colliding"), "file");
+    fs.writeFileSync(path.join(st1, "SHA256SUMS"), "");
+    fs.writeFileSync(path.join(st1, "DELETES"), "");
+    fs.writeFileSync(path.join(st1, "MOVES"), "lib/keep.ex\nlib/colliding\n");
+    const r1 = spawnSync("/bin/sh", ["-c", buildTestSwapSh(app1, st1)], { env, encoding: "utf8" });
+    assert.equal(r1.status, 41, "Directory collision in MOVES must exit 41 in preflight");
+    assert.equal(fs.readFileSync(path.join(app1, "lib", "keep.ex"), "utf8"), "v1", "Preflight failure must leave existing files untouched");
+
+    // Case 2: Preflight blocks file parent collision NOT in DELETES (exit 42)
+    const app2 = path.join(tmpRoot, "app2");
+    const st2 = path.join(tmpRoot, "st2");
+    fs.mkdirSync(path.join(app2, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(app2, "lib", "foo"), "plain file");
+    fs.mkdirSync(path.join(st2, "files", "lib", "foo"), { recursive: true });
+    fs.writeFileSync(path.join(st2, "files", "lib", "foo", "bar.ex"), "child");
+    fs.writeFileSync(path.join(st2, "SHA256SUMS"), "");
+    fs.writeFileSync(path.join(st2, "DELETES"), "");
+    fs.writeFileSync(path.join(st2, "MOVES"), "lib/foo/bar.ex\n");
+    const r2 = spawnSync("/bin/sh", ["-c", buildTestSwapSh(app2, st2)], { env, encoding: "utf8" });
+    assert.equal(r2.status, 42, "Parent file collision not in DELETES must exit 42 in preflight");
+
+    // Case 3: DELETES before MOVES replaces file lib/foo with lib/foo/bar.ex, preserves +x, sets bin/+x, emits tabbed MTIME
+    const app3 = path.join(tmpRoot, "app3");
+    const st3 = path.join(tmpRoot, "st3");
+    fs.mkdirSync(path.join(app3, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(app3, "lib", "foo"), "old file");
+    fs.writeFileSync(path.join(app3, "custom.sh"), "#!/bin/sh\necho 1\n", { mode: 0o755 });
+    fs.mkdirSync(path.join(st3, "files", "lib", "foo"), { recursive: true });
+    fs.mkdirSync(path.join(st3, "files", "bin"), { recursive: true });
+    fs.writeFileSync(path.join(st3, "files", "lib", "foo", "bar.ex"), "hello\n", { mode: 0o644 });
+    fs.writeFileSync(path.join(st3, "files", "custom.sh"), "#!/bin/sh\necho 2\n", { mode: 0o644 });
+    fs.writeFileSync(path.join(st3, "files", "bin", "server"), "#!/bin/sh\n", { mode: 0o644 });
+    fs.writeFileSync(path.join(st3, "SHA256SUMS"), "");
+    fs.writeFileSync(path.join(st3, "DELETES"), "lib/foo\n");
+    fs.writeFileSync(path.join(st3, "MOVES"), "lib/foo/bar.ex\ncustom.sh\nbin/server\n");
+    const r3 = spawnSync("/bin/sh", ["-c", buildTestSwapSh(app3, st3)], { env, encoding: "utf8" });
+    assert.equal(r3.status, 0, `DELETES-before-MOVES swap must succeed: ${r3.stderr}`);
+    assert.ok(r3.stdout.includes("PHX_SYNC_OK"));
+    assert.equal(fs.readFileSync(path.join(app3, "lib", "foo", "bar.ex"), "utf8"), "hello\n");
+    assert.ok((fs.statSync(path.join(app3, "custom.sh")).mode & 0o111) !== 0, "Existing executable bit must be preserved");
+    assert.ok((fs.statSync(path.join(app3, "bin", "server")).mode & 0o111) !== 0, "bin/* must be marked executable");
+    const mtimeLines = r3.stdout.split(/\r?\n/).filter((l) => l.startsWith("MTIME\t"));
+    assert.equal(mtimeLines.length, 3, "Each moved file must emit a real tab-separated MTIME line");
+    assert.equal(mtimeLines[0].split("\t").length, 4, "MTIME line must have 4 tab-separated fields");
+    assert.equal(mtimeLines[0].split("\t")[3], "lib/foo/bar.ex");
+
+    // Case 4: Mid-swap failure triggers rollback restoring deleted, modified, and removing added files
+    const app4 = path.join(tmpRoot, "app4");
+    const st4 = path.join(tmpRoot, "st4");
+    fs.mkdirSync(path.join(app4, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(app4, "lib", "del.ex"), "original del");
+    fs.writeFileSync(path.join(app4, "lib", "mod.ex"), "original mod");
+    fs.mkdirSync(path.join(st4, "files", "lib"), { recursive: true });
+    fs.writeFileSync(path.join(st4, "files", "lib", "mod.ex"), "new mod");
+    fs.writeFileSync(path.join(st4, "files", "lib", "added.ex"), "new added");
+    // Missing lib/missing_stage.ex in $ST/files forces mv failure mid-loop after del.ex, mod.ex, added.ex
+    fs.writeFileSync(path.join(st4, "SHA256SUMS"), "");
+    fs.writeFileSync(path.join(st4, "DELETES"), "lib/del.ex\n");
+    fs.writeFileSync(path.join(st4, "MOVES"), "lib/mod.ex\nlib/added.ex\nlib/missing_stage.ex\n");
+    const r4 = spawnSync("/bin/sh", ["-c", buildTestSwapSh(app4, st4)], { env, encoding: "utf8" });
+    assert.notEqual(r4.status, 0, "Mid-swap failure must exit non-zero");
+    assert.equal(fs.readFileSync(path.join(app4, "lib", "del.ex"), "utf8"), "original del", "Rollback must restore deleted file");
+    assert.equal(fs.readFileSync(path.join(app4, "lib", "mod.ex"), "utf8"), "original mod", "Rollback must restore modified file");
+    assert.equal(fs.existsSync(path.join(app4, "lib", "added.ex")), false, "Rollback must remove newly added file");
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // LOW-3 bounded symlink-safe readFileBytes
+  assert.ok(appSrc.includes("MAX_SYNC_FILE_BYTES"), "app.js must enforce MAX_SYNC_FILE_BYTES before reading file into memory");
+  assert.ok(appSrc.includes('[ ! -L "$1" ] && [ -f "$1" ]'), "app.js readFileBytes must reject symlinks");
+
+  // B-H3 workspace_db runMigrations & B-H2 suppressedLocalWritePaths & B-M7/B-M8/B-M10/B-M11
+  assert.ok(wdbSrc.includes("function runMigrations("), "workspace_db.js must expose runMigrations");
+  assert.ok(appSrc.includes("wdb.runMigrations("), "app.js must use wdb.runMigrations instead of raw mix ecto.migrate");
+  assert.ok(!appSrc.includes('execInVm("cd /workspace/app && mix ecto.migrate")'), "app.js must not run unconfigured inline mix ecto.migrate");
+  assert.ok(appSrc.includes("suppressedLocalWritePaths"), "app.js must buffer local write notifications during remote apply");
+  assert.ok(appSrc.includes("queuedPhoenixRestart"), "app.js must coalesce duplicate queued Phoenix restarts");
+  assert.ok(appSrc.includes('phoenixServerState === "ready"'), "app.js must check phoenixServerState before recompile probe");
+  assert.ok(appSrc.includes("r.status === 502 || r.status === 503"), "app.js must treat 502/503 as server-not-ready");
+  assert.ok(!agentSrc.includes("await onTurnEnd()"), "agent.js must fire-and-forget onTurnEnd without blocking turn completion");
+  assert.ok(appSrc.includes("myGen !== bootGen || myTurnId !== agentTurnSeq"), "app.js onTurnEnd must guard bootGen and agentTurnSeq");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

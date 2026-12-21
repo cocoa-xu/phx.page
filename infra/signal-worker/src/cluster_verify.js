@@ -12,7 +12,11 @@ export const ML_DSA_87_SIG_BYTES = 4627;
 
 export const VALID_NODE_ROLES = Object.freeze(["control", "web", "db", "worker"]);
 export const VALID_VARIANTS = Object.freeze(["blue", "green", "canary", "primary"]);
-export const VALID_NODE_SLOTS = Object.freeze(["blue", "green", "canary"]);
+export const TAG_RE = /^[a-z][a-z0-9-]{0,23}$/;
+export const BUILTIN_TAGS = Object.freeze(["blue", "green", "canary"]);
+export const RESERVED_TAGS = Object.freeze(new Set(["primary", "all", "none", "default", "constructor", "prototype"]));
+export const isValidTag = (t) => typeof t === "string" && TAG_RE.test(t) && !RESERVED_TAGS.has(t);
+export const VALID_NODE_SLOTS = BUILTIN_TAGS;
 export const VALID_ROUTING_MODES = Object.freeze(["blue-green", "ab-weighted", "manual-pin"]);
 
 export const CLUSTER_ID_RE = /^[a-z2-7]{26}$/;
@@ -47,6 +51,7 @@ const DOM_NODE_CERT = utf8Enc.encode("phx-node-cert-v1\0");
 const DOM_CHALLENGE = utf8Enc.encode("phx-challenge-v1\0");
 const DOM_REVLIST = utf8Enc.encode("phx-revlist-v1\0");
 const DOM_ROUTE_POLICY = utf8Enc.encode("phx-route-policy-v1\0");
+export const DOM_TAG_CODE_REBASE = utf8Enc.encode("phx.page/tag-code-rebase/v1\0");
 const DOM_VIEWER_KEY_POLICY = utf8Enc.encode("phx-viewer-key-v1\0");
 const DOM_ENROLL_OPEN = utf8Enc.encode("phx-cluster-enroll-open-v1\0");
 
@@ -111,6 +116,25 @@ const VIEWER_KEY_POLICY_PAYLOAD_KEYS = Object.freeze([
   "v",
   "viewerKnockHash",
 ]);
+
+const TAG_REBASE_PAYLOAD_KEYS = Object.freeze([
+  "clusterId",
+  "controllerNodeId",
+  "expiresAtMs",
+  "issuedAtMs",
+  "rebaseEpoch",
+  "rootPubKeyB64",
+  "sourceCodeEpoch",
+  "sourceCodeHash",
+  "sourceTag",
+  "targetCodeEpoch",
+  "targetTag",
+  "v",
+]);
+
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const TAG_REBASE_MAX_TTL_MS = 600_000;
+const TAG_REBASE_CLOCK_SKEW_MS = 120_000;
 
 // ----------------------------------------------------------------------------
 // Internal Helpers
@@ -189,6 +213,10 @@ function validateAllowedPorts(ports) {
   return { ok: true };
 }
 
+function isValidActiveVariantOrTag(v) {
+  return isValidTag(v) || v === "primary";
+}
+
 function validateWeights(weights) {
   if (!isPlainObject(weights)) {
     return { ok: false, error: "Routing weights must be a plain object" };
@@ -197,9 +225,12 @@ function validateWeights(weights) {
   if (entries.length === 0) {
     return { ok: false, error: "Routing weights must not be empty" };
   }
+  if (entries.length > MAX_NODE_SLOTS) {
+    return { ok: false, error: "Routing weights exceed maximum entry limit" };
+  }
   let total = 0;
   for (const [variant, weight] of entries) {
-    if (!VALID_VARIANTS.includes(variant)) {
+    if (!isValidActiveVariantOrTag(variant)) {
       return { ok: false, error: "Routing weights contain an unsupported variant" };
     }
     if (!Number.isInteger(weight) || weight < 0 || weight > 100) {
@@ -225,7 +256,7 @@ function validateNodeSlots(nodeSlots) {
     if (!NODE_ID_RE.test(nodeId)) {
       return { ok: false, error: "Routing nodeSlots contains an invalid nodeId" };
     }
-    if (typeof slot !== "string" || !VALID_NODE_SLOTS.includes(slot)) {
+    if (!isValidTag(slot)) {
       return { ok: false, error: "Routing nodeSlots contains an unsupported slot" };
     }
   }
@@ -768,7 +799,7 @@ export function verifyRoutingPolicy(
   if (!VALID_ROUTING_MODES.includes(p.mode)) {
     return { ok: false, error: "Invalid routing policy mode" };
   }
-  if (!VALID_VARIANTS.includes(p.activeVariant)) {
+  if (!isValidActiveVariantOrTag(p.activeVariant)) {
     return { ok: false, error: "Invalid routing policy activeVariant" };
   }
   const weightsCheck = validateWeights(p.weights);
@@ -813,6 +844,124 @@ export function verifyRoutingPolicy(
   }
 
   return { ok: true, payload: p, rootPubKey };
+}
+
+export function verifyTagRebaseCmd(
+  payload,
+  sigBytes,
+  {
+    expectedClusterId,
+    expectedRootPubHash,
+    minRebaseEpoch = 0,
+    nowMs = Date.now(),
+    maxSkewMs = TAG_REBASE_CLOCK_SKEW_MS,
+    allowExpired = false,
+  } = {}
+) {
+  if (!isPlainObject(payload)) {
+    return { ok: false, error: "Malformed tag rebase command payload" };
+  }
+  let sigArr;
+  try {
+    sigArr = toUint8Array(sigBytes);
+  } catch {
+    return { ok: false, error: "Invalid tag rebase signature bytes" };
+  }
+  if (typeof expectedClusterId !== "string" || !CLUSTER_ID_RE.test(expectedClusterId)) {
+    return { ok: false, error: "Invalid expectedClusterId" };
+  }
+  if (typeof expectedRootPubHash !== "string" || !SHA512_HEX_RE.test(expectedRootPubHash.toLowerCase())) {
+    return { ok: false, error: "Invalid expectedRootPubHash" };
+  }
+  if (!Number.isSafeInteger(minRebaseEpoch) || minRebaseEpoch < 0) {
+    return { ok: false, error: "Invalid minRebaseEpoch" };
+  }
+  if (!Number.isSafeInteger(nowMs) || nowMs <= 0) {
+    return { ok: false, error: "Invalid verification timestamp" };
+  }
+  if (!Number.isFinite(maxSkewMs) || maxSkewMs < 0) {
+    return { ok: false, error: "Invalid maxSkewMs" };
+  }
+
+  const p = payload;
+  if (!hasExactKeys(p, TAG_REBASE_PAYLOAD_KEYS)) {
+    return { ok: false, error: "Tag rebase payload has unexpected or missing fields" };
+  }
+  if (p.v !== 1) {
+    return { ok: false, error: "Unsupported tag rebase version" };
+  }
+  if (p.clusterId !== expectedClusterId) {
+    return { ok: false, error: "Tag rebase clusterId mismatch" };
+  }
+  if (!isValidTag(p.targetTag) || !isValidTag(p.sourceTag) || p.targetTag === p.sourceTag) {
+    return { ok: false, error: "Invalid targetTag or sourceTag" };
+  }
+  if (typeof p.sourceCodeHash !== "string" || !SHA256_HEX_RE.test(p.sourceCodeHash)) {
+    return { ok: false, error: "Invalid sourceCodeHash" };
+  }
+  if (!Number.isSafeInteger(p.sourceCodeEpoch) || p.sourceCodeEpoch < 0) {
+    return { ok: false, error: "Invalid sourceCodeEpoch" };
+  }
+  if (!Number.isSafeInteger(p.rebaseEpoch) || p.rebaseEpoch < 1) {
+    return { ok: false, error: "Invalid rebaseEpoch" };
+  }
+  if (p.rebaseEpoch <= minRebaseEpoch) {
+    return { ok: false, error: "Tag rebase epoch replay rejected" };
+  }
+  if (!Number.isSafeInteger(p.targetCodeEpoch) || p.targetCodeEpoch < 1) {
+    return { ok: false, error: "Invalid targetCodeEpoch" };
+  }
+  if (typeof p.controllerNodeId !== "string" || !NODE_ID_RE.test(p.controllerNodeId)) {
+    return { ok: false, error: "Invalid controllerNodeId" };
+  }
+  if (!Number.isSafeInteger(p.issuedAtMs) || p.issuedAtMs <= 0) {
+    return { ok: false, error: "Invalid issuedAtMs" };
+  }
+  if (!Number.isSafeInteger(p.expiresAtMs) || p.expiresAtMs <= p.issuedAtMs) {
+    return { ok: false, error: "Invalid expiresAtMs" };
+  }
+  if (p.expiresAtMs - p.issuedAtMs > TAG_REBASE_MAX_TTL_MS) {
+    return { ok: false, error: "Tag rebase validity window exceeds maximum" };
+  }
+  const isExpired = nowMs > p.expiresAtMs + maxSkewMs;
+  const isFuture = p.issuedAtMs > nowMs + maxSkewMs;
+  if (!allowExpired) {
+    if (isExpired) {
+      return { ok: false, error: "Tag rebase command expired" };
+    }
+    if (isFuture) {
+      return { ok: false, error: "Tag rebase command timestamp is too far in the future" };
+    }
+  }
+
+  let rootPubKey;
+  try {
+    rootPubKey = base64UrlToBytes(p.rootPubKeyB64);
+  } catch {
+    return { ok: false, error: "Malformed tag rebase root public key encoding" };
+  }
+  if (rootPubKey.length !== ML_DSA_87_PUB_BYTES || sigArr.length !== ML_DSA_87_SIG_BYTES) {
+    return { ok: false, error: "Invalid ML-DSA-87 key or signature length" };
+  }
+  if (deriveClusterId(rootPubKey) !== expectedClusterId) {
+    return { ok: false, error: "Tag rebase root public key does not derive expectedClusterId" };
+  }
+  const actualHashBytes = sha512(rootPubKey);
+  const expectedHashBytes = hexToBytes(expectedRootPubHash.toLowerCase());
+  if (!constantTimeEqualBytes(actualHashBytes, expectedHashBytes)) {
+    return { ok: false, error: "Tag rebase root public key hash mismatch" };
+  }
+
+  let signingInput;
+  try {
+    signingInput = concatBytes(DOM_TAG_CODE_REBASE, utf8Enc.encode(jcsStringify(p)));
+  } catch {
+    return { ok: false, error: "Tag rebase payload failed canonical serialization" };
+  }
+  if (!mlDsaVerifySafe(sigArr, signingInput, rootPubKey)) {
+    return { ok: false, error: "Tag rebase ML-DSA-87 signature verification failed" };
+  }
+  return { ok: true, payload: p, rootPubKey, signingInput, expired: Boolean(isExpired || isFuture) };
 }
 
 export function verifyViewerKeyPolicy(
@@ -988,11 +1137,11 @@ export function getEffectiveNodeVariant(node, policy) {
   const nodeId = typeof node?.nodeId === "string" ? node.nodeId : "";
   if (slots && nodeId && Object.prototype.hasOwnProperty.call(slots, nodeId)) {
     const slot = slots[nodeId];
-    if (typeof slot === "string" && VALID_NODE_SLOTS.includes(slot)) {
+    if (isValidTag(slot)) {
       return slot;
     }
   }
-  return typeof node?.variant === "string" && VALID_VARIANTS.includes(node.variant)
+  return typeof node?.variant === "string" && isValidActiveVariantOrTag(node.variant)
     ? node.variant
     : "primary";
 }
@@ -1034,7 +1183,7 @@ export function selectRouteTarget(
     list.push(n);
   }
 
-  if (typeof requestedVariant === "string" && VALID_VARIANTS.includes(requestedVariant)) {
+  if (typeof requestedVariant === "string" && isValidActiveVariantOrTag(requestedVariant)) {
     const reqNodes = byVariant.get(requestedVariant);
     if (reqNodes && reqNodes.length > 0) {
       return pickLeastLoadedNode(reqNodes, seedStr);
@@ -1052,7 +1201,7 @@ export function selectRouteTarget(
   }
 
   if (mode === "blue-green") {
-    const active = VALID_VARIANTS.includes(p.activeVariant) ? p.activeVariant : "blue";
+    const active = isValidActiveVariantOrTag(p.activeVariant) ? p.activeVariant : "blue";
     const activeNodes = byVariant.get(active);
     if (activeNodes && activeNodes.length > 0) {
       return pickLeastLoadedNode(activeNodes, seedStr);

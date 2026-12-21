@@ -10183,6 +10183,37 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     return runExclusive("importExternalProject", () => _importExternalProjectInternal(opts));
   }
 
+  async function _runMigrationsInternal({ onOutput = null } = {}) {
+    assertNotDisposed("runMigrations");
+    const outChunks = [];
+    const forwardOutput = (chunk) => {
+      if (typeof chunk === "string" && chunk) {
+        outChunks.push(chunk);
+        try {
+          onOutput?.(chunk);
+        } catch {}
+      }
+    };
+    const migRes = await runStreamingShell(
+      `
+        set -e
+        ${buildMixEnvHeader(activeProject)}
+        mix ecto.migrate
+      `,
+      { cwd: WORKSPACE_APP_DIR, onOutput: forwardOutput }
+    );
+    const output = outChunks.join("") || [migRes.stdout, migRes.stderr].filter(Boolean).join("\n");
+    return {
+      ok: migRes.code === 0,
+      exitCode: migRes.code,
+      output,
+    };
+  }
+
+  function runMigrations(opts = {}) {
+    return runExclusive("runMigrations", () => _runMigrationsInternal(opts));
+  }
+
   function restartPhoenix(opts = {}) {
     return runExclusive("restartPhoenix", () => _restartPhoenixInternal(opts));
   }
@@ -10243,6 +10274,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     deleteDatabase,
     startPostgres,
     stopPostgres,
+    runMigrations,
     restartPhoenix,
     dispose,
     destroy,

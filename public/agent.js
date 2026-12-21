@@ -745,6 +745,7 @@ export async function runAgentTurn({
   systemPrompt = SYSTEM_PROMPT,
   signal = null,
   onEvent = () => {},
+  onTurnEnd = null,
 }) {
   throwIfAborted(signal);
   const stepLimit =
@@ -1007,6 +1008,7 @@ export async function runAgentTurn({
 
   const formatLabel = API_FORMATS[resolvedFormat].label;
 
+  try {
   // -------------------------------------------------------------------------
   // 1. Anthropic Messages API (`anthropic_messages`)
   // -------------------------------------------------------------------------
@@ -1460,6 +1462,14 @@ export async function runAgentTurn({
   }
   onEvent({ type: "assistant", text: MAX_STEP_LIMIT_MESSAGE });
   return MAX_STEP_LIMIT_MESSAGE;
+  } finally {
+    flushLspWrites();
+    if (typeof onTurnEnd === "function") {
+      Promise.resolve()
+        .then(() => onTurnEnd())
+        .catch(() => {});
+    }
+  }
 }
 
 export const runAgentLoop = runAgentTurn;

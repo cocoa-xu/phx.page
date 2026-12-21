@@ -2043,6 +2043,54 @@ body.stage-fullscreen .workbench {
   background: rgba(255, 255, 255, 0.1);
   color: #ffffff;
 }
+.ed-tab.has-conflict,
+.dock-tab.has-conflict {
+  box-shadow: inset 0 -2px 0 rgba(245, 165, 36, 0.85);
+}
+.ed-tab.has-conflict .ed-tab-name,
+.dock-tab.has-conflict .dock-tab-title {
+  color: #f8c667;
+}
+.tree-file.has-conflict {
+  color: #f8c667;
+  box-shadow: inset 2px 0 0 rgba(245, 165, 36, 0.85);
+}
+.ed-sync-conflict-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 10px;
+  background: rgba(245, 165, 36, 0.12);
+  border-bottom: 1px solid rgba(245, 165, 36, 0.34);
+  color: #f8c667;
+  font-size: 11.5px;
+  line-height: 1.35;
+  flex-shrink: 0;
+  min-width: 0;
+}
+.ed-sync-conflict-text {
+  font-weight: 500;
+  min-width: 0;
+  flex: 1 1 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ed-sync-conflict-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+.ed-sync-conflict-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 1;
+}
 
 .ed-group-actions {
   display: flex;
@@ -6744,6 +6792,40 @@ body.stage-fullscreen .stage-fs-btn:hover {
   padding: 0 8px !important;
   font-size: 11px !important;
 }
+.cc-flow-pool-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.cc-sync-from-btn,
+.cc-sync-retry-btn {
+  height: 24px !important;
+  padding: 0 9px !important;
+  font-size: 11px !important;
+  line-height: 1;
+  white-space: nowrap;
+}
+.cc-sync-from-btn {
+  border-color: rgba(245, 165, 36, 0.44);
+  background: rgba(245, 165, 36, 0.14);
+  color: #f8c667;
+}
+.cc-sync-from-btn:hover:not(:disabled) {
+  border-color: rgba(245, 165, 36, 0.65);
+  background: rgba(245, 165, 36, 0.24);
+  color: #ffe2a8;
+}
+.cc-sync-retry-btn {
+  border-color: rgba(255, 97, 102, 0.44);
+  background: rgba(255, 97, 102, 0.14);
+  color: #ff999c;
+}
+.cc-sync-retry-btn:hover:not(:disabled) {
+  border-color: rgba(255, 97, 102, 0.68);
+  background: rgba(255, 97, 102, 0.24);
+  color: #ffc5c7;
+}
 .cc-flow-chips {
   display: flex;
   align-items: center;
@@ -6854,6 +6936,52 @@ body.stage-fullscreen .stage-fs-btn:hover {
   background: rgba(245, 165, 36, 0.12);
   color: #f8c667;
   white-space: nowrap;
+}
+.cc-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+.cc-sync-pill.is-live {
+  border-color: rgba(69, 212, 131, 0.42);
+  background: rgba(69, 212, 131, 0.13);
+  color: #8ee6b4;
+}
+.cc-sync-pill.is-synced {
+  border-color: rgba(82, 168, 255, 0.42);
+  background: rgba(82, 168, 255, 0.13);
+  color: #8cc9ff;
+}
+.cc-sync-pill.is-staged {
+  border-color: rgba(167, 139, 250, 0.44);
+  background: rgba(167, 139, 250, 0.14);
+  color: #c4b5fd;
+}
+.cc-sync-pill.is-stale {
+  border-color: rgba(245, 165, 36, 0.44);
+  background: rgba(245, 165, 36, 0.13);
+  color: #f8c667;
+}
+.cc-sync-pill.is-syncing {
+  border-color: rgba(148, 163, 184, 0.36);
+  background: rgba(148, 163, 184, 0.1);
+  color: #cbd5e1;
+}
+.cc-sync-pill.is-error {
+  border-color: rgba(255, 97, 102, 0.46);
+  background: rgba(255, 97, 102, 0.14);
+  color: #ff999c;
 }
 .cc-pg-cohost-note {
   margin-top: 2px;
@@ -8388,6 +8516,9 @@ body.mobile-mode .cc-node-meta .cc-var-badge,
 body.mobile-mode .cc-node-meta .cc-mesh-pill,
 body.mobile-mode .cc-node-meta .cc-pg-pill,
 body.mobile-mode .cc-node-meta .cc-stale-pill,
+body.mobile-mode .cc-node-meta .cc-sync-pill,
+body.mobile-mode .cc-node-head .cc-sync-pill,
+body.mobile-mode .cc-flow-pool-title-group .cc-sync-pill,
 body.mobile-mode .cc-node-meta .cc-traffic-pill {
   box-sizing: border-box;
   display: inline-flex;
@@ -10006,8 +10137,25 @@ body.mobile-mode .cc-node-meta .cc-var-badge,
 body.mobile-mode .cc-node-meta .cc-mesh-pill,
 body.mobile-mode .cc-node-meta .cc-pg-pill,
 body.mobile-mode .cc-node-meta .cc-stale-pill,
+body.mobile-mode .cc-node-meta .cc-sync-pill,
+body.mobile-mode .cc-node-head .cc-sync-pill,
+body.mobile-mode .cc-flow-pool-title-group .cc-sync-pill,
 body.mobile-mode .cc-node-meta .cc-traffic-pill {
   padding: 0 8px;
+}
+
+body.mobile-mode .cc-sync-from-btn,
+body.mobile-mode .cc-sync-retry-btn,
+body.mobile-mode .ed-sync-conflict-btn {
+  height: var(--m-ctrl-xs) !important;
+  min-height: var(--m-ctrl-xs) !important;
+  padding: 0 10px !important;
+  font-size: 11.5px !important;
+}
+
+body.mobile-mode .ed-sync-conflict-banner {
+  padding: 8px 10px;
+  gap: 8px;
 }
 
 body.mobile-mode .cdd-custom-row {

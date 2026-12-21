@@ -43,6 +43,17 @@ import {
   createPreviewHistory,
 } from "./preview_nav.js";
 import {
+  MAX_SYNC_FILE_BYTES,
+  isSyncablePath,
+  validateBatch,
+  classifyPostApply,
+  shouldMigrate,
+  buildManifestScanCommand,
+  parseManifestScanOutput,
+  buildGuestPathGuardSh as buildCodeSyncGuestPathGuardSh,
+  applyOpfsGuardAfterCodeSync,
+} from "./cluster_code_sync.js";
+import {
   createSha256,
   getCachedSnapPath,
   writeCachedSnap,
@@ -544,6 +555,51 @@ let manifest = null;
 let activeMount = null;
 let activeMountInfo = null; // { name, readOnly }
 let bootGen = 0;
+let workspaceMutationChain = Promise.resolve();
+const codeSyncHashCache = new Map();
+let applyingRemoteCodeSync = 0;
+const suppressedLocalWritePaths = new Set();
+
+function runWorkspaceExclusive(kind, fn) {
+  const run = workspaceMutationChain.then(
+    () => fn(kind),
+    () => fn(kind)
+  );
+  workspaceMutationChain = run.catch(() => {});
+  return run;
+}
+
+function evictCodeSyncCacheAndNotify(paths, { isDir = false } = {}) {
+  const list = Array.isArray(paths) ? paths : [paths];
+  const syncableChanged = [];
+  for (const raw of list) {
+    const clean = normalizeWorkspaceRel(raw);
+    if (!clean || clean === "mnt" || clean.startsWith("mnt/")) continue;
+    if (isDir) {
+      const prefix = `${clean}/`;
+      for (const k of Array.from(codeSyncHashCache.keys())) {
+        if (k === clean || k.startsWith(prefix)) {
+          codeSyncHashCache.delete(k);
+        }
+      }
+      syncableChanged.push(clean);
+    } else {
+      codeSyncHashCache.delete(clean);
+      if (isSyncablePath(clean)) {
+        syncableChanged.push(clean);
+      }
+    }
+  }
+  if (syncableChanged.length > 0) {
+    if (applyingRemoteCodeSync > 0) {
+      for (const p of syncableChanged) {
+        suppressedLocalWritePaths.add(p);
+      }
+      return;
+    }
+    clusterManagerInstance?.notifyLocalCodeChange?.(syncableChanged);
+  }
+}
 let currentOpfsWorkspaceTask = Promise.resolve();
 let currentOpfsWorkspaceGen = 0;
 let currentOpfsInitOnlyPromise = Promise.resolve();
@@ -638,6 +694,8 @@ function handleOpfsLockExternallyStolen() {
   closeDbConfirmModal({ restoreFocus: false });
   closeTransientWorkstationModals();
   clearCachedDbConfigSnippet();
+  codeSyncHashCache.clear();
+  suppressedLocalWritePaths.clear();
   bootGen++;
   if (bootAbortController) {
     try { bootAbortController.abort(); } catch {}
@@ -6504,6 +6562,11 @@ const vmFileOps = {
         maybeCheckStoragePressureBeforeSync();
         workspaceDbInstance?.scheduleSyncToOpfs([cleanRel]);
       }
+      const notifyCodeSync =
+        options?.notifyCodeSync !== undefined ? Boolean(options.notifyCodeSync) : true;
+      if (notifyCodeSync && !abs.startsWith("/mnt/local") && myGen === bootGen) {
+        evictCodeSyncCacheAndNotify([cleanRel]);
+      }
       return { ok: true, path: cleanRel, bytes: bytes.byteLength };
     };
 
@@ -6603,6 +6666,7 @@ const vmFileOps = {
     }
     if (!abs.startsWith("/mnt/local") && myGen === bootGen) {
       workspaceDbInstance?.scheduleSyncToOpfs([cleanRel]);
+      evictCodeSyncCacheAndNotify([cleanRel], { isDir: true });
     }
     await refreshFileTree({ defaultOpen: null });
     setSaveMetric(`Created folder ${cleanRel}`, "ok");
@@ -6651,6 +6715,13 @@ const vmFileOps = {
             ...(dstInWorkspace ? [cleanNew] : []),
           ];
       workspaceDbInstance?.scheduleSyncToOpfs(syncPaths);
+      evictCodeSyncCacheAndNotify(
+        [
+          ...(srcInWorkspace ? [cleanOld] : []),
+          ...(dstInWorkspace ? [cleanNew] : []),
+        ],
+        { isDir }
+      );
     }
     await refreshFileTree({ defaultOpen: null });
     if (isMixConfigPath(cleanOld) || isMixConfigPath(cleanNew)) {
@@ -6701,6 +6772,7 @@ const vmFileOps = {
     workbenchInstance?.handleDeletedPath(cleanRel, isDir);
     if (!abs.startsWith("/mnt/local") && myGen === bootGen) {
       workspaceDbInstance?.scheduleSyncToOpfs(isDir ? null : [cleanRel]);
+      evictCodeSyncCacheAndNotify([cleanRel], { isDir });
     }
     await refreshFileTree({ defaultOpen: null });
     if (isMixConfigPath(cleanRel)) {
@@ -6891,6 +6963,7 @@ const vmFileOps = {
     if (opfsPaths.length > 0 && myGen === bootGen) {
       maybeCheckStoragePressureBeforeSync();
       workspaceDbInstance?.scheduleSyncToOpfs(opfsPaths);
+      evictCodeSyncCacheAndNotify(opfsPaths);
       void onRealUserPersistAction();
     }
 
@@ -7472,6 +7545,8 @@ async function handleIncomingOpfsHandoff(requesterId, fromClientId = null) {
     closeDbConfirmModal({ restoreFocus: false });
     closeTransientWorkstationModals();
     clearCachedDbConfigSnippet();
+    codeSyncHashCache.clear();
+    suppressedLocalWritePaths.clear();
 
     const myHandoffGen = ++bootGen;
     if (bootAbortController) {
@@ -7815,9 +7890,13 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   }
   bootAbortController = new AbortController();
   const bootSignal = bootAbortController.signal;
+  codeSyncHashCache.clear();
+  suppressedLocalWritePaths.clear();
   const myGen = ++bootGen;
 
   phoenixRestartInFlightGen = 0;
+  queuedPhoenixRestart = null;
+  phoenixServerState = "starting";
   templateSwitchInFlightGen = 0;
   dbActionInFlightGen = 0;
   pgActionInFlightGen = 0;
@@ -8656,6 +8735,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         initRes = await wdb.initOpfsWorkspace();
         if (myGen === bootGen && vm === nextVm) {
           opfsWorkspaceInitDone = true;
+          void execInVm("rm -rf -- /workspace/.phx_sync_stage").catch(() => {});
           if (activeVmState && activeVmState.vm === nextVm) {
             activeVmState.initDone = true;
           }
@@ -8834,6 +8914,9 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         ) {
           void ensureDatabaseViewerMounted(true).catch(() => {});
         }
+      }
+      if (myGen === bootGen && vm === nextVm) {
+        void clusterManagerInstance?.flushLocalCodeSync?.({ rescan: true })?.catch?.(() => {});
       }
       } finally {
         // Safety net: never leave the preview parked on about:blank if a post-init step throws
@@ -9183,7 +9266,25 @@ if (projectMenuDropdownEl) {
 // ---- mix.exs Change Banner & Phoenix Server Restart ----
 
 let phoenixRestartInFlightGen = 0;
+let queuedPhoenixRestart = null;
+let phoenixServerState = "starting";
 let streamLogLineBuf = "";
+
+function disablePhoenixRestartButtons(fetchDeps = false) {
+  if (btnMixInstallRestart) {
+    btnMixInstallRestart.disabled = true;
+    btnMixInstallRestart.textContent = fetchDeps ? "Installing..." : "Restarting...";
+  }
+  if (btnRestartServer) {
+    btnRestartServer.disabled = true;
+    (btnRestartServerLabel || btnRestartServer).textContent = "Restarting...";
+    btnRestartServer.setAttribute("aria-label", "Restarting Phoenix server");
+  }
+  if (btnMpRestartPhoenix) {
+    btnMpRestartPhoenix.disabled = true;
+    btnMpRestartPhoenix.textContent = "Restarting...";
+  }
+}
 
 function resetPhoenixRestartButtons() {
   if (btnMixInstallRestart) {
@@ -9721,6 +9822,9 @@ function revealPreviewAfterRestart({ isError = false } = {}) {
 }
 
 function handlePhoenixServerState(state, detail = "", meta = null) {
+  if (typeof state === "string" && state) {
+    phoenixServerState = state;
+  }
   if (state === "restarting" || state === "fetching_deps" || state === "compiling" || state === "starting") {
     advancePreviewBusyPlanForState(state, detail, meta);
   } else if (state === "ready") {
@@ -9774,8 +9878,9 @@ function afterPhoenixServerReload(ok, errMsg = "", nifHint = null) {
   }
 }
 
-async function restartPhoenixServer({
+async function restartPhoenixServerUnlocked({
   fetchDeps = false,
+  runMigrations = false,
   needCompile = false,
   skipStop = false,
   openLogs = fetchDeps,
@@ -9793,19 +9898,7 @@ async function restartPhoenixServer({
   }
   if (!vm || myGen !== bootGen || phoenixRestartInFlightGen === myGen) return { ok: false };
   phoenixRestartInFlightGen = myGen;
-  if (btnMixInstallRestart) {
-    btnMixInstallRestart.disabled = true;
-    btnMixInstallRestart.textContent = fetchDeps ? "Installing..." : "Restarting...";
-  }
-  if (btnRestartServer) {
-    btnRestartServer.disabled = true;
-    (btnRestartServerLabel || btnRestartServer).textContent = "Restarting...";
-    btnRestartServer.setAttribute("aria-label", "Restarting Phoenix server");
-  }
-  if (btnMpRestartPhoenix) {
-    btnMpRestartPhoenix.disabled = true;
-    btnMpRestartPhoenix.textContent = "Restarting...";
-  }
+  disablePhoenixRestartButtons(fetchDeps);
   if (openLogs) {
     focusLogsPanel();
   }
@@ -9834,6 +9927,7 @@ async function restartPhoenixServer({
     if (myGen !== bootGen) return { ok: false };
     const res = await wdb.restartPhoenix({
       fetchDeps,
+      runMigrations: Boolean(runMigrations),
       needCompile: Boolean(needCompile || fetchDeps),
       skipStop: Boolean(skipStop),
       onOutput: (chunk) => appendStreamingVmLog(chunk),
@@ -9860,9 +9954,57 @@ async function restartPhoenixServer({
   } finally {
     if (phoenixRestartInFlightGen === myGen) {
       phoenixRestartInFlightGen = 0;
-      resetPhoenixRestartButtons();
+      if (!queuedPhoenixRestart) {
+        resetPhoenixRestartButtons();
+      }
     }
   }
+}
+
+function restartPhoenixServer(opts = {}) {
+  const reqBootGen = bootGen;
+  if (queuedPhoenixRestart && queuedPhoenixRestart.reqBootGen === reqBootGen) {
+    queuedPhoenixRestart.opts.fetchDeps = Boolean(queuedPhoenixRestart.opts.fetchDeps || opts.fetchDeps);
+    queuedPhoenixRestart.opts.runMigrations = Boolean(
+      queuedPhoenixRestart.opts.runMigrations || opts.runMigrations
+    );
+    queuedPhoenixRestart.opts.needCompile = Boolean(
+      queuedPhoenixRestart.opts.needCompile || opts.needCompile
+    );
+    queuedPhoenixRestart.opts.openLogs = Boolean(queuedPhoenixRestart.opts.openLogs || opts.openLogs);
+    queuedPhoenixRestart.opts.skipStop = Boolean(queuedPhoenixRestart.opts.skipStop && opts.skipStop);
+    queuedPhoenixRestart.opts.skipWaitWorkspaceInit = Boolean(
+      queuedPhoenixRestart.opts.skipWaitWorkspaceInit && opts.skipWaitWorkspaceInit
+    );
+    if (opts.reason && !queuedPhoenixRestart.opts.reason) {
+      queuedPhoenixRestart.opts.reason = opts.reason;
+    }
+    disablePhoenixRestartButtons(queuedPhoenixRestart.opts.fetchDeps);
+    return queuedPhoenixRestart.promise;
+  }
+  const mergedOpts = { ...opts };
+  disablePhoenixRestartButtons(Boolean(mergedOpts.fetchDeps));
+  const entry = { opts: mergedOpts, reqBootGen, promise: null };
+  queuedPhoenixRestart = entry;
+  entry.promise = runWorkspaceExclusive("phoenix_restart", async () => {
+    if (queuedPhoenixRestart === entry) {
+      queuedPhoenixRestart = null;
+    }
+    if (bootGen !== reqBootGen) {
+      if (!queuedPhoenixRestart && phoenixRestartInFlightGen === 0) {
+        resetPhoenixRestartButtons();
+      }
+      return { ok: false, aborted: true };
+    }
+    try {
+      return await restartPhoenixServerUnlocked(entry.opts);
+    } finally {
+      if (!queuedPhoenixRestart && phoenixRestartInFlightGen === 0) {
+        resetPhoenixRestartButtons();
+      }
+    }
+  });
+  return entry.promise;
 }
 
 btnMixInstallRestart?.addEventListener("click", () => {
@@ -12456,6 +12598,10 @@ async function sendAgentPrompt() {
       fetchHexDocs: exportMod.fetchHexDocsLlmsTxt,
       vmFileOps: guardedVmFileOps,
       signal: turnController.signal,
+      onTurnEnd: () => {
+        if (myGen !== bootGen || myTurnId !== agentTurnSeq) return;
+        void clusterManagerInstance?.flushLocalCodeSync?.({ rescan: true })?.catch?.(() => {});
+      },
       onEvent: (ev) => {
         if (myGen !== bootGen || myTurnId !== agentTurnSeq) return;
         if (ev.type === "status") {
@@ -14727,6 +14873,8 @@ window.addEventListener("pagehide", (ev) => {
   clusterManagerInstance?.disconnectCluster();
   if (ev.persisted && (opfsLockOwned || isPersistentOpfsActive())) {
     opfsReleasedOnPagehide = true;
+    codeSyncHashCache.clear();
+    suppressedLocalWritePaths.clear();
     bootGen++;
     if (bootAbortController) {
       try { bootAbortController.abort(); } catch {}
@@ -15058,45 +15206,50 @@ async function drainClusterSlotEnvQueue() {
       clusterSlotEnvPending = false;
       const desired = clusterSlotEnvDesired;
 
-      try {
-        await waitForOpfsWorkspaceReady(myGen);
-        if (myGen !== bootGen || !vm || clusterPgSyncInFlight || clusterPgSyncPending) {
-          clusterSlotEnvPending = true;
-          break;
-        }
-        const wdb = await getWorkspaceDb(myGen, vm);
-        if (myGen !== bootGen || !vm || clusterPgSyncInFlight || clusterPgSyncPending) {
-          clusterSlotEnvPending = true;
-          break;
-        }
+      const shouldBreak = await runWorkspaceExclusive("slot_env_drain", async () => {
+        try {
+          await waitForOpfsWorkspaceReady(myGen);
+          if (myGen !== bootGen || !vm || clusterPgSyncInFlight || clusterPgSyncPending) {
+            clusterSlotEnvPending = true;
+            return true;
+          }
+          const wdb = await getWorkspaceDb(myGen, vm);
+          if (myGen !== bootGen || !vm || clusterPgSyncInFlight || clusterPgSyncPending) {
+            clusterSlotEnvPending = true;
+            return true;
+          }
 
-        const res = await wdb.setClusterCustomEnv(desired?.env || {}, {
-          slot: typeof desired?.slot === "string" ? desired.slot : undefined,
-          restartIfChanged: true,
-          onOutput: (chunk) => appendStreamingVmLog(chunk),
-        });
-        flushStreamingVmLog();
-        if (myGen !== bootGen) {
-          clusterSlotEnvPending = true;
-          break;
+          const res = await wdb.setClusterCustomEnv(desired?.env || {}, {
+            slot: typeof desired?.slot === "string" ? desired.slot : undefined,
+            restartIfChanged: true,
+            onOutput: (chunk) => appendStreamingVmLog(chunk),
+          });
+          flushStreamingVmLog();
+          if (myGen !== bootGen) {
+            clusterSlotEnvPending = true;
+            return true;
+          }
+          envPanelInstance?.updateState();
+          if (res?.changed && res?.restart) {
+            afterPhoenixServerReload(
+              res.restart.ok !== false,
+              res.restart.error,
+              res.restart.nifHint
+            );
+          }
+          return false;
+        } catch (err) {
+          flushStreamingVmLog();
+          if (err?.code === "WORKSPACE_DISPOSED" || myGen !== bootGen) {
+            if (clusterSlotEnvDesired) clusterSlotEnvPending = true;
+            return true;
+          }
+          const msg = err?.message || String(err);
+          logVm(`[cluster-env] Failed applying slot environment (${msg})`);
+          return false;
         }
-        envPanelInstance?.updateState();
-        if (res?.changed && res?.restart) {
-          afterPhoenixServerReload(
-            res.restart.ok !== false,
-            res.restart.error,
-            res.restart.nifHint
-          );
-        }
-      } catch (err) {
-        flushStreamingVmLog();
-        if (err?.code === "WORKSPACE_DISPOSED" || myGen !== bootGen) {
-          if (clusterSlotEnvDesired) clusterSlotEnvPending = true;
-          break;
-        }
-        const msg = err?.message || String(err);
-        logVm(`[cluster-env] Failed applying slot environment (${msg})`);
-      }
+      });
+      if (shouldBreak) break;
     }
   } finally {
     clusterSlotEnvInFlight = false;
@@ -15110,6 +15263,561 @@ async function drainClusterSlotEnvQueue() {
       void drainClusterSlotEnvQueue();
     }
   }
+}
+
+async function sha256HexBrowser(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  const digest = await crypto.subtle.digest("SHA-256", buf);
+  const arr = new Uint8Array(digest);
+  let out = "";
+  for (let i = 0; i < arr.length; i++) {
+    out += arr[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+function randomHexBytes(byteCount = 16) {
+  const buf = new Uint8Array(byteCount);
+  crypto.getRandomValues(buf);
+  let out = "";
+  for (let i = 0; i < buf.length; i++) {
+    out += buf[i].toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+async function writeVmStageBytes(absPath, bytes) {
+  if (!vm) throw new Error("VM is not running");
+  const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  const proc = await vm.spawn(
+    "sh",
+    ["-c", 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"', "--", absPath],
+    { pty: false, user: "root" }
+  );
+  const drainStream = async (stream) => {
+    if (!stream) return "";
+    const reader = stream.getReader();
+    const dec = new TextDecoder();
+    let text = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength) text += dec.decode(value, { stream: true });
+      }
+      text += dec.decode();
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    return text;
+  };
+  const feedStdin = async () => {
+    const writer = proc.stdin.getWriter();
+    try {
+      if (payload.byteLength > 0) {
+        await writer.write(payload);
+      }
+      await writer.close();
+    } finally {
+      try { writer.releaseLock(); } catch {}
+    }
+  };
+  try {
+    const [, errText] = await Promise.all([
+      drainStream(proc.stdout),
+      drainStream(proc.stderr),
+      feedStdin(),
+    ]);
+    const end = await proc.ended;
+    const exitCode = end?.type === "exit" ? end.code : null;
+    if (exitCode !== 0) {
+      throw new Error(
+        errText.trim() || `Failed writing stage file ${absPath} (exit=${exitCode ?? end?.signal ?? "unknown"})`
+      );
+    }
+  } finally {
+    try { await proc.close?.(); } catch {}
+  }
+}
+
+function createCodeSyncVmAdapter() {
+  const utf8Encoder = new TextEncoder();
+  const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
+
+  return {
+    runExclusive(kind, fn) {
+      return runWorkspaceExclusive(kind, fn);
+    },
+
+    async scanManifest({ rescan = false } = {}) {
+      const myGen = bootGen;
+      if (!vm || myGen <= 0) {
+        const err = new Error("VM_NOT_READY");
+        err.code = "VM_NOT_READY";
+        throw err;
+      }
+      try {
+        await waitForOpfsWorkspaceReady(myGen);
+      } catch {
+        const err = new Error("VM_NOT_READY");
+        err.code = "VM_NOT_READY";
+        throw err;
+      }
+      if (!vm || myGen !== bootGen) {
+        const err = new Error("BOOT_GEN_STALE");
+        err.code = "BOOT_GEN_STALE";
+        throw err;
+      }
+      const known = rescan ? new Map() : codeSyncHashCache;
+      const cmd = buildManifestScanCommand(known, Math.floor(Date.now() / 1000));
+      const r = await execInVm(cmd);
+      if (!vm || myGen !== bootGen) {
+        const err = new Error("BOOT_GEN_STALE");
+        err.code = "BOOT_GEN_STALE";
+        throw err;
+      }
+      if (r.code !== 0) {
+        throw new Error(r.stderr?.trim() || `Manifest scan failed (exit=${r.code})`);
+      }
+      const parsed = parseManifestScanOutput(r.stdout, codeSyncHashCache);
+      return {
+        entries: parsed.entries,
+        codeHash: parsed.codeHash,
+        skippedOversize: parsed.skippedOversize,
+      };
+    },
+
+    async readFileBytes(relPath) {
+      if (!isSyncablePath(relPath)) {
+        throw new Error(`Path is not syncable (${String(relPath || "")})`);
+      }
+      if (!vm || bootGen <= 0) {
+        const err = new Error("VM_NOT_READY");
+        err.code = "VM_NOT_READY";
+        throw err;
+      }
+      const cleanRel = normalizeWorkspaceRel(relPath);
+      const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
+      const guard = buildGuestPathGuardSh("$1", abs);
+      const checkSh =
+        `set -- ${shellQuote(abs)}; ${guard}` +
+        `[ ! -L "$1" ] && [ -f "$1" ] || exit 44; ` +
+        `sz=$(stat -c '%s' -- "$1" 2>/dev/null || wc -c < "$1" 2>/dev/null | tr -d '[:space:]'); ` +
+        `[ -n "$sz" ] && [ "$sz" -le ${MAX_SYNC_FILE_BYTES} ] || exit 45`;
+      const pre = await execInVm(checkSh);
+      if (pre.code === 44) {
+        throw new Error(`Refused symlink or non-regular file (${cleanRel})`);
+      }
+      if (pre.code === 45) {
+        throw new Error(`File exceeds ${MAX_SYNC_FILE_BYTES} byte sync limit (${cleanRel})`);
+      }
+      if (pre.code !== 0) {
+        throw new Error(pre.stderr?.trim() || `File precheck failed for ${cleanRel}`);
+      }
+      const bytes = await vmFileOps.readFileBytes(cleanRel, { allowLocalMount: false });
+      if (bytes.byteLength > MAX_SYNC_FILE_BYTES) {
+        throw new Error(`File exceeds ${MAX_SYNC_FILE_BYTES} byte sync limit (${cleanRel})`);
+      }
+      return bytes;
+    },
+
+    async applyRemoteCodeBatch({ tag, version, files = [], deleted = [] } = {}) {
+      const myGen = bootGen;
+      if (!vm || myGen <= 0) {
+        throw new Error("VM is not running");
+      }
+      const check = validateBatch(files, deleted);
+      if (!check.ok) {
+        throw new Error(check.detail || check.code || "Invalid code sync batch");
+      }
+
+      const normalizedFiles = [];
+      for (const f of files) {
+        const bytes = f.bytes instanceof Uint8Array ? f.bytes : new Uint8Array(f.bytes || 0);
+        const actualSha = await sha256HexBrowser(bytes);
+        if (actualSha !== String(f.sha256 || "").toLowerCase()) {
+          throw new Error(`SHA-256 verification failed for ${f.path}`);
+        }
+        normalizedFiles.push({
+          path: f.path,
+          sha256: actualSha,
+          bytes,
+        });
+      }
+
+      const deletedRelPaths = deleted.slice();
+      const writtenRelPaths = normalizedFiles.map((f) => f.path);
+      const txid = randomHexBytes(16);
+      const stageDir = `/workspace/.phx_sync_stage/${txid}`;
+
+      applyingRemoteCodeSync += 1;
+      try {
+        await waitForOpfsWorkspaceReady(myGen);
+        if (!vm || myGen !== bootGen) {
+          return { ok: false, aborted: true };
+        }
+
+        const mkRes = await execInVm(`mkdir -p -- ${shellQuote(`${stageDir}/files`)}`);
+        if (mkRes.code !== 0) {
+          throw new Error(mkRes.stderr?.trim() || "Failed creating sync staging directory");
+        }
+
+        try {
+          for (const f of normalizedFiles) {
+            if (myGen !== bootGen) {
+              await execInVm(`rm -rf -- ${shellQuote(stageDir)}`).catch(() => {});
+              return { ok: false, aborted: true };
+            }
+            await writeVmStageBytes(`${stageDir}/files/${f.path}`, f.bytes);
+          }
+
+          const shaLines = normalizedFiles.map((f) => `${f.sha256}  ${f.path}`).join("\n");
+          const moveLines = writtenRelPaths.join("\n");
+          const delLines = deletedRelPaths.join("\n");
+          await writeVmStageBytes(
+            `${stageDir}/SHA256SUMS`,
+            utf8Encoder.encode(shaLines ? `${shaLines}\n` : "")
+          );
+          await writeVmStageBytes(
+            `${stageDir}/MOVES`,
+            utf8Encoder.encode(moveLines ? `${moveLines}\n` : "")
+          );
+          await writeVmStageBytes(
+            `${stageDir}/DELETES`,
+            utf8Encoder.encode(delLines ? `${delLines}\n` : "")
+          );
+
+          const pathGuards = buildCodeSyncGuestPathGuardSh([...writtenRelPaths, ...deletedRelPaths]);
+          const applyScript = [
+            "set -eu",
+            "APP=/workspace/app",
+            `ST=${shellQuote(stageDir)}`,
+            pathGuards,
+            'if [ -s "$ST/SHA256SUMS" ]; then (cd "$ST/files" && sha256sum -c --quiet "$ST/SHA256SUMS"); fi',
+            'while IFS= read -r p; do',
+            '  [ -n "$p" ] || continue',
+            '  [ -d "$APP/$p" ] && exit 41',
+            'done < "$ST/DELETES"',
+            'while IFS= read -r p; do',
+            '  [ -n "$p" ] || continue',
+            '  [ -d "$APP/$p" ] && exit 41',
+            '  d=$(dirname -- "$p")',
+            '  while [ "$d" != "." ] && [ "$d" != "/" ]; do',
+            '    if [ -e "$APP/$d" ] && [ ! -d "$APP/$d" ]; then',
+            '      if ! grep -Fxq -- "$d" "$ST/DELETES" 2>/dev/null; then',
+            '        exit 42',
+            '      fi',
+            '    fi',
+            '    d=$(dirname -- "$d")',
+            '  done',
+            'done < "$ST/MOVES"',
+            'mkdir -p -- "$ST/backup"',
+            ': > "$ST/ADDED"',
+            'rollback() {',
+            '  set +e',
+            '  if [ -f "$ST/ADDED" ]; then',
+            '    while IFS= read -r ap; do',
+            '      [ -n "$ap" ] || continue',
+            '      rm -f -- "$APP/$ap"',
+            '      ad=$(dirname -- "$ap")',
+            '      while [ "$ad" != "." ] && rmdir -- "$APP/$ad" 2>/dev/null; do ad=$(dirname -- "$ad"); done',
+            '    done < "$ST/ADDED"',
+            '  fi',
+            '  if [ -d "$ST/backup" ]; then',
+            '    (cd "$ST/backup" && find . -type f -o -type l) | while IFS= read -r bp; do',
+            '      bp=${bp#./}',
+            '      [ -n "$bp" ] || continue',
+            '      mkdir -p -- "$APP/$(dirname -- "$bp")"',
+            '      mv -f -- "$ST/backup/$bp" "$APP/$bp"',
+            '    done',
+            '  fi',
+            '  rm -rf -- "$ST"',
+            '}',
+            'while IFS= read -r p; do',
+            '  [ -n "$p" ] || continue',
+            '  if [ -f "$APP/$p" ]; then',
+            '    mkdir -p -- "$ST/backup/$(dirname -- "$p")" || { rollback; exit 43; }',
+            '    mv -f -- "$APP/$p" "$ST/backup/$p" || { rollback; exit 43; }',
+            '    d=$(dirname -- "$p")',
+            '    while [ "$d" != "." ] && rmdir -- "$APP/$d" 2>/dev/null; do d=$(dirname -- "$d"); done',
+            '  fi',
+            'done < "$ST/DELETES"',
+            'while IFS= read -r p; do',
+            '  [ -n "$p" ] || continue',
+            '  if [ -x "$APP/$p" ]; then',
+            '    chmod +x "$ST/files/$p" || { rollback; exit 43; }',
+            '  else',
+            '    case "$p" in',
+            '      bin/*|rel/overlays/bin/*)',
+            '        chmod +x "$ST/files/$p" || { rollback; exit 43; }',
+            '        ;;',
+            '    esac',
+            '  fi',
+            '  if [ -e "$APP/$p" ]; then',
+            '    if [ ! -e "$ST/backup/$p" ]; then',
+            '      mkdir -p -- "$ST/backup/$(dirname -- "$p")" || { rollback; exit 43; }',
+            '      mv -f -- "$APP/$p" "$ST/backup/$p" || { rollback; exit 43; }',
+            '    fi',
+            '  else',
+            '    printf \'%s\\n\' "$p" >> "$ST/ADDED" || { rollback; exit 43; }',
+            '  fi',
+            '  mkdir -p -- "$APP/$(dirname -- "$p")" || { rollback; exit 43; }',
+            '  mv -f -- "$ST/files/$p" "$APP/$p" || { rollback; exit 43; }',
+            'done < "$ST/MOVES"',
+            'while IFS= read -r p; do',
+            '  [ -n "$p" ] || continue',
+            '  st_row=$(cd "$APP" && stat --printf \'%s\\t%Y\\t%n\\n\' -- "$p") || st_row=""',
+            '  if [ -n "$st_row" ]; then',
+            '    printf \'MTIME\\t%s\\n\' "$st_row"',
+            '  fi',
+            'done < "$ST/MOVES"',
+            'rm -rf -- "$ST"',
+            "echo PHX_SYNC_OK",
+          ].join("\n");
+
+          const swapRes = await execInVm(applyScript);
+          if (swapRes.code !== 0 || !swapRes.stdout.includes("PHX_SYNC_OK")) {
+            await execInVm(`rm -rf -- ${shellQuote(stageDir)}`).catch(() => {});
+            throw new Error(
+              swapRes.stderr?.trim() || `Atomic code sync swap failed (exit=${swapRes.code})`
+            );
+          }
+
+          if (myGen !== bootGen) {
+            return { ok: false, aborted: true };
+          }
+
+          const statByPath = new Map();
+          for (const line of swapRes.stdout.split(/\r?\n/)) {
+            if (!line.startsWith("MTIME\t")) continue;
+            const parts = line.split("\t");
+            if (parts.length >= 4) {
+              const sz = Number(parts[1]);
+              const mt = Number(parts[2]);
+              const rel = parts.slice(3).join("\t").replace(/^\/workspace\/app\//, "");
+              if (Number.isSafeInteger(sz) && Number.isSafeInteger(mt)) {
+                statByPath.set(rel, { size: sz, mtime: mt });
+              }
+            }
+          }
+
+          for (const f of normalizedFiles) {
+            const st = statByPath.get(f.path);
+            if (st) {
+              codeSyncHashCache.set(f.path, {
+                size: st.size,
+                mtime: st.mtime,
+                sha256: f.sha256,
+              });
+            } else {
+              codeSyncHashCache.delete(f.path);
+            }
+          }
+          for (const delPath of deletedRelPaths) {
+            codeSyncHashCache.delete(delPath);
+          }
+        } catch (err) {
+          await execInVm(`rm -rf -- ${shellQuote(stageDir)}`).catch(() => {});
+          throw err;
+        }
+
+        const decodedTexts = new Map();
+        const lspWrites = [];
+        for (const f of normalizedFiles) {
+          if (f.bytes.byteLength <= 1024 * 1024 && !f.bytes.includes(0)) {
+            try {
+              const text = utf8FatalDecoder.decode(f.bytes);
+              decodedTexts.set(f.path, text);
+              lspWrites.push({ path: f.path, content: text });
+            } catch {
+              // Binary or non-UTF-8 file skipped for text sync
+            }
+          }
+        }
+
+        if (lspWrites.length > 0 && myGen === bootGen) {
+          expertLspInstance?.syncExternalWrites?.(lspWrites);
+        }
+
+        await refreshFileTree({ defaultOpen: null });
+        if (myGen !== bootGen) {
+          return { ok: false, aborted: true };
+        }
+
+        const dirtySet = new Set(workbenchInstance?.getDirtyFiles?.() || []);
+        const conflicts = [];
+        const codeEpoch = Number.isSafeInteger(version?.codeEpoch) ? version.codeEpoch : 0;
+        const fromNodeId = typeof version?.updatedByNodeId === "string" ? version.updatedByNodeId : "";
+
+        for (const f of normalizedFiles) {
+          if (!decodedTexts.has(f.path)) {
+            if (dirtySet.has(f.path)) {
+              conflicts.push({
+                path: f.path,
+                kind: "modified",
+                tag: tag || "",
+                remoteContent: null,
+                codeEpoch,
+                fromNodeId,
+              });
+            } else {
+              workbenchInstance?.closeStaleNonTextPath?.(f.path);
+            }
+            continue;
+          }
+          const text = decodedTexts.get(f.path);
+          if (dirtySet.has(f.path)) {
+            conflicts.push({
+              path: f.path,
+              kind: "modified",
+              tag: tag || "",
+              remoteContent: text,
+              codeEpoch,
+              fromNodeId,
+            });
+          } else {
+            const syncOutcome = workbenchInstance?.syncExternalFile?.(f.path, text);
+            if (syncOutcome === "skipped_dirty") {
+              conflicts.push({
+                path: f.path,
+                kind: "modified",
+                tag: tag || "",
+                remoteContent: text,
+                codeEpoch,
+                fromNodeId,
+              });
+            }
+          }
+        }
+
+        for (const delPath of deletedRelPaths) {
+          if (dirtySet.has(delPath)) {
+            conflicts.push({
+              path: delPath,
+              kind: "deleted",
+              tag: tag || "",
+              remoteContent: null,
+              codeEpoch,
+              fromNodeId,
+            });
+          } else {
+            workbenchInstance?.handleDeletedPath?.(delPath, false);
+          }
+        }
+
+        if (conflicts.length > 0) {
+          workbenchInstance?.showCodeSyncConflictBanner?.(conflicts);
+        }
+
+        const touchedPaths = [...writtenRelPaths, ...deletedRelPaths];
+        applyOpfsGuardAfterCodeSync({
+          isPersistentOpfsActive: () => isPersistentOpfsActive(),
+          myGen,
+          getBootGen: () => bootGen,
+          touchedPaths,
+          onCheckStoragePressure: () => maybeCheckStoragePressureBeforeSync(),
+          scheduleSyncToOpfs: (paths) => workspaceDbInstance?.scheduleSyncToOpfs?.(paths),
+        });
+
+        const plan = classifyPostApply(touchedPaths);
+        const clusterState = clusterManagerInstance?.getState?.() || null;
+        const activeCluster = clusterState?.activeCluster || null;
+        const remotePgActive = Boolean(
+          (lastDbInfo?.remoteClusterPg && lastDbInfo.remoteClusterPg.active !== false) ||
+            (clusterState?.mesh?.pg?.remote && clusterState.mesh.pg.remote.active !== false)
+        );
+        const providingClusterPg = Boolean(clusterState?.mesh?.pg?.providing);
+        const isPgActive = Boolean(
+          remotePgActive || lastDbInfo?.engine === "postgres" || lastDbInfo?.postgresRunning
+        );
+        const sharedDb = Boolean(remotePgActive || providingClusterPg);
+        const dbEngine = !isPgActive ? "local_sqlite" : sharedDb ? "shared_pg" : "local_pg";
+        const doMigrate =
+          plan.migrate &&
+          shouldMigrate({
+            dbEngine,
+            sharedDb,
+            isController: Boolean(activeCluster?.isController),
+            isLocalAuthor: false,
+          });
+
+        let postApply = { ok: true };
+        const runWorkspaceMigrations = async () => {
+          const wdb = await getWorkspaceDb(myGen, vm);
+          if (myGen !== bootGen) return { ok: false, aborted: true };
+          const migRes = await wdb.runMigrations({
+            onOutput: (chunk) => appendStreamingVmLog(chunk),
+          });
+          flushStreamingVmLog();
+          if (!migRes?.ok) {
+            const migErr = `mix ecto.migrate failed (exit ${migRes?.exitCode ?? "unknown"})`;
+            logVm(`[code-sync] ${migErr}`);
+            postApply = { ok: false, reason: migErr, error: migErr };
+            return { ok: false, error: migErr };
+          }
+          return { ok: true };
+        };
+
+        if (plan.tier === "restart") {
+          const restartRes = await restartPhoenixServerUnlocked({
+            fetchDeps: plan.fetchDeps,
+            runMigrations: doMigrate,
+            needCompile: true,
+            openLogs: plan.fetchDeps,
+            reason: `Synced ${tag || "tag"} rev ${codeEpoch}`,
+          });
+          if (!restartRes || restartRes.ok === false) {
+            const errMsg = restartRes?.error || "Phoenix restart failed after code sync";
+            postApply = { ok: false, reason: errMsg, error: errMsg };
+          }
+        } else if (plan.tier === "recompile") {
+          if (doMigrate && myGen === bootGen) {
+            await runWorkspaceMigrations();
+          }
+          if (myGen === bootGen && phoenixServerState === "ready") {
+            const r = await fetch("/__vm/4000/", {
+              cache: "no-store",
+              redirect: "manual",
+            }).catch(() => null);
+            if (r && (r.status === 502 || r.status === 503)) {
+              // Server is not ready yet; skip compile error reporting
+            } else if (r && r.status >= 500) {
+              const msg = `Compile error after syncing ${tag || "tag"} (HTTP ${r.status})`;
+              logVm(`[code-sync] ${msg}`);
+              setSaveMetric(msg, "err");
+            } else if (myGen === bootGen) {
+              reloadPreviewFramePreservingPath();
+            }
+          }
+        } else if (plan.tier === "preview") {
+          if (doMigrate && myGen === bootGen) {
+            await runWorkspaceMigrations();
+          }
+          if (myGen === bootGen) {
+            reloadPreviewFramePreservingPath();
+          }
+        } else if (doMigrate && myGen === bootGen) {
+          await runWorkspaceMigrations();
+        }
+
+        return {
+          ok: true,
+          appliedToDisk: true,
+          applied: writtenRelPaths.length,
+          deleted: deletedRelPaths.length,
+          plan,
+          postApply,
+        };
+      } finally {
+        applyingRemoteCodeSync = Math.max(0, applyingRemoteCodeSync - 1);
+        if (applyingRemoteCodeSync === 0 && suppressedLocalWritePaths.size > 0 && myGen === bootGen) {
+          const drained = Array.from(suppressedLocalWritePaths);
+          suppressedLocalWritePaths.clear();
+          clusterManagerInstance?.notifyLocalCodeChange?.(drained);
+        }
+      }
+    },
+  };
 }
 
 async function maybeAutoStartDedicatedDbNode(st) {
@@ -15273,6 +15981,7 @@ function getClusterSuite() {
         });
         clusterManagerInstance = manager;
         manager.setVm(vm);
+        manager.setCodeSyncVmAdapter(createCodeSyncVmAdapter());
         await manager.init();
         knownClusterRecordCount = Array.isArray(manager.getState()?.clusters)
           ? manager.getState().clusters.length
