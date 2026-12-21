@@ -445,7 +445,9 @@
                 </button>
               </div>
               <form id="preview-url-form" class="preview-url-form" novalidate>
-                <input id="preview-url-input" class="preview-url-input" type="text" value="http://localhost:4000/" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Preview URL" title="Enter a local Phoenix route on port 4000 and press Enter" />
+                <div class="preview-url-input-wrap">
+                  <input id="preview-url-input" class="preview-url-input" type="text" value="http://localhost:4000/" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off" aria-label="Preview URL" title="Enter a local Phoenix route on port 4000 and press Enter" />
+                </div>
                 <button id="btn-preview-copy-url" class="preview-url-copy-btn" type="button" title="Copy local URL" aria-label="Copy local URL">
                   <svg class="preview-copy-ic" viewBox="0 0 16 16" width="11.5" height="11.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/>
@@ -482,6 +484,28 @@
             </div>
             <div class="preview-stage">
               <iframe id="preview-frame" title="Phoenix LiveView Preview"></iframe>
+              <div id="preview-boot-overlay" class="preview-boot-overlay" role="status" aria-live="polite" aria-busy="true">
+                <div class="preview-boot-card">
+                  <div class="preview-boot-visual" aria-hidden="true">
+                    <svg class="preview-boot-spinner" viewBox="0 0 36 36" width="36" height="36" fill="none">
+                      <circle class="preview-boot-spinner-track" cx="18" cy="18" r="14" stroke-width="2.5"/>
+                      <circle class="preview-boot-spinner-arc" cx="18" cy="18" r="14" stroke-width="2.5" stroke-linecap="round"/>
+                    </svg>
+                    <svg class="preview-boot-error-icon hidden" viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                      <circle cx="12" cy="12" r="9.5"/>
+                      <path d="M12 7.5v5.5"/>
+                      <circle cx="12" cy="16.5" r="0.75" fill="currentColor" stroke="none"/>
+                    </svg>
+                  </div>
+                  <div id="preview-boot-title" class="preview-boot-title">Starting Elixir VM...</div>
+                  <div id="preview-boot-meta" class="preview-boot-meta"></div>
+                  <div id="preview-boot-progress" class="preview-boot-progress is-indeterminate" role="progressbar" aria-label="VM boot progress" aria-valuemin="0" aria-valuemax="100">
+                    <div id="preview-boot-progress-bar" class="preview-boot-progress-bar"></div>
+                  </div>
+                  <p id="preview-boot-sub" class="preview-boot-sub">Running Elixir and Phoenix directly in your browser. First load caches the VM locally.</p>
+                  <button id="btn-preview-boot-reload" class="btn primary preview-boot-reload-btn hidden" type="button">Reload</button>
+                </div>
+              </div>
               <div id="preview-busy-overlay" class="preview-busy-overlay hidden" role="status" aria-live="polite">
                 <div class="preview-busy-card">
                   <div id="preview-busy-title" class="preview-busy-title">Restarting Phoenix server</div>

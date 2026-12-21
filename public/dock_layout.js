@@ -288,23 +288,27 @@ const BASE_CSS = `
   display: none;
   align-items: center;
   gap: 5px;
-  height: 100%;
+  align-self: center;
+  height: 32px;
+  margin: 0 6px 0 8px;
   padding: 0 10px;
-  border: none;
-  border-right: 1px solid var(--border, rgba(255, 255, 255, 0.08));
-  background: transparent;
+  border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.045);
   color: var(--text-dim, #9c9ca6);
   font-family: inherit;
-  font-size: 11.5px;
+  font-size: 13px;
   font-weight: 500;
   white-space: nowrap;
   flex: 0 0 auto;
   cursor: pointer;
   touch-action: manipulation;
+  transition: background-color 110ms ease, border-color 110ms ease, color 110ms ease;
 }
 .dock-leaf-files-btn:active,
 .dock-leaf-files-btn:hover {
-  background: rgba(255, 255, 255, 0.07);
+  background: rgba(255, 255, 255, 0.09);
+  border-color: var(--border-hi, rgba(255, 255, 255, 0.16));
   color: var(--text, #ededf0);
 }
 .dock-leaf-files-btn.dock-hidden {

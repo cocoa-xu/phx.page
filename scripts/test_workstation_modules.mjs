@@ -12855,7 +12855,7 @@ await test("24.6 adversarial mobile audit fixes (stacking, Full IDE escape hatch
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.topbar\s*\{[\s\S]{0,200}height:\s*calc\(44px \+ env\(safe-area-inset-top\)\);[\s\S]{0,200}padding-top:\s*env\(safe-area-inset-top\);/,
+    /body\.mobile-mode\s+\.topbar\s*\{[\s\S]{0,200}height:\s*calc\(48px \+ env\(safe-area-inset-top\)\);[\s\S]{0,200}padding-top:\s*env\(safe-area-inset-top\);/,
     "app.css must account for safe-area-inset-top on mobile .topbar"
   );
 
@@ -12883,6 +12883,159 @@ await test("24.6 adversarial mobile audit fixes (stacking, Full IDE escape hatch
     cssSrc,
     /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)\s*and\s*\(max-height:\s*500px\)\s*\{[\s\S]{0,300}\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,80}font-size:\s*16px;/,
     "app.css must extend 16px anti-zoom and SQL highlight parity to landscape coarse pointer screens"
+  );
+});
+
+await test("24.7 preview initial boot spinner, live progress wiring, error recovery, reduced motion, and mobile ergonomics", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
+
+  // 1. Millisecond-0 visible preview boot overlay markup in ide.html
+  assert.match(
+    htmlSrc,
+    /<div id="preview-boot-overlay" class="preview-boot-overlay"[^>]*aria-busy="true">/,
+    "ide.html must render #preview-boot-overlay visible immediately without hidden class"
+  );
+  for (const token of [
+    'class="preview-boot-spinner"',
+    'id="preview-boot-title"',
+    'id="preview-boot-meta"',
+    'id="preview-boot-progress"',
+    'id="preview-boot-progress-bar"',
+    'id="preview-boot-sub"',
+    'id="btn-preview-boot-reload"',
+    'class="preview-url-input-wrap"',
+  ]) {
+    assert.ok(htmlSrc.includes(token), `ide.html must include ${token}`);
+  }
+
+  // Zero banned punctuation in ide.html and zero XSS sinks across all modified files
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(dockSrc), false, "dock_layout.js must contain zero XSS sinks");
+
+  // 2. Live boot progress, reveal-on-load, error recovery, and busy-overlay handoff in app.js
+  for (const token of [
+    "function setPreviewBootState(",
+    "function reportKernelWasmBootProgress(",
+    "function handleKernelBootProgress(",
+    "function showPreviewBootError(",
+    "function hidePreviewBootOverlay(",
+    "function armPreviewBootRevealOnLoad(",
+    "function formatFriendlyBootError(",
+    'btnPreviewBootReload?.addEventListener("click"',
+    "window.location.reload()",
+    "onProgress: (p) => {",
+    "Loading LiveView preview...",
+    "Restoring Phoenix snapshot...",
+    "Downloading VM image...",
+    "Starting Phoenix server...",
+    'document.body?.classList.add("dock-ready")',
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must wire ${token}`);
+  }
+  assert.match(
+    appSrc,
+    /function showPreviewBusyOverlay\([^)]*\)\s*\{\s*hidePreviewBootOverlay\(\);/,
+    "showPreviewBusyOverlay must hide #preview-boot-overlay so overlays never double-stack"
+  );
+  assert.match(
+    appSrc,
+    /previewFrame\?\.addEventListener\("load",\s*\(\)\s*=>\s*\{[\s\S]{0,220}hidePreviewBootOverlay\(\);/,
+    "Global previewFrame load handler must guard against stuck boot overlay"
+  );
+
+  // 3. CSS spinner, shimmer, pre-JS layout, compact scaling, and prefers-reduced-motion
+  for (const token of [
+    ".preview-boot-overlay {",
+    "z-index: 5;",
+    "@keyframes previewBootRotate",
+    "@keyframes previewBootShimmer",
+    "#panel-debugger:not(.dock-portal-visible)",
+    "#panel-preview:not(.dock-portal-visible):not(.dock-portal-hidden)",
+    "@container (max-height: 230px)",
+    ".preview-boot-spinner,",
+    ".preview-busy-spinner {",
+    ".preview-boot-progress.is-indeterminate .preview-boot-progress-bar",
+  ]) {
+    assert.ok(cssSrc.includes(token), `app.css must include ${token}`);
+  }
+  assert.match(
+    cssSrc,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]{0,240}\.preview-boot-spinner,\s*\.preview-busy-spinner\s*\{\s*animation:\s*none;\s*\}/,
+    "app.css must disable preview spinner animations under prefers-reduced-motion"
+  );
+
+  // 4. Mobile Code header inset Files pill without full-height border-right stair-step
+  const dockFilesBtnBlock = /\.dock-leaf-files-btn\s*\{([^}]*)\}/.exec(dockSrc);
+  assert.ok(dockFilesBtnBlock, "dock_layout.js must style .dock-leaf-files-btn");
+  assert.equal(
+    /border-right\s*:/.test(dockFilesBtnBlock[1]),
+    false,
+    "dock_layout.js .dock-leaf-files-btn must NOT draw a full-height border-right"
+  );
+  assert.ok(dockFilesBtnBlock[1].includes("height: 32px;"), "dock_layout.js .dock-leaf-files-btn must be 32px tall");
+  assert.ok(dockFilesBtnBlock[1].includes("border-radius: 7px;"), "dock_layout.js .dock-leaf-files-btn must be an inset rounded pill");
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-leaf-files-btn:not\(\.dock-hidden\)\s*\{[\s\S]{0,260}height:\s*32px;[\s\S]{0,160}border-radius:\s*7px;[\s\S]{0,160}font-size:\s*13px;/,
+    "app.css mobile .dock-leaf-files-btn must use 32px height, 7px radius, and 13px font"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-tab\s*\{[\s\S]{0,200}height:\s*44px;[\s\S]{0,120}font-size:\s*13px;/,
+    "app.css mobile .dock-tab must use 44px height and 13px font"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-tab-close\s*\{[\s\S]{0,120}width:\s*28px;[\s\S]{0,60}height:\s*28px;/,
+    "app.css mobile .dock-tab-close must be at least 28x28px"
+  );
+
+  // 5. Mobile Preview header hide, decluttered 36px address bar, and 16px scaled anti-zoom URL input
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.preview-header-tools\s*\{\s*display:\s*none\s*!important;\s*\}/,
+    "app.css must hide desktop mouse annotation tools in mobile-mode"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-leaf\[data-active-panel="preview"\]\s+\.dock-leaf-header[\s\S]{0,340}display:\s*none;/,
+    "app.css must hide empty preview dock-leaf-header in mobile-mode"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+#btn-preview-forward\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide Forward button in mobile-mode"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+#btn-preview-share-start\s*\{\s*display:\s*none\s*!important;\s*\}/,
+    "app.css must hide duplicate idle Share button in mobile-mode"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.preview-nav-btn\s*\{[\s\S]{0,120}min-width:\s*36px;[\s\S]{0,60}width:\s*36px;[\s\S]{0,60}height:\s*36px;/,
+    "app.css must size mobile preview nav buttons to 36x36px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.preview-url-copy-btn\s*\{[\s\S]{0,120}min-width:\s*36px;[\s\S]{0,60}width:\s*36px;[\s\S]{0,60}height:\s*36px;/,
+    "app.css must size mobile preview copy button to 36x36px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.preview-url-input\s*\{[\s\S]{0,180}width:\s*123\.08%;[\s\S]{0,120}font-size:\s*16px;[\s\S]{0,120}transform:\s*scale\(0\.8125\);/,
+    "app.css must keep 16px anti-zoom font-size scaled visually to 13px on mobile .preview-url-input"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.tree-row\s*\{[\s\S]{0,180}min-height:\s*38px;[\s\S]{0,160}font-size:\s*13\.5px;/,
+    "app.css must size mobile Explorer tree rows to 38px min-height and 13.5px font"
   );
 });
 

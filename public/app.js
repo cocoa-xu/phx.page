@@ -342,6 +342,15 @@ const previewShareCopyLabel = $("preview-share-copy-label");
 const btnPreviewSharePending = $("btn-preview-share-pending");
 const previewSharePendingLabel = $("preview-share-pending-label");
 const btnPreviewShareStop = $("btn-preview-share-stop");
+const previewBootOverlayEl = $("preview-boot-overlay");
+const previewBootSpinnerEl = previewBootOverlayEl?.querySelector(".preview-boot-spinner") || null;
+const previewBootErrorIconEl = previewBootOverlayEl?.querySelector(".preview-boot-error-icon") || null;
+const previewBootTitleEl = $("preview-boot-title");
+const previewBootMetaEl = $("preview-boot-meta");
+const previewBootProgressEl = $("preview-boot-progress");
+const previewBootProgressBarEl = $("preview-boot-progress-bar");
+const previewBootSubEl = $("preview-boot-sub");
+const btnPreviewBootReload = $("btn-preview-boot-reload");
 const previewBusyOverlayEl = $("preview-busy-overlay");
 const previewBusyTitleEl = $("preview-busy-title");
 const previewBusyStepsEl = $("preview-busy-steps");
@@ -539,6 +548,12 @@ function handleOpfsLockExternallyStolen() {
   renderMachineDbStatus();
   syncStorageBadge();
   setStatus("Storage moved to another tab", "neutral", "Paused");
+  if (previewBootPhase === "loading") {
+    showPreviewBootError(
+      "Another tab took ownership of persistent storage. Use the banner above or reload this tab.",
+      { title: "Workspace paused" }
+    );
+  }
   logVm("[storage] Persistent OPFS lock was externally stolen; tearing down VM to protect data integrity.");
   void teardownActiveVm({ skipOpfsFlush: true });
   showTempStorageBanner("handoff-lost");
@@ -989,6 +1004,9 @@ function attachPreviewRouteObserver(frameEl) {
 previewFrame?.addEventListener("load", () => {
   applyGuestOverscrollGuard(previewFrame);
   attachPreviewRouteObserver(previewFrame);
+  if (previewBootPhase === "loading" && vm && !isPreviewFrameLoadedDocumentBlank()) {
+    hidePreviewBootOverlay();
+  }
 });
 debuggerFrame?.addEventListener("load", () => applyGuestOverscrollGuard(debuggerFrame));
 
@@ -1031,6 +1049,10 @@ function getCompiledKernelModule(useSmp) {
   const cacheKey = `${key}:${ver}`;
   if (compiledWasmCache.has(cacheKey)) return compiledWasmCache.get(cacheKey);
 
+  const expectedBytes =
+    typeof manifest?.kernels?.[key]?.bytes === "number" && manifest.kernels[key].bytes > 0
+      ? manifest.kernels[key].bytes
+      : 0;
   const baseUrl = resolveManifestAssetUrl(
     manifest?.kernels?.[key]?.url ||
       (useSmp ? "unkernel-smp.wasm" : "unkernel-up.wasm")
@@ -1047,10 +1069,48 @@ function getCompiledKernelModule(useSmp) {
         throw new Error(`HTTP ${resp.status} fetching ${url}`);
       }
       const ct = (resp.headers.get("content-type") || "").toLowerCase();
-      if (typeof WebAssembly.compileStreaming === "function" && ct.includes("application/wasm")) {
-        return await WebAssembly.compileStreaming(resp);
+      let sourceResp = resp;
+      if (resp.body && typeof resp.body.getReader === "function") {
+        const hasEncoding = Boolean(resp.headers.get("content-encoding"));
+        const headerLen = Number(resp.headers.get("content-length")) || 0;
+        const totalBytes = hasEncoding ? expectedBytes : (headerLen || expectedBytes);
+        const reader = resp.body.getReader();
+        let loaded = 0;
+        let lastReportAt = 0;
+        reportKernelWasmBootProgress(0, totalBytes, false);
+        const trackedStream = new ReadableStream({
+          async pull(controller) {
+            const { value, done } = await reader.read();
+            if (done) {
+              reportKernelWasmBootProgress(loaded, totalBytes, true);
+              controller.close();
+              return;
+            }
+            if (value && value.byteLength > 0) {
+              loaded += value.byteLength;
+              const now = performance.now();
+              if (now - lastReportAt >= 60) {
+                lastReportAt = now;
+                reportKernelWasmBootProgress(loaded, totalBytes, false);
+              }
+              controller.enqueue(value);
+            }
+          },
+          cancel(reason) {
+            return reader.cancel(reason);
+          },
+        });
+        sourceResp = new Response(trackedStream, {
+          status: resp.status,
+          headers: new Headers({
+            "content-type": resp.headers.get("content-type") || "application/wasm",
+          }),
+        });
       }
-      const buf = await resp.arrayBuffer();
+      if (typeof WebAssembly.compileStreaming === "function" && ct.includes("application/wasm")) {
+        return await WebAssembly.compileStreaming(sourceResp);
+      }
+      const buf = await sourceResp.arrayBuffer();
       return await WebAssembly.compile(buf);
     } catch {
       compiledWasmCache.delete(cacheKey);
@@ -1321,7 +1381,7 @@ async function decompressZstdOffMainThread(zstBytes, { signal = null } = {}) {
   return { bytes: decompress(fallbackBytes), sha256: null };
 }
 
-async function acquireSnapshot(presetKey, preset, { skipNative = false, signal = null } = {}) {
+async function acquireSnapshot(presetKey, preset, { skipNative = false, signal = null, onProgress = null } = {}) {
   const snapCacheKey = preset.rawSha256 || preset.sha256 || "";
   const expectedRawBytes =
     typeof preset.rawBytes === "number" && preset.rawBytes > 0 ? preset.rawBytes : null;
@@ -1355,7 +1415,50 @@ async function acquireSnapshot(presetKey, preset, { skipNative = false, signal =
     throw new Error(`HTTP ${snapResp.status} fetching ${snapResp.url || fallbackUrl}`);
   }
 
-  let bytes = new Uint8Array(await snapResp.arrayBuffer());
+  let bytes;
+  if (snapResp.body && typeof snapResp.body.getReader === "function") {
+    const hasEncoding = Boolean(snapResp.headers.get("content-encoding"));
+    const headerLen = Number(snapResp.headers.get("content-length")) || 0;
+    const decodedHint =
+      Number(snapResp.headers.get("x-decoded-length")) ||
+      (hasEncoding && expectedRawBytes ? expectedRawBytes : 0);
+    const totalBytes = hasEncoding ? decodedHint : headerLen;
+    const reader = snapResp.body.getReader();
+    const chunks = [];
+    let loaded = 0;
+    let lastReportAt = 0;
+    onProgress?.({ stage: "download", loaded: 0, total: totalBytes, done: false });
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (signal?.aborted) {
+          try { await reader.cancel(); } catch {}
+          throw createAbortError("Snapshot fetch aborted");
+        }
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          chunks.push(value);
+          loaded += value.byteLength;
+          const now = performance.now();
+          if (now - lastReportAt >= 60) {
+            lastReportAt = now;
+            onProgress?.({ stage: "download", loaded, total: totalBytes, done: false });
+          }
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    onProgress?.({ stage: "download", loaded, total: totalBytes || loaded, done: true });
+    bytes = new Uint8Array(loaded);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    bytes = new Uint8Array(await snapResp.arrayBuffer());
+  }
   if (signal?.aborted) {
     bytes = null;
     throw createAbortError("Snapshot fetch aborted");
@@ -1369,6 +1472,7 @@ async function acquireSnapshot(presetKey, preset, { skipNative = false, signal =
         `Snapshot byte length mismatch (got ${bytes.byteLength}, expected ${expectedRawBytes})`
       );
     }
+    onProgress?.({ stage: "verify" });
     await verifySnapshotSha256(bytes, preset.rawSha256, null, signal);
     return {
       rawSnap: bytes,
@@ -1382,6 +1486,7 @@ async function acquireSnapshot(presetKey, preset, { skipNative = false, signal =
   // Raw zstd payload (static host or browser without Content-Encoding: zstd) -> off-main-thread Worker
   if (hasZstdMagic(bytes)) {
     setStatus(`Decompressing ${(bytes.byteLength / 1048576).toFixed(1)} MB...`, "neutral", "Decompressing...");
+    onProgress?.({ stage: "decompress", bytes: bytes.byteLength });
     const tDec = performance.now();
     const { bytes: rawSnap, sha256: workerSha256 } = await decompressZstdOffMainThread(bytes, { signal });
     bytes = null;
@@ -1397,6 +1502,7 @@ async function acquireSnapshot(presetKey, preset, { skipNative = false, signal =
         `Decompressed snapshot byte length mismatch (got ${rawSnap.byteLength}, expected ${expectedRawBytes})`
       );
     }
+    onProgress?.({ stage: "verify" });
     await verifySnapshotSha256(rawSnap, preset.rawSha256, workerSha256, signal);
     return {
       rawSnap,
@@ -3761,6 +3867,7 @@ $("dock-initial-panels")?.remove();
 applySidebarFromDock();
 syncPanelToggleChips();
 syncResponsiveLayoutMode();
+document.body?.classList.add("dock-ready");
 
 if (mobilePhoneMql) {
   if (typeof mobilePhoneMql.addEventListener === "function") {
@@ -6332,6 +6439,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   const preset = manifest.presets[presetKey];
   if (!preset) {
     setStatus(`Missing preset ${presetKey}`, "err", "Missing preset");
+    showPreviewBootError(`Compute preset ${presetKey} is unavailable. Tap Reload to try again.`);
     return;
   }
 
@@ -6510,6 +6618,10 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
 
   const tTotal = performance.now();
   resetPreviewBusyOverlay();
+  previewBootLockedBySnapshot = false;
+  if (previewBootPhase !== "loading") {
+    setPreviewBootState({ title: "Starting Elixir VM...", meta: "", percent: null });
+  }
   setStatus(`Loading ${presetKey}...`, "neutral", "Loading...");
   logVm(
     `Booting preset ${presetKey} (${bootCpus} vCPU, ${preset.memoryMiB} MiB, shm=${bootShm}${!window.crossOriginIsolated ? ", no-SAB" : ""})...`
@@ -6542,6 +6654,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
 
     const [opfsRes, wasmRes] = await Promise.all([opfsProbePromise, kernelModPromise]);
     if (myGen !== bootGen || bootSignal.aborted) return;
+    previewBootLockedBySnapshot = true;
 
     // Ensure previous VM worker has released exclusive OPFS data disk handles before creating next kernel
     if (vmStopPromise) {
@@ -6579,7 +6692,10 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       if (myGen !== bootGen || bootSignal.aborted) return;
     }
 
-    const createKernelWithRestore = (restoreSource, { transferRestore = true } = {}) => {
+    const createKernelWithRestore = (
+      restoreSource,
+      { transferRestore = true, isUrlStream = false, isOpfsCache = false } = {}
+    ) => {
       const pendingKernelBoot = createKernel({
         ...(wasmRes.mod ? { kernel: wasmRes.mod } : {}),
         distro: distroSpec,
@@ -6591,6 +6707,10 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         shm: bootShm,
         restore: restoreSource,
         signal: bootSignal,
+        onProgress: (p) => {
+          if (myGen !== bootGen || bootSignal.aborted) return;
+          handleKernelBootProgress(p, { isUrlStream, isOpfsCache });
+        },
       });
 
       let stopRegistered = false;
@@ -6645,13 +6765,21 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     // Tier 1 (N1): Warm OPFS Direct Worker SyncAccessHandle Restore (0 main-thread read, 0 copy!)
     if (opfsRes.hit) {
       setStatus("Restoring Phoenix VM...", "neutral", "Restoring...");
+      setPreviewBootState({
+        title: "Restoring Phoenix snapshot...",
+        meta: "From local cache",
+        percent: null,
+      });
       const tVm = performance.now();
       try {
-        nextVm = await createKernelWithRestore({
-          kind: "opfs",
-          path: opfsRes.hit.path,
-          ...(expectedRawSha256 ? { sha256: expectedRawSha256 } : {}),
-        });
+        nextVm = await createKernelWithRestore(
+          {
+            kind: "opfs",
+            path: opfsRes.hit.path,
+            ...(expectedRawSha256 ? { sha256: expectedRawSha256 } : {}),
+          },
+          { isOpfsCache: true }
+        );
         vmMs = Math.round(performance.now() - tVm);
         snapSource = "opfs-direct";
         snapFetchMs = opfsRes.ms;
@@ -6675,14 +6803,22 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     if (!nextVm && versionedNativeUrl) {
       tier2TriedNative = true;
       setStatus(`Streaming ${presetKey}...`, "neutral", "Streaming...");
+      setPreviewBootState({
+        title: "Downloading VM image...",
+        meta: "",
+        percent: null,
+      });
       const tVm = performance.now();
       try {
-        nextVm = await createKernelWithRestore({
-          kind: "url",
-          url: versionedNativeUrl,
-          ...(expectedRawSha256 ? { sha256: expectedRawSha256 } : {}),
-          cache: expectedRawSha256 ? "default" : "no-cache",
-        });
+        nextVm = await createKernelWithRestore(
+          {
+            kind: "url",
+            url: versionedNativeUrl,
+            ...(expectedRawSha256 ? { sha256: expectedRawSha256 } : {}),
+            cache: expectedRawSha256 ? "default" : "no-cache",
+          },
+          { isUrlStream: true }
+        );
         vmMs = Math.round(performance.now() - tVm);
         snapSource = "http-worker-stream";
         shouldWarmOpfsFromUrl = Boolean(expectedRawSha256 && isOpfsSnapCacheSupported());
@@ -6720,9 +6856,45 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     // BEFORE transferring ownership to worker (zero s.slice() 2x spike, zero 251 MiB retained on main thread!)
     if (!nextVm) {
       setStatus(`Loading ${presetKey}...`, "neutral", "Loading...");
+      setPreviewBootState({
+        title: "Downloading VM image...",
+        meta: "",
+        percent: null,
+      });
       const snapRes = await acquireSnapshot(snapPresetCacheId, activeSnapCfg, {
         skipNative: tier2TriedNative,
         signal: bootSignal,
+        onProgress: (ev) => {
+          if (myGen !== bootGen || bootSignal.aborted || !ev) return;
+          if (ev.stage === "download") {
+            const loaded = Number(ev.loaded) || 0;
+            const total = Number(ev.total) || 0;
+            const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null;
+            const meta =
+              total > 0
+                ? `${pct}% (${formatBootMb(loaded)} / ${formatBootMb(total)})`
+                : loaded > 0
+                  ? formatBootMb(loaded)
+                  : "";
+            setPreviewBootState({
+              title: "Downloading VM image...",
+              meta,
+              percent: pct,
+            });
+          } else if (ev.stage === "decompress") {
+            setPreviewBootState({
+              title: "Decompressing VM image...",
+              meta: ev.bytes > 0 ? formatBootMb(ev.bytes) : "",
+              percent: null,
+            });
+          } else if (ev.stage === "verify") {
+            setPreviewBootState({
+              title: "Verifying Phoenix snapshot...",
+              meta: "",
+              percent: null,
+            });
+          }
+        },
       });
       if (myGen !== bootGen || bootSignal.aborted) {
         snapRes.rawSnap = null;
@@ -6735,6 +6907,11 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       snapDecMs = snapRes.decMs;
 
       if (usePersistentOpfsDisk && snapRes.shouldCacheOpfs && expectedRawSha256 && isOpfsSnapCacheSupported()) {
+        setPreviewBootState({
+          title: "Caching VM locally...",
+          meta: "",
+          percent: null,
+        });
         const activeShas = collectActiveManifestSnapShas(manifest);
         const byteLen = rawSnap.byteLength;
         const tW = performance.now();
@@ -6756,6 +6933,11 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       }
 
       setStatus("Restoring Phoenix VM...", "neutral", "Restoring...");
+      setPreviewBootState({
+        title: "Restoring Phoenix snapshot...",
+        meta: "",
+        percent: null,
+      });
       const tVm = performance.now();
       nextVm = await createKernelWithRestore(rawSnap, {
         transferRestore: true,
@@ -6851,6 +7033,11 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       );
       setStatus(`Ready (${vmMs} ms)`, "ok", `${vmMs} ms`);
     } else {
+      setPreviewBootState({
+        title: "Starting Phoenix server...",
+        meta: "",
+        percent: 90,
+      });
       // Rotate per-session entropy & DemoWeb.Endpoint secret_key_base BEFORE initial :4000 paint (~35ms, 800ms cap)
       let prePaintEntropyOk = false;
       let prePaintEntropyPromise = null;
@@ -6874,6 +7061,12 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       if (myGen !== bootGen || vm !== nextVm) return;
       nextVm.__phxPrePaintEntropyDone = prePaintEntropyOk;
       nextVm.__phxPrePaintEntropyPromise = prePaintEntropyPromise;
+      setPreviewBootState({
+        title: "Loading LiveView preview...",
+        meta: "",
+        percent: 96,
+      });
+      armPreviewBootRevealOnLoad(myGen);
       navigatePreviewFrame(buildGuestFrameUrl(4000, { _t: Date.now() }));
       setStatus(`Ready (${vmMs} ms)`, "ok", `${vmMs} ms`);
       handlePhoenixServerState("ready", "Running");
@@ -7058,6 +7251,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
 
       if (initRes?.isNonPhoenixRepo) {
         hideMixDepsBanner();
+        hidePreviewBootOverlay();
         resetPreviewBusyOverlay();
         const repoLabel = initRes.project?.name || initRes.project?.slug || "repository";
         const nonPhxMsg = `Restored ${repoLabel}. Not a Phoenix project, so Live Preview is unavailable. Opened Terminal so you can inspect or run it directly.`;
@@ -7169,6 +7363,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     if (myGen !== bootGen || bootSignal.aborted) return;
     console.error(err);
     setStatus(`Boot failed (${err.message})`, "err", "Boot failed");
+    showPreviewBootError(formatFriendlyBootError(err));
     logVm(`BOOT ERROR (${err.stack || err.message})`);
   }
 }
@@ -7485,6 +7680,255 @@ function hideMixDepsBanner() {
   requestAnimationFrame(() => dock?.syncPortals());
 }
 
+const DEFAULT_PREVIEW_BOOT_SUBTITLE =
+  "Running Elixir and Phoenix directly in your browser. First load caches the VM locally.";
+
+let previewBootPhase = "loading";
+let previewBootLockedBySnapshot = false;
+let previewBootRevealCleanup = null;
+
+function formatBootMb(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+function sanitizeBootCopy(raw) {
+  return String(raw || "")
+    .replace(/[\u2014\u2013\u00B7\uFF1A:]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function formatFriendlyBootError(err) {
+  const raw = String(err?.message || err || "").trim();
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes("sharedarraybuffer") ||
+    lower.includes("cross-origin isolated") ||
+    lower.includes("crossoriginisolated")
+  ) {
+    return "This browser blocked isolated memory needed by the Elixir VM. Tap Reload or open in a supported browser.";
+  }
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("network error") ||
+    lower.includes("load failed") ||
+    lower.includes("http 5") ||
+    lower.includes("http 4")
+  ) {
+    return "Network error while downloading the Elixir VM image. Check your connection and tap Reload.";
+  }
+  if (
+    lower.includes("out of memory") ||
+    lower.includes("cannot allocate") ||
+    lower.includes("memory") && lower.includes("rangeerror")
+  ) {
+    return "Not enough browser memory to start the Elixir VM. Close extra tabs and tap Reload.";
+  }
+  if (lower.includes("service worker") || lower.includes("serviceworker")) {
+    return "Browser service worker could not start. Check private browsing settings and tap Reload.";
+  }
+  const clean = sanitizeBootCopy(raw);
+  if (!clean) {
+    return "Could not start the Elixir VM. Tap Reload to try again.";
+  }
+  return clean.length > 180 ? `${clean.slice(0, 177).trimEnd()}...` : clean;
+}
+
+function clearPreviewBootRevealWaiter() {
+  if (previewBootRevealCleanup) {
+    try {
+      previewBootRevealCleanup();
+    } catch {}
+    previewBootRevealCleanup = null;
+  }
+}
+
+function setPreviewBootState({
+  title = "Starting Elixir VM...",
+  meta = "",
+  percent = null,
+  subtitle = DEFAULT_PREVIEW_BOOT_SUBTITLE,
+} = {}) {
+  if (!previewBootOverlayEl) return;
+  previewBootPhase = "loading";
+  previewBootOverlayEl.classList.remove("hidden", "is-error");
+  previewBootOverlayEl.setAttribute("role", "status");
+  previewBootOverlayEl.setAttribute("aria-busy", "true");
+  previewBootSpinnerEl?.classList.remove("hidden");
+  previewBootErrorIconEl?.classList.add("hidden");
+  btnPreviewBootReload?.classList.add("hidden");
+  previewBootProgressEl?.classList.remove("hidden");
+
+  if (previewBootTitleEl) {
+    previewBootTitleEl.textContent = sanitizeBootCopy(title) || "Starting Elixir VM...";
+  }
+  if (previewBootMetaEl) {
+    previewBootMetaEl.textContent = sanitizeBootCopy(meta);
+  }
+  if (previewBootSubEl) {
+    previewBootSubEl.textContent = sanitizeBootCopy(subtitle) || DEFAULT_PREVIEW_BOOT_SUBTITLE;
+  }
+  if (previewBootProgressEl && previewBootProgressBarEl) {
+    if (typeof percent === "number" && Number.isFinite(percent)) {
+      const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+      previewBootProgressEl.classList.remove("is-indeterminate");
+      previewBootProgressEl.setAttribute("aria-valuenow", String(clamped));
+      previewBootProgressBarEl.style.width = `${clamped}%`;
+    } else {
+      previewBootProgressEl.classList.add("is-indeterminate");
+      previewBootProgressEl.removeAttribute("aria-valuenow");
+      previewBootProgressBarEl.style.width = "";
+    }
+  }
+}
+
+function reportKernelWasmBootProgress(loaded, total, done) {
+  if (previewBootPhase !== "loading" || previewBootLockedBySnapshot || vm) return;
+  if (done) {
+    setPreviewBootState({
+      title: "Compiling Elixir VM...",
+      meta: "",
+      percent: null,
+    });
+    return;
+  }
+  const safeLoaded = Math.max(0, Number(loaded) || 0);
+  const safeTotal = Math.max(0, Number(total) || 0);
+  const clampedLoaded = safeTotal > 0 ? Math.min(safeLoaded, safeTotal) : safeLoaded;
+  const pct = safeTotal > 0 ? Math.min(100, Math.round((clampedLoaded / safeTotal) * 100)) : null;
+  const meta =
+    safeTotal > 0
+      ? `${pct}% (${formatBootMb(clampedLoaded)} / ${formatBootMb(safeTotal)})`
+      : safeLoaded > 0
+        ? formatBootMb(safeLoaded)
+        : "";
+  setPreviewBootState({
+    title: "Downloading Elixir VM...",
+    meta,
+    percent: pct,
+  });
+}
+
+function handleKernelBootProgress(p, { isUrlStream = false, isOpfsCache = false } = {}) {
+  if (!p || typeof p !== "object") return;
+  if (p.stage === "download") {
+    const loaded = Number(p.loaded) || 0;
+    const total = Number(p.total) || 0;
+    const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : null;
+    const meta =
+      total > 0
+        ? `${pct}% (${formatBootMb(loaded)} / ${formatBootMb(total)})`
+        : loaded > 0
+          ? formatBootMb(loaded)
+          : "";
+    setPreviewBootState({
+      title: p.what === "kernel" ? "Downloading Elixir VM..." : "Downloading VM image...",
+      meta,
+      percent: pct,
+    });
+  } else if (p.stage === "compile") {
+    setPreviewBootState({
+      title: "Compiling Elixir VM...",
+      meta: "",
+      percent: null,
+    });
+  } else if (p.stage === "memory" || p.stage === "instantiate") {
+    setPreviewBootState({
+      title: isUrlStream ? "Downloading VM image..." : "Restoring Phoenix snapshot...",
+      meta: isOpfsCache ? "From local cache" : "",
+      percent: null,
+    });
+  } else if (p.stage === "start") {
+    setPreviewBootState({
+      title: "Starting Phoenix server...",
+      meta: "",
+      percent: 88,
+    });
+  }
+}
+
+function showPreviewBootError(message, { title = "Could not start Elixir VM" } = {}) {
+  clearPreviewBootRevealWaiter();
+  resetPreviewBusyOverlay();
+  if (!previewBootOverlayEl) return;
+  previewBootPhase = "error";
+  previewBootOverlayEl.classList.remove("hidden");
+  previewBootOverlayEl.classList.add("is-error");
+  previewBootOverlayEl.setAttribute("role", "alert");
+  previewBootOverlayEl.setAttribute("aria-busy", "false");
+  previewBootSpinnerEl?.classList.add("hidden");
+  previewBootErrorIconEl?.classList.remove("hidden");
+  previewBootProgressEl?.classList.add("hidden");
+  btnPreviewBootReload?.classList.remove("hidden");
+
+  if (previewBootTitleEl) {
+    previewBootTitleEl.textContent = sanitizeBootCopy(title) || "Could not start Elixir VM";
+  }
+  if (previewBootMetaEl) {
+    previewBootMetaEl.textContent = "";
+  }
+  if (previewBootSubEl) {
+    previewBootSubEl.textContent =
+      sanitizeBootCopy(message) || "Could not start the Elixir VM. Tap Reload to try again.";
+  }
+}
+
+function hidePreviewBootOverlay() {
+  clearPreviewBootRevealWaiter();
+  previewBootPhase = "hidden";
+  if (!previewBootOverlayEl) return;
+  previewBootOverlayEl.classList.add("hidden");
+  previewBootOverlayEl.classList.remove("is-error");
+  previewBootOverlayEl.setAttribute("aria-busy", "false");
+}
+
+function armPreviewBootRevealOnLoad(expectedGen) {
+  clearPreviewBootRevealWaiter();
+  if (!previewFrame || !previewBootOverlayEl) {
+    hidePreviewBootOverlay();
+    return;
+  }
+  let settled = false;
+  let hardTimer = null;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    if (hardTimer !== null) {
+      clearTimeout(hardTimer);
+      hardTimer = null;
+    }
+    previewFrame.removeEventListener("load", onLoad);
+    previewBootRevealCleanup = null;
+    if (expectedGen === bootGen) {
+      hidePreviewBootOverlay();
+    }
+  };
+  const onLoad = () => {
+    if (expectedGen !== bootGen) {
+      finish();
+      return;
+    }
+    if (!previewFrame || isPreviewFrameLoadedDocumentBlank()) return;
+    finish();
+  };
+  previewBootRevealCleanup = () => {
+    settled = true;
+    if (hardTimer !== null) {
+      clearTimeout(hardTimer);
+      hardTimer = null;
+    }
+    previewFrame.removeEventListener("load", onLoad);
+  };
+  previewFrame.addEventListener("load", onLoad);
+  hardTimer = setTimeout(finish, 4500);
+}
+
+btnPreviewBootReload?.addEventListener("click", () => {
+  window.location.reload();
+});
+
 let previewParkedForRestart = false;
 let previewRevealCleanup = null;
 let previewReloadFallbackTimer = null;
@@ -7576,6 +8020,7 @@ function renderPreviewBusyChecklist(plan) {
 }
 
 function showPreviewBusyOverlay(planOrLabel, { parkFrame = false } = {}) {
+  hidePreviewBootOverlay();
   clearPreviewBusyTimers();
   if (planOrLabel && typeof planOrLabel === "object" && Array.isArray(planOrLabel.steps)) {
     previewBusyPlan = {
@@ -9766,6 +10211,10 @@ $("btn-clear-annot")?.addEventListener("click", () => {
   else getAnnotator().then((a) => a.clear()).catch((err) => logVm(`Annotator load failed (${err.message})`));
 });
 $("btn-reload-frame")?.addEventListener("click", () => {
+  if (!vm && previewBootPhase === "error") {
+    window.location.reload();
+    return;
+  }
   annotatorInstance?.clear();
   if (isPreviewFrameLoadedDocumentBlank()) {
     previewPendingNavKind = "reload";
@@ -12357,6 +12806,12 @@ window.addEventListener("pageshow", (ev) => {
       renderMachineDbStatus();
       syncStorageBadge();
       setStatus("Storage moved to another tab", "neutral", "Paused");
+      if (previewBootPhase === "loading") {
+        showPreviewBootError(
+          "Another tab took ownership of persistent storage. Use the banner above or reload this tab.",
+          { title: "Workspace paused" }
+        );
+      }
       showTempStorageBanner("handoff-lost");
     }
   })();
@@ -13042,6 +13497,8 @@ async function init() {
   syncKeyPill();
   renderMachineDbStatus();
 
+  setPreviewBootState({ title: "Starting Elixir VM...", meta: "", percent: null });
+
   const bridgePromise = bridge.start();
   // Prevent unhandled rejection if bridge.start() fails while manifest.json is in flight.
   bridgePromise.catch(() => {});
@@ -13051,6 +13508,7 @@ async function init() {
 
     if (!res.ok) {
       setStatus("Build dist/manifest.json first", "err", "Missing manifest");
+      showPreviewBootError("Workspace manifest could not be loaded. Check your connection and tap Reload.");
       logVm(`Missing ${MANIFEST_URL}`);
       return;
     }
@@ -13075,6 +13533,7 @@ async function init() {
   } catch (err) {
     const msg = err?.message || String(err) || "Failed to initialize IDE";
     setStatus(msg, "err", "Startup Error");
+    showPreviewBootError(formatFriendlyBootError(err));
     logVm(`[init] ${msg}`);
   }
 }
