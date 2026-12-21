@@ -32,6 +32,8 @@ if (typeof document !== "undefined") {
 
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && openDropdowns.size > 0) {
+      if (typeof ev.preventDefault === "function") ev.preventDefault();
+      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
       let focusTrigger = null;
       const active = document.activeElement;
       for (const dd of Array.from(openDropdowns)) {

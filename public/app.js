@@ -221,6 +221,13 @@ const mobilePanePickerTitleEl = $("mobile-pane-picker-title");
 const btnMobilePanePickerClose = $("btn-mobile-pane-picker-close");
 const mobilePanePickerListEl = $("mobile-pane-picker-list");
 const btnMobilePanePickerFullscreen = $("btn-mobile-pane-picker-fullscreen");
+const mobileAiOptionsSheetEl = $("mobile-ai-options-sheet");
+const btnMobileAiOptionsClose = $("btn-mobile-ai-options-close");
+const btnMobileAiOptionsSettings = $("btn-mobile-ai-options-settings");
+const btnMobileAiOptionsDone = $("btn-mobile-ai-options-done");
+const mobileAiSlotProviderEl = $("mobile-ai-slot-provider");
+const mobileAiSlotModelEl = $("mobile-ai-slot-model");
+const mobileAiSlotReasoningEl = $("mobile-ai-slot-reasoning");
 
 const dbStatusTextEl = $("db-status-text");
 const mpDbProgressEl = $("mp-db-progress");
@@ -335,6 +342,12 @@ const aiFormErrorEl = $("ai-form-error");
 const annotChipsEl = $("annot-chips");
 const agentLogEl = $("agent-log");
 const agentPromptEl = $("agent-prompt");
+const composerPickersEl = document.querySelector(".composer-pickers");
+const providerDropdownEl = $("provider-dropdown");
+const modelDropdownEl = $("model-dropdown");
+const reasoningDropdownEl = $("reasoning-dropdown");
+const btnAiMobileModel = $("btn-ai-mobile-model");
+const aiMobileModelLabelEl = $("ai-mobile-model-label");
 const btnSendAgent = $("btn-send-agent");
 const btnSendAgentLabel = $("btn-send-agent-label");
 const btnSendAgentIcon = $("btn-send-agent-icon");
@@ -2373,6 +2386,7 @@ const reasoningDropdown = createDropdown($("reasoning-dropdown"), {
       baseUrl: cfg.baseUrl,
     });
     saveAiProfilesToStorage();
+    syncMobileAiModelTrigger();
   },
 });
 
@@ -2389,6 +2403,7 @@ function syncReasoningDropdown(provider = currentProvider) {
   const clamped = normalizeReasoningEffort(cfg.reasoningEffort, spec);
   cfg.reasoningEffort = clamped;
   reasoningDropdown.setOptions(opts, clamped);
+  syncMobileAiModelTrigger();
 }
 
 const modelDropdown = createDropdown($("model-dropdown"), {
@@ -2405,6 +2420,7 @@ const modelDropdown = createDropdown($("model-dropdown"), {
       if (trimmed !== modelId) modelDropdown.setValue(trimmed, true);
       syncReasoningDropdown(currentProvider);
       saveAiProfilesToStorage();
+      syncMobileAiModelTrigger();
     }
   },
 });
@@ -2415,6 +2431,7 @@ function syncModelDropdownForProvider(provider = currentProvider) {
   const nextModel = cfg?.model || list[0]?.value || "";
   if (cfg && !cfg.model && nextModel) cfg.model = nextModel;
   modelDropdown.setOptions(list, nextModel);
+  syncMobileAiModelTrigger();
 }
 
 const providerDropdown = createDropdown($("provider-dropdown"), {
@@ -2456,7 +2473,40 @@ const providerDropdown = createDropdown($("provider-dropdown"), {
 
 function syncProviderDropdown() {
   providerDropdown.setOptions(buildProviderDropdownOptions(), currentProvider);
+  syncMobileAiModelTrigger();
 }
+
+function syncMobileAiModelTrigger() {
+  if (!btnAiMobileModel) return;
+  const cfg = aiConfigsByProvider.get(currentProvider);
+  const list = getModelsForProfile(currentProvider, cfg);
+  const activeModel = cfg?.model || list[0]?.value || "";
+  const matchedModel = list.find((o) => !o.divider && o.value === activeModel);
+  const modelDisplay = matchedModel ? (matchedModel.shortLabel || matchedModel.label) : (activeModel || "Model");
+  const providerDisplay = getProviderDisplayName(currentProvider);
+  const spec = cfg
+    ? {
+        provider: currentProvider,
+        apiFormat: cfg.apiFormat,
+        model: activeModel,
+        baseUrl: cfg.baseUrl,
+      }
+    : null;
+  const reasoningOpts = spec ? getReasoningEffortOptions(spec) : [];
+  const reasoningVal = cfg?.reasoningEffort || "default";
+  const matchedReasoning = reasoningOpts.find((o) => !o.divider && o.value === reasoningVal);
+  const reasoningDisplay = matchedReasoning ? (matchedReasoning.shortLabel || matchedReasoning.label) : reasoningVal;
+
+  if (aiMobileModelLabelEl) {
+    aiMobileModelLabelEl.textContent = modelDisplay;
+  }
+  btnAiMobileModel.title = `${providerDisplay} / ${modelDisplay} (${reasoningDisplay})`;
+  btnAiMobileModel.setAttribute(
+    "aria-label",
+    `AI options, ${providerDisplay}, ${modelDisplay}, ${reasoningDisplay}`
+  );
+}
+syncMobileAiModelTrigger();
 
 function resolveEffectiveCustomProfileId() {
   if (isCustomProfileId(currentProvider) && aiConfigsByProvider.has(currentProvider)) {
@@ -2585,6 +2635,15 @@ const mobileTabletMql =
   typeof window !== "undefined" && typeof window.matchMedia === "function"
     ? window.matchMedia("(max-width: 1024px)")
     : null;
+const mobileCoarseMql =
+  typeof window !== "undefined" && typeof window.matchMedia === "function"
+    ? window.matchMedia("(hover: none) and (pointer: coarse)")
+    : null;
+
+const AGENT_PROMPT_PLACEHOLDER_DESKTOP =
+  "Ask AI to inspect Tidewave or edit picked elements... (Cmd+Enter to send)";
+const AGENT_PROMPT_PLACEHOLDER_MOBILE =
+  "Ask AI to inspect Tidewave or edit picked elements...";
 
 let mobileActiveMode = "desktop";
 let lastNonDesktopMobileMode = "single";
@@ -2604,6 +2663,7 @@ let mobileExplorerOpen = false;
 let mobileToolsSheetOpen = false;
 let mobileMenuSheetOpen = false;
 let mobilePanePickerOpen = false;
+let mobileAiOptionsSheetOpen = false;
 let mobilePanePickerSlot = "primary";
 let mobileApplyingLayout = false;
 let exportDropdown = null;
@@ -2803,19 +2863,77 @@ function getEffectiveMobileSplitKeys(mode) {
   return getDefaultMobileSplitKeys(mode);
 }
 
+function syncAgentPromptPlaceholder() {
+  if (!agentPromptEl) return;
+  const compactOrTouch = isMobileModeActive() || isPhoneViewport() || isCoarseTouchDevice();
+  agentPromptEl.placeholder = compactOrTouch
+    ? AGENT_PROMPT_PLACEHOLDER_MOBILE
+    : AGENT_PROMPT_PLACEHOLDER_DESKTOP;
+}
+
+function restoreComposerDropdownsToFooter() {
+  if (!composerPickersEl) return;
+  if (providerDropdownEl && providerDropdownEl.parentNode !== composerPickersEl) {
+    composerPickersEl.appendChild(providerDropdownEl);
+  }
+  if (modelDropdownEl && modelDropdownEl.parentNode !== composerPickersEl) {
+    composerPickersEl.appendChild(modelDropdownEl);
+  }
+  if (reasoningDropdownEl && reasoningDropdownEl.parentNode !== composerPickersEl) {
+    composerPickersEl.appendChild(reasoningDropdownEl);
+  }
+}
+
+function mountComposerDropdownsInMobileSheet() {
+  if (mobileAiSlotProviderEl && providerDropdownEl && providerDropdownEl.parentNode !== mobileAiSlotProviderEl) {
+    mobileAiSlotProviderEl.appendChild(providerDropdownEl);
+  }
+  if (mobileAiSlotModelEl && modelDropdownEl && modelDropdownEl.parentNode !== mobileAiSlotModelEl) {
+    mobileAiSlotModelEl.appendChild(modelDropdownEl);
+  }
+  if (mobileAiSlotReasoningEl && reasoningDropdownEl && reasoningDropdownEl.parentNode !== mobileAiSlotReasoningEl) {
+    mobileAiSlotReasoningEl.appendChild(reasoningDropdownEl);
+  }
+}
+
 function syncMobileBackdrop() {
   if (!mobileSheetBackdropEl) return;
   const machineOpenMobile = (isMobileModeActive() || isPhoneViewport()) && isMachinePopoverOpen();
   const shareOpenMobile = (isMobileModeActive() || isPhoneViewport()) && exportDropdownOpen;
   const menuOpenCompact = isCompactViewport() && mobileMenuSheetOpen;
+  const aiOptionsOpenMobile = (isMobileModeActive() || isPhoneViewport()) && mobileAiOptionsSheetOpen;
   const anyOverlay =
     mobileExplorerOpen ||
     mobileToolsSheetOpen ||
     mobilePanePickerOpen ||
+    aiOptionsOpenMobile ||
     menuOpenCompact ||
     machineOpenMobile ||
     shareOpenMobile;
   mobileSheetBackdropEl.classList.toggle("hidden", !anyOverlay);
+}
+
+function setMobileAiOptionsSheetOpen(open) {
+  const next = Boolean(open) && (isMobileModeActive() || isPhoneViewport());
+  if (next) {
+    closeAllDropdowns();
+    setMobileExplorerOpen(false);
+    setMobileToolsSheetOpen(false);
+    setMobileMenuSheetOpen(false);
+    setMobilePanePickerOpen(false);
+    setMachinePopoverOpen(false);
+    mountComposerDropdownsInMobileSheet();
+  } else {
+    if (mobileAiOptionsSheetOpen) {
+      closeAllDropdowns();
+    }
+    restoreComposerDropdownsToFooter();
+  }
+  mobileAiOptionsSheetOpen = next;
+  mobileAiOptionsSheetEl?.classList.toggle("hidden", !next);
+  btnAiMobileModel?.setAttribute("aria-expanded", next ? "true" : "false");
+  syncMobileAiModelTrigger();
+  syncMobileBackdrop();
 }
 
 function setMobileExplorerOpen(open) {
@@ -2825,6 +2943,7 @@ function setMobileExplorerOpen(open) {
     setMobileToolsSheetOpen(false);
     setMobileMenuSheetOpen(false);
     setMobilePanePickerOpen(false);
+    setMobileAiOptionsSheetOpen(false);
     setMachinePopoverOpen(false);
   }
   mobileExplorerOpen = next;
@@ -2839,6 +2958,7 @@ function setMobileToolsSheetOpen(open) {
     setMobileExplorerOpen(false);
     setMobileMenuSheetOpen(false);
     setMobilePanePickerOpen(false);
+    setMobileAiOptionsSheetOpen(false);
     setMachinePopoverOpen(false);
     syncMobileToolsSheet();
   }
@@ -2856,6 +2976,7 @@ function setMobileMenuSheetOpen(open) {
     setMobileExplorerOpen(false);
     setMobileToolsSheetOpen(false);
     setMobilePanePickerOpen(false);
+    setMobileAiOptionsSheetOpen(false);
     setMachinePopoverOpen(false);
     syncMobileLayoutControls();
   }
@@ -2919,6 +3040,7 @@ function setMobilePanePickerOpen(open, slot = null) {
     setMobileExplorerOpen(false);
     setMobileToolsSheetOpen(false);
     setMobileMenuSheetOpen(false);
+    setMobileAiOptionsSheetOpen(false);
     setMachinePopoverOpen(false);
     syncMobilePanePickerSheet();
   }
@@ -2931,17 +3053,25 @@ function hideAllMobileSheets() {
   mobileToolsSheetEl?.classList.add("hidden");
   mobileMenuSheetEl?.classList.add("hidden");
   mobilePanePickerSheetEl?.classList.add("hidden");
+  mobileAiOptionsSheetEl?.classList.add("hidden");
 }
 
 function closeMobileSheetsAndDrawer() {
+  const hadAiSheetOpen = mobileAiOptionsSheetOpen;
   mobileExplorerOpen = false;
   mobileToolsSheetOpen = false;
   mobileMenuSheetOpen = false;
   mobilePanePickerOpen = false;
+  mobileAiOptionsSheetOpen = false;
+  if (hadAiSheetOpen) {
+    closeAllDropdowns();
+  }
+  restoreComposerDropdownsToFooter();
   document.body.classList.remove("mobile-explorer-open");
   hideAllMobileSheets();
   mobileTabMoreBtn?.setAttribute("aria-expanded", "false");
   btnMobileMoreMenu?.setAttribute("aria-expanded", "false");
+  btnAiMobileModel?.setAttribute("aria-expanded", "false");
   syncMobileBackdrop();
   syncMobileTabBar();
 }
@@ -3392,6 +3522,7 @@ function syncMobileSplitFocusFromActiveElement() {
     return;
   }
   if (exportDropdownOpen) return;
+  if (mobileAiOptionsSheetOpen) return;
   const ae = document.activeElement;
   if (ae === previewFrame) {
     focusMobileSplitSlotForPanel("preview");
@@ -3477,6 +3608,7 @@ function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
     applySidebarFromDock();
     syncMobileTabBar();
     syncMobileLayoutControls();
+    syncAgentPromptPlaceholder();
     scheduleMobileLayoutRefresh();
     return;
   }
@@ -3593,6 +3725,7 @@ function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
   syncMobileTabBar();
   syncMobileToolsSheet();
   syncMobileLayoutControls();
+  syncAgentPromptPlaceholder();
   scheduleMobileLayoutRefresh();
 }
 
@@ -3604,9 +3737,13 @@ function syncResponsiveLayoutMode() {
     if (!isCompactViewport() && mobileMenuSheetOpen) {
       setMobileMenuSheetOpen(false);
     }
+    if (!isMobileModeActive() && !isPhoneViewport() && mobileAiOptionsSheetOpen) {
+      setMobileAiOptionsSheetOpen(false);
+    }
     syncMobileBackdrop();
     syncMobileLayoutControls();
     syncMobileTabBar();
+    syncAgentPromptPlaceholder();
   }
 }
 
@@ -4777,6 +4914,13 @@ if (mobileTabletMql) {
     mobileTabletMql.addListener(syncResponsiveLayoutMode);
   }
 }
+if (mobileCoarseMql) {
+  if (typeof mobileCoarseMql.addEventListener === "function") {
+    mobileCoarseMql.addEventListener("change", syncAgentPromptPlaceholder);
+  } else if (typeof mobileCoarseMql.addListener === "function") {
+    mobileCoarseMql.addListener(syncAgentPromptPlaceholder);
+  }
+}
 window.visualViewport?.addEventListener("resize", handleMobileViewportResize);
 window.visualViewport?.addEventListener("scroll", handleMobileViewportResize);
 window.addEventListener("orientationchange", () => {
@@ -4904,6 +5048,24 @@ btnMobileMenuClose?.addEventListener("click", () => {
 
 btnMobileCloseExplorer?.addEventListener("click", () => {
   setMobileExplorerOpen(false);
+});
+
+btnAiMobileModel?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  setMobileAiOptionsSheetOpen(!mobileAiOptionsSheetOpen);
+});
+
+btnMobileAiOptionsClose?.addEventListener("click", () => {
+  setMobileAiOptionsSheetOpen(false);
+});
+
+btnMobileAiOptionsDone?.addEventListener("click", () => {
+  setMobileAiOptionsSheetOpen(false);
+});
+
+btnMobileAiOptionsSettings?.addEventListener("click", () => {
+  setMobileAiOptionsSheetOpen(false);
+  openAiSettingsModal(currentProvider);
 });
 
 mobileSheetBackdropEl?.addEventListener("click", () => {
@@ -10962,6 +11124,7 @@ function loadProviderIntoModal(provider) {
 
 function openAiSettingsModal(provider = currentProvider, { focusField = null, errorMsg = "" } = {}) {
   closeAllDropdowns();
+  setMobileAiOptionsSheetOpen(false);
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
   loadProviderIntoModal(provider);
@@ -11471,6 +11634,7 @@ function closeShortcutsModal({ restoreFocus = true } = {}) {
 function openShortcutsModal() {
   recordModalReturnFocus(shortcutsModal);
   closeAllDropdowns();
+  closeMobileSheetsAndDrawer();
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
   if (shortcutsGridEl && shortcutsGridEl.childElementCount === 0) {
@@ -11478,6 +11642,15 @@ function openShortcutsModal() {
   }
   shortcutsModal?.classList.remove("hidden");
   btnShortcutsClose?.focus();
+}
+
+function isAnyMobileSheetOpen() {
+  return Boolean(
+    mobileMenuSheetOpen ||
+      mobileToolsSheetOpen ||
+      mobilePanePickerOpen ||
+      mobileAiOptionsSheetOpen
+  );
 }
 
 function isAnyOtherModalOpen() {
@@ -11514,10 +11687,12 @@ window.addEventListener("keydown", (ev) => {
   }
 
   const anyModalOpen = isAnyOtherModalOpen() || isShortcutsModalOpen();
+  const anyMobileSheetOpen = isAnyMobileSheetOpen();
 
-  // Ctrl+` or Cmd+J -> Open or focus Linux Terminal (blocked while any modal is open)
+  // Ctrl+` or Cmd+J -> Open or focus Linux Terminal (blocked while any modal or mobile sheet is open)
   if (
     !anyModalOpen &&
+    !anyMobileSheetOpen &&
     ((ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === "`" || ev.code === "Backquote")) ||
       ((ev.metaKey || ev.ctrlKey) && !ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "j"))
   ) {
@@ -11527,9 +11702,10 @@ window.addEventListener("keydown", (ev) => {
     );
     return;
   }
-  // Cmd+B / Ctrl+B -> Toggle File Explorer sidebar (blocked while any modal is open)
+  // Cmd+B / Ctrl+B -> Toggle File Explorer sidebar (blocked while any modal or mobile sheet is open)
   if (
     !anyModalOpen &&
+    !anyMobileSheetOpen &&
     (ev.metaKey || ev.ctrlKey) &&
     !ev.shiftKey &&
     !ev.altKey &&
@@ -11539,7 +11715,7 @@ window.addEventListener("keydown", (ev) => {
     toggleExplorerSidebar();
     return;
   }
-  // ? -> Toggle Keyboard Shortcuts overlay outside editors, inputs, terminals, and other modals
+  // ? -> Toggle Keyboard Shortcuts overlay outside editors, inputs, terminals, mobile sheets, and other modals
   if (ev.key === "?" && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
     const targetEl = ev.target instanceof Element ? ev.target : null;
     const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
@@ -11552,7 +11728,7 @@ window.addEventListener("keydown", (ev) => {
       closeShortcutsModal();
       return;
     }
-    if (isAnyOtherModalOpen()) {
+    if (isAnyOtherModalOpen() || anyMobileSheetOpen) {
       return;
     }
     ev.preventDefault();
@@ -11560,6 +11736,7 @@ window.addEventListener("keydown", (ev) => {
     return;
   }
   if (ev.key === "Escape") {
+    if (ev.defaultPrevented) return;
     if (isDbConfirmModalOpen()) {
       ev.preventDefault();
       closeDbConfirmModal();
@@ -11625,7 +11802,13 @@ window.addEventListener("keydown", (ev) => {
       importModal.classList.add("hidden");
       return;
     }
-    if (mobileMenuSheetOpen || mobileToolsSheetOpen || mobilePanePickerOpen || mobileExplorerOpen) {
+    if (
+      mobileMenuSheetOpen ||
+      mobileToolsSheetOpen ||
+      mobilePanePickerOpen ||
+      mobileAiOptionsSheetOpen ||
+      mobileExplorerOpen
+    ) {
       ev.preventDefault();
       closeMobileSheetsAndDrawer();
       return;
@@ -11640,7 +11823,7 @@ window.addEventListener("keydown", (ev) => {
       return;
     }
   }
-  if (!anyModalOpen && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "f") {
+  if (!anyModalOpen && !anyMobileSheetOpen && (ev.metaKey || ev.ctrlKey) && ev.shiftKey && ev.key.toLowerCase() === "f") {
     ev.preventDefault();
     toggleStageFullscreen();
   } else if (
@@ -13983,6 +14166,7 @@ function closeP2pShareModal(opts = null) {
 
 async function openP2pShareModal({ autoStart = true } = {}) {
   closeAllDropdowns();
+  closeMobileSheetsAndDrawer();
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
   p2pShareModal?.classList.remove("hidden");
@@ -14278,6 +14462,7 @@ function closeFlyGraduateModal() {
 
 function openFlyGraduateModal() {
   closeAllDropdowns();
+  closeMobileSheetsAndDrawer();
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
   resetFlyCopyButton();
@@ -14740,6 +14925,7 @@ function getClusterSuite() {
 
 async function openClusterConsoleModal() {
   closeAllDropdowns();
+  closeMobileSheetsAndDrawer();
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
   try {

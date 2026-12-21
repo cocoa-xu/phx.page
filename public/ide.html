@@ -548,6 +548,12 @@
                 <div id="model-dropdown"></div>
                 <div id="reasoning-dropdown" title="Reasoning effort / thinking depth"></div>
               </div>
+              <button id="btn-ai-mobile-model" class="ai-mobile-model-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Choose AI provider, model, and reasoning">
+                <span id="ai-mobile-model-label" class="ai-mobile-model-label">claude-sonnet-5-5</span>
+                <svg class="ai-mobile-model-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 6.25L8 9.75l3.5-3.5"/>
+                </svg>
+              </button>
               <button id="btn-send-agent" class="send-btn" type="button" title="Send (Cmd+Enter)" aria-label="Send prompt">
                 <span id="btn-send-agent-label">Send</span>
                 <svg id="btn-send-agent-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -948,6 +954,33 @@
     </div>
     <div class="mobile-pane-picker-footer">
       <button id="btn-mobile-pane-picker-fullscreen" class="mobile-pane-picker-footer-btn" type="button">Show full screen</button>
+    </div>
+  </div>
+
+  <!-- Mobile AI Model and Reasoning Options Sheet -->
+  <div id="mobile-ai-options-sheet" class="mobile-sheet mobile-ai-options-sheet hidden" role="dialog" aria-modal="true" aria-labelledby="mobile-ai-options-title">
+    <div class="mobile-sheet-handle" aria-hidden="true"></div>
+    <div class="mobile-sheet-head">
+      <h3 id="mobile-ai-options-title" class="mobile-sheet-title">AI Model Options</h3>
+      <button id="btn-mobile-ai-options-close" class="icon-btn sm mobile-sheet-close" type="button" aria-label="Close AI options">×</button>
+    </div>
+    <div class="mobile-ai-options-body">
+      <div class="mobile-ai-option-row">
+        <span class="mobile-ai-option-label">Provider</span>
+        <div id="mobile-ai-slot-provider" class="mobile-ai-option-slot"></div>
+      </div>
+      <div class="mobile-ai-option-row">
+        <span class="mobile-ai-option-label">Model</span>
+        <div id="mobile-ai-slot-model" class="mobile-ai-option-slot"></div>
+      </div>
+      <div class="mobile-ai-option-row">
+        <span class="mobile-ai-option-label">Reasoning</span>
+        <div id="mobile-ai-slot-reasoning" class="mobile-ai-option-slot"></div>
+      </div>
+    </div>
+    <div class="mobile-ai-options-footer">
+      <button id="btn-mobile-ai-options-settings" class="btn mobile-ai-options-action" type="button">API Key &amp; Endpoints</button>
+      <button id="btn-mobile-ai-options-done" class="btn primary mobile-ai-options-action" type="button">Done</button>
     </div>
   </div>
 

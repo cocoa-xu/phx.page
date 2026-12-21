@@ -12896,7 +12896,7 @@ await test("24.6 adversarial mobile audit fixes (stacking, Full IDE escape hatch
   );
   assert.match(
     appSrc,
-    /function closeMobileSheetsAndDrawer\(\)[\s\S]{0,420}syncMobileBackdrop\(\);\s*syncMobileTabBar\(\);/,
+    /function closeMobileSheetsAndDrawer\(\)[\s\S]{0,700}syncMobileBackdrop\(\);\s*syncMobileTabBar\(\);/,
     "closeMobileSheetsAndDrawer must call syncMobileTabBar()"
   );
 
@@ -13004,8 +13004,8 @@ await test("24.7 preview initial boot spinner, live progress wiring, error recov
   assert.ok(dockFilesBtnBlock[1].includes("border-radius: 7px;"), "dock_layout.js .dock-leaf-files-btn must be an inset rounded pill");
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-leaf-files-btn:not\(\.dock-hidden\)\s*\{[\s\S]{0,260}height:\s*32px;[\s\S]{0,160}border-radius:\s*7px;[\s\S]{0,160}font-size:\s*13px;/,
-    "app.css mobile .dock-leaf-files-btn must use 32px height, 7px radius, and 13px font"
+    /body\.mobile-mode\s+\.dock-leaf-files-btn:not\(\.dock-hidden\)\s*\{[\s\S]{0,260}border-radius:\s*var\(--m-r-ctrl\);[\s\S]{0,160}font-size:\s*13px;/,
+    "app.css mobile .dock-leaf-files-btn must use unified --m-r-ctrl radius and 13px font"
   );
   assert.match(
     cssSrc,
@@ -13041,13 +13041,13 @@ await test("24.7 preview initial boot spinner, live progress wiring, error recov
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.preview-nav-btn\s*\{[\s\S]{0,120}min-width:\s*36px;[\s\S]{0,60}width:\s*36px;[\s\S]{0,60}height:\s*36px;/,
-    "app.css must size mobile preview nav buttons to 36x36px"
+    /body\.mobile-mode\s+\.preview-nav-btn\s*\{[\s\S]{0,160}min-width:\s*var\(--m-ctrl-bar\);[\s\S]{0,80}width:\s*var\(--m-ctrl-bar\);/,
+    "app.css must size mobile preview nav buttons via --m-ctrl-bar token"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.preview-url-copy-btn\s*\{[\s\S]{0,120}min-width:\s*36px;[\s\S]{0,60}width:\s*36px;[\s\S]{0,60}height:\s*36px;/,
-    "app.css must size mobile preview copy button to 36x36px"
+    /body\.mobile-mode\s+\.preview-url-copy-btn\s*\{[\s\S]{0,160}min-width:\s*var\(--m-ctrl-bar\);[\s\S]{0,80}width:\s*var\(--m-ctrl-bar\);/,
+    "app.css must size mobile preview copy button via --m-ctrl-bar token"
   );
   assert.match(
     cssSrc,
@@ -13653,8 +13653,8 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-picker\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*4px;[^}]*font-size:\s*12px;[^}]*height:\s*22px;[^}]*\}/,
-    "app.css must compact split-h .dock-mobile-pane-picker to 22px"
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-picker\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*4px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
+    "app.css must compact split-h .dock-mobile-pane-picker horizontal spacing while inheriting unified --m-ctrl-xs height"
   );
   assert.match(
     cssSrc,
@@ -13663,8 +13663,8 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*24px;[^}]*min-width:\s*24px;[^}]*height:\s*22px;[^}]*padding:\s*0;[^}]*justify-content:\s*center;[^}]*\}/,
-    "app.css must render split-h Files button as a 24x22px icon pill"
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*var\(--m-ctrl-xs\);[^}]*min-width:\s*var\(--m-ctrl-xs\);[^}]*padding:\s*0;[^}]*\}/,
+    "app.css must render split-h Files button as a unified --m-ctrl-xs square icon pill"
   );
   assert.match(
     cssSrc,
@@ -13673,18 +13673,18 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-new-term-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*24px;[^}]*min-width:\s*24px;[^}]*height:\s*22px;[^}]*border-radius:\s*6px;[^}]*\}/,
-    "app.css must size split new terminal button to 24x22px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-new-term-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*var\(--m-ctrl-xs\);[^}]*min-width:\s*var\(--m-ctrl-xs\);[^}]*border-radius:\s*var\(--m-r-ctrl\);[^}]*\}/,
+    "app.css must size split new terminal button via unified --m-ctrl-xs token"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-action-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.icon-btn\.sm\s*\{[^}]*width:\s*24px;[^}]*min-width:\s*24px;[^}]*height:\s*24px;[^}]*\}/,
-    "app.css must size split-h pane bar icon actions to 24x24px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-action-btn,\s*body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.icon-btn\.sm\s*\{[^}]*min-width:\s*var\(--m-ctrl-xs\);[^}]*width:\s*var\(--m-ctrl-xs\);[^}]*\}/,
+    "app.css must size pane bar icon actions via unified --m-ctrl-xs token"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.logs-restart-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.key-pill\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 7px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
-    "app.css must compact split-h restart and key pill controls to 22px"
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.logs-restart-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.key-pill\s*\{[^}]*padding:\s*0 7px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
+    "app.css must compact split-h restart and key pill controls while sharing unified --m-ctrl-xs height"
   );
 
   // B2 showMobilePanel and terminal helpers default allowSwap to false and assignMobileSplitSlot forwards opts
@@ -13832,33 +13832,13 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-bar\s*\{[^}]*height:\s*30px;[^}]*flex:\s*0 0 30px;[^}]*padding:\s*0 5px 0 6px;[^}]*gap:\s*5px;[^}]*\}/,
-    "app.css must tighten mobile pane bar to 30px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-bar\s*\{[^}]*height:\s*32px;[^}]*flex:\s*0 0 32px;[^}]*padding:\s*0 5px 0 6px;[^}]*gap:\s*5px;[^}]*\}/,
+    "app.css must size mobile pane bar to 32px to frame unified 24px controls cleanly"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-picker\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 8px;[^}]*gap:\s*5px;[^}]*font-size:\s*12px;[^}]*border-radius:\s*6px;[^}]*\}/,
-    "app.css must size mobile pane picker to 22px"
-  );
-  assert.match(
-    cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 8px;[^}]*border-radius:\s*6px;[^}]*font-size:\s*12px;[^}]*\}/,
-    "app.css must size split Files button to 22px"
-  );
-  assert.match(
-    cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-action-btn\s*\{[^}]*min-width:\s*26px;[^}]*width:\s*26px;[^}]*height:\s*24px;[^}]*border-radius:\s*6px;[^}]*\}/,
-    "app.css must size split pane action buttons to 26x24px"
-  );
-  assert.match(
-    cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.icon-btn\.sm\s*\{[^}]*min-width:\s*26px;[^}]*width:\s*26px;[^}]*height:\s*24px;[^}]*border-radius:\s*6px;[^}]*\}/,
-    "app.css must size split pane tool icon buttons to 26x24px"
-  );
-  assert.match(
-    cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.logs-restart-btn,\s*body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.key-pill\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 7px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
-    "app.css must size split pane restart and key pills to 22px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-bar\s+\.dock-mobile-pane-picker,[\s\S]*?body\.mobile-mode\s+\.dock-mobile-pane-bar\s+\.dock-mobile-pane-tools\s+\.key-pill[\s\S]*?\{[^}]*height:\s*var\(--m-ctrl-xs\);/,
+    "app.css must unify all split pane bar controls to var(--m-ctrl-xs)"
   );
   assert.match(
     cssSrc,
@@ -13872,30 +13852,20 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-addr-bar,\s*body\.mobile-mode-split-h\s+\.preview-addr-bar\s*\{[^}]*--m-ctrl-bar:\s*28px;[^}]*\}/,
+    "app.css must set split preview address bar control token --m-ctrl-bar to 28px"
+  );
+  assert.match(
+    cssSrc,
     /body\.mobile-mode-split-v\s+\.preview-addr-bar,\s*body\.mobile-mode-split-h\s+\.preview-addr-bar\s*\{[^}]*height:\s*34px;[^}]*min-height:\s*34px;[^}]*flex:\s*0 0 34px;[^}]*padding:\s*3px 6px;[^}]*gap:\s*4px;[^}]*\}/,
     "app.css must tighten split preview address bar to 34px"
-  );
-  assert.match(
-    cssSrc,
-    /body\.mobile-mode-split-v\s+\.preview-nav-btn,\s*body\.mobile-mode-split-h\s+\.preview-nav-btn,\s*body\.mobile-mode-split-v\s+\.preview-url-copy-btn,\s*body\.mobile-mode-split-h\s+\.preview-url-copy-btn\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*border-radius:\s*6px;[^}]*\}/,
-    "app.css must size split preview nav and copy buttons to 28x28px"
-  );
-  assert.match(
-    cssSrc,
-    /body\.mobile-mode-split-v\s+\.preview-url-form,\s*body\.mobile-mode-split-h\s+\.preview-url-form\s*\{[^}]*height:\s*28px;[^}]*border-radius:\s*7px;[^}]*\}/,
-    "app.css must size split preview url form to 28px"
   );
   assert.match(
     cssSrc,
     /body\.mobile-mode-split-v\s+\.preview-url-input,\s*body\.mobile-mode-split-h\s+\.preview-url-input\s*\{[^}]*width:\s*128\.2%;[^}]*height:\s*36px;[^}]*font-size:\s*16px;[^}]*line-height:\s*36px;[^}]*transform:\s*scale\(0\.78\);[^}]*transform-origin:\s*left center;[^}]*\}/,
     "app.css must keep 16px anti-zoom font scaled to 0.78 on split preview url input"
   );
-  assert.match(
-    cssSrc,
-    /body\.mobile-mode-split-v\s+\.preview-share-live-btn,[\s\S]{0,220}body\.mobile-mode-split-h\s+\.preview-share-stop-btn\s*\{[^}]*height:\s*28px;[^}]*font-size:\s*12px;[^}]*\}/,
-    "app.css must size split preview share buttons to 28px with 12px font"
-  );
-  // Single mode remains spacious and unchanged (48px topbar, 48px addr bar, 36px buttons)
+  // Single mode remains spacious (48px topbar, 46px addr bar, 34px unified bar controls)
   assert.match(
     cssSrc,
     /body\.mobile-mode\s+\.topbar\s*\{[^}]*height:\s*calc\(48px \+ env\(safe-area-inset-top\)\);[^}]*\}/,
@@ -13903,8 +13873,8 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.preview-addr-bar\s*\{[^}]*height:\s*48px;[^}]*min-height:\s*48px;[^}]*flex:\s*0 0 48px;[^}]*\}/,
-    "app.css must keep Single mode preview address bar at 48px"
+    /body\.mobile-mode\s+\.preview-addr-bar\s*\{[^}]*height:\s*46px;[^}]*min-height:\s*46px;[^}]*flex:\s*0 0 46px;[^}]*\}/,
+    "app.css must keep Single mode preview address bar at 46px"
   );
 
   // L1 live behavioral test proving onActivate fires when collapsed panel swaps directly into expanded slot
@@ -14057,8 +14027,8 @@ await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dbv-actions\s+\.dbv-btn\s*\{[\s\S]{0,160}width:\s*28px;[\s\S]{0,120}height:\s*28px;[\s\S]{0,120}padding:\s*0;/,
-    "app.css must render mobile DB secondary actions as crisp 28x28 icon-only buttons"
+    /body\.mobile-mode\s+\.dbv-actions\s+\.dbv-btn\s*\{[\s\S]{0,160}width:\s*var\(--m-ctrl-sm\);[\s\S]{0,120}padding:\s*0;/,
+    "app.css must render mobile DB secondary actions as square icon-only buttons via --m-ctrl-sm"
   );
   assert.match(
     cssSrc,
@@ -14072,13 +14042,13 @@ await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-v\s+\.dbv-icon-btn,[\s\S]{0,160}body\.mobile-mode-split-h\s+\.dbv-actions\s+\.dbv-btn\s*\{[\s\S]{0,120}width:\s*26px;[\s\S]{0,80}height:\s*26px;/,
-    "app.css must tighten split DB icon buttons to 26x26"
+    /body\.mobile-mode-split-v,\s*body\.mobile-mode-split-h\s*\{[\s\S]{0,80}--m-ctrl-sm:\s*24px;/,
+    "app.css must tighten split DB topbar control token --m-ctrl-sm to 24px"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dbv-pager\s+\.dbv-btn\s*\{[\s\S]{0,100}height:\s*24px;/,
-    "app.css must keep mobile DB pager buttons compact inside .dbv-pager"
+    /body\.mobile-mode\s+\.dbv-pager\s+\.dbv-btn,[^{]*\{[^}]*height:\s*var\(--m-ctrl-xs\);/,
+    "app.css must keep mobile DB pager buttons unified to --m-ctrl-xs inside .dbv-pager"
   );
   assert.match(
     cssSrc,
@@ -14089,8 +14059,8 @@ await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip
   // 3. Env panel mobile proportions and narrow split-h slot stacking
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.env-mini-btn\s*\{[\s\S]{0,120}height:\s*26px;/,
-    "app.css must size mobile .env-mini-btn to a balanced 26px"
+    /body\.mobile-mode\s+\.env-row-actions\s+\.env-badge,[^{]*body\.mobile-mode\s+\.env-row-actions\s+\.env-remove-btn,[^{]*\{[^}]*height:\s*var\(--m-ctrl-xs\);/,
+    "app.css must unify all Env row badges and buttons to --m-ctrl-xs"
   );
   assert.match(
     cssSrc,
@@ -14106,11 +14076,11 @@ await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip
   // 4. Explorer mobile drawer header fits all action icons plus close button inside 300px
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.sidebar-actions\s+\.icon-btn\.xs,\s*body\.mobile-mode\s+\.explorer-menu-dd\s+\.cdd-trigger\s*\{[\s\S]{0,120}width:\s*24px;[\s\S]{0,80}height:\s*26px;/,
+    /body\.mobile-mode\s+\.sidebar-actions\s+\.icon-btn\.xs,\s*body\.mobile-mode\s+\.sidebar-actions\s+\.explorer-menu-dd\s+\.cdd-trigger,\s*body\.mobile-mode\s+\.sidebar-actions\s+\.mobile-explorer-close-btn\s*\{[\s\S]{0,120}width:\s*24px;/,
     "app.css must size mobile Explorer header action icons to fit inside 300px drawer"
   );
 
-  // 5. Logs and AI icons, safe label updates, wrapping composer footer, and narrow split-h icon mode
+  // 5. Logs and AI icons, safe label updates, single-row composer footer, and narrow split-h icon mode
   for (const token of [
     'class="key-pill-icon"',
     'aria-label="Configure AI"',
@@ -14126,8 +14096,8 @@ await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.composer-footer\s*\{[\s\S]{0,80}flex-wrap:\s*wrap;/,
-    "app.css must allow mobile AI .composer-footer to wrap so Send never clips"
+    /body\.mobile-mode\s+\.composer-footer\s*\{[\s\S]{0,120}flex-wrap:\s*nowrap;/,
+    "app.css must keep mobile AI .composer-footer on a single non-wrapping row"
   );
   assert.match(
     cssSrc,
@@ -14475,8 +14445,27 @@ await test("24.14 SQL mobile editor sync, iOS kbd detection, CM6/xterm touch 16p
 
       // Escape dismiss
       dd.open();
-      (docListeners.keydown || []).forEach((fn) => fn({ key: "Escape" }));
+      let escPrevented = 0;
+      let escStopped = 0;
+      (docListeners.keydown || []).forEach((fn) =>
+        fn({
+          key: "Escape",
+          preventDefault: () => { escPrevented += 1; },
+          stopPropagation: () => { escStopped += 1; },
+        })
+      );
       assert.deepEqual(events, [true, false, true, false], "Escape must trigger onOpenChange(false)");
+      assert.equal(escPrevented, 1, "Escape must call preventDefault() when closing an open dropdown");
+      assert.equal(escStopped, 1, "Escape must call stopPropagation() when closing an open dropdown");
+      (docListeners.keydown || []).forEach((fn) =>
+        fn({
+          key: "Escape",
+          preventDefault: () => { escPrevented += 1; },
+          stopPropagation: () => { escStopped += 1; },
+        })
+      );
+      assert.equal(escPrevented, 1, "Escape must not call preventDefault() when no dropdown is open");
+      assert.equal(escStopped, 1, "Escape must not call stopPropagation() when no dropdown is open");
 
       // Outside pointerdown dismiss
       dd.open();
@@ -16025,6 +16014,191 @@ await test("25.3 app.js and db_viewer.js gate DB polling on opfsWorkspaceInitSet
     const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
     assert.equal(forbiddenSink.test(src), false, `${rel} must contain zero forbidden DOM/eval sinks`);
   }
+});
+
+await test("25.4 Mobile Design System control height tokens, single-row AI composer + options sheet, mobile placeholder, and flush DB underline tabs", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // 1. Centralized Mobile Design System custom property tokens on body.mobile-mode and split overrides
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s*\{[\s\S]{0,260}--m-ctrl-bar:\s*34px;[\s\S]{0,80}--m-ctrl-md:\s*30px;[\s\S]{0,80}--m-ctrl-sm:\s*26px;[\s\S]{0,80}--m-ctrl-xs:\s*24px;[\s\S]{0,80}--m-r-ctrl:\s*6px;[\s\S]{0,80}--m-r-md:\s*8px;/,
+    "app.css must define centralized Mobile Design System height and radius tokens on body.mobile-mode"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v,\s*body\.mobile-mode-split-h\s*\{\s*--m-ctrl-sm:\s*24px;\s*\}/,
+    "app.css must override --m-ctrl-sm to 24px in split modes"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-addr-bar,\s*body\.mobile-mode-split-h\s+\.preview-addr-bar\s*\{\s*--m-ctrl-bar:\s*28px;\s*\}/,
+    "app.css must override --m-ctrl-bar to 28px on split preview address bar"
+  );
+
+  // 2. Unified sibling height parity rules for all 4 token tiers
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+#export-dropdown\s+\.cdd-trigger,\s*body\.mobile-mode\s+#btn-mobile-more-menu,\s*body\.mobile-mode\s+#btn-p2p-live-pill,[^{]*\{[^}]*height:\s*var\(--m-ctrl-bar\);/,
+    "app.css must unify topbar and preview address bar controls under var(--m-ctrl-bar)"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+#btn-ai-mobile-model,\s*body\.mobile-mode\s+#btn-send-agent,[^{]*\{[^}]*height:\s*var\(--m-ctrl-md\);/,
+    "app.css must unify AI composer controls and modal/env primary actions under var(--m-ctrl-md)"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-topbar\s+\.dbv-icon-btn,\s*body\.mobile-mode\s+\.dbv-topbar\s+\.dbv-engine-pill,\s*body\.mobile-mode\s+\.dbv-topbar\s+\.dbv-auto-btn,\s*body\.mobile-mode\s+\.dbv-topbar\s+\.dbv-btn,[^{]*\{[^}]*height:\s*var\(--m-ctrl-sm\);/,
+    "app.css must unify DB topbar, SQL toolbar, Logs/AI single headers, Explorer drawer, and Cluster header controls under var(--m-ctrl-sm)"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.env-row-actions\s+\.env-badge,\s*body\.mobile-mode\s+\.env-row-actions\s+\.env-pill,\s*body\.mobile-mode\s+\.env-row-actions\s+\.env-mini-btn,\s*body\.mobile-mode\s+\.env-row-actions\s+\.env-icon-btn,\s*body\.mobile-mode\s+\.env-row-actions\s+\.env-reveal-btn,\s*body\.mobile-mode\s+\.env-row-actions\s+\.env-remove-btn,[^{]*\{[^}]*height:\s*var\(--m-ctrl-xs\);/,
+    "app.css must unify Env row actions, split pane bars, DB pager, and Cluster node badges under var(--m-ctrl-xs)"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.env-section-head\s+\.env-pill,\s*body\.mobile-mode\s+\.env-section-head\s+\.env-mono-pill\s*\{[\s\S]{0,220}height:\s*22px;/,
+    "app.css must size Env section header badges uniformly to 22px"
+  );
+
+  // 3. Single-row mobile AI composer + frosted-glass #mobile-ai-options-sheet + safe DOM reparenting
+  for (const token of [
+    'id="btn-ai-mobile-model"',
+    'id="ai-mobile-model-label"',
+    'id="mobile-ai-options-sheet"',
+    'id="btn-mobile-ai-options-close"',
+    'id="mobile-ai-slot-provider"',
+    'id="mobile-ai-slot-model"',
+    'id="mobile-ai-slot-reasoning"',
+    'id="btn-mobile-ai-options-settings"',
+    'id="btn-mobile-ai-options-done"',
+  ]) {
+    assert.ok(htmlSrc.includes(token), `ide.html must include ${token}`);
+  }
+  assert.match(
+    cssSrc,
+    /\.mobile-more-btn,\s*\.mobile-explorer-close-btn,\s*\.ai-mobile-model-btn\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must keep .ai-mobile-model-btn hidden on desktop"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.composer-footer\s*\{[\s\S]{0,120}flex-wrap:\s*nowrap;[\s\S]{0,120}justify-content:\s*space-between;/,
+    "app.css must enforce single-row nowrap layout on mobile .composer-footer"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.composer-pickers\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide inline desktop .composer-pickers on mobile"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+#btn-send-agent\s*\{[\s\S]{0,160}width:\s*var\(--m-ctrl-md\);[\s\S]{0,100}padding:\s*0;/,
+    "app.css must render mobile #btn-send-agent as a square icon-only button matching --m-ctrl-md"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+#btn-send-agent-label\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide Send label text on mobile"
+  );
+
+  for (const token of [
+    "function syncMobileAiModelTrigger()",
+    "function syncAgentPromptPlaceholder()",
+    "function restoreComposerDropdownsToFooter()",
+    "function mountComposerDropdownsInMobileSheet()",
+    "function setMobileAiOptionsSheetOpen(open)",
+    'const AGENT_PROMPT_PLACEHOLDER_MOBILE =\n  "Ask AI to inspect Tidewave or edit picked elements...";',
+    'const AGENT_PROMPT_PLACEHOLDER_DESKTOP =\n  "Ask AI to inspect Tidewave or edit picked elements... (Cmd+Enter to send)";',
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must implement ${token}`);
+  }
+  assert.match(
+    appSrc,
+    /function closeMobileSheetsAndDrawer\(\)[\s\S]{0,420}restoreComposerDropdownsToFooter\(\);/,
+    "closeMobileSheetsAndDrawer must restore reparented AI dropdown hosts back to .composer-pickers"
+  );
+  assert.match(
+    appSrc,
+    /function openAiSettingsModal\([\s\S]{0,180}setMobileAiOptionsSheetOpen\(false\);/,
+    "openAiSettingsModal must close mobile AI options sheet cleanly"
+  );
+
+  // 4. Flush borderless underline tabs for mobile .dbv-mode-tabs while preserving desktop pill tabs
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-mode-tabs\s*\{[\s\S]{0,240}height:\s*100%;[\s\S]{0,120}border:\s*none;[\s\S]{0,80}border-radius:\s*0;[\s\S]{0,80}background:\s*transparent;/,
+    "app.css must style mobile .dbv-mode-tabs as a borderless flush tab strip"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-mode-tab\.is-active,\s*body\.mobile-mode\s+\.dbv-mode-tab\.active\s*\{[\s\S]{0,140}box-shadow:\s*inset 0 -2px 0 var\(--accent\);/,
+    "app.css must use a flush bottom accent underline on active mobile .dbv-mode-tab"
+  );
+  assert.match(
+    cssSrc,
+    /\.dbv-mode-tabs\s*\{[\s\S]{0,160}border:\s*1px solid var\(--border-subtle\);/,
+    "Desktop .dbv-mode-tabs must remain untouched"
+  );
+
+  // 5. Audit polishes for env action padding specificity, Escape layering, modal sheet cleanup, and square preview nav buttons
+  const dropdownSrc = fs.readFileSync(path.join(ROOT, "public", "ui_dropdown.js"), "utf8");
+  assert.match(
+    cssSrc,
+    /@media \(max-width:\s*560px\)[\s\S]*\.env-row-actions \.env-mini-btn\s*\{\s*padding:\s*0 8px;\s*\}\s*\.env-row-actions \.env-icon-btn,\s*\.env-row-actions \.env-reveal-btn,\s*\.env-row-actions \.env-remove-btn\s*\{[\s\S]{0,200}padding:\s*0;\s*\}/,
+    "app.css @media (max-width: 560px) must scope .env-row-actions .env-reveal-btn so padding 0 beats .env-row-actions .env-mini-btn"
+  );
+  assert.match(
+    dropdownSrc,
+    /if \(ev\.key === "Escape" && openDropdowns\.size > 0\)\s*\{[\s\S]{0,160}ev\.preventDefault\(\);[\s\S]{0,120}ev\.stopPropagation\(\);/,
+    "ui_dropdown.js Escape handler must call preventDefault() and stopPropagation() when closing open dropdowns"
+  );
+  assert.match(
+    appSrc,
+    /if \(ev\.key === "Escape"\)\s*\{\s*if \(ev\.defaultPrevented\) return;/,
+    "app.js primary Escape handler must early-return when ev.defaultPrevented is true"
+  );
+  for (const modalOpener of [
+    "openShortcutsModal",
+    "openP2pShareModal",
+    "openFlyGraduateModal",
+    "openClusterConsoleModal",
+  ]) {
+    assert.match(
+      appSrc,
+      new RegExp(`function ${modalOpener}\\([^)]*\\)\\s*\\{[\\s\\S]{0,220}closeMobileSheetsAndDrawer\\(\\);`),
+      `${modalOpener} must call closeMobileSheetsAndDrawer()`
+    );
+  }
+  assert.match(
+    appSrc,
+    /const anyMobileSheetOpen = isAnyMobileSheetOpen\(\);[\s\S]{0,220}!anyModalOpen &&\s*!anyMobileSheetOpen &&[\s\S]{0,300}ev\.key\.toLowerCase\(\) === "j"[\s\S]{0,1600}if \(isAnyOtherModalOpen\(\) \|\| anyMobileSheetOpen\)/,
+    "app.js keydown handler must block Cmd+J and ? shortcuts while a mobile sheet is open"
+  );
+  assert.match(
+    cssSrc,
+    /@media \(max-width:\s*768px\)[\s\S]*\.preview-addr-bar \.preview-nav-btn\s*\{\s*width:\s*var\(--m-ctrl-bar\);\s*min-width:\s*var\(--m-ctrl-bar\);\s*\}/,
+    "app.css @media (max-width: 768px) must keep .preview-addr-bar .preview-nav-btn square at var(--m-ctrl-bar)"
+  );
+
+  // 6. Hygiene guards across ide.html, app.css, app.js, and ui_dropdown.js
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must contain zero forbidden DOM sinks");
+  assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero forbidden DOM sinks");
+  assert.equal(forbiddenSink.test(dropdownSrc), false, "ui_dropdown.js must contain zero forbidden DOM sinks");
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  assert.equal(/[—–·：]/.test(cssSrc), false, "app.css must contain zero banned punctuation");
+  assert.equal(/[—–·：]/.test(dropdownSrc), false, "ui_dropdown.js must contain zero banned punctuation");
+  let braceDepth = 0;
+  for (const ch of cssSrc) {
+    if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth -= 1;
+    assert.ok(braceDepth >= 0, "app.css must never have unmatched closing brace");
+  }
+  assert.equal(braceDepth, 0, "app.css braces must remain balanced");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
