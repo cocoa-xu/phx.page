@@ -12891,7 +12891,7 @@ await test("24.6 adversarial mobile audit fixes (stacking, Full IDE escape hatch
   // LOW-1 More tab highlight syncs on tools sheet open and close
   assert.match(
     appSrc,
-    /function setMobileToolsSheetOpen\(open\)[\s\S]{0,420}syncMobileBackdrop\(\);\s*syncMobileTabBar\(\);/,
+    /function setMobileToolsSheetOpen\(open\)[\s\S]{0,520}syncMobileBackdrop\(\);\s*syncMobileTabBar\(\);/,
     "setMobileToolsSheetOpen must call syncMobileTabBar()"
   );
   assert.match(
@@ -14141,6 +14141,901 @@ await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip
   assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must contain zero XSS sinks");
   assert.equal(forbiddenSink.test(dbSrc), false, "db_viewer.js must contain zero XSS sinks");
   assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
+});
+
+await test("24.14 SQL mobile editor sync, iOS kbd detection, CM6/xterm touch 16px, Share backdrop, and desktop Live QR hover", async () => {
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const dbSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const ddSrc = fs.readFileSync(path.join(ROOT, "public", "ui_dropdown.js"), "utf8");
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  // 1A. Database SQL editor metrics parity, bounded mobile editor, scrollable SQL pane, and clean mobile Run label
+  assert.match(
+    cssSrc,
+    /\.dbv-sql-highlight,\s*\.dbv-sql-input\s*\{[\s\S]{0,650}white-space:\s*pre-wrap;[\s\S]{0,120}overflow-wrap:\s*break-word;[\s\S]{0,120}word-break:\s*break-word;[\s\S]{0,200}-webkit-text-size-adjust:\s*100%;/,
+    "app.css must enforce identical wrapping and text-size-adjust metrics on .dbv-sql-highlight and .dbv-sql-input"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-sql-code-stage\s*\{[\s\S]{0,140}height:\s*92px;[\s\S]{0,80}min-height:\s*84px;[\s\S]{0,80}max-height:\s*104px;[\s\S]{0,60}resize:\s*none;/,
+    "app.css must bound mobile .dbv-sql-code-stage to 84px..104px with resize none"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-root\[data-mode="sql"\]\s+\.dbv-body\s*\{[\s\S]{0,120}overflow-y:\s*auto;/,
+    "app.css must make mobile SQL pane body scrollable when keyboard reduces height"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-sql-view\s*\{[\s\S]{0,120}overflow-y:\s*auto;/,
+    "app.css must make mobile .dbv-sql-view scrollable so Clear and Run remain reachable"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-kbd-hint\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide .dbv-kbd-hint on body.mobile-mode"
+  );
+  assert.match(
+    cssSrc,
+    /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)\s*\{\s*\.dbv-kbd-hint\s*\{\s*display:\s*none;\s*\}\s*\}/,
+    "app.css must hide .dbv-kbd-hint on narrow viewports and coarse pointers"
+  );
+  for (const token of [
+    'sqlInput.setAttribute("autocapitalize", "off")',
+    'sqlInput.setAttribute("autocorrect", "off")',
+    'el("span", "dbv-sql-run-label", "Run")',
+    'el("span", "dbv-kbd-hint", ` (${sqlRunKey})`)',
+    'sqlInput.addEventListener("scroll", syncSqlScroll)',
+    'sqlInput.addEventListener("focus", scheduleSqlScrollSync)',
+  ]) {
+    assert.ok(dbSrc.includes(token), `db_viewer.js must include ${token}`);
+  }
+
+  // Functional DOM test of db_viewer.js SQL highlight + scroll sync + Run label split
+  const { createDatabaseViewer } = await import(pathToFileURL(path.join(ROOT, "public/db_viewer.js")).href);
+  {
+    const mkNode = (tag) => {
+      const cls = new Set();
+      const node = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        attrs: {},
+        dataset: {},
+        listeners: {},
+        style: {},
+        textContent: "",
+        value: "",
+        title: "",
+        disabled: false,
+        isConnected: true,
+        scrollTop: 0,
+        scrollLeft: 0,
+        classList: {
+          add: (...c) => c.forEach((x) => cls.add(x)),
+          remove: (...c) => c.forEach((x) => cls.delete(x)),
+          toggle: (c, f) => {
+            if (f === undefined) {
+              if (cls.has(c)) cls.delete(c);
+              else cls.add(c);
+            } else if (f) cls.add(c);
+            else cls.delete(c);
+          },
+          contains: (c) => cls.has(c),
+        },
+        get className() { return Array.from(cls).join(" "); },
+        set className(v) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((x) => cls.add(x)); },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] ?? null; },
+        append(...items) {
+          for (const it of items) {
+            if (it && it.tagName === "#FRAGMENT") this.children.push(...it.children);
+            else if (it !== undefined && it !== null) this.children.push(it);
+          }
+        },
+        replaceChildren(...items) { this.children = []; this.append(...items); },
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+        dispatch(ev) { (this.listeners[ev] || []).forEach((fn) => fn({ target: this, preventDefault() {} })); },
+        closest() { return null; },
+        focus() {},
+      };
+      return node;
+    };
+    const findByClass = (rootNode, clsName) => {
+      if (!rootNode || typeof rootNode !== "object") return null;
+      if (rootNode.classList?.contains?.(clsName)) return rootNode;
+      for (const ch of rootNode.children || []) {
+        const hit = findByClass(ch, clsName);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectText = (n) => {
+      if (typeof n === "string") return n;
+      if (!n || typeof n !== "object") return "";
+      if (n.tagName === "#TEXT") return n.textContent;
+      if ((n.children || []).length === 0) return n.textContent || "";
+      return n.children.map(collectText).join("");
+    };
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+      visibilityState: "visible",
+      createElement: (tag) => mkNode(tag),
+      createElementNS: (_ns, tag) => mkNode(tag),
+      createDocumentFragment: () => mkNode("#FRAGMENT"),
+      createTextNode: (t) => { const n = mkNode("#TEXT"); n.textContent = String(t); return n; },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    try {
+      const mount = mkNode("div");
+      const viewer = createDatabaseViewer(mount, { fetchImpl: async () => ({ ok: false, status: 503, headers: new Headers(), text: async () => "" }) });
+      const sqlInput = findByClass(mount, "dbv-sql-input");
+      const sqlHighlight = findByClass(mount, "dbv-sql-highlight");
+      const runBtn = findByClass(mount, "dbv-sql-run");
+      const runMain = findByClass(runBtn, "dbv-sql-run-label");
+      const runHint = findByClass(runBtn, "dbv-kbd-hint");
+
+      assert.ok(sqlInput && sqlHighlight && runBtn && runMain && runHint, "SQL editor nodes and split Run labels must exist");
+      assert.equal(runMain.textContent, "Run");
+      assert.match(runHint.textContent, /^ \((?:Cmd|Ctrl)\+Enter\)$/);
+      assert.equal(runBtn.getAttribute("aria-label"), "Run SQL query");
+
+      const sampleSql = "SELECT * FROM schema_migrations LIMIT 50;";
+      sqlInput.value = sampleSql;
+      sqlInput.scrollTop = 18;
+      sqlInput.scrollLeft = 4;
+      sqlInput.dispatch("input");
+      assert.equal(collectText(sqlHighlight), sampleSql, "Highlight layer must losslessly render full SQL including trailing 50;");
+      assert.equal(sqlHighlight.scrollTop, 18, "Highlight scrollTop must sync with textarea");
+      assert.equal(sqlHighlight.scrollLeft, 4, "Highlight scrollLeft must sync with textarea");
+
+      sqlInput.scrollTop = 42;
+      sqlInput.dispatch("focus");
+      assert.equal(sqlHighlight.scrollTop, 42, "Focus must resync highlight scrollTop");
+
+      viewer.destroy();
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    }
+  }
+
+  // 1B. Robust iOS virtual keyboard detection via baseline height and editable focusin/focusout
+  for (const token of [
+    "let mobileBaselineViewportHeight = 0;",
+    "let mobileTextInputFocused = false;",
+    "function isTextEditableElement(el)",
+    "function isCoarseTouchDevice()",
+    'window.addEventListener("orientationchange"',
+    'document.addEventListener("focusin"',
+    'document.addEventListener("focusout"',
+    "baselineHeight - vv.height > 120",
+    "kbdOpen = (isFocusedEditable && coarseTouch && !mobileKbdDismissedWhileFocused) || viewportShrunk;",
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must include ${token}`);
+  }
+
+  // 2. Prevent CodeMirror and Terminal auto-zoom on coarse touch devices without touching desktop
+  assert.match(
+    cssSrc,
+    /@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)\s*\{[\s\S]{0,400}\.cm-editor,[\s\S]{0,120}\.cm-editor\s+\.cm-content,[\s\S]{0,120}\.cm-editor\s+\.cm-gutters\s*\{[\s\S]{0,120}font-size:\s*16px\s*!important;[\s\S]{0,80}line-height:\s*1\.45\s*!important;/,
+    "app.css must set 16px font-size and 1.45 line-height on CodeMirror inside (hover: none) and (pointer: coarse)"
+  );
+  assert.match(
+    cssSrc,
+    /@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)\s*\{[\s\S]{0,550}\.xterm-helper-textarea\s*\{[\s\S]{0,80}font-size:\s*16px\s*!important;/,
+    "app.css must set 16px !important on .xterm-helper-textarea inside (hover: none) and (pointer: coarse)"
+  );
+  // Desktop CodeMirror outside @media (hover: none) and (pointer: coarse) must not be forced to 16px
+  const beforeCoarseCm = cssSrc.split("@media (hover: none) and (pointer: coarse)")[0];
+  assert.equal(/\.cm-editor[\s\S]{0,120}font-size:\s*16px/.test(beforeCoarseCm), false, "Desktop CodeMirror must remain untouched");
+
+  // 3. Mobile Share bottom sheet frosted-glass blur backdrop parity + ui_dropdown onOpenChange
+  assert.ok(ddSrc.includes("onOpenChange = null"), "ui_dropdown.js must accept optional onOpenChange callback");
+  assert.ok(appSrc.includes("let exportDropdownOpen = false;"), "app.js must track exportDropdownOpen");
+  assert.match(
+    appSrc,
+    /const shareOpenMobile = \(isMobileModeActive\(\) \|\| isPhoneViewport\(\)\) && exportDropdownOpen;/,
+    "syncMobileBackdrop must cover mobile Share dropdown"
+  );
+  assert.match(
+    appSrc,
+    /mobileSheetBackdropEl\?\.addEventListener\("click",[\s\S]{0,200}exportDropdown\?\.close\(\);/,
+    "Tapping #mobile-sheet-backdrop must close exportDropdown"
+  );
+  assert.match(
+    appSrc,
+    /onOpenChange:\s*\(open\)\s*=>\s*\{\s*exportDropdownOpen = Boolean\(open\);\s*syncMobileBackdrop\(\);\s*\}/,
+    "exportDropdown must wire onOpenChange into exportDropdownOpen and syncMobileBackdrop"
+  );
+  const backdropZ = /\.mobile-sheet-backdrop\s*\{[\s\S]{0,120}z-index:\s*(\d+);/.exec(cssSrc);
+  const cddZ = /body\.mobile-mode\s+\.cdd-menu\.cdd-menu-portaled\s*\{[\s\S]{0,400}z-index:\s*(\d+);/.exec(cssSrc);
+  assert.ok(backdropZ && cddZ && Number(backdropZ[1]) < Number(cddZ[1]), "Backdrop z-index must sit behind portaled dropdown menu");
+
+  // Functional unit test of ui_dropdown.js onOpenChange across open, close, Escape, item click, outside click, and blur
+  {
+    const docListeners = {};
+    const winListeners = {};
+    const makeDomNode = (tag) => {
+      const cls = new Set();
+      const el = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        parentNode: null,
+        attrs: {},
+        dataset: {},
+        style: {},
+        listeners: {},
+        textContent: "",
+        value: "",
+        isConnected: true,
+        scrollHeight: 160,
+        classList: {
+          add: (...c) => c.forEach((x) => cls.add(x)),
+          remove: (...c) => c.forEach((x) => cls.delete(x)),
+          toggle: (c, f) => {
+            if (f === undefined) { if (cls.has(c)) cls.delete(c); else cls.add(c); }
+            else if (f) cls.add(c);
+            else cls.delete(c);
+          },
+          contains: (c) => cls.has(c),
+        },
+        get className() { return Array.from(cls).join(" "); },
+        set className(v) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((x) => cls.add(x)); },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] ?? null; },
+        appendChild(ch) {
+          if (ch.tagName === "#FRAGMENT") {
+            for (const c of ch.children) { c.parentNode = this; this.children.push(c); }
+            return ch;
+          }
+          if (ch.parentNode) ch.parentNode.children = ch.parentNode.children.filter((x) => x !== ch);
+          ch.parentNode = this;
+          this.children.push(ch);
+          return ch;
+        },
+        append(...items) { items.forEach((x) => this.appendChild(x)); },
+        replaceChildren(...items) {
+          this.children.forEach((c) => { c.parentNode = null; });
+          this.children = [];
+          items.forEach((x) => this.appendChild(x));
+        },
+        remove() {
+          if (this.parentNode) {
+            this.parentNode.children = this.parentNode.children.filter((x) => x !== this);
+            this.parentNode = null;
+          }
+        },
+        contains(target) {
+          if (target === this) return true;
+          return this.children.some((c) => c.contains?.(target));
+        },
+        querySelectorAll(sel) {
+          const wantCls = sel.startsWith(".") ? sel.slice(1) : "";
+          const out = [];
+          const walk = (n) => {
+            if (wantCls && n.classList?.contains?.(wantCls)) out.push(n);
+            (n.children || []).forEach(walk);
+          };
+          walk(this);
+          return out;
+        },
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+        getBoundingClientRect() { return { left: 260, top: 10, right: 360, bottom: 44, width: 100, height: 34 }; },
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+        removeEventListener(ev, fn) { if (this.listeners[ev]) this.listeners[ev] = this.listeners[ev].filter((f) => f !== fn); },
+        dispatch(ev, payload = {}) {
+          (this.listeners[ev] || []).forEach((fn) => fn({ target: this, stopPropagation() {}, preventDefault() {}, ...payload }));
+        },
+        focus() {},
+      };
+      return el;
+    };
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const prevNode = globalThis.Node;
+    const body = makeDomNode("body");
+    globalThis.Node = class MockNode {};
+    globalThis.document = {
+      body,
+      activeElement: body,
+      documentElement: { clientWidth: 390, clientHeight: 844 },
+      createElement: (t) => makeDomNode(t),
+      createElementNS: (_ns, t) => makeDomNode(t),
+      createDocumentFragment: () => makeDomNode("#FRAGMENT"),
+      addEventListener: (ev, fn) => { (docListeners[ev] ||= []).push(fn); },
+      removeEventListener: (ev, fn) => { if (docListeners[ev]) docListeners[ev] = docListeners[ev].filter((f) => f !== fn); },
+    };
+    globalThis.window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      addEventListener: (ev, fn) => { (winListeners[ev] ||= []).push(fn); },
+      removeEventListener: (ev, fn) => { if (winListeners[ev]) winListeners[ev] = winListeners[ev].filter((f) => f !== fn); },
+    };
+    try {
+      // Fresh import with cache-busting query so global doc/window listeners bind cleanly to our mock
+      const ddUrl = `${pathToFileURL(path.join(ROOT, "public/ui_dropdown.js")).href}?test_onopenchange=1`;
+      const { createDropdown } = await import(ddUrl);
+      const host = makeDomNode("div");
+      body.appendChild(host);
+      const events = [];
+      const dd = createDropdown(host, {
+        staticLabel: "Share",
+        actionMenu: true,
+        options: [{ value: "p2p", label: "Share Live Preview (P2P)" }],
+        onOpenChange: (isOpen) => events.push(isOpen),
+      });
+
+      dd.open();
+      assert.deepEqual(events, [true], "open() must fire onOpenChange(true)");
+      dd.close();
+      dd.close();
+      assert.deepEqual(events, [true, false], "close() must fire onOpenChange(false) exactly once");
+
+      // Escape dismiss
+      dd.open();
+      (docListeners.keydown || []).forEach((fn) => fn({ key: "Escape" }));
+      assert.deepEqual(events, [true, false, true, false], "Escape must trigger onOpenChange(false)");
+
+      // Outside pointerdown dismiss
+      dd.open();
+      (docListeners.pointerdown || []).forEach((fn) => fn({ target: body }));
+      assert.deepEqual(events, [true, false, true, false, true, false], "Outside pointerdown must trigger onOpenChange(false)");
+
+      // Window blur dismiss
+      dd.open();
+      (winListeners.blur || []).forEach((fn) => fn());
+      assert.deepEqual(events, [true, false, true, false, true, false, true, false], "Window blur must trigger onOpenChange(false)");
+
+      // Item click dismiss
+      dd.open();
+      const item = dd.menu.querySelector(".cdd-item");
+      item.dispatch("click");
+      assert.deepEqual(events, [true, false, true, false, true, false, true, false, true, false], "Item click must trigger onOpenChange(false)");
+
+      dd.destroy();
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+      if (prevWin === undefined) delete globalThis.window;
+      else globalThis.window = prevWin;
+      if (prevNode === undefined) delete globalThis.Node;
+      else globalThis.Node = prevNode;
+    }
+  }
+
+  // 4. Desktop Hover Quick-QR Popover on Live pills
+  for (const token of [
+    'const LIVE_QR_HOVER_CLOSE_DELAY_MS = 160;',
+    'window.matchMedia?.("(hover: hover) and (pointer: fine)")?.matches',
+    'pop.id = "live-qr-hover-popover"',
+    'titleEl.textContent = "Scan to join Live Preview"',
+    'copyBtn.textContent = "Copy link"',
+    'copyBtn.textContent = "Copied"',
+    'manageBtn.textContent = "Manage"',
+    'bindLiveQrHoverTrigger(btnPreviewShareCopy)',
+    'bindLiveQrHoverTrigger(btnP2pLivePill)',
+    'btnP2pLivePill.removeAttribute("title")',
+    'btnPreviewShareCopy.removeAttribute("title")',
+    'renderFn(url, { size: 148, fg: "#09090b", bg: "#ffffff" })',
+    'document.body.appendChild(pop)',
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must include ${token}`);
+  }
+  assert.match(
+    cssSrc,
+    /\.live-qr-hover-popover\s*\{[\s\S]{0,160}position:\s*fixed;[\s\S]{0,80}z-index:\s*190;/,
+    "app.css must position #live-qr-hover-popover fixed at z-index 190"
+  );
+  assert.match(
+    cssSrc,
+    /\.live-qr-hover-frame\s*\{[\s\S]{0,160}padding:\s*8px;[\s\S]{0,80}border-radius:\s*10px;[\s\S]{0,80}background:\s*#ffffff;/,
+    "app.css must frame hover QR code in a white 10px rounded frame"
+  );
+  assert.ok(htmlSrc.includes('id="btn-p2p-live-pill"') && htmlSrc.includes('aria-label="Live Preview sharing active, click to manage"'), "ide.html must preserve aria-label on #btn-p2p-live-pill");
+  assert.ok(htmlSrc.includes('id="btn-preview-share-copy"') && htmlSrc.includes('aria-label="Copy Live Share link"'), "ide.html must preserve aria-label on #btn-preview-share-copy");
+
+  // 5. Strict zero XSS sinks & zero banned punctuation across all modified files
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const [name, src] of [
+    ["ide.html", htmlSrc],
+    ["db_viewer.js", dbSrc],
+    ["ui_dropdown.js", ddSrc],
+    ["app.js", appSrc],
+  ]) {
+    assert.equal(forbiddenSink.test(src), false, `${name} must contain zero XSS sinks`);
+  }
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+});
+
+await test("24.15 Env panel 1-tap Copy icons on every row, 16px fallback copy, masked-copy safety, and mobile card layout", async () => {
+  const envSrc = fs.readFileSync(path.join(ROOT, "public", "env_panel.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+
+  // Hygiene & 16px fallback check
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  assert.equal(forbiddenSink.test(envSrc), false, "env_panel.js must contain zero XSS sinks");
+  assert.equal(/[—–·：]/.test(envSrc), false, "env_panel.js must contain zero banned punctuation");
+  assert.ok(envSrc.includes('ta.style.fontSize = "16px";'), "env_panel.js clipboard fallback textarea must use 16px font size");
+
+  // Mobile card layout: actions on key header row + full-width wrapping value on row 2
+  assert.match(
+    cssSrc,
+    /@media\s*\(max-width:\s*560px\)\s*\{[\s\S]{0,220}grid-template-areas:\s*"key actions"\s*"val val";/,
+    "app.css must place Env actions beside key and give value full width below <= 560px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.env-row,\s*body\.mobile-mode\s+\.env-db-preview\s*\{[\s\S]{0,220}grid-template-areas:\s*"key actions"\s*"val val";/,
+    "app.css must place Env actions beside key in body.mobile-mode"
+  );
+  assert.match(
+    cssSrc,
+    /\.env-copy-btn\.is-copied\s*\{[\s\S]{0,160}color:\s*#6ee7a8;/,
+    "app.css must style copied checkmark state in green"
+  );
+
+  // Live functional test of createEnvPanel copy buttons across Effective, DB preview, and Staged custom rows
+  const { createEnvPanel } = await import(pathToFileURL(path.join(ROOT, "public/env_panel.js")).href);
+  const makeEl = (tag, ns = null) => {
+    const cls = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    let _text = "";
+    return {
+      tagName: String(tag).toUpperCase(),
+      ns,
+      children: [],
+      parentNode: null,
+      dataset: {},
+      style: {},
+      disabled: false,
+      type: "",
+      value: "",
+      title: "",
+      placeholder: "",
+      maxLength: 0,
+      classList: {
+        add: (...names) => names.forEach((n) => n && cls.add(n)),
+        remove: (...names) => names.forEach((n) => n && cls.delete(n)),
+        contains: (n) => cls.has(n),
+        toggle: (n, f) => {
+          if (f === undefined) { if (cls.has(n)) { cls.delete(n); return false; } cls.add(n); return true; }
+          if (f) cls.add(n); else cls.delete(n);
+          return Boolean(f);
+        },
+      },
+      get className() { return Array.from(cls).join(" "); },
+      set className(v) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((p) => cls.add(p)); },
+      get textContent() { return _text; },
+      set textContent(v) { _text = String(v ?? ""); },
+      get firstChild() { return this.children[0] || null; },
+      appendChild(ch) {
+        if (ch.parentNode) ch.parentNode.removeChild(ch);
+        ch.parentNode = this;
+        this.children.push(ch);
+        return ch;
+      },
+      removeChild(ch) {
+        const i = this.children.indexOf(ch);
+        if (i >= 0) { this.children.splice(i, 1); ch.parentNode = null; }
+        return ch;
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      async clickAsync() {
+        for (const fn of listeners.get("click") || []) {
+          await fn({ target: this, preventDefault() {} });
+        }
+      },
+      focus() {},
+      select() {},
+      setSelectionRange() {},
+    };
+  };
+  const walk = (n, pred, out = []) => {
+    if (pred(n)) out.push(n);
+    for (const c of n.children || []) walk(c, pred, out);
+    return out;
+  };
+
+  const fallbackCopied = [];
+  const mockBody = makeEl("body");
+  let sawFallbackTextarea16px = false;
+  let lastFallbackTextarea = null;
+  let throwOnExecCommand = false;
+  const mockDoc = {
+    body: mockBody,
+    createElement: (t) => makeEl(t),
+    createElementNS: (ns, t) => makeEl(t, ns),
+    execCommand: (cmd) => {
+      if (cmd !== "copy") return false;
+      const ta = mockBody.children.find((c) => c.tagName === "TEXTAREA");
+      if (!ta) return false;
+      lastFallbackTextarea = ta;
+      if (throwOnExecCommand) throw new Error("Copy failed");
+      if (ta.style.fontSize === "16px") sawFallbackTextarea16px = true;
+      fallbackCopied.push(ta.value);
+      return true;
+    },
+  };
+
+  const container = makeEl("div");
+  const rawDbPath = "/data/databases/sqlite/example_task_board_demo.db";
+  const rawDbUrl = "postgres://postgres:s3cr3t_pw@127.0.0.1:5432/demo_dev";
+  const rawSecret = "tok_super_secret_99";
+  const state = {
+    dbInfo: { engine: "postgres", dbName: "demo_dev", postgresRunning: true, canUsePostgres: true },
+    effectiveSlot: "blue",
+    effectiveEnvEpoch: 1,
+    effectiveEnv: {
+      DATABASE_URL: rawDbUrl,
+      PHX_DB_PATH: rawDbPath,
+      CLUSTER_SLOT: "blue",
+      API_SECRET: rawSecret,
+    },
+    cluster: {
+      active: true,
+      connected: true,
+      isController: true,
+      clusterId: "cl_copy_test",
+      nodeId: "node_ctrl_1",
+      role: "control",
+      nodes: [{ nodeId: "node_ctrl_1", label: "n1", role: "control", effectiveSlot: "blue", appliedEnvEpoch: 1, stale: false }],
+      pgProviders: [{ nodeId: "node_ctrl_1", label: "n1", role: "control", dbName: "demo_dev", isSelf: true }],
+      slotEnvConfig: {
+        epoch: 1,
+        slots: {
+          blue: { pgProviderNodeId: "", env: { FEATURE_MODE: "fast", API_SECRET: rawSecret }, stagedEpoch: 1, applyEpoch: 1 },
+          green: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+          canary: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+        },
+      },
+    },
+  };
+
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const clipboardCopied = [];
+  let failClipboard = false;
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      clipboard: {
+        writeText: async (text) => {
+          if (failClipboard) throw new Error("Denied");
+          clipboardCopied.push(text);
+        },
+      },
+    },
+  });
+
+  try {
+    const panel = createEnvPanel({ containerEl: container, getState: () => state, doc: mockDoc });
+
+    // Every Effective row (PHX_DB_PATH, DATABASE_URL, CLUSTER_SLOT, API_SECRET) + DB preview + every Staged custom var has Copy button!
+    const copyBtns = walk(container, (n) => n.tagName === "BUTTON" && n.classList.contains("env-copy-btn"));
+    const ariaLabels = copyBtns.map((b) => b.getAttribute("aria-label"));
+    assert.ok(ariaLabels.includes("Copy value for PHX_DB_PATH"), "PHX_DB_PATH must have a 1-tap Copy button");
+    assert.ok(ariaLabels.includes("Copy value for CLUSTER_SLOT"), "CLUSTER_SLOT must have a 1-tap Copy button");
+    assert.ok(ariaLabels.includes("Copy value for FEATURE_MODE"), "Staged FEATURE_MODE must have a 1-tap Copy button");
+    assert.equal(ariaLabels.filter((l) => l === "Copy value for DATABASE_URL").length, 2, "Both Effective and Staged preview DATABASE_URL must have Copy buttons");
+    assert.equal(ariaLabels.filter((l) => l === "Copy value for API_SECRET").length, 2, "Both Effective and Staged API_SECRET must have Copy buttons");
+
+    // 1. Clicking Copy on PHX_DB_PATH copies full raw path and flips icon to green checkmark
+    const dbPathCopyBtn = copyBtns.find((b) => b.getAttribute("aria-label") === "Copy value for PHX_DB_PATH");
+    await dbPathCopyBtn.clickAsync();
+    assert.equal(clipboardCopied.at(-1), rawDbPath);
+    assert.equal(dbPathCopyBtn.classList.contains("is-copied"), true, "Copied button must gain .is-copied state");
+    assert.equal(dbPathCopyBtn.title, "Copied");
+
+    // 2. Sensitive value stays masked in DOM while clicking Copy copies real raw secret
+    assert.equal(walk(container, (n) => n.textContent === rawSecret).length, 0, "Masked secret must NOT leak into DOM text");
+    const secretCopyBtn = copyBtns.find((b) => b.getAttribute("aria-label") === "Copy value for API_SECRET");
+    await secretCopyBtn.clickAsync();
+    assert.equal(clipboardCopied.at(-1), rawSecret, "Copy button on masked secret must copy real raw value");
+
+    // 3. Fallback path uses 16px hidden textarea when navigator.clipboard fails and zeroes ta.value in finally
+    failClipboard = true;
+    const stagedCopyBtn = copyBtns.find((b) => b.getAttribute("aria-label") === "Copy value for FEATURE_MODE");
+    await stagedCopyBtn.clickAsync();
+    assert.equal(fallbackCopied.at(-1), "fast", "Fallback execCommand copy must copy raw value");
+    assert.equal(sawFallbackTextarea16px, true, "Fallback textarea must use 16px font size to avoid iOS zoom");
+    assert.ok(lastFallbackTextarea, "Fallback textarea reference must be observed");
+    assert.equal(lastFallbackTextarea.value, "", "Fallback textarea value must be zeroed in finally");
+    assert.equal(mockBody.children.length, 0, "Fallback textarea must be cleaned up immediately");
+
+    // 4. Secret value is still zeroed in finally even when execCommand throws
+    lastFallbackTextarea = null;
+    throwOnExecCommand = true;
+    await secretCopyBtn.clickAsync();
+    assert.ok(lastFallbackTextarea, "Fallback textarea must still be created before throwing");
+    assert.equal(lastFallbackTextarea.value, "", "Fallback textarea secret must be zeroed in finally on error");
+    assert.equal(mockBody.children.length, 0, "Fallback textarea must be removed on error");
+    throwOnExecCommand = false;
+
+    panel.destroy();
+  } finally {
+    if (prevNavDesc) Object.defineProperty(globalThis, "navigator", prevNavDesc);
+    else delete globalThis.navigator;
+  }
+});
+
+await test("24.16 UX and security audit fixes for mobile kbd lifecycle, QR popover scrubbing and layering, Env zeroing, and SQL scrollbar sync", async () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const envSrc = fs.readFileSync(path.join(ROOT, "public", "env_panel.js"), "utf8");
+  const dbSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+
+  // 1. HIGH-1 + MEDIUM-3 mobile-kbd-open lifecycle and pointer media query
+  const coarseFn = appSrc.match(/function isCoarseTouchDevice\(\)\s*\{[\s\S]{0,420}\n\}/);
+  assert.ok(coarseFn, "isCoarseTouchDevice must exist in app.js");
+  assert.ok(
+    coarseFn[0].includes('"(hover: none) and (pointer: coarse)"'),
+    "isCoarseTouchDevice must check (hover: none) and (pointer: coarse)"
+  );
+  assert.equal(
+    coarseFn[0].includes("any-pointer: coarse"),
+    false,
+    "isCoarseTouchDevice must not use any-pointer coarse"
+  );
+  assert.match(
+    appSrc,
+    /function isTextEditableElement\(el\)\s*\{[\s\S]{0,120}Boolean\(el\.isConnected\)/,
+    "isTextEditableElement must verify Boolean(el.isConnected)"
+  );
+  for (const token of [
+    "let mobileKbdSawShrink = false;",
+    "let mobileKbdDismissedWhileFocused = false;",
+    "function clearMobileKbdFocusState()",
+    "const activeEditable = isTextEditableElement(document.activeElement);",
+    "if (!mobileFocusOutTimer) {",
+    "mobileTextInputFocused = activeEditable;",
+    "activeEditable || (Boolean(mobileFocusOutTimer) && mobileTextInputFocused)",
+    "mobileKbdSawShrink = true;",
+    "mobileKbdDismissedWhileFocused = true;",
+    "kbdOpen = (isFocusedEditable && coarseTouch && !mobileKbdDismissedWhileFocused) || viewportShrunk;",
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must include ${token}`);
+  }
+  assert.match(
+    appSrc,
+    /function showMobilePanel\(panelId, opts = \{\}\)\s*\{[\s\S]{0,120}clearMobileKbdFocusState\(\);[\s\S]{0,900}handleMobileViewportResize\(\);/,
+    "showMobilePanel must clear mobile kbd focus state and re-run handleMobileViewportResize"
+  );
+  assert.match(
+    appSrc,
+    /if \(mode === "desktop"\)\s*\{\s*clearMobileKbdFocusState\(\);/,
+    "applyMobileLayoutMode desktop branch must call clearMobileKbdFocusState"
+  );
+  assert.match(
+    appSrc,
+    /window\.addEventListener\("blur",\s*\(\)\s*=>\s*\{\s*clearMobileKbdFocusState\(\);[\s\S]{0,120}handleMobileViewportResize\(\);/,
+    "window blur handler must clear mobile kbd focus state and re-run handleMobileViewportResize"
+  );
+  assert.match(
+    appSrc,
+    /document\.addEventListener\("visibilitychange",\s*\(\)\s*=>\s*\{\s*clearMobileKbdFocusState\(\);[\s\S]{0,120}handleMobileViewportResize\(\);/,
+    "visibilitychange handler must clear mobile kbd focus state and re-run handleMobileViewportResize"
+  );
+
+  // 2. HIGH-2 clear stale Share URL and QR SVG when Live Share stops
+  assert.match(
+    appSrc,
+    /function hideLiveQrHoverPopover\(\{\s*clearContent = false\s*\} = \{\}\)\s*\{[\s\S]{0,480}if \(clearContent\)\s*\{[\s\S]{0,220}liveQrHoverRenderedUrl = null;[\s\S]{0,120}liveQrHoverUrlEl\.textContent = "";[\s\S]{0,120}liveQrHoverUrlEl\.removeAttribute\("title"\);[\s\S]{0,120}setLiveQrHoverPlaceholder\("Not sharing"\);/,
+    "hideLiveQrHoverPopover must clear rendered URL, textContent, title, and QR frame when clearContent is true"
+  );
+  assert.match(
+    appSrc,
+    /function stopP2pShare\([\s\S]{0,160}hideLiveQrHoverPopover\(\{\s*clearContent:\s*true\s*\}\);/,
+    "stopP2pShare must call hideLiveQrHoverPopover({ clearContent: true })"
+  );
+  assert.match(
+    appSrc,
+    /if \(state !== "live" \|\| !liveUrl\)\s*\{\s*hideLiveQrHoverPopover\(\{\s*clearContent:\s*true\s*\}\);/,
+    "renderP2pShareUi must clear QR hover content whenever share is not live"
+  );
+
+  // 3. MEDIUM-4 live-qr-hover-popover never floats over modals
+  const modalZ = /\.modal\s*\{[^}]*z-index:\s*(\d+);/.exec(cssSrc);
+  const qrPopZ = /\.live-qr-hover-popover\s*\{[^}]*z-index:\s*(\d+);/.exec(cssSrc);
+  const machinePopZ = /\.machine-popover\s*\{[^}]*z-index:\s*(\d+);/.exec(cssSrc);
+  assert.ok(modalZ && qrPopZ && machinePopZ, "modal, live-qr-hover-popover, and machine-popover must declare z-index");
+  assert.equal(Number(qrPopZ[1]), 190, ".live-qr-hover-popover z-index must be 190");
+  assert.ok(
+    Number(qrPopZ[1]) < Number(modalZ[1]) && Number(qrPopZ[1]) > Number(machinePopZ[1]),
+    ".live-qr-hover-popover z-index must sit strictly below .modal and above .machine-popover"
+  );
+  for (const re of [
+    /hideLiveQrHoverPopover\(\);\s*mountModal\?\.classList\.remove\("hidden"\);/,
+    /hideLiveQrHoverPopover\(\);\s*mountModal\.classList\.remove\("hidden"\);/,
+    /hideLiveQrHoverPopover\(\);\s*cdpModal\.classList\.remove\("hidden"\);/,
+    /hideLiveQrHoverPopover\(\);\s*untrustedImportModal\.classList\.remove\("hidden"\);/,
+    /hideLiveQrHoverPopover\(\);\s*suite\.console\?\.open\(\);/,
+    /hideLiveQrHoverPopover\(\);\s*clusterJoinDialogInstance\?\.show\(\{\}\);/,
+    /hideLiveQrHoverPopover\(\);\s*clusterJoinDialogInstance\?\.show\(\{[\s\S]{0,120}clusterId:/,
+    /hideLiveQrHoverPopover\(\);\s*importModal\.classList\.remove\("hidden"\);/,
+  ]) {
+    assert.match(appSrc, re, `app.js must dismiss live QR popover before modal (${re})`);
+  }
+
+  // 4. MEDIUM-5 do not dismiss live QR popover on unrelated pane auto-scrolls
+  assert.match(
+    appSrc,
+    /window\.addEventListener\(\s*"scroll",[\s\S]{0,360}t === document \|\|\s*t === window \|\|\s*\(liveQrHoverAnchorEl && typeof Node !== "undefined" && t instanceof Node && t\.contains\(liveQrHoverAnchorEl\)\)[\s\S]{0,80}hideLiveQrHoverPopover\(\);/,
+    "QR hover capture scroll listener must only dismiss on document, window, or anchor ancestor scroll"
+  );
+
+  // 5. MEDIUM-6 env_panel.js unconditionally zeroes hidden textarea secret in finally
+  assert.match(
+    envSrc,
+    /finally\s*\{\s*if \(ta\)\s*\{\s*try\s*\{\s*ta\.value = "";\s*\}\s*catch\s*\{\}[\s\S]{0,120}if \(ta\.parentNode\)\s*\{[\s\S]{0,80}ta\.parentNode\.removeChild\(ta\);/,
+    "env_panel.js copyText must unconditionally zero ta.value in finally before removing ta"
+  );
+
+  // 6. MEDIUM-7 SQL highlight scrollbar width parity + blur + setVisible(true) resync
+  assert.ok(dbSrc.includes('sqlInput.addEventListener("blur", scheduleSqlScrollSync);'), "db_viewer.js must bind blur listener for SQL scroll sync");
+  assert.match(
+    dbSrc,
+    /function syncSqlScroll\(\)\s*\{[\s\S]{0,280}offsetW - clientW > 0[\s\S]{0,120}sqlHighlightPre\.style\.width = `\$\{clientW\}px`;/,
+    "syncSqlScroll must sync sqlHighlightPre width to sqlInput.clientWidth when classic scrollbar is present"
+  );
+  assert.match(
+    dbSrc,
+    /setVisible\(bool\)\s*\{[\s\S]{0,260}if \(next && state\.mode === "sql"\)\s*\{\s*scheduleSqlScrollSync\(\);\s*\}/,
+    "setVisible(true) must call scheduleSqlScrollSync when in sql mode"
+  );
+
+  // Functional DOM test for db_viewer.js scrollbar width parity, blur, and setVisible(true)
+  const { createDatabaseViewer } = await import(pathToFileURL(path.join(ROOT, "public/db_viewer.js")).href);
+  {
+    const mkNode = (tag) => {
+      const cls = new Set();
+      const node = {
+        tagName: tag.toUpperCase(),
+        children: [],
+        attrs: {},
+        dataset: {},
+        listeners: {},
+        style: {},
+        textContent: "",
+        value: "",
+        title: "",
+        disabled: false,
+        isConnected: true,
+        scrollTop: 0,
+        scrollLeft: 0,
+        clientWidth: 320,
+        offsetWidth: 320,
+        classList: {
+          add: (...c) => c.forEach((x) => cls.add(x)),
+          remove: (...c) => c.forEach((x) => cls.delete(x)),
+          toggle: (c, f) => {
+            if (f === undefined) {
+              if (cls.has(c)) cls.delete(c);
+              else cls.add(c);
+            } else if (f) cls.add(c);
+            else cls.delete(c);
+          },
+          contains: (c) => cls.has(c),
+        },
+        get className() { return Array.from(cls).join(" "); },
+        set className(v) { cls.clear(); String(v || "").split(/\s+/).filter(Boolean).forEach((x) => cls.add(x)); },
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        getAttribute(k) { return this.attrs[k] ?? null; },
+        append(...items) {
+          for (const it of items) {
+            if (it && it.tagName === "#FRAGMENT") this.children.push(...it.children);
+            else if (it !== undefined && it !== null) this.children.push(it);
+          }
+        },
+        replaceChildren(...items) { this.children = []; this.append(...items); },
+        addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+        dispatch(ev) { (this.listeners[ev] || []).forEach((fn) => fn({ target: this, preventDefault() {} })); },
+        closest() { return null; },
+        focus() {},
+      };
+      return node;
+    };
+    const findByClass = (rootNode, clsName) => {
+      if (!rootNode || typeof rootNode !== "object") return null;
+      if (rootNode.classList?.contains?.(clsName)) return rootNode;
+      for (const ch of rootNode.children || []) {
+        const hit = findByClass(ch, clsName);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const findAll = (rootNode, pred, out = []) => {
+      if (!rootNode || typeof rootNode !== "object") return out;
+      if (pred(rootNode)) out.push(rootNode);
+      for (const ch of rootNode.children || []) findAll(ch, pred, out);
+      return out;
+    };
+    const prevDoc = globalThis.document;
+    globalThis.document = {
+      visibilityState: "visible",
+      createElement: (tag) => mkNode(tag),
+      createElementNS: (_ns, tag) => mkNode(tag),
+      createDocumentFragment: () => mkNode("#FRAGMENT"),
+      createTextNode: (t) => { const n = mkNode("#TEXT"); n.textContent = String(t); return n; },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    try {
+      const mount = mkNode("div");
+      const viewer = createDatabaseViewer(mount, { fetchImpl: async () => ({ ok: false, status: 503, headers: new Headers(), text: async () => "" }) });
+      const sqlInput = findByClass(mount, "dbv-sql-input");
+      const sqlHighlight = findByClass(mount, "dbv-sql-highlight");
+      const sqlModeTab = findAll(mount, (n) => n.tagName === "BUTTON" && n.getAttribute("role") === "tab" && n.textContent === "SQL")[0];
+      assert.ok(sqlInput && sqlHighlight && sqlModeTab, "SQL mode tab and editor nodes must exist");
+
+      // Classic 15px scrollbar width parity
+      sqlInput.offsetWidth = 320;
+      sqlInput.clientWidth = 305;
+      sqlInput.scrollTop = 24;
+      sqlInput.dispatch("scroll");
+      assert.equal(sqlHighlight.style.width, "305px", "Classic scrollbar must constrain highlight width to clientWidth");
+      assert.equal(sqlHighlight.scrollTop, 24);
+
+      // Scrollbar disappears -> width clears back to empty string
+      sqlInput.clientWidth = 320;
+      sqlInput.scrollTop = 60;
+      sqlInput.dispatch("blur");
+      assert.equal(sqlHighlight.style.width, "", "Overlay or absent scrollbar must clear explicit highlight width");
+      assert.equal(sqlHighlight.scrollTop, 60, "Blur event must resync highlight scrollTop");
+
+      // Switch to SQL mode, hide and re-show -> setVisible(true) resyncs scroll and width
+      sqlModeTab.dispatch("click");
+      viewer.setVisible(false);
+      sqlInput.offsetWidth = 340;
+      sqlInput.clientWidth = 326;
+      sqlInput.scrollTop = 88;
+      viewer.setVisible(true);
+      assert.equal(sqlHighlight.style.width, "326px", "setVisible(true) in sql mode must resync scrollbar width");
+      assert.equal(sqlHighlight.scrollTop, 88, "setVisible(true) in sql mode must resync scrollTop");
+
+      viewer.destroy();
+    } finally {
+      if (prevDoc === undefined) delete globalThis.document;
+      else globalThis.document = prevDoc;
+    }
+  }
+
+  // 7. LOW-8 Escape dismisses live QR popover before exiting stage-fullscreen or maximized panel
+  const escPopoverIdx = appSrc.indexOf("if (liveQrHoverOpen) {\n      ev.preventDefault();\n      hideLiveQrHoverPopover();\n      return;\n    }");
+  const escFullscreenIdx = appSrc.indexOf('document.body.classList.contains("stage-fullscreen") || (!isMobileModeActive() && dock?.getMaximized())');
+  assert.ok(escPopoverIdx > 0 && escFullscreenIdx > 0, "Primary Escape handler must include both liveQrHoverOpen and stage-fullscreen checks");
+  assert.ok(escPopoverIdx < escFullscreenIdx, "Escape must dismiss liveQrHoverOpen before exiting stage-fullscreen or maximized panel");
+
+  // 8. LOW-9 mobile sheet openers close any open dropdowns
+  for (const fnName of [
+    "setMobileExplorerOpen",
+    "setMobileToolsSheetOpen",
+    "setMobileMenuSheetOpen",
+    "setMobilePanePickerOpen",
+  ]) {
+    const fnMatch = appSrc.match(new RegExp(`function ${fnName}\\([^)]*\\)\\s*\\{[\\s\\S]{0,360}if \\(next\\)\\s*\\{[\\s\\S]{0,240}closeAllDropdowns\\(\\);`));
+    assert.ok(fnMatch, `${fnName} must call closeAllDropdowns() inside if (next)`);
+  }
+
+  // 9. Balanced CSS braces and strict hygiene checks
+  let braceDepth = 0;
+  for (const ch of cssSrc) {
+    if (ch === "{") braceDepth++;
+    else if (ch === "}") braceDepth--;
+    assert.ok(braceDepth >= 0, "app.css must never have unmatched closing brace");
+  }
+  assert.equal(braceDepth, 0, "app.css braces must be balanced");
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const [name, src] of [
+    ["app.js", appSrc],
+    ["env_panel.js", envSrc],
+    ["db_viewer.js", dbSrc],
+  ]) {
+    assert.equal(forbiddenSink.test(src), false, `${name} must contain zero XSS sinks`);
+  }
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

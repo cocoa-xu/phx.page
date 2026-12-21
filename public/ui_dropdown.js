@@ -127,6 +127,7 @@ export function createDropdown(container, {
   customPlaceholder = "Custom model ID...",
   prefixIcon = null,
   onOpen = null,
+  onOpenChange = null,
   onChange = () => {},
 } = {}) {
   container.classList.add("cdd");
@@ -137,6 +138,16 @@ export function createDropdown(container, {
   let currentValue = value;
   let currentOptions = options.slice();
   let isOpen = false;
+  let notifiedOpen = false;
+
+  function notifyOpenChange(nextOpen) {
+    const normalized = Boolean(nextOpen);
+    if (notifiedOpen === normalized) return;
+    notifiedOpen = normalized;
+    if (typeof onOpenChange === "function") {
+      onOpenChange(normalized);
+    }
+  }
 
   const trigger = document.createElement("button");
   trigger.type = "button";
@@ -438,6 +449,9 @@ export function createDropdown(container, {
       window.addEventListener("resize", handleWindowResize, { passive: true });
       window.addEventListener("scroll", handleAncestorScroll, { capture: true, passive: true });
     }
+    if (isOpen) {
+      notifyOpenChange(true);
+    }
   }
 
   function close() {
@@ -462,6 +476,7 @@ export function createDropdown(container, {
     container.classList.remove("open");
     trigger.setAttribute("aria-expanded", "false");
     openDropdowns.delete(api);
+    notifyOpenChange(false);
   }
 
   function onTriggerClick(ev) {
@@ -500,6 +515,7 @@ export function createDropdown(container, {
     open,
     close,
     destroy,
+    isOpen: () => isOpen,
     getValue: () => currentValue,
     setValue(v, silent = true) {
       const changed = currentValue !== v;

@@ -1836,6 +1836,9 @@ export function createDatabaseViewer(
   sqlInput.rows = 4;
   sqlInput.spellcheck = false;
   sqlInput.autocomplete = "off";
+  sqlInput.setAttribute("autocapitalize", "off");
+  sqlInput.setAttribute("autocorrect", "off");
+  sqlInput.setAttribute("wrap", "soft");
   sqlInput.placeholder = "SELECT * FROM tasks LIMIT 50;";
   sqlInput.setAttribute("aria-label", "SQL query editor");
   sqlCodeStage.append(sqlHighlightPre, sqlInput);
@@ -1864,7 +1867,7 @@ export function createDatabaseViewer(
       }
     }
     if (trailingLinePad && raw.endsWith("\n")) {
-      const pad = makeText("\n");
+      const pad = makeText("\u200b");
       if (frag) frag.append(pad);
       else nodes.push(pad);
     }
@@ -1872,10 +1875,37 @@ export function createDatabaseViewer(
     else targetCodeEl.replaceChildren(...nodes);
   }
 
-  function syncSqlHighlight() {
-    renderSqlTokensInto(sqlHighlightCode, sqlInput.value, { trailingLinePad: true });
+  let sqlScrollSyncRaf = 0;
+
+  function syncSqlScroll() {
+    if (sqlHighlightPre.style) {
+      const clientW = Number(sqlInput.clientWidth);
+      const offsetW = Number(sqlInput.offsetWidth);
+      if (Number.isFinite(clientW) && Number.isFinite(offsetW) && clientW > 0 && offsetW - clientW > 0) {
+        sqlHighlightPre.style.width = `${clientW}px`;
+      } else if (sqlHighlightPre.style.width !== "") {
+        sqlHighlightPre.style.width = "";
+      }
+    }
     sqlHighlightPre.scrollTop = sqlInput.scrollTop;
     sqlHighlightPre.scrollLeft = sqlInput.scrollLeft;
+  }
+
+  function scheduleSqlScrollSync() {
+    if (destroyed) return;
+    syncSqlScroll();
+    if (sqlScrollSyncRaf) return;
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      sqlScrollSyncRaf = globalThis.requestAnimationFrame(() => {
+        sqlScrollSyncRaf = 0;
+        if (!destroyed) syncSqlScroll();
+      });
+    }
+  }
+
+  function syncSqlHighlight() {
+    renderSqlTokensInto(sqlHighlightCode, sqlInput.value, { trailingLinePad: true });
+    scheduleSqlScrollSync();
   }
 
   const isMacSql =
@@ -1889,9 +1919,11 @@ export function createDatabaseViewer(
   btnSqlClear.type = "button";
   const btnSqlRun = el("button", "dbv-btn dbv-btn-primary dbv-sql-run");
   btnSqlRun.type = "button";
-  btnSqlRun.title = "Run SQL query (Cmd+Enter / Ctrl+Enter)";
-  const runShortcutLabel = el("span", null, `Run (${sqlRunKey})`);
-  btnSqlRun.append(buildIcon("play", 11), runShortcutLabel);
+  btnSqlRun.title = `Run SQL query (${sqlRunKey})`;
+  btnSqlRun.setAttribute("aria-label", "Run SQL query");
+  const runMainLabel = el("span", "dbv-sql-run-label", "Run");
+  const runKbdHint = el("span", "dbv-kbd-hint", ` (${sqlRunKey})`);
+  btnSqlRun.append(buildIcon("play", 11), runMainLabel, runKbdHint);
   sqlToolbarBtns.append(btnSqlClear, btnSqlRun);
   sqlToolbar.append(sqlMeta, sqlToolbarBtns);
   sqlEditorWrap.append(sqlCodeStage, sqlToolbar);
@@ -2271,7 +2303,8 @@ export function createDatabaseViewer(
 
   function renderSqlView() {
     btnSqlRun.disabled = state.sqlRunning;
-    runShortcutLabel.textContent = state.sqlRunning ? "Running..." : `Run (${sqlRunKey})`;
+    runMainLabel.textContent = state.sqlRunning ? "Running..." : "Run";
+    runKbdHint.classList.toggle("hidden", state.sqlRunning);
 
     if (state.sqlError) {
       sqlErrorBanner.classList.remove("hidden");
@@ -2559,8 +2592,10 @@ export function createDatabaseViewer(
       if (state.sqlResult?.ms !== undefined) {
         updateTimingBadge(state.sqlResult.ms);
       }
+      syncSqlHighlight();
       renderSqlView();
       sqlInput.focus();
+      scheduleSqlScrollSync();
     }
   }
 
@@ -2811,10 +2846,28 @@ export function createDatabaseViewer(
     syncSqlHighlight();
   });
 
-  sqlInput.addEventListener("scroll", () => {
-    sqlHighlightPre.scrollTop = sqlInput.scrollTop;
-    sqlHighlightPre.scrollLeft = sqlInput.scrollLeft;
-  });
+  sqlInput.addEventListener("scroll", syncSqlScroll);
+  sqlInput.addEventListener("focus", scheduleSqlScrollSync);
+  sqlInput.addEventListener("blur", scheduleSqlScrollSync);
+  sqlInput.addEventListener("keyup", syncSqlScroll);
+  sqlInput.addEventListener("click", syncSqlScroll);
+  sqlInput.addEventListener("select", syncSqlScroll);
+  sqlInput.addEventListener("mouseup", syncSqlScroll);
+  sqlInput.addEventListener("touchend", scheduleSqlScrollSync);
+
+  let sqlStageResizeObserver = null;
+  if (typeof globalThis.ResizeObserver === "function" && typeof sqlCodeStage.getBoundingClientRect === "function") {
+    try {
+      sqlStageResizeObserver = new globalThis.ResizeObserver(() => {
+        if (!destroyed && state.mode === "sql") {
+          scheduleSqlScrollSync();
+        }
+      });
+      sqlStageResizeObserver.observe(sqlCodeStage);
+    } catch {
+      sqlStageResizeObserver = null;
+    }
+  }
 
   sqlInput.addEventListener("keydown", (ev) => {
     if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
@@ -2855,6 +2908,9 @@ export function createDatabaseViewer(
       const becameVisible = !state.visible && next;
       state.visible = next;
       syncAutoWatchTimer();
+      if (next && state.mode === "sql") {
+        scheduleSqlScrollSync();
+      }
       if (becameVisible) {
         void refreshOverview({
           silent: state.status === "ready",
@@ -2890,6 +2946,16 @@ export function createDatabaseViewer(
       if (destroyed) return;
       destroyed = true;
       stopAutoWatchTimer();
+      if (sqlScrollSyncRaf && typeof globalThis.cancelAnimationFrame === "function") {
+        globalThis.cancelAnimationFrame(sqlScrollSyncRaf);
+        sqlScrollSyncRaf = 0;
+      }
+      if (sqlStageResizeObserver) {
+        try {
+          sqlStageResizeObserver.disconnect();
+        } catch {}
+        sqlStageResizeObserver = null;
+      }
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", handleDocVisibilityChange);
       }

@@ -281,11 +281,64 @@ function capitalizeSlot(slot) {
   return s ? s[0].toUpperCase() + s.slice(1) : "Local";
 }
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+const COPY_FEEDBACK_MS = 1400;
+
 function el(doc, tag, className = "", text = null) {
   const node = doc.createElement(tag);
   if (className) node.className = className;
   if (text !== null && text !== undefined) node.textContent = String(text);
   return node;
+}
+
+function buildEnvIcon(doc, kind) {
+  if (typeof doc.createElementNS !== "function") {
+    return el(doc, "span", "env-icon-fallback", kind === "check" ? "OK" : "");
+  }
+  const svg = doc.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "13");
+  svg.setAttribute("height", "13");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+
+  const add = (tag, attrs) => {
+    const n = doc.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      n.setAttribute(k, String(v));
+    }
+    svg.appendChild(n);
+  };
+
+  if (kind === "copy") {
+    svg.setAttribute("class", "env-copy-ic");
+    svg.setAttribute("stroke-width", "1.45");
+    add("rect", { x: "5.5", y: "5.5", width: "8", height: "8", rx: "1.5" });
+    add("path", { d: "M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" });
+  } else if (kind === "check") {
+    svg.setAttribute("class", "env-check-ic hidden");
+    svg.setAttribute("stroke-width", "1.85");
+    add("path", { d: "M3.25 8.5L6.5 11.75L12.75 4.75" });
+  } else if (kind === "eye") {
+    svg.setAttribute("class", "env-btn-ic");
+    svg.setAttribute("stroke-width", "1.45");
+    add("path", { d: "M1.75 8s2.25-4 6.25-4 6.25 4 6.25 4-2.25 4-6.25 4-6.25-4-6.25-4z" });
+    add("circle", { cx: "8", cy: "8", r: "1.75" });
+  } else if (kind === "eye-off") {
+    svg.setAttribute("class", "env-btn-ic");
+    svg.setAttribute("stroke-width", "1.45");
+    add("path", { d: "M2.25 2.25l11.5 11.5" });
+    add("path", { d: "M6.5 4.2A6.5 6.5 0 0 1 8 4c4 0 6.25 4 6.25 4a11.3 11.3 0 0 1-1.9 2.35" });
+    add("path", { d: "M9.6 11.75A6.6 6.6 0 0 1 8 12c-4 0-6.25-4-6.25-4a11.5 11.5 0 0 1 2.75-2.9" });
+  } else if (kind === "remove") {
+    svg.setAttribute("class", "env-btn-ic");
+    svg.setAttribute("stroke-width", "1.55");
+    add("path", { d: "M4.5 4.5l7 7M11.5 4.5l-7 7" });
+  }
+  return svg;
 }
 
 function clearChildren(node) {
@@ -295,18 +348,55 @@ function clearChildren(node) {
   }
 }
 
-async function copyText(text) {
+async function copyText(text, doc = typeof document !== "undefined" ? document : null) {
+  const value = String(text ?? "");
   try {
     if (
       typeof navigator !== "undefined" &&
       navigator.clipboard &&
       typeof navigator.clipboard.writeText === "function"
     ) {
-      await navigator.clipboard.writeText(String(text));
+      await navigator.clipboard.writeText(value);
       return true;
     }
   } catch {}
-  return false;
+  if (
+    !doc ||
+    typeof doc.createElement !== "function" ||
+    !doc.body ||
+    typeof doc.execCommand !== "function"
+  ) {
+    return false;
+  }
+  let ta = null;
+  try {
+    ta = doc.createElement("textarea");
+    ta.value = value;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    ta.style.fontSize = "16px";
+    doc.body.appendChild(ta);
+    if (typeof ta.focus === "function") ta.focus();
+    if (typeof ta.select === "function") ta.select();
+    if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, value.length);
+    return Boolean(doc.execCommand("copy"));
+  } catch {
+    return false;
+  } finally {
+    if (ta) {
+      try {
+        ta.value = "";
+      } catch {}
+      if (ta.parentNode) {
+        try {
+          ta.parentNode.removeChild(ta);
+        } catch {}
+      }
+    }
+  }
 }
 
 function makeSelectWidget({
@@ -658,10 +748,51 @@ export function createEnvPanel({
   const revealedEffectiveKeys = new Set();
   const revealedStagedKeys = new Set();
   let revealPreviewUrl = false;
+  let currentPreviewRawUrl = "";
   const inFlight = new Set();
+  const copyFeedbackTimers = new Set();
   let noticeTimer = null;
   let noticeText = "";
   let noticeIsError = false;
+
+  function createCopyIconButton(key, getRawValue) {
+    const btn = el(doc, "button", "env-icon-btn env-copy-btn");
+    btn.type = "button";
+    btn.title = "Copy value";
+    btn.setAttribute("aria-label", `Copy value for ${key}`);
+    const copyIc = buildEnvIcon(doc, "copy");
+    const checkIc = buildEnvIcon(doc, "check");
+    btn.appendChild(copyIc);
+    btn.appendChild(checkIc);
+
+    let resetTimer = null;
+    btn.addEventListener("click", async () => {
+      const raw = typeof getRawValue === "function" ? getRawValue() : getRawValue;
+      if (raw === null || raw === undefined) return;
+      const ok = await copyText(raw, doc);
+      if (!ok || destroyed) return;
+      if (resetTimer) {
+        clearTimeout(resetTimer);
+        copyFeedbackTimers.delete(resetTimer);
+      }
+      btn.classList.add("is-copied");
+      copyIc.classList.add("hidden");
+      checkIc.classList.remove("hidden");
+      btn.title = "Copied";
+      resetTimer = setTimeout(() => {
+        copyFeedbackTimers.delete(resetTimer);
+        resetTimer = null;
+        if (destroyed) return;
+        btn.classList.remove("is-copied");
+        copyIc.classList.remove("hidden");
+        checkIc.classList.add("hidden");
+        btn.title = "Copy value";
+      }, COPY_FEEDBACK_MS);
+      copyFeedbackTimers.add(resetTimer);
+      resetTimer.unref?.();
+    });
+    return btn;
+  }
 
   const drafts = {
     blue: { pgProviderNodeId: "", env: {}, dirty: false },
@@ -804,15 +935,18 @@ export function createEnvPanel({
   dbPreviewRow.appendChild(el(doc, "span", "env-key", "DATABASE_URL"));
   const dbPreviewVal = el(doc, "span", "env-val", "");
   const dbPreviewActions = el(doc, "div", "env-row-actions");
+  const dbPreviewBadge = el(doc, "span", "env-badge is-effective", "Effective");
   const btnPreviewReveal = el(doc, "button", "env-mini-btn", "Show");
   btnPreviewReveal.type = "button";
+  btnPreviewReveal.setAttribute("aria-label", "Show DATABASE_URL");
   btnPreviewReveal.addEventListener("click", () => {
     revealPreviewUrl = !revealPreviewUrl;
     render(true);
   });
-  const dbPreviewBadge = el(doc, "span", "env-badge is-effective", "Effective");
-  dbPreviewActions.appendChild(btnPreviewReveal);
+  const btnPreviewCopy = createCopyIconButton("DATABASE_URL", () => currentPreviewRawUrl);
   dbPreviewActions.appendChild(dbPreviewBadge);
+  dbPreviewActions.appendChild(btnPreviewReveal);
+  dbPreviewActions.appendChild(btnPreviewCopy);
   dbPreviewRow.appendChild(dbPreviewVal);
   dbPreviewRow.appendChild(dbPreviewActions);
   dbTargetBlock.appendChild(dbPreviewRow);
@@ -1193,10 +1327,15 @@ export function createEnvPanel({
       }
 
       const actions = el(doc, "div", "env-row-actions");
+      actions.appendChild(el(doc, "span", "env-badge is-live", "Live"));
+
       if (sensitive) {
-        const btnToggle = el(doc, "button", "env-mini-btn", isRevealed ? "Hide" : "Show");
+        const btnToggle = el(doc, "button", "env-mini-btn env-reveal-btn");
         btnToggle.type = "button";
+        btnToggle.title = isRevealed ? "Hide value" : "Show value";
         btnToggle.setAttribute("aria-label", `${isRevealed ? "Hide" : "Show"} ${key}`);
+        btnToggle.appendChild(buildEnvIcon(doc, isRevealed ? "eye-off" : "eye"));
+        btnToggle.appendChild(el(doc, "span", "env-btn-label", isRevealed ? "Hide" : "Show"));
         btnToggle.addEventListener("click", () => {
           if (revealedEffectiveKeys.has(key)) revealedEffectiveKeys.delete(key);
           else revealedEffectiveKeys.add(key);
@@ -1205,21 +1344,7 @@ export function createEnvPanel({
         actions.appendChild(btnToggle);
       }
 
-      if (key === "DATABASE_URL" || sensitive) {
-        const btnCopy = el(doc, "button", "env-mini-btn", "Copy");
-        btnCopy.type = "button";
-        btnCopy.setAttribute("aria-label", `Copy ${key}`);
-        btnCopy.addEventListener("click", async () => {
-          const ok = await copyText(rawVal);
-          btnCopy.textContent = ok ? "Copied" : "Copy";
-          setTimeout(() => {
-            if (!destroyed) btnCopy.textContent = "Copy";
-          }, 1500);
-        });
-        actions.appendChild(btnCopy);
-      }
-
-      actions.appendChild(el(doc, "span", "env-badge is-live", "Live"));
+      actions.appendChild(createCopyIconButton(key, rawVal));
 
       row.appendChild(keyEl);
       row.appendChild(valEl);
@@ -1299,10 +1424,15 @@ export function createEnvPanel({
       }
 
       const actions = el(doc, "div", "env-row-actions");
+      actions.appendChild(el(doc, "span", `env-badge ${item.statusCls}`, item.status));
+
       if (sensitive) {
-        const btnToggle = el(doc, "button", "env-mini-btn", isRevealed ? "Hide" : "Show");
+        const btnToggle = el(doc, "button", "env-mini-btn env-reveal-btn");
         btnToggle.type = "button";
+        btnToggle.title = isRevealed ? "Hide value" : "Show value";
         btnToggle.setAttribute("aria-label", `${isRevealed ? "Hide" : "Show"} staged ${item.key}`);
+        btnToggle.appendChild(buildEnvIcon(doc, isRevealed ? "eye-off" : "eye"));
+        btnToggle.appendChild(el(doc, "span", "env-btn-label", isRevealed ? "Hide" : "Show"));
         btnToggle.addEventListener("click", () => {
           if (revealedStagedKeys.has(revKey)) revealedStagedKeys.delete(revKey);
           else revealedStagedKeys.add(revKey);
@@ -1311,12 +1441,15 @@ export function createEnvPanel({
         actions.appendChild(btnToggle);
       }
 
-      actions.appendChild(el(doc, "span", `env-badge ${item.statusCls}`, item.status));
+      actions.appendChild(createCopyIconButton(item.key, item.val));
 
       if (isController) {
-        const btnRemove = el(doc, "button", "env-mini-btn danger", "Remove");
+        const btnRemove = el(doc, "button", "env-mini-btn env-remove-btn danger");
         btnRemove.type = "button";
+        btnRemove.title = `Remove ${item.key}`;
         btnRemove.setAttribute("aria-label", `Remove ${item.key}`);
+        btnRemove.appendChild(buildEnvIcon(doc, "remove"));
+        btnRemove.appendChild(el(doc, "span", "env-btn-label", "Remove"));
         btnRemove.addEventListener("click", () => {
           const nextEnv = { ...drafts[slot].env };
           delete nextEnv[item.key];
@@ -1515,10 +1648,22 @@ export function createEnvPanel({
       previewDisplay = "SQLite (no PostgreSQL 17 provider online)";
     }
 
+    currentPreviewRawUrl = rawPreviewUrl;
     dbPreviewVal.textContent = previewDisplay;
     dbPreviewVal.classList.toggle("is-masked", previewCanToggle && !revealPreviewUrl);
+    if (!previewCanToggle || revealPreviewUrl) {
+      dbPreviewVal.title = rawPreviewUrl || previewDisplay;
+    } else {
+      dbPreviewVal.title = "";
+    }
     btnPreviewReveal.classList.toggle("hidden", !previewCanToggle);
     btnPreviewReveal.textContent = revealPreviewUrl ? "Hide" : "Show";
+    btnPreviewReveal.setAttribute(
+      "aria-label",
+      revealPreviewUrl ? "Hide DATABASE_URL" : "Show DATABASE_URL"
+    );
+    btnPreviewCopy.classList.toggle("hidden", !rawPreviewUrl);
+    btnPreviewCopy.disabled = !rawPreviewUrl;
 
     let dbStatusText = "Effective";
     let dbStatusCls = "is-effective";
@@ -1661,6 +1806,10 @@ export function createEnvPanel({
       clearTimeout(noticeTimer);
       noticeTimer = null;
     }
+    for (const timer of copyFeedbackTimers) {
+      clearTimeout(timer);
+    }
+    copyFeedbackTimers.clear();
     clearChildren(containerEl);
   }
 
