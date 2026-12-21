@@ -3607,11 +3607,42 @@ await runTest("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node T
   const store = createClusterStore({ memoryOnly: true });
   const mgr = createClusterManager({ store, doc });
   await mgr.init();
-  const rec = await mgr.createCluster({ name: "Three Tab UX" });
-  const peerNode = cryptoCore.generateNodeIdentity();
 
+  // First verify clean empty onboarding before any cluster exists:
+  // tab bar and redundant cluster controls must be hidden so Nodes/Traffic never show duplicate empty cards
   const ui = createClusterConsole({ modalEl, rootEl, manager: mgr, doc });
   ui.open();
+
+  const tabBarEl = findAll(rootEl, (n) => n.classList?.contains("cc-tab-bar"))[0];
+  assert.ok(tabBarEl && tabBarEl.classList.contains("hidden"), "Tab bar must be hidden when no cluster exists");
+  const emptyTitleEl = findAll(rootEl, (n) => n.classList?.contains("cc-header-title"))[0];
+  assert.ok(emptyTitleEl && !emptyTitleEl.classList.contains("hidden"), "Header title must show when no cluster exists");
+  const emptyCardsInit = findAll(rootEl, (n) => n.classList?.contains("cc-empty-card") && !n.classList?.contains("hidden"));
+  assert.equal(emptyCardsInit.length, 1, "Single Create a Multi-Tab Cluster card must be visible when empty");
+
+  // Switching to traffic while empty must remain in clean onboarding (never exposing empty traffic duplicate)
+  ui.switchTab("traffic");
+  assert.equal(ui.getActiveTab(), "nodes");
+  assert.ok(tabBarEl.classList.contains("hidden"));
+
+  // Clicking Import Backup reveals Backup import view with Back to Create Cluster button
+  const importBtn = findAll(emptyCardsInit[0], (n) => n.tagName === "BUTTON" && n.textContent === "Import Backup")[0];
+  assert.ok(importBtn, "Onboarding card must have Import Backup button");
+  importBtn.click();
+  const backRow = findAll(rootEl, (n) => n.classList?.contains("cc-onboarding-back"))[0];
+  assert.ok(backRow && !backRow.classList.contains("hidden"), "Back to Create Cluster row must show during empty backup import");
+  const backBtn = findAll(backRow, (n) => n.tagName === "BUTTON")[0];
+  backBtn.click();
+  assert.ok(backRow.classList.contains("hidden"), "Clicking Back must return to onboarding card");
+  const emptyCardsAfterBack = findAll(rootEl, (n) => n.classList?.contains("cc-empty-card") && !n.classList?.contains("hidden"));
+  assert.equal(emptyCardsAfterBack.length, 1, "Onboarding card must be visible again after clicking Back");
+
+  // Now create a cluster and confirm 3-tab bar and cluster controls appear
+  const rec = await mgr.createCluster({ name: "Three Tab UX" });
+  const peerNode = cryptoCore.generateNodeIdentity();
+  ui.updateState(mgr.getState());
+  assert.ok(!tabBarEl.classList.contains("hidden"), "Tab bar must appear once a cluster exists");
+  assert.ok(emptyTitleEl.classList.contains("hidden"), "Empty header title must hide once a cluster exists");
 
   // Confirm ZERO native <select> elements exist anywhere in mounted DOM
   const nativeSelects = findAll(rootEl, (n) => n.tagName === "SELECT");

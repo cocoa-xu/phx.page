@@ -267,6 +267,7 @@ export function createClusterConsole({
 
   let currentState = manager.getState();
   let activeTab = "nodes"; // "nodes" | "traffic" | "keys"
+  let showOnboardingKeys = false;
   let showCreateForm = false;
   let showShareQr = false;
   let showDeleteConfirm = false;
@@ -306,7 +307,18 @@ export function createClusterConsole({
   function switchTab(nextTab) {
     if (nextTab !== "nodes" && nextTab !== "traffic" && nextTab !== "keys") return;
     closeAllDropdowns();
-    activeTab = nextTab;
+    if (!currentState.activeCluster) {
+      if (nextTab === "keys") {
+        showOnboardingKeys = true;
+        activeTab = "keys";
+      } else {
+        showOnboardingKeys = false;
+        activeTab = "nodes";
+      }
+    } else {
+      showOnboardingKeys = false;
+      activeTab = nextTab;
+    }
     showDeleteConfirm = false;
     render();
   }
@@ -322,6 +334,7 @@ export function createClusterConsole({
   headerBar.appendChild(titleSr);
 
   const headerLeft = el(doc, "div", "cc-header-left");
+  const emptyHeaderTitle = el(doc, "span", "cc-header-title hidden", "Cluster");
   const clusterDropdown = makeSelectWidget({
     doc,
     value: "",
@@ -351,6 +364,7 @@ export function createClusterConsole({
     if (showCreateForm) createNameInput.focus();
   });
 
+  headerLeft.appendChild(emptyHeaderTitle);
   headerLeft.appendChild(clusterDropdown.el);
   headerLeft.appendChild(btnNewCluster);
 
@@ -555,7 +569,10 @@ export function createClusterConsole({
   );
   const btnEmptyUnlock = el(doc, "button", "btn sm primary", "Unlock Saved Clusters");
   btnEmptyUnlock.type = "button";
-  btnEmptyUnlock.addEventListener("click", () => switchTab("keys"));
+  btnEmptyUnlock.addEventListener("click", () => {
+    switchTab("keys");
+    vaultPassInput.focus();
+  });
   emptyLockedHint.appendChild(btnEmptyUnlock);
   emptySection.appendChild(emptyLockedHint);
 
@@ -585,7 +602,10 @@ export function createClusterConsole({
   });
   const btnEmptyRestore = el(doc, "button", "btn", "Import Backup");
   btnEmptyRestore.type = "button";
-  btnEmptyRestore.addEventListener("click", () => switchTab("keys"));
+  btnEmptyRestore.addEventListener("click", () => {
+    switchTab("keys");
+    backupBlobTextarea.focus();
+  });
   emptyActions.appendChild(btnEmptyCreate);
   emptyActions.appendChild(btnEmptyRestore);
   emptySection.appendChild(emptyActions);
@@ -1201,6 +1221,17 @@ export function createClusterConsole({
   // ==========================================================================
   const keysTabPane = el(doc, "div", "cc-tab-pane hidden");
   scrollBody.appendChild(keysTabPane);
+
+  const onboardingBackRow = el(doc, "div", "cc-onboarding-back hidden");
+  const btnOnboardingBack = el(doc, "button", "btn sm", "Back to Create Cluster");
+  btnOnboardingBack.type = "button";
+  btnOnboardingBack.addEventListener("click", () => {
+    showOnboardingKeys = false;
+    activeTab = "nodes";
+    render();
+  });
+  onboardingBackRow.appendChild(btnOnboardingBack);
+  keysTabPane.appendChild(onboardingBackRow);
 
   // 3a. Save Cluster Across Reloads
   const vaultSection = el(doc, "section", "cc-panel");
@@ -1877,11 +1908,33 @@ export function createClusterConsole({
     const st = currentState;
     const clusters = st.clusters || [];
     const active = st.activeCluster;
+    const hasCluster = Boolean(active);
     const isController = Boolean(active?.isController);
     const pendingCount = (st.pendingEnrollments || []).length;
+    const vs = st.vaultStatus || { mode: "ram", locked: false, hasEncryptedVault: false };
+    const isVaultLocked = Boolean(vs.locked || (vs.hasEncryptedVault && vs.mode === "ram"));
+
+    if (hasCluster) {
+      showOnboardingKeys = false;
+    } else {
+      showCreateForm = false;
+      if (!showOnboardingKeys && activeTab !== "nodes") {
+        activeTab = "nodes";
+      }
+    }
 
     syncTopbarButton();
     renderVaultControls();
+
+    // Hide redundant cluster controls and 3-tab bar when no cluster exists yet
+    headerBar.classList.toggle("is-empty", !hasCluster);
+    emptyHeaderTitle.classList.toggle("hidden", hasCluster);
+    clusterDropdown.el.classList.toggle("hidden", !hasCluster);
+    btnNewCluster.classList.toggle("hidden", !hasCluster);
+    statusPill.classList.toggle("hidden", !hasCluster);
+    btnConnectToggle.classList.toggle("hidden", !hasCluster);
+    keyStateBtn.classList.toggle("hidden", !hasCluster && !isVaultLocked);
+    tabBar.classList.toggle("hidden", !hasCluster);
 
     // CLAUDE-13: Fingerprint-diff cluster selector options so open dropdowns stay open
     const clusterFp = JSON.stringify({
@@ -1952,6 +2005,11 @@ export function createClusterConsole({
     btnEmptyCreate.disabled = inFlightActions.has("create-cluster");
 
     // Backup & Danger controls on Keys tab
+    onboardingBackRow.classList.toggle("hidden", hasCluster || !showOnboardingKeys);
+    vaultSection.classList.toggle("hidden", !hasCluster && !isVaultLocked);
+    backupScopeDropdown.el.classList.toggle("hidden", clusters.length === 0);
+    btnBackupDownload.classList.toggle("hidden", clusters.length === 0);
+    btnBackupCopy.classList.toggle("hidden", clusters.length === 0);
     btnBackupDownload.disabled = clusters.length === 0 || inFlightActions.has("backup-export");
     btnBackupCopy.disabled = clusters.length === 0 || inFlightActions.has("backup-export");
     btnBackupRestore.disabled = inFlightActions.has("backup-restore");
@@ -1963,12 +2021,13 @@ export function createClusterConsole({
     btnDeleteCluster.textContent = showDeleteConfirm ? "Confirm Delete" : "Delete Cluster";
 
     // Tab pane visibility
-    const showEmpty = !active && activeTab !== "keys";
+    const showEmpty = !hasCluster && !showOnboardingKeys;
+    const showKeys = hasCluster ? activeTab === "keys" : showOnboardingKeys;
     emptySection.classList.toggle("hidden", !showEmpty);
-    nodesTabPane.classList.toggle("hidden", !active || activeTab !== "nodes");
-    trafficTabPane.classList.toggle("hidden", !active || activeTab !== "traffic");
-    keysTabPane.classList.toggle("hidden", activeTab !== "keys");
-    offlineDetails.classList.toggle("hidden", activeTab !== "nodes");
+    nodesTabPane.classList.toggle("hidden", !hasCluster || activeTab !== "nodes");
+    trafficTabPane.classList.toggle("hidden", !hasCluster || activeTab !== "traffic");
+    keysTabPane.classList.toggle("hidden", !showKeys);
+    offlineDetails.classList.toggle("hidden", showKeys || (hasCluster && activeTab !== "nodes"));
     btnGenCsr.disabled = inFlightActions.has("gen-csr");
     btnSignCsr.disabled = inFlightActions.has("sign-csr");
     btnImportCert.disabled = inFlightActions.has("import-cert");
