@@ -29,11 +29,13 @@ const MAX_REASON_LEN = 256;
 const MAX_REF_LEN = 128;
 const MIN_ADMIN_SECRET_LEN = 32;
 const KV_MISSING_KEY_RE = /\b10009\b|key not found|value not found/i;
+const KV_AMBIGUOUS_404_RE = /\/values\/[^\s]+\s*-\s*404:\s*Not Found|\b404:\s*Not Found\b/i;
 const KV_FATAL_ERROR_RE = /\b10013\b|namespace\s+not\s+found|invalid\s+namespace|unknown\s+namespace|could not find namespace|command not found|not recognized|\bENOENT\b|\b401\b|\b403\b/i;
+const CF_ACCOUNT_PATH_RE = /\/accounts\/[0-9a-f]{32}\//gi;
 const CMD_FAILED_LINE_RE = /^Command failed:[^\n]*(?:\n|$)/;
 
 function redactSecret(message, secret) {
-  let text = String(message ?? "");
+  let text = String(message ?? "").replace(CF_ACCOUNT_PATH_RE, "/accounts/[REDACTED]/");
   if (typeof secret !== "string" || secret.length === 0) return text;
   const trimmed = secret.trim();
   const candidates = [];
@@ -196,12 +198,18 @@ export function parseCliArgs(argv) {
   throw new Error(`Unknown command "${command}"`);
 }
 
-export function buildWranglerKvArgs(action, { namespaceId, key = null, value = null }) {
+export function buildWranglerKvArgs(action, { namespaceId, key = null, value = null, prefix = null }) {
   if (!KV_NAMESPACE_ID_RE.test(String(namespaceId || ""))) {
     throw new Error("ABUSE_KV_NAMESPACE_ID must be a 32-character hex Cloudflare KV namespace ID");
   }
   const base = ["wrangler", "kv", "key", action, "--remote", "--namespace-id", namespaceId];
   if (action === "list") {
+    if (prefix !== null && prefix !== undefined) {
+      if (typeof prefix !== "string" || !/^(?:cluster:[a-z2-7]{26}|room:[A-Za-z0-9_-]{12,64})$/.test(prefix)) {
+        throw new Error("Invalid KV abuse blocklist prefix");
+      }
+      return [...base, "--prefix", prefix];
+    }
     return base;
   }
   if (typeof key !== "string" || !/^(?:cluster:[a-z2-7]{26}|room:[A-Za-z0-9_-]{12,64})$/.test(key)) {
@@ -276,8 +284,25 @@ export async function runAbuseCommand(
       }
       const cleanedMessage = String(err?.message || "").replace(CMD_FAILED_LINE_RE, "");
       const combined = `${err?.stderr || ""}\n${err?.stdout || ""}\n${cleanedMessage}`;
-      if (KV_MISSING_KEY_RE.test(combined) && !KV_FATAL_ERROR_RE.test(combined)) {
+      if (KV_FATAL_ERROR_RE.test(combined)) {
+        throw err;
+      }
+      if (KV_MISSING_KEY_RE.test(combined)) {
         return { ok: true, action: "status", blocked: false, key: parsed.key, value: null };
+      }
+      if (KV_AMBIGUOUS_404_RE.test(combined)) {
+        // Wrangler v4 returns a bare "404: Not Found" for both missing keys and invalid namespaces.
+        // Confirm the namespace exists (fail-closed) via a prefix-scoped key list before returning unblocked.
+        const listStdout = runWrangler("list", { prefix: parsed.key });
+        let entries;
+        try {
+          entries = JSON.parse(listStdout.trim() || "[]");
+        } catch {
+          throw err;
+        }
+        if (Array.isArray(entries) && !entries.some((entry) => entry?.name === parsed.key)) {
+          return { ok: true, action: "status", blocked: false, key: parsed.key, value: null };
+        }
       }
       throw err;
     }

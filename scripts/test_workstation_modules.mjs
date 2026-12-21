@@ -16967,6 +16967,58 @@ await test("26.3 abuse_ctl.mjs validation, safe env loading, KV and revoke orche
   });
   assert.equal(statusRoom401.blocked, false);
 
+  // Wrangler v4 returns bare "404: Not Found" on /values/<key> for both missing keys and missing namespaces.
+  // Confirm status disambiguates via prefix-scoped list (returning blocked=false on valid NS, throwing on 10013)
+  // and redacts Cloudflare account IDs from wrapped Wrangler errors.
+  const fakeAcctId = "fedcba9876543210fedcba9876543210";
+  const v4Calls = [];
+  const statusV4Miss = await runAbuseCommand(parseCliArgs(["status", "cluster", VALID_CLUSTER]), cfg, {
+    execFileSyncImpl: (_bin, args) => {
+      v4Calls.push(args);
+      if (args.includes("get")) {
+        const err = new Error(
+          `Failed to fetch https://api.cloudflare.com/client/v4/accounts/${fakeAcctId}/storage/kv/namespaces/${VALID_NS_ID}/values/cluster%3A${VALID_CLUSTER} - 404: Not Found`
+        );
+        err.stderr = err.message;
+        throw err;
+      }
+      if (args.includes("list")) {
+        assert.ok(args.includes("--prefix"));
+        assert.ok(args.includes(`cluster:${VALID_CLUSTER}`));
+        return "[]\n";
+      }
+      throw new Error("unexpected call");
+    },
+  });
+  assert.equal(statusV4Miss.blocked, false);
+  assert.equal(v4Calls.length, 2);
+
+  await assert.rejects(
+    () =>
+      runAbuseCommand(parseCliArgs(["status", "cluster", VALID_CLUSTER]), cfg, {
+        execFileSyncImpl: (_bin, args) => {
+          if (args.includes("get")) {
+            const err = new Error(
+              `Failed to fetch https://api.cloudflare.com/client/v4/accounts/${fakeAcctId}/storage/kv/namespaces/${VALID_NS_ID}/values/cluster%3A${VALID_CLUSTER} - 404: Not Found`
+            );
+            err.stderr = err.message;
+            throw err;
+          }
+          const listErr = new Error(
+            `A request to the Cloudflare API (/accounts/${fakeAcctId}/storage/kv/namespaces/${VALID_NS_ID}/keys) failed. get namespace: 'namespace not found' [code: 10013]`
+          );
+          listErr.stderr = listErr.message;
+          throw listErr;
+        },
+      }),
+    (err) => {
+      assert.ok(err.message.includes("10013"));
+      assert.ok(!err.message.includes(fakeAcctId), "Account ID must be redacted from Wrangler errors");
+      assert.ok(err.message.includes("/accounts/[REDACTED]/"));
+      return true;
+    }
+  );
+
   // Fatal errors like namespace not found, wrangler command not found, ENOENT, 401, 403 MUST throw
   for (const fatalStderr of [
     "namespace not found",
