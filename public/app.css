@@ -26,6 +26,7 @@
   --topbar-h: 38px;
   --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Geist", "Inter", "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, "SF Mono", "Geist Mono", Menlo, Monaco, Consolas, monospace;
+  --code-font-size: 12.5px;
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -1934,6 +1935,16 @@ body.stage-fullscreen .workbench {
   overflow: hidden;
 }
 /* Harmonize CodeMirror surface cleanly with Neutral Obsidian Dark */
+.cm-editor,
+.cm-host .cm-editor,
+.cm-editor .cm-content,
+.cm-editor .cm-gutters {
+  font-size: var(--code-font-size, 12.5px) !important;
+  line-height: 1.55 !important;
+}
+.cm-editor .cm-scroller {
+  line-height: 1.55 !important;
+}
 .cm-host .cm-editor {
   height: 100%;
   background: var(--bg-0) !important;
@@ -5462,7 +5473,7 @@ body.stage-fullscreen .stage-fs-btn:hover {
   border-radius: 0;
   outline: none;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--code-font-size, 12.5px);
   font-weight: 400;
   font-style: normal;
   line-height: 1.5;
@@ -9538,6 +9549,108 @@ body.mobile-mode-split-h .env-row-actions {
 }
 
 /* Logs and AI Panel Mobile Controls + Single-Row AI Composer Footer */
+body.mobile-mode .dbv-grid,
+body.mobile-mode .dbv-ddl-code,
+body.mobile-mode .vm-logs,
+body.mobile-mode .env-key,
+body.mobile-mode .env-val {
+  font-size: 12.5px;
+}
+
+body.mobile-mode .cm-dock-statusbar {
+  height: 28px;
+  flex: 0 0 28px;
+  padding: 0 8px 0 10px;
+  gap: 6px;
+  font-size: 11px;
+}
+
+body.mobile-mode .cm-dock-status-right {
+  gap: 6px;
+}
+
+body.mobile-mode .cm-dock-save-btn,
+body.mobile-mode .cm-dock-hex-btn,
+body.mobile-mode .editor-font-ctrl,
+body.mobile-mode .editor-font-btn,
+body.mobile-mode .editor-font-reset {
+  box-sizing: border-box;
+  height: 22px;
+  min-height: 22px;
+  line-height: 1;
+}
+
+body.mobile-mode .cm-dock-save-btn,
+body.mobile-mode .cm-dock-hex-btn {
+  padding: 0 7px;
+  font-size: 10.5px;
+  border-radius: 5px;
+}
+
+body.mobile-mode .editor-font-ctrl {
+  border-radius: 5px;
+}
+
+body.mobile-mode .editor-font-btn {
+  min-width: 24px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+body.mobile-mode .editor-font-reset {
+  min-width: 28px;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+body.mobile-mode-split-v .cm-dock-statusbar,
+body.mobile-mode-split-h .cm-dock-statusbar {
+  height: 26px;
+  flex: 0 0 26px;
+  padding: 0 6px 0 8px;
+  gap: 5px;
+}
+
+body.mobile-mode-split-v .cm-dock-status-right,
+body.mobile-mode-split-h .cm-dock-status-right {
+  gap: 5px;
+}
+
+body.mobile-mode-split-v .cm-dock-save-btn,
+body.mobile-mode-split-v .cm-dock-hex-btn,
+body.mobile-mode-split-v .editor-font-ctrl,
+body.mobile-mode-split-v .editor-font-btn,
+body.mobile-mode-split-v .editor-font-reset,
+body.mobile-mode-split-h .cm-dock-save-btn,
+body.mobile-mode-split-h .cm-dock-hex-btn,
+body.mobile-mode-split-h .editor-font-ctrl,
+body.mobile-mode-split-h .editor-font-btn,
+body.mobile-mode-split-h .editor-font-reset {
+  height: 20px;
+  min-height: 20px;
+}
+
+body.mobile-mode-split-h .cm-dock-pos {
+  display: none;
+}
+
+body.mobile-mode-split-h .editor-font-btn {
+  min-width: 21px;
+  padding: 0 4px;
+  font-size: 10px;
+}
+
+body.mobile-mode-split-h .editor-font-reset {
+  min-width: 24px;
+  padding: 0 3px;
+  font-size: 9.5px;
+}
+
+body.mobile-mode-split-h .cm-dock-save-btn {
+  padding: 0 6px;
+  font-size: 10px;
+}
+
 body.mobile-mode .logs-restart-btn,
 body.mobile-mode .key-pill {
   padding: 0 10px;
@@ -10529,11 +10642,11 @@ body.mobile-mode .p2p-knock-toast {
 }
 
 @media (max-width: 768px), (pointer: coarse) and (max-height: 500px) {
-  /* Prevent iOS Safari input auto-zoom while keeping SQL overlay caret aligned */
+  /* Keep SQL input and syntax highlight overlay strictly paired on unified code scale */
   .dbv-sql-input,
   .dbv-sql-highlight {
-    font-size: 16px;
-    line-height: 1.45;
+    font-size: var(--code-font-size, 12.5px);
+    line-height: 1.5;
     padding: 8px 10px;
   }
 
@@ -10591,8 +10704,8 @@ body.mobile-mode .p2p-knock-toast {
 
 body.mobile-mode .dbv-sql-input,
 body.mobile-mode .dbv-sql-highlight {
-  font-size: 16px;
-  line-height: 1.45;
+  font-size: var(--code-font-size, 12.5px);
+  line-height: 1.5;
   padding: 8px 10px;
 }
 
@@ -10643,19 +10756,7 @@ body.mobile-mode .tree-inline-input {
 }
 
 @media (hover: none) and (pointer: coarse) {
-  /* Prevent iOS Safari auto-zoom on CodeMirror and Terminal touch focus while keeping manual pinch zoom */
-  .cm-editor,
-  .cm-host .cm-editor,
-  .cm-editor .cm-content,
-  .cm-editor .cm-gutters {
-    font-size: 16px !important;
-    line-height: 1.45 !important;
-  }
-
-  .cm-editor .cm-scroller {
-    line-height: 1.45 !important;
-  }
-
+  /* Keep offscreen Terminal helper textarea at 16px to prevent touch zoom */
   .xterm .xterm-helper-textarea,
   .xterm-helper-textarea {
     font-size: 16px !important;

@@ -12646,7 +12646,7 @@ await test("24.2 ide.html has viewport-fit=cover, mobile sheets and tabbar, zero
   assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
 });
 
-await test("24.3 app.css has 100dvh, safe-area-inset-bottom, 16px SQL parity inputs, and bottom-sheet modals", () => {
+await test("24.3 app.css has 100dvh, safe-area-inset-bottom, unified SQL parity inputs, and bottom-sheet modals", () => {
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
 
   assert.ok(cssSrc.includes("100dvh"), "app.css must use 100dvh root heights");
@@ -12656,8 +12656,8 @@ await test("24.3 app.css has 100dvh, safe-area-inset-bottom, 16px SQL parity inp
 
   assert.match(
     cssSrc,
-    /\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,120}font-size:\s*16px;/,
-    "app.css must bump BOTH .dbv-sql-input and .dbv-sql-highlight identically to 16px on mobile"
+    /\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,120}font-size:\s*var\(--code-font-size,\s*12\.5px\);[\s\S]{0,60}line-height:\s*1\.5;/,
+    "app.css must pair BOTH .dbv-sql-input and .dbv-sql-highlight identically on var(--code-font-size, 12.5px) on mobile"
   );
   for (const selector of [
     "#agent-prompt",
@@ -12900,11 +12900,11 @@ await test("24.6 adversarial mobile audit fixes (stacking, Full IDE escape hatch
     "closeMobileSheetsAndDrawer must call syncMobileTabBar()"
   );
 
-  // LOW-2 iPhone landscape coarse pointer 16px anti-zoom input and SQL overlay parity
+  // LOW-2 iPhone landscape coarse pointer unified SQL overlay parity and 16px form inputs
   assert.match(
     cssSrc,
-    /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)\s*and\s*\(max-height:\s*500px\)\s*\{[\s\S]{0,300}\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,80}font-size:\s*16px;/,
-    "app.css must extend 16px anti-zoom and SQL highlight parity to landscape coarse pointer screens"
+    /@media\s*\(max-width:\s*768px\),\s*\(pointer:\s*coarse\)\s*and\s*\(max-height:\s*500px\)\s*\{[\s\S]{0,300}\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,120}font-size:\s*var\(--code-font-size,\s*12\.5px\);[\s\S]{0,60}line-height:\s*1\.5;/,
+    "app.css must extend unified SQL highlight parity to landscape coarse pointer screens"
   );
 });
 
@@ -14286,20 +14286,18 @@ await test("24.14 SQL mobile editor sync, iOS kbd detection, CM6/xterm touch 16p
     assert.ok(appSrc.includes(token), `app.js must include ${token}`);
   }
 
-  // 2. Prevent CodeMirror and Terminal auto-zoom on coarse touch devices without touching desktop
+  // 2. Unified --code-font-size (12.5px default) on CodeMirror and 16px offscreen xterm helper textarea
   assert.match(
     cssSrc,
-    /@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)\s*\{[\s\S]{0,400}\.cm-editor,[\s\S]{0,120}\.cm-editor\s+\.cm-content,[\s\S]{0,120}\.cm-editor\s+\.cm-gutters\s*\{[\s\S]{0,120}font-size:\s*16px\s*!important;[\s\S]{0,80}line-height:\s*1\.45\s*!important;/,
-    "app.css must set 16px font-size and 1.45 line-height on CodeMirror inside (hover: none) and (pointer: coarse)"
+    /\.cm-editor,\s*\.cm-host\s+\.cm-editor,\s*\.cm-editor\s+\.cm-content,\s*\.cm-editor\s+\.cm-gutters\s*\{[\s\S]{0,120}font-size:\s*var\(--code-font-size,\s*12\.5px\)\s*!important;[\s\S]{0,80}line-height:\s*1\.55\s*!important;/,
+    "app.css must drive CodeMirror with unified var(--code-font-size, 12.5px) and 1.55 line-height"
   );
   assert.match(
     cssSrc,
-    /@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)\s*\{[\s\S]{0,550}\.xterm-helper-textarea\s*\{[\s\S]{0,80}font-size:\s*16px\s*!important;/,
-    "app.css must set 16px !important on .xterm-helper-textarea inside (hover: none) and (pointer: coarse)"
+    /@media\s*\(hover:\s*none\)\s*and\s*\(pointer:\s*coarse\)\s*\{[\s\S]{0,300}\.xterm-helper-textarea\s*\{[\s\S]{0,80}font-size:\s*16px\s*!important;/,
+    "app.css must keep 16px !important on .xterm-helper-textarea inside (hover: none) and (pointer: coarse)"
   );
-  // Desktop CodeMirror outside @media (hover: none) and (pointer: coarse) must not be forced to 16px
-  const beforeCoarseCm = cssSrc.split("@media (hover: none) and (pointer: coarse)")[0];
-  assert.equal(/\.cm-editor[\s\S]{0,120}font-size:\s*16px/.test(beforeCoarseCm), false, "Desktop CodeMirror must remain untouched");
+  assert.equal(/\.cm-editor[\s\S]{0,180}font-size:\s*16px/.test(cssSrc), false, "CodeMirror must never be forced to 16px");
 
   // 3. Mobile Share bottom sheet frosted-glass blur backdrop parity + ui_dropdown onOpenChange
   assert.ok(ddSrc.includes("onOpenChange = null"), "ui_dropdown.js must accept optional onOpenChange callback");
@@ -16192,6 +16190,116 @@ await test("25.4 Mobile Design System control height tokens, single-row AI compo
   assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
   assert.equal(/[—–·：]/.test(cssSrc), false, "app.css must contain zero banned punctuation");
   assert.equal(/[—–·：]/.test(dropdownSrc), false, "ui_dropdown.js must contain zero banned punctuation");
+  let braceDepth = 0;
+  for (const ch of cssSrc) {
+    if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth -= 1;
+    assert.ok(braceDepth >= 0, "app.css must never have unmatched closing brace");
+  }
+  assert.equal(braceDepth, 0, "app.css braces must remain balanced");
+});
+
+await test("25.5 Unified 12.5px code/SQL/DB/Logs/Env monospace scale, A-/A+ editor font controls, and iOS-only anti-autozoom viewport guard", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const wbSrc = fs.readFileSync(path.join(ROOT, "public", "editor_workbench.js"), "utf8");
+
+  // 1. Static ide.html viewport meta stays clean (zero maximum-scale or user-scalable=no)
+  assert.match(
+    htmlSrc,
+    /<meta\s+name="viewport"\s+content="width=device-width,\s*initial-scale=1\.0,\s*viewport-fit=cover"\s*\/>/,
+    "ide.html must keep clean static viewport meta without maximum-scale or user-scalable"
+  );
+  assert.equal(/maximum-scale|user-scalable/i.test(htmlSrc), false, "ide.html must never embed maximum-scale or user-scalable");
+
+  // 2. iOS-only applyIosNoAutozoomViewport() and startup code font hydration in app.js
+  for (const token of [
+    'const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";',
+    "const CODE_FONT_SIZE_STEPS = [10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20];",
+    "const DEFAULT_CODE_FONT_SIZE = 12.5;",
+    "function applySavedCodeFontSize(",
+    "function applyIosNoAutozoomViewport(",
+    "/iPad|iPhone|iPod/.test(ua)",
+    'nav.platform === "MacIntel" && (nav.maxTouchPoints || 0) > 1',
+    "!(win && win.MSStream)",
+    "maximum-scale=1.0",
+    "applyIosNoAutozoomViewport();",
+    "applySavedCodeFontSize();",
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must include ${token}`);
+  }
+  assert.equal(/user-scalable\s*=\s*(?:no|0)/i.test(appSrc), false, "app.js must NEVER set user-scalable=no");
+
+  // 3. Unified --code-font-size: 12.5px across :root, CodeMirror, paired SQL, and mobile DB/Logs/Env
+  assert.match(cssSrc, /:root\s*\{[^}]*--code-font-size:\s*12\.5px;/, "app.css :root must define --code-font-size: 12.5px");
+  assert.match(
+    cssSrc,
+    /\.cm-editor,\s*\.cm-host\s+\.cm-editor,\s*\.cm-editor\s+\.cm-content,\s*\.cm-editor\s+\.cm-gutters\s*\{[\s\S]{0,120}font-size:\s*var\(--code-font-size,\s*12\.5px\)\s*!important;[\s\S]{0,80}line-height:\s*1\.55\s*!important;/,
+    "app.css must drive CodeMirror font size from var(--code-font-size, 12.5px)"
+  );
+  assert.match(
+    cssSrc,
+    /\.dbv-sql-highlight,\s*\.dbv-sql-input\s*\{[\s\S]{0,260}font-size:\s*var\(--code-font-size,\s*12\.5px\);[\s\S]{0,120}line-height:\s*1\.5;/,
+    "app.css base SQL highlight and input must share var(--code-font-size, 12.5px) and line-height 1.5"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-sql-input,\s*body\.mobile-mode\s+\.dbv-sql-highlight\s*\{[\s\S]{0,120}font-size:\s*var\(--code-font-size,\s*12\.5px\);[\s\S]{0,60}line-height:\s*1\.5;/,
+    "app.css mobile SQL highlight and input must share var(--code-font-size, 12.5px) and line-height 1.5"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dbv-grid,\s*body\.mobile-mode\s+\.dbv-ddl-code,\s*body\.mobile-mode\s+\.vm-logs,\s*body\.mobile-mode\s+\.env-key,\s*body\.mobile-mode\s+\.env-val\s*\{\s*font-size:\s*12\.5px;\s*\}/,
+    "app.css must unify mobile DB Data, DDL, Logs, and Env monospace text to 12.5px"
+  );
+  assert.equal(/\.cm-editor[\s\S]{0,180}font-size:\s*16px/.test(cssSrc), false, "app.css must not override CodeMirror to 16px");
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.cm-dock-save-btn,\s*body\.mobile-mode\s+\.cm-dock-hex-btn,\s*body\.mobile-mode\s+\.editor-font-ctrl,\s*body\.mobile-mode\s+\.editor-font-btn,\s*body\.mobile-mode\s+\.editor-font-reset\s*\{[\s\S]{0,120}height:\s*22px;/,
+    "app.css must unify mobile editor statusbar button heights to 22px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.cm-dock-pos\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide cursor telemetry in narrow split-h editor statusbar"
+  );
+
+  // 4. editor_workbench.js A-/A+/reset controls, localStorage persistence, and CodeMirror requestMeasure()
+  for (const token of [
+    'export const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";',
+    "export const CODE_FONT_SIZE_STEPS = [10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20];",
+    "export const DEFAULT_CODE_FONT_SIZE = 12.5;",
+    "export function normalizeCodeFontSize(raw)",
+    "export function stepCodeFontSize(current, delta)",
+    'fontSize: "var(--code-font-size, 12.5px)"',
+    'groupEl.className = "editor-font-ctrl"',
+    'decBtn.setAttribute("aria-label", "Decrease code font size")',
+    'decBtn.title = "Decrease font size"',
+    'decBtn.textContent = "A-"',
+    'resetBtn.title = "Reset font size to default"',
+    'incBtn.setAttribute("aria-label", "Increase code font size")',
+    'incBtn.title = "Increase font size"',
+    'incBtn.textContent = "A+"',
+    'setProperty("--code-font-size", `${codeFontSize}px`)',
+    "ref.view?.requestMeasure();",
+    "@container (max-width: 260px)",
+    "@container (max-width: 168px)",
+    "getCodeFontSize:",
+    "setCodeFontSize:",
+    "stepCodeFontSize:",
+    "resetCodeFontSize:",
+  ]) {
+    assert.ok(wbSrc.includes(token), `editor_workbench.js must include ${token}`);
+  }
+
+  // 5. Hygiene guards across all modified files
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(wbSrc), false, "editor_workbench.js must contain zero XSS sinks");
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  assert.equal(/[—–·：]/.test(cssSrc), false, "app.css must contain zero banned punctuation");
   let braceDepth = 0;
   for (const ch of cssSrc) {
     if (ch === "{") braceDepth += 1;

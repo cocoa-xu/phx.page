@@ -168,6 +168,54 @@ function removePref(key) {
   }
 }
 
+const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";
+const CODE_FONT_SIZE_STEPS = [10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20];
+const DEFAULT_CODE_FONT_SIZE = 12.5;
+
+function normalizeCodeFontSizePref(raw) {
+  const parsed = raw !== null && raw !== undefined && raw !== "" ? Number(raw) : NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_CODE_FONT_SIZE;
+  const minStep = CODE_FONT_SIZE_STEPS[0];
+  const maxStep = CODE_FONT_SIZE_STEPS[CODE_FONT_SIZE_STEPS.length - 1];
+  const clamped = Math.max(minStep, Math.min(maxStep, parsed));
+  return CODE_FONT_SIZE_STEPS.reduce(
+    (best, step) => (Math.abs(step - clamped) < Math.abs(best - clamped) ? step : best),
+    minStep
+  );
+}
+
+function applySavedCodeFontSize(doc = typeof document !== "undefined" ? document : null) {
+  const size = normalizeCodeFontSizePref(readPref(CODE_FONT_SIZE_STORAGE_KEY));
+  doc?.documentElement?.style?.setProperty("--code-font-size", `${size}px`);
+  return size;
+}
+
+function applyIosNoAutozoomViewport(
+  doc = typeof document !== "undefined" ? document : null,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  win = typeof window !== "undefined" ? window : null
+) {
+  if (!doc || !nav) return false;
+  const ua = String(nav.userAgent || "");
+  const isIos =
+    (/iPad|iPhone|iPod/.test(ua) ||
+      (nav.platform === "MacIntel" && (nav.maxTouchPoints || 0) > 1)) &&
+    !(win && win.MSStream);
+  if (!isIos) return false;
+  const meta = doc.querySelector('meta[name="viewport"]');
+  if (!meta) return false;
+  const current = String(meta.getAttribute("content") || "").trim();
+  if (/(?:^|,\s*)maximum-scale\s*=/i.test(current)) return true;
+  const next = current
+    ? `${current}, maximum-scale=1.0`
+    : "width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0";
+  meta.setAttribute("content", next);
+  return true;
+}
+
+applyIosNoAutozoomViewport();
+applySavedCodeFontSize();
+
 const $ = (id) => document.getElementById(id);
 
 const vmStatusEl = $("vm-status");

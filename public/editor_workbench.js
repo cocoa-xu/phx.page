@@ -60,6 +60,31 @@ import { createTextMateHighlightExtension, ensureTmHighlighter } from "/tm_highl
 const syncAnnotation = Annotation.define();
 const flashLineEffect = StateEffect.define();
 
+export const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";
+export const CODE_FONT_SIZE_STEPS = [10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20];
+export const DEFAULT_CODE_FONT_SIZE = 12.5;
+
+export function normalizeCodeFontSize(raw) {
+  const parsed = raw !== null && raw !== undefined && raw !== "" ? Number(raw) : NaN;
+  if (!Number.isFinite(parsed)) return DEFAULT_CODE_FONT_SIZE;
+  const minStep = CODE_FONT_SIZE_STEPS[0];
+  const maxStep = CODE_FONT_SIZE_STEPS[CODE_FONT_SIZE_STEPS.length - 1];
+  const clamped = Math.max(minStep, Math.min(maxStep, parsed));
+  return CODE_FONT_SIZE_STEPS.reduce(
+    (best, step) => (Math.abs(step - clamped) < Math.abs(best - clamped) ? step : best),
+    minStep
+  );
+}
+
+export function stepCodeFontSize(current, delta) {
+  const normalized = normalizeCodeFontSize(current);
+  const idx = CODE_FONT_SIZE_STEPS.indexOf(normalized);
+  const baseIdx = idx === -1 ? CODE_FONT_SIZE_STEPS.indexOf(DEFAULT_CODE_FONT_SIZE) : idx;
+  const stepDelta = delta > 0 ? 1 : delta < 0 ? -1 : 0;
+  const nextIdx = Math.max(0, Math.min(CODE_FONT_SIZE_STEPS.length - 1, baseIdx + stepDelta));
+  return CODE_FONT_SIZE_STEPS[nextIdx];
+}
+
 const flashLineField = StateField.define({
   create() {
     return Decoration.none;
@@ -85,13 +110,13 @@ const ideDarkTheme = EditorView.theme(
       height: "100%",
       backgroundColor: "#090c12",
       color: "#e6edf3",
-      fontSize: "12.5px",
+      fontSize: "var(--code-font-size, 12.5px)",
       fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace",
     },
     ".cm-scroller": {
       overflow: "auto",
       overscrollBehaviorX: "none",
-      lineHeight: "1.6",
+      lineHeight: "1.55",
       fontFamily: "inherit",
     },
     ".cm-content": {
@@ -198,6 +223,7 @@ const WORKBENCH_BASE_CSS = `
   overflow: hidden;
 }
 .cm-dock-statusbar {
+  width: 100%;
   height: 22px;
   flex: 0 0 22px;
   display: flex;
@@ -212,6 +238,7 @@ const WORKBENCH_BASE_CSS = `
   color: var(--text-muted, #666672);
   user-select: none;
   min-width: 0;
+  container-type: inline-size;
 }
 .cm-dock-path {
   overflow: hidden;
@@ -239,7 +266,66 @@ const WORKBENCH_BASE_CSS = `
   color: var(--text-dim, #9c9ca6);
   white-space: nowrap;
 }
+.editor-font-ctrl {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.035);
+  box-shadow: inset 0 0 0 1px var(--border-subtle, rgba(255, 255, 255, 0.08));
+  overflow: hidden;
+  flex: 0 0 auto;
+}
+.editor-font-btn,
+.editor-font-reset {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim, #9c9ca6);
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+.editor-font-btn {
+  padding: 0 5px;
+  font-family: var(--sans, -apple-system, BlinkMacSystemFont, sans-serif);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.editor-font-reset {
+  min-width: 26px;
+  padding: 0 4px;
+  font-family: var(--mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 9.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted, #666672);
+  border-left: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.06));
+  border-right: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.06));
+}
+.editor-font-reset.is-custom {
+  color: var(--accent-hi, #7cc0ff);
+}
+.editor-font-btn:hover:not(:disabled),
+.editor-font-reset:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text, #ededf0);
+}
+.editor-font-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
 .cm-dock-save-btn {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -253,7 +339,22 @@ const WORKBENCH_BASE_CSS = `
   font-size: 10px;
   font-weight: 500;
   cursor: pointer;
+  touch-action: manipulation;
   transition: background-color 100ms ease, color 100ms ease, border-color 100ms ease;
+}
+@container (max-width: 260px) {
+  .cm-dock-pos {
+    display: none;
+  }
+}
+@container (max-width: 168px) {
+  .cm-dock-path {
+    display: none;
+  }
+  .cm-dock-status-right {
+    width: 100%;
+    justify-content: space-between;
+  }
 }
 .cm-dock-save-btn:hover {
   background: rgba(255, 255, 255, 0.08);
@@ -859,10 +960,114 @@ export function createEditorWorkbench({
   let activeSplitterCleanup = null;
 
   // Unified Dock Mode state
-  // panelId ("file:<relPath>") -> { panelId, path, paneEl, cmHost, pathEl, statusPos, saveBtn, extraSlotEl, view, langCompartment, lspCompartment }
+  // panelId ("file:<relPath>") -> { panelId, path, paneEl, cmHost, pathEl, statusPos, saveBtn, extraSlotEl, fontCtrl, view, langCompartment, lspCompartment }
   const dockPanes = new Map();
   let activeFilePath = null;
   const customStatusSlots = new Map(); // relPath -> Node | ((relPath, slotEl) => void)
+
+  function readStoredCodeFontSize() {
+    try {
+      const stored = winObj?.localStorage?.getItem(CODE_FONT_SIZE_STORAGE_KEY);
+      return normalizeCodeFontSize(stored);
+    } catch {
+      return DEFAULT_CODE_FONT_SIZE;
+    }
+  }
+
+  function writeStoredCodeFontSize(size) {
+    try {
+      winObj?.localStorage?.setItem(CODE_FONT_SIZE_STORAGE_KEY, String(size));
+    } catch {}
+  }
+
+  let codeFontSize = readStoredCodeFontSize();
+
+  function syncFontCtrlVisual(ctrl) {
+    if (!ctrl) return;
+    const minStep = CODE_FONT_SIZE_STEPS[0];
+    const maxStep = CODE_FONT_SIZE_STEPS[CODE_FONT_SIZE_STEPS.length - 1];
+    ctrl.decBtn.disabled = codeFontSize <= minStep;
+    ctrl.incBtn.disabled = codeFontSize >= maxStep;
+    ctrl.resetBtn.textContent = String(codeFontSize);
+    ctrl.resetBtn.classList.toggle("is-custom", codeFontSize !== DEFAULT_CODE_FONT_SIZE);
+    ctrl.resetBtn.setAttribute(
+      "aria-label",
+      `Code font size ${codeFontSize}px, click to reset to default`
+    );
+  }
+
+  function applyCodeFontSize(nextSize, { persist = true, measure = true } = {}) {
+    codeFontSize = normalizeCodeFontSize(nextSize);
+    docObj?.documentElement?.style?.setProperty("--code-font-size", `${codeFontSize}px`);
+    if (persist) {
+      writeStoredCodeFontSize(codeFontSize);
+    }
+    for (const paneRef of dockPanes.values()) {
+      syncFontCtrlVisual(paneRef.fontCtrl);
+    }
+    if (measure) {
+      forEachViewEntry((_k, ref) => {
+        ref.view?.requestMeasure();
+      });
+    }
+    return codeFontSize;
+  }
+
+  function createFontSizeControl() {
+    const groupEl = docObj.createElement("div");
+    groupEl.className = "editor-font-ctrl";
+    groupEl.setAttribute("role", "group");
+    groupEl.setAttribute("aria-label", "Code font size");
+
+    const decBtn = docObj.createElement("button");
+    decBtn.type = "button";
+    decBtn.className = "editor-font-btn";
+    decBtn.setAttribute("data-font-action", "dec");
+    decBtn.setAttribute("aria-label", "Decrease code font size");
+    decBtn.title = "Decrease font size";
+    decBtn.textContent = "A-";
+
+    const resetBtn = docObj.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "editor-font-reset";
+    resetBtn.setAttribute("data-font-action", "reset");
+    resetBtn.title = "Reset font size to default";
+
+    const incBtn = docObj.createElement("button");
+    incBtn.type = "button";
+    incBtn.className = "editor-font-btn";
+    incBtn.setAttribute("data-font-action", "inc");
+    incBtn.setAttribute("aria-label", "Increase code font size");
+    incBtn.title = "Increase font size";
+    incBtn.textContent = "A+";
+
+    const keepEditorFocus = (ev) => {
+      ev.preventDefault();
+    };
+    decBtn.addEventListener("mousedown", keepEditorFocus);
+    resetBtn.addEventListener("mousedown", keepEditorFocus);
+    incBtn.addEventListener("mousedown", keepEditorFocus);
+
+    decBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      applyCodeFontSize(stepCodeFontSize(codeFontSize, -1));
+    });
+    resetBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      applyCodeFontSize(DEFAULT_CODE_FONT_SIZE);
+    });
+    incBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      applyCodeFontSize(stepCodeFontSize(codeFontSize, 1));
+    });
+
+    groupEl.append(decBtn, resetBtn, incBtn);
+    const ctrl = { groupEl, decBtn, resetBtn, incBtn };
+    syncFontCtrlVisual(ctrl);
+    return ctrl;
+  }
+
+  applyCodeFontSize(codeFontSize, { persist: false, measure: false });
 
   // Legacy Split-Group Mode state (when `dock` is omitted)
   let nextGroupSeq = 1;
@@ -1195,13 +1400,15 @@ export function createEditorWorkbench({
     posEl.className = "cm-dock-pos";
     posEl.textContent = "Ln 1, Col 1";
 
+    const fontCtrl = createFontSizeControl();
+
     const saveBtn = docObj.createElement("button");
     saveBtn.type = "button";
     saveBtn.className = `cm-dock-save-btn${doc.dirty ? " dirty" : ""}`;
     saveBtn.title = "Save file (Cmd+S)";
     saveBtn.textContent = "Save";
 
-    statusRight.append(extraSlotEl, posEl, saveBtn);
+    statusRight.append(extraSlotEl, posEl, fontCtrl.groupEl, saveBtn);
     statusBar.append(pathEl, statusRight);
     paneEl.append(cmHost, statusBar);
 
@@ -1214,6 +1421,7 @@ export function createEditorWorkbench({
       cmHost,
       pathEl,
       statusPos: posEl,
+      fontCtrl,
       saveBtn,
       extraSlotEl,
       view: null,
@@ -3453,6 +3661,10 @@ export function createEditorWorkbench({
     setFileStatusSlot,
     getStatusSlotEl,
     refreshStatusSlot,
+    getCodeFontSize: () => codeFontSize,
+    setCodeFontSize: (size) => applyCodeFontSize(size),
+    stepCodeFontSize: (delta) => applyCodeFontSize(stepCodeFontSize(codeFontSize, delta)),
+    resetCodeFontSize: () => applyCodeFontSize(DEFAULT_CODE_FONT_SIZE),
     collapseAll,
     expandAll,
     setEmptyDirs,
