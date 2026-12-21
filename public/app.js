@@ -15425,7 +15425,9 @@ function createCodeSyncVmAdapter() {
     async applyRemoteCodeBatch({ tag, version, files = [], deleted = [] } = {}) {
       const myGen = bootGen;
       if (!vm || myGen <= 0) {
-        throw new Error("VM is not running");
+        const err = new Error("VM_NOT_READY");
+        err.code = "VM_NOT_READY";
+        throw err;
       }
       const check = validateBatch(files, deleted);
       if (!check.ok) {
@@ -15453,7 +15455,13 @@ function createCodeSyncVmAdapter() {
 
       applyingRemoteCodeSync += 1;
       try {
-        await waitForOpfsWorkspaceReady(myGen);
+        try {
+          await waitForOpfsWorkspaceReady(myGen);
+        } catch {
+          const err = new Error("VM_NOT_READY");
+          err.code = "VM_NOT_READY";
+          throw err;
+        }
         if (!vm || myGen !== bootGen) {
           return { ok: false, aborted: true };
         }
@@ -15852,6 +15860,7 @@ async function maybeAutoStartDedicatedDbNode(st) {
 
 function syncClusterPgWithCurrentState(st = clusterManagerInstance?.getState?.()) {
   if (opfsWorkspaceInitDone && vm && bootGen > 0) {
+    clusterManagerInstance?.notifyCodeSyncVmReady?.();
     if (clusterPgSyncPending && !clusterPgSyncInFlight) {
       void drainClusterPgChangeQueue();
     } else if (clusterSlotEnvPending && !clusterPgSyncInFlight && !clusterSlotEnvInFlight) {

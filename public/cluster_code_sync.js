@@ -1425,6 +1425,8 @@ export function createCodeSyncEngine({
   const joinSettleExpectedPeers = new Set();
   const joinSettleReceivedPeers = new Set();
   let waitingLiveUnknown = false;
+  let vmReadyDeferred = false;
+  let vmReadyInFlight = false;
 
   // Delta grace timer (avoids racing MANIFEST_REQ against imminent 1-RTT DELTA)
   let deltaGraceTimer = null;
@@ -2206,6 +2208,14 @@ export function createCodeSyncEngine({
           deleted: applyDeleted,
         });
       } catch (err) {
+        if (isVmNotReadyError(err)) {
+          vmReadyDeferred = true;
+          localSyncState = "idle";
+          localSyncProgress = null;
+          lastError = null;
+          emitState();
+          return;
+        }
         localSyncState = "error";
         lastError = { code: "apply_failed", detail: String(err?.message || err), atMs: now() };
         emitState();
@@ -2790,6 +2800,39 @@ export function createCodeSyncEngine({
 
   async function runPullAttempt(job, myGen) {
     if (job.cancelled || destroyed || myGen !== engineGen || activePull !== job) return;
+    if (localCodeHash === null && vm && typeof vm.scanManifest === "function") {
+      try {
+        const scan = await scanLocalManifest({ rescan: true });
+        if (job.cancelled || destroyed || myGen !== engineGen || activePull !== job) return;
+        localManifest = scan.entries;
+        localCodeHash = scan.codeHash;
+        vmReadyDeferred = false;
+        if (localCodeHash === job.target.codeHash) {
+          cancelActivePull({ sendCancelFrames: true });
+          tagCodeState.set(localTag, { ...job.target });
+          persistedLocalTagStates.set(localTag, { ...job.target });
+          lastAppliedCodeHash.set(localTag, job.target.codeHash);
+          persistSyncMetadata();
+          localSyncState = "idle";
+          localSyncProgress = null;
+          lastError = null;
+          emitState();
+          void broadcastAnnounce();
+          return;
+        }
+      } catch (err) {
+        if (job.cancelled || destroyed || myGen !== engineGen || activePull !== job) return;
+        if (isVmNotReadyError(err)) {
+          vmReadyDeferred = true;
+          cancelActivePull({ sendCancelFrames: false });
+          localSyncState = "idle";
+          localSyncProgress = null;
+          lastError = null;
+          emitState();
+          return;
+        }
+      }
+    }
     const sources = selectSourcesForHash(job.target.codeHash, {
       preferredPeerId: job.preferredPeerId,
       sourceTagHint: job.sourceTagHint,
@@ -4198,8 +4241,11 @@ export function createCodeSyncEngine({
         const scan = await scanLocalManifest({ rescan: true });
         localManifest = scan.entries;
         localCodeHash = scan.codeHash;
+        vmReadyDeferred = false;
       } catch (err) {
-        if (!isVmNotReadyError(err)) {
+        if (isVmNotReadyError(err)) {
+          vmReadyDeferred = true;
+        } else {
           log(`[code-sync] Initial manifest scan deferred (${err?.message || err})`);
         }
       }
@@ -4214,10 +4260,67 @@ export function createCodeSyncEngine({
     return getSnapshot();
   }
 
+  async function notifyVmReady() {
+    if (destroyed || !started || !isSyncEnabledRole() || !vm) return getSnapshot();
+    if (vmReadyInFlight) return getSnapshot();
+    if (localCodeHash !== null && !vmReadyDeferred) return getSnapshot();
+    const myGen = engineGen;
+    vmReadyInFlight = true;
+    try {
+      const scan = await scanLocalManifest({ rescan: true });
+      if (destroyed || myGen !== engineGen) return getSnapshot();
+      localManifest = scan.entries;
+      localCodeHash = scan.codeHash;
+      vmReadyDeferred = false;
+    } catch (err) {
+      if (isVmNotReadyError(err)) {
+        vmReadyDeferred = true;
+      } else {
+        log(`[code-sync] VM-ready manifest scan deferred (${err?.message || err})`);
+      }
+      return getSnapshot();
+    } finally {
+      vmReadyInFlight = false;
+    }
+    if (destroyed || myGen !== engineGen) return getSnapshot();
+
+    if (!joinSettled) {
+      beginJoinSettle();
+      if (joinSettled) {
+        void broadcastAnnounce();
+      }
+      emitState();
+      return getSnapshot();
+    }
+    if (waitingLiveUnknown) {
+      evaluateJoinDecision();
+      return getSnapshot();
+    }
+    const target = tagCodeState.get(localTag);
+    if (target) {
+      if (localCodeHash === target.codeHash) {
+        cancelActivePull({ sendCancelFrames: true });
+        lastAppliedCodeHash.set(localTag, target.codeHash);
+        persistedLocalTagStates.set(localTag, { ...target });
+        persistSyncMetadata();
+        localSyncState = "idle";
+        localSyncProgress = null;
+        lastError = null;
+        emitState();
+        void broadcastAnnounce();
+      } else if (!activePull && !isApplyPendingOrInFlightFor(target.codeHash)) {
+        startPull(target, { sourceTagHint: target.lastRebaseFromTag || localTag });
+      }
+      return getSnapshot();
+    }
+    evaluateJoinDecision();
+    return getSnapshot();
+  }
+
   function setVmAdapter(nextVm) {
     vm = nextVm || null;
-    if (vm && started && !destroyed && localCodeHash === null) {
-      void start();
+    if (vm && started && !destroyed && (localCodeHash === null || vmReadyDeferred)) {
+      void notifyVmReady();
     }
   }
 
@@ -4409,6 +4512,7 @@ export function createCodeSyncEngine({
     destroy,
     isStarted: () => started && !destroyed,
     setVmAdapter,
+    notifyVmReady,
     setLocalTag,
     handleRoutingPolicyUpdate,
     handlePeerConnected,

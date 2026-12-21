@@ -10467,5 +10467,138 @@ await runTest("20.R3 Regression: buildManifestScanCommand writes #K sentinel so 
   );
 });
 
+await runTest("20.R4 Regression: joiner connecting before VM finishes booting defers cleanly and converges on notifyVmReady", async () => {
+  // Case A: Standby joins before VM ready with identical initial template -> 0-byte Synced upon notifyVmReady
+  {
+    const pol = { mode: "blue-green", activeVariant: "blue" };
+    const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol });
+    try {
+      const a = sim.addNode({
+        nodeId: "aaaaaaaaaaaaaaaa",
+        role: "control",
+        variant: "blue",
+        files: { "lib/a.ex": "same_v1" },
+      });
+      const b = sim.addNode({
+        nodeId: "bbbbbbbbbbbbbbbb",
+        role: "web",
+        variant: "green",
+        files: { "lib/a.ex": "same_v1" },
+      });
+
+      let bVmReady = false;
+      const origScan = b.vm.adapter.scanManifest;
+      const origApply = b.vm.adapter.applyRemoteCodeBatch;
+      b.vm.adapter.scanManifest = async (opts) => {
+        if (!bVmReady) {
+          const err = new Error("VM_NOT_READY");
+          err.code = "VM_NOT_READY";
+          throw err;
+        }
+        return origScan(opts);
+      };
+      b.vm.adapter.applyRemoteCodeBatch = async (batch) => {
+        if (!bVmReady) {
+          const err = new Error("VM_NOT_READY");
+          err.code = "VM_NOT_READY";
+          throw err;
+        }
+        return origApply(batch);
+      };
+
+      await a.engine.start();
+      await b.engine.start();
+      sim.connectAll();
+      await new Promise((r) => setTimeout(r, 120));
+
+      assert.equal(b.engine.getSnapshot().localSyncState, "idle", "Booting joiner must not enter permanent error state");
+      assert.equal(b.engine.getSnapshot().lastError, null, "Booting joiner must not surface apply_failed error");
+
+      // Now simulate VM + OPFS finishing boot
+      bVmReady = true;
+      await b.engine.notifyVmReady();
+
+      assert.equal(
+        await waitUntil(
+          () =>
+            a.engine.getTagReleaseStatus().green?.status === "Synced" &&
+            b.engine.getTagReleaseStatus().green?.status === "Synced" &&
+            b.engine.getLocalCodeHash() === a.engine.getLocalCodeHash()
+        ),
+        true,
+        "Standby must converge to Synced immediately upon notifyVmReady"
+      );
+      const filesReqCount = sim.frameLog.filter(
+        (f) => f.from === b.nodeId && f.msgType === MESH_MSG_TAG_CODE_FILES_REQ
+      ).length;
+      assert.equal(filesReqCount, 0, "Identical template disk must converge with 0 FILES_REQ transfers");
+    } finally {
+      sim.destroyAll();
+    }
+  }
+
+  // Case B: Standby joins before VM ready while blue already edited -> pulls and converges once notifyVmReady fires
+  {
+    const pol = { mode: "blue-green", activeVariant: "blue" };
+    const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol });
+    try {
+      const a = sim.addNode({
+        nodeId: "aaaaaaaaaaaaaaaa",
+        role: "control",
+        variant: "blue",
+        files: { "lib/a.ex": "edited_on_blue_v2" },
+      });
+      const b = sim.addNode({
+        nodeId: "bbbbbbbbbbbbbbbb",
+        role: "web",
+        variant: "green",
+        files: { "lib/a.ex": "stale_template_v1" },
+      });
+
+      let bVmReady = false;
+      const origScan = b.vm.adapter.scanManifest;
+      const origApply = b.vm.adapter.applyRemoteCodeBatch;
+      b.vm.adapter.scanManifest = async (opts) => {
+        if (!bVmReady) {
+          const err = new Error("VM_NOT_READY");
+          err.code = "VM_NOT_READY";
+          throw err;
+        }
+        return origScan(opts);
+      };
+      b.vm.adapter.applyRemoteCodeBatch = async (batch) => {
+        if (!bVmReady) {
+          const err = new Error("VM_NOT_READY");
+          err.code = "VM_NOT_READY";
+          throw err;
+        }
+        return origApply(batch);
+      };
+
+      await a.engine.start();
+      await b.engine.start();
+      sim.connectAll();
+      await new Promise((r) => setTimeout(r, 120));
+      assert.equal(b.engine.getSnapshot().lastError, null);
+
+      bVmReady = true;
+      await b.engine.notifyVmReady();
+
+      assert.equal(
+        await waitUntil(
+          () =>
+            a.engine.getTagReleaseStatus().green?.status === "Synced" &&
+            b.engine.getLocalCodeHash() === a.engine.getLocalCodeHash() &&
+            b.vm.readText("lib/a.ex") === "edited_on_blue_v2"
+        ),
+        true,
+        "Standby with stale disk must pull and converge cleanly once notifyVmReady fires"
+      );
+    } finally {
+      sim.destroyAll();
+    }
+  }
+});
+
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);
 if (failed > 0) process.exit(1);

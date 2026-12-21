@@ -1198,6 +1198,15 @@ export function createClusterManager({
     if (changed && nextVm && clusterMesh && connectionState === "connected") {
       void clusterMesh.rebootstrapGuestBeam?.();
     }
+    if (changed && nextVm && codeSyncEngine) {
+      void codeSyncEngine.notifyVmReady?.();
+    }
+  }
+
+  function notifyCodeSyncVmReady() {
+    if (codeSyncEngine) {
+      void codeSyncEngine.notifyVmReady?.();
+    }
   }
 
   function notifyGuestBeamRestarted() {
@@ -4022,6 +4031,7 @@ export function createClusterManager({
     getState,
     setVm,
     notifyGuestBeamRestarted,
+    notifyCodeSyncVmReady,
     setLocalPgProvider,
     setCodeSyncVmAdapter,
     syncTagFrom,
