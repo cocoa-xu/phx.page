@@ -5,6 +5,7 @@
 // ============================================================================
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3801,6 +3802,21 @@ await runTest("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node T
   const bgSwitchBtn2 = findAll(trafficPaneEl, (n) => n.tagName === "BUTTON" && n.textContent === "Switch to Green (1 node)")[0];
   assert.ok(bgSwitchBtn2 && !bgSwitchBtn2.disabled, "Switch to Green must enable once Green has a ready node");
 
+  // Blue/Green actions row exposes only Switch and Move connected viewers (no redundant checkbox)
+  const bgActionsEl = findAll(trafficPaneEl, (n) => n.classList?.contains("cc-bg-actions"))[0];
+  assert.ok(bgActionsEl, "Blue/Green actions row must exist");
+  const bgMoveBtn = findAll(bgActionsEl, (n) => n.tagName === "BUTTON" && n.textContent === "Move connected viewers")[0];
+  assert.ok(bgMoveBtn && !bgMoveBtn.disabled, "Move connected viewers button must appear and enable when connected");
+  const bgCheckboxes = findAll(bgActionsEl, (n) => n.tagName === "INPUT" && n.type === "checkbox");
+  assert.equal(bgCheckboxes.length, 0, "Blue/Green actions row must not render redundant checkbox");
+  const bgCompactNotes = findAll(
+    trafficPaneEl,
+    (n) =>
+      n.tagName === "P" &&
+      n.textContent === "Switch routes new visitors. Click Move connected viewers to reconnect existing visitors immediately."
+  );
+  assert.equal(bgCompactNotes.length, 1, "Blue/Green compact note must explain Switch and Move connected viewers clearly");
+
   const acceptingText = findAll(flowEl, (n) => typeof n.textContent === "string" && n.textContent.includes("Accepting traffic (100%)"));
   assert.ok(acceptingText.length >= 1, "Flow visualizer must explicitly label the Accepting traffic pool");
 
@@ -7139,6 +7155,401 @@ await runTest("19.9 Wildcard phx.direct subdomain share URL emission, parsing, a
     );
     assert.equal(fbMgr.getClusterShareUrl(rec.clusterId), expectedPathUrl);
     fbMgr.destroy();
+  }
+});
+
+await runTest("19.10 BLOCKER-1 Split-Brain Guard: disconnect_peer preserves :phx_cluster_primary, web nodes boot :pending, stop() calls leave_cluster", async () => {
+  const { buildGuestMeshBootstrapElixir } = await import("../public/cluster_mesh.js");
+  const bootWeb = buildGuestMeshBootstrapElixir("bbbbbbbbbbbbbbbb", "web");
+  const bootCtrl = buildGuestMeshBootstrapElixir("aaaaaaaaaaaaaaaa", "control");
+
+  // 1. disconnect_peer MUST NOT erase :phx_cluster_primary on transient disconnects
+  const discMatch = bootWeb.match(/def disconnect_peer\(peer_short\)[\s\S]*?def leave_cluster\(expected_short/);
+  assert.ok(discMatch, "Bootstrap must define disconnect_peer followed by leave_cluster");
+  assert.equal(
+    discMatch[0].includes(":persistent_term.erase(:phx_cluster_primary)"),
+    false,
+    "disconnect_peer must NEVER erase :phx_cluster_primary during transient partitions"
+  );
+
+  // 2. ensure_distributed sets :pending for non-control nodes and node() for control nodes
+  const ensureMatch = bootWeb.match(/def ensure_distributed\([\s\S]*?defp start_net/);
+  assert.ok(ensureMatch, "Bootstrap must define ensure_distributed");
+  assert.ok(
+    ensureMatch[0].includes(":persistent_term.put(:phx_cluster_primary, :pending)"),
+    "ensure_distributed must set :phx_cluster_primary to :pending for non-control nodes"
+  );
+  assert.ok(
+    bootCtrl.includes(`["n_aaaaaaaaaaaaaaaa", "control"]`),
+    "Control node bootstrap must pass control role"
+  );
+  assert.ok(
+    bootWeb.includes(`["n_bbbbbbbbbbbbbbbb", "web"]`),
+    "Web node bootstrap must pass web role"
+  );
+
+  // 3. leave_cluster explicitly erases :phx_cluster_primary on standalone exit
+  const leaveMatch = bootWeb.match(/def leave_cluster\(expected_short[\s\S]*?def status do/);
+  assert.ok(leaveMatch, "Bootstrap must define leave_cluster");
+  assert.ok(
+    leaveMatch[0].includes(":persistent_term.erase(:phx_cluster_primary)"),
+    "leave_cluster must erase :phx_cluster_primary"
+  );
+
+  // 4. Inline Demo.Tasks hot-patch matches split-brain semantics and does not overwrite newer modules
+  assert.ok(
+    bootWeb.includes("not function_exported?(Demo.Tasks, :cluster_aware?, 0)"),
+    "Bootstrap must not overwrite newer cluster-aware Demo.Tasks"
+  );
+  assert.ok(
+    bootWeb.includes("not function_exported?(Demo.BoardState, :cluster_aware?, 0)"),
+    "Bootstrap must not overwrite newer cluster-aware Demo.BoardState"
+  );
+  assert.ok(
+    bootWeb.includes(":pending ->\n            :unreachable"),
+    "Inline Demo.Tasks primary_route must treat :pending as :unreachable"
+  );
+  assert.equal(
+    /\{:badrpc,\s*_reason\}\s*->\s*fallback_fn\.\(\)/.test(bootWeb),
+    false,
+    "Inline Demo.Tasks must NEVER silently fall back to local SQLite on badrpc"
+  );
+
+  // 5. Behavioral check: transient peer disconnect does NOT call leave_cluster, explicit stop() DOES call leave_cluster
+  const { MockRTCPeerConnection: Pc } = createMockRtcEnvironment();
+  const root = cryptoCore.generateClusterRoot(NOW);
+  const rSec = cryptoCore.base64UrlToBytes(root.rootSecretKeyB64);
+  const rPub = cryptoCore.base64UrlToBytes(root.rootPubKeyB64);
+  const ids = [cryptoCore.generateNodeIdentity(NOW), cryptoCore.generateNodeIdentity(NOW)].sort((a, b) =>
+    a.nodeId.localeCompare(b.nodeId)
+  );
+  const [nCtrl, nWeb] = ids;
+  const certCtrl = cryptoCore.signNodeCertificate(rSec, rPub, {
+    nodePubKeyBytes: cryptoCore.base64UrlToBytes(nCtrl.nodePubKeyB64),
+    label: "ctrl-sb",
+    role: "control",
+    variant: "primary",
+    allowedPorts: [4000, 4369],
+    issuedAt: NOW,
+    notBefore: NOW,
+    expiresAt: NOW + 3_600_000,
+    revocationEpoch: 1,
+  });
+  const certWeb = cryptoCore.signNodeCertificate(rSec, rPub, {
+    nodePubKeyBytes: cryptoCore.base64UrlToBytes(nWeb.nodePubKeyB64),
+    label: "web-sb",
+    role: "web",
+    variant: "blue",
+    allowedPorts: [4000, 4369],
+    issuedAt: NOW,
+    notBefore: NOW,
+    expiresAt: NOW + 3_600_000,
+    revocationEpoch: 1,
+  });
+
+  const evalLogWeb = [];
+  let mCtrl;
+  let mWeb;
+  mCtrl = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    now: () => NOW + 1000,
+    evalElixir: async (code) => {
+      if (code.includes("ensure_distributed")) return `MESH_BOOT_OK:${erlNodeFullName(nCtrl.nodeId)}`;
+      if (code.includes("connect_peer")) return `MESH_LINKED:n_${nWeb.nodeId}`;
+      return "OK";
+    },
+    sendNodeSignal: (_t, payload) => void mWeb.handleNodeSignal(nCtrl.nodeId, payload),
+  });
+  mWeb = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    now: () => NOW + 1000,
+    evalElixir: async (code) => {
+      evalLogWeb.push(code);
+      if (code.includes("ensure_distributed")) return `MESH_BOOT_OK:${erlNodeFullName(nWeb.nodeId)}`;
+      if (code.includes("status()")) return `MESH_STATUS:true:${erlNodeFullName(nWeb.nodeId)}:${erlNodeFullName(nCtrl.nodeId)}`;
+      return "OK";
+    },
+    sendNodeSignal: (_t, payload) => void mCtrl.handleNodeSignal(nWeb.nodeId, payload),
+  });
+
+  mCtrl.start({
+    clusterId: root.clusterId,
+    nodeId: nCtrl.nodeId,
+    role: "control",
+    nodeCert: certCtrl,
+    nodeSecretKeyB64: nCtrl.nodeSecretKeyB64,
+    rootPubHash: root.rootPubHash,
+  });
+  mWeb.start({
+    clusterId: root.clusterId,
+    nodeId: nWeb.nodeId,
+    role: "web",
+    nodeCert: certWeb,
+    nodeSecretKeyB64: nWeb.nodeSecretKeyB64,
+    rootPubHash: root.rootPubHash,
+  });
+  mCtrl.syncTopology([{ nodeId: nCtrl.nodeId, role: "control" }, { nodeId: nWeb.nodeId, role: "web" }]);
+  mWeb.syncTopology([{ nodeId: nCtrl.nodeId, role: "control" }, { nodeId: nWeb.nodeId, role: "web" }]);
+
+  const t0 = Date.now();
+  while (Date.now() - t0 < 4000) {
+    if (mCtrl.getStatus().beamLinkedCount === 1 && mWeb.getStatus().pqcConnectedCount === 1) break;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.equal(mCtrl.getStatus().beamLinkedCount, 1);
+
+  // Simulate transient partition: control disappears from web's topology
+  mWeb.syncTopology([{ nodeId: nWeb.nodeId, role: "web" }]);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(
+    evalLogWeb.some((c) => c.includes(`disconnect_peer("n_${nCtrl.nodeId}")`)),
+    "Transient disconnect must call disconnect_peer"
+  );
+  assert.equal(
+    evalLogWeb.some((c) => c.includes("PhxPage.ClusterMesh.leave_cluster(")),
+    false,
+    "Transient disconnect must NOT call leave_cluster"
+  );
+
+  // Explicit cluster stop MUST call leave_cluster with the node short name
+  mWeb.stop();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(
+    evalLogWeb.some((c) => c.includes(`PhxPage.ClusterMesh.leave_cluster("n_${nWeb.nodeId}")`)),
+    "Explicit stop() must call PhxPage.ClusterMesh.leave_cluster with prevShortName"
+  );
+  mCtrl.stop();
+
+  const meshSrc = fs.readFileSync(path.join(ROOT, "public", "cluster_mesh.js"), "utf8");
+  assert.equal(/[—–·：]/.test(meshSrc), false, "cluster_mesh.js must keep zero banned punctuation");
+});
+
+await runTest("19.11 HIGH-2 stop and leave_cluster lifecycle races (in-flight bootstrap + cross-cluster node guard)", async () => {
+  const { buildGuestMeshBootstrapElixir } = await import("../public/cluster_mesh.js");
+  const { MockRTCPeerConnection: Pc } = createMockRtcEnvironment();
+
+  const root1 = cryptoCore.generateClusterRoot(NOW);
+  const r1Sec = cryptoCore.base64UrlToBytes(root1.rootSecretKeyB64);
+  const r1Pub = cryptoCore.base64UrlToBytes(root1.rootPubKeyB64);
+  const node1 = cryptoCore.generateNodeIdentity(NOW);
+  const cert1 = cryptoCore.signNodeCertificate(r1Sec, r1Pub, {
+    nodePubKeyBytes: cryptoCore.base64UrlToBytes(node1.nodePubKeyB64),
+    label: "web-c1",
+    role: "web",
+    variant: "blue",
+    allowedPorts: [4000, 4369],
+    issuedAt: NOW,
+    notBefore: NOW,
+    expiresAt: NOW + 3_600_000,
+    revocationEpoch: 1,
+  });
+
+  const root2 = cryptoCore.generateClusterRoot(NOW);
+  const r2Sec = cryptoCore.base64UrlToBytes(root2.rootSecretKeyB64);
+  const r2Pub = cryptoCore.base64UrlToBytes(root2.rootPubKeyB64);
+  const node2 = cryptoCore.generateNodeIdentity(NOW);
+  const cert2 = cryptoCore.signNodeCertificate(r2Sec, r2Pub, {
+    nodePubKeyBytes: cryptoCore.base64UrlToBytes(node2.nodePubKeyB64),
+    label: "ctrl-c2",
+    role: "control",
+    variant: "primary",
+    allowedPorts: [4000, 4369],
+    issuedAt: NOW,
+    notBefore: NOW,
+    expiresAt: NOW + 3_600_000,
+    revocationEpoch: 1,
+  });
+
+  // Race A stop() called while beamBootstrapPromise is still in flight still invokes leave_cluster(prevShortName)
+  let resolveBoot1;
+  const boot1Gate = new Promise((r) => { resolveBoot1 = r; });
+  const evalLogRaceA = [];
+  const meshA = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    now: () => NOW + 1000,
+    evalElixir: async (code) => {
+      evalLogRaceA.push(code);
+      if (code.includes("ensure_distributed")) {
+        await boot1Gate;
+        return `MESH_BOOT_OK:${erlNodeFullName(node1.nodeId)}`;
+      }
+      return "MESH_LEFT";
+    },
+  });
+
+  meshA.start({
+    clusterId: root1.clusterId,
+    nodeId: node1.nodeId,
+    role: "web",
+    nodeCert: cert1,
+    nodeSecretKeyB64: node1.nodeSecretKeyB64,
+    rootPubHash: root1.rootPubHash,
+  });
+
+  // Wait one tick so ensureGuestBeamBootstrapped dispatches runElixir(bootstrapCode) while remaining pending
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(meshA.getStatus().beamReady, false, "Bootstrap must still be in flight before stop()");
+  assert.equal(evalLogRaceA.some((c) => c.includes("ensure_distributed")), true);
+
+  // Stop while bootstrap is still pending
+  meshA.stop();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(
+    evalLogRaceA.some((c) => c.includes("PhxPage.ClusterMesh.leave_cluster(")),
+    false,
+    "leave_cluster must wait until in-flight bootstrap settles"
+  );
+
+  // Release the in-flight bootstrap and verify leave_cluster("n_<node1>") fires immediately after
+  resolveBoot1();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(
+    evalLogRaceA.some((c) => c.includes(`PhxPage.ClusterMesh.leave_cluster("n_${node1.nodeId}")`)),
+    "stop() during in-flight bootstrap must invoke leave_cluster with prevShortName once bootstrap settles"
+  );
+
+  // Also verify stop({ clearPrimary: false }) preserves beamBootstrapTouched so a later stop() still leaves cleanly
+  let resolveBootHold;
+  const bootHoldGate = new Promise((r) => { resolveBootHold = r; });
+  const evalLogReinit = [];
+  const meshReinit = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    now: () => NOW + 1000,
+    evalElixir: async (code) => {
+      evalLogReinit.push(code);
+      if (code.includes("ensure_distributed")) {
+        await bootHoldGate;
+        return `MESH_BOOT_OK:${erlNodeFullName(node1.nodeId)}`;
+      }
+      return "MESH_LEFT";
+    },
+  });
+  meshReinit.start({
+    clusterId: root1.clusterId,
+    nodeId: node1.nodeId,
+    role: "web",
+    nodeCert: cert1,
+    nodeSecretKeyB64: node1.nodeSecretKeyB64,
+    rootPubHash: root1.rootPubHash,
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  meshReinit.stop({ clearPrimary: false });
+  meshReinit.stop({ clearPrimary: true });
+  resolveBootHold();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(
+    evalLogReinit.some((c) => c.includes(`PhxPage.ClusterMesh.leave_cluster("n_${node1.nodeId}")`)),
+    "stop({ clearPrimary: false }) must preserve beamBootstrapTouched for subsequent stop({ clearPrimary: true })"
+  );
+
+  // Race B stale oldMesh.stop() from Cluster 1 must NOT wipe Cluster 2 primary after newMesh.start() switched node()
+  const bootCode = buildGuestMeshBootstrapElixir(node2.nodeId, "control");
+  const leaveBlock = bootCode.match(/def leave_cluster\(expected_short[\s\S]*?def status do/);
+  assert.ok(leaveBlock, "Bootstrap must define leave_cluster/1 with expected_short parameter");
+  assert.ok(
+    leaveBlock[0].includes('expected_short in [nil, ""]') &&
+      leaveBlock[0].includes("not Node.alive?()") &&
+      leaveBlock[0].includes('node() == String.to_atom("#{expected_short}@127.0.0.1")'),
+    "leave_cluster/1 must guard primary erasure against active distributed node name"
+  );
+
+  // End-to-end two-mesh Cluster 1 to Cluster 2 handoff simulation
+  let releaseOldBoot;
+  const oldBootGate = new Promise((r) => { releaseOldBoot = r; });
+  let guestActiveNode = "";
+  let guestPrimary = null;
+  const leaveReplies = [];
+  const sharedEval = async (code) => {
+    const bootCall = code.match(/apply\(PhxPage\.ClusterMesh, :ensure_distributed, \["([^"]+)", "([^"]+)"\]\)/);
+    if (bootCall) {
+      const [, shortName, role] = bootCall;
+      guestActiveNode = `${shortName}@127.0.0.1`;
+      guestPrimary = role === "control" ? guestActiveNode : ":pending";
+      if (shortName === `n_${node1.nodeId}`) {
+        await oldBootGate;
+      }
+      return `MESH_BOOT_OK:${shortName}@127.0.0.1`;
+    }
+    const leaveCall = code.match(/PhxPage\.ClusterMesh\.leave_cluster\("([^"]*)"\)/);
+    if (leaveCall) {
+      const expectedShort = leaveCall[1];
+      if (!expectedShort || !guestActiveNode || guestActiveNode === `${expectedShort}@127.0.0.1`) {
+        guestPrimary = null;
+        leaveReplies.push({ expectedShort, result: "MESH_LEFT" });
+        return "MESH_LEFT";
+      }
+      leaveReplies.push({ expectedShort, result: "MESH_LEFT_SKIPPED" });
+      return "MESH_LEFT_SKIPPED";
+    }
+    return "OK";
+  };
+
+  const oldMesh = createClusterMesh({ RTCPeerConnectionImpl: Pc, now: () => NOW + 1000, evalElixir: sharedEval });
+  const newMesh = createClusterMesh({ RTCPeerConnectionImpl: Pc, now: () => NOW + 1000, evalElixir: sharedEval });
+
+  oldMesh.start({
+    clusterId: root1.clusterId,
+    nodeId: node1.nodeId,
+    role: "web",
+    nodeCert: cert1,
+    nodeSecretKeyB64: node1.nodeSecretKeyB64,
+    rootPubHash: root1.rootPubHash,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  oldMesh.stop();
+  // Cluster 2 starts and switches guest node() while Cluster 1's stop cleanup is waiting on oldBootGate
+  newMesh.start({
+    clusterId: root2.clusterId,
+    nodeId: node2.nodeId,
+    role: "control",
+    nodeCert: cert2,
+    nodeSecretKeyB64: node2.nodeSecretKeyB64,
+    rootPubHash: root2.rootPubHash,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(guestActiveNode, erlNodeFullName(node2.nodeId));
+  assert.equal(guestPrimary, erlNodeFullName(node2.nodeId));
+
+  // Now Cluster 1's delayed bootstrap response returns and oldMesh.stop() invokes leave_cluster("n_<node1>")
+  releaseOldBoot();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(
+    leaveReplies.some((r) => r.expectedShort === `n_${node1.nodeId}` && r.result === "MESH_LEFT_SKIPPED"),
+    "Stale oldMesh.stop() leave_cluster must be skipped when node() already switched to Cluster 2"
+  );
+  assert.equal(
+    guestPrimary,
+    erlNodeFullName(node2.nodeId),
+    "Stale oldMesh.stop() from Cluster 1 must not erase Cluster 2 primary"
+  );
+  // Consecutive idempotent stop() calls on the same mesh must NOT cancel the first stop()'s pending leave_cluster()
+  newMesh.stop();
+  newMesh.stop();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(guestPrimary, null, "Matching double newMesh.stop() must still erase Cluster 2 primary");
+
+  // Live Elixir VM execution of compiled PhxPage.ClusterMesh.leave_cluster/1 when elixir is available
+  const modMatch = bootCode.match(/defmodule PhxPage\.ClusterMesh do[\s\S]*?^  end$/m);
+  assert.ok(modMatch, "Bootstrap must include compilable PhxPage.ClusterMesh module");
+  const liveShort = `n_${node2.nodeId}`;
+  const staleShort = `n_${node1.nodeId}`;
+  const exDriver = [
+    modMatch[0],
+    `primary_val = node()`,
+    `:persistent_term.put(:phx_cluster_primary, primary_val)`,
+    `r_stale = PhxPage.ClusterMesh.leave_cluster("${staleShort}")`,
+    `p_after_stale = :persistent_term.get(:phx_cluster_primary, :missing)`,
+    `r_match = PhxPage.ClusterMesh.leave_cluster("${liveShort}")`,
+    `p_after_match = :persistent_term.get(:phx_cluster_primary, :missing)`,
+    `IO.puts("RESULT=" <> r_stale <> "|" <> to_string(p_after_stale == primary_val) <> "|" <> r_match <> "|" <> to_string(p_after_match == :missing))`,
+  ].join("\n");
+  const exRes = spawnSync("elixir", ["--name", `${liveShort}@127.0.0.1`, "-e", exDriver], { encoding: "utf8" });
+  if (!exRes.error || exRes.error.code !== "ENOENT") {
+    assert.equal(exRes.status, 0, `Elixir leave_cluster/1 verification failed (${exRes.stderr})`);
+    assert.ok(
+      exRes.stdout.includes("RESULT=MESH_LEFT_SKIPPED|true|MESH_LEFT|true"),
+      `Unexpected Elixir leave_cluster/1 output (${exRes.stdout.trim()})`
+    );
   }
 });
 

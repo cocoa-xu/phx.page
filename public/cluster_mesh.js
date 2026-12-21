@@ -745,13 +745,13 @@ if Code.ensure_loaded?(Demo.Tasks) and
     def cluster_aware?, do: true
 
     def list_tasks do
-      with_primary(:list_tasks, [], fn ->
+      with_primary_read(:list_tasks, [], [], fn ->
         Task |> order_by([t], desc: t.id) |> Repo.all()
       end)
     end
 
     def create_task(attrs) do
-      with_primary(:create_task, [attrs], fn ->
+      with_primary_write(:create_task, [attrs], fn ->
         %Task{}
         |> Task.changeset(attrs)
         |> Repo.insert()
@@ -759,7 +759,7 @@ if Code.ensure_loaded?(Demo.Tasks) and
     end
 
     def cycle_status(%Task{} = task) do
-      with_primary(:cycle_status, [task], fn ->
+      with_primary_write(:cycle_status, [task], fn ->
         next =
           case task.status do
             "todo" -> "doing"
@@ -773,48 +773,82 @@ if Code.ensure_loaded?(Demo.Tasks) and
     end
 
     def delete_task(%Task{} = task) do
-      with_primary(:delete_task, [task], fn ->
+      with_primary_write(:delete_task, [task], fn ->
         Repo.delete(task)
       end)
     end
 
     def get_task(id) do
-      with_primary(:get_task, [id], fn ->
+      with_primary_read(:get_task, [id], nil, fn ->
         Repo.get(Task, id)
       end)
     end
 
     def get_task!(id) do
-      with_primary(:get_task!, [id], fn ->
-        Repo.get!(Task, id)
-      end)
-    end
-
-    defp remote_primary do
-      if Node.alive?() and
-           function_exported?(Repo, :__adapter__, 0) and
-           Repo.__adapter__() == Ecto.Adapters.SQLite3 do
-        primary = :persistent_term.get(:phx_cluster_primary, nil)
-        if is_atom(primary) and primary != nil and primary != node() and primary in Node.list() do
-          primary
-        else
-          nil
-        end
-      else
-        nil
+      case with_primary_write(:get_task!, [id], fn ->
+             Repo.get!(Task, id)
+           end) do
+        {:error, :primary_unreachable} ->
+          raise RuntimeError, "Primary database unreachable"
+        task ->
+          task
       end
     end
 
-    defp with_primary(fun, args, fallback_fn) do
-      case remote_primary() do
-        nil ->
-          fallback_fn.()
-        primary ->
+    defp primary_route do
+      if function_exported?(Repo, :__adapter__, 0) and
+           Repo.__adapter__() == Ecto.Adapters.SQLite3 do
+        case :persistent_term.get(:phx_cluster_primary, nil) do
+          nil ->
+            :local
+          :pending ->
+            :unreachable
+          primary when primary == node() ->
+            :local
+          primary when is_atom(primary) ->
+            if Node.alive?() and primary in Node.list() do
+              {:remote, primary}
+            else
+              :unreachable
+            end
+          _ ->
+            :local
+        end
+      else
+        :local
+      end
+    end
+
+    defp with_primary_read(fun, args, unavailable_val, local_fn) do
+      case primary_route() do
+        :local ->
+          local_fn.()
+        :unreachable ->
+          unavailable_val
+        {:remote, primary} ->
+          case :rpc.call(primary, __MODULE__, fun, args, 5_000) do
+            {:badrpc, _reason} ->
+              unavailable_val
+            result ->
+              result
+          end
+      end
+    end
+
+    defp with_primary_write(fun, args, local_fn) do
+      case primary_route() do
+        :local ->
+          local_fn.()
+        :unreachable ->
+          {:error, :primary_unreachable}
+        {:remote, primary} ->
           case :rpc.call(primary, __MODULE__, fun, args, 5_000) do
             {:badrpc, {:EXIT, {%Ecto.StaleEntryError{} = err, _stack}}} ->
               raise err
+            {:badrpc, {:EXIT, {%Ecto.NoResultsError{} = err, _stack}}} ->
+              raise err
             {:badrpc, _reason} ->
-              fallback_fn.()
+              {:error, :primary_unreachable}
             result ->
               result
           end
@@ -842,8 +876,13 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
       if role == "control" do
         :persistent_term.put(:phx_cluster_primary, node())
       else
-        if :persistent_term.get(:phx_cluster_primary, nil) == node() do
-          :persistent_term.erase(:phx_cluster_primary)
+        case :persistent_term.get(:phx_cluster_primary, nil) do
+          nil ->
+            :persistent_term.put(:phx_cluster_primary, :pending)
+          p when p == node() ->
+            :persistent_term.put(:phx_cluster_primary, :pending)
+          _existing ->
+            :ok
         end
       end
       if Process.whereis(Demo.BoardState) != nil and function_exported?(Demo.BoardState, :enable_cluster_sync, 0) do
@@ -904,9 +943,8 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
         PhxPage.VirtualEpmd.unregister_peer(peer_short)
       end
       peer_atom = String.to_atom("\#{peer_short}@127.0.0.1")
-      if :persistent_term.get(:phx_cluster_primary, nil) == peer_atom do
-        :persistent_term.erase(:phx_cluster_primary)
-      end
+      # Keep :phx_cluster_primary intact during transient partitions so SQLite
+      # nodes enforce read-only mode instead of reverting to local writes
       if Node.alive?() do
         Node.disconnect(peer_atom)
         rand_cookie = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
@@ -916,6 +954,27 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
         try do Phoenix.PubSub.local_broadcast(Demo.PubSub, "board", :tasks_updated) rescue _ -> :ok end
       end
       "MESH_DISCONNECTED:" <> peer_short
+    end
+
+    def leave_cluster(expected_short \\\\ nil) do
+      matches_node? =
+        expected_short in [nil, ""] or
+          not Node.alive?() or
+          (is_binary(expected_short) and node() == String.to_atom("\#{expected_short}@127.0.0.1"))
+
+      if matches_node? do
+        :persistent_term.erase(:phx_cluster_primary)
+        if Process.whereis(Demo.PubSub) != nil do
+          msg =
+            if function_exported?(Demo.Tasks, :fetch_board_snapshot, 1),
+              do: :board_reconciled,
+              else: :tasks_updated
+          try do Phoenix.PubSub.local_broadcast(Demo.PubSub, "board", msg) rescue _ -> :ok end
+        end
+        "MESH_LEFT"
+      else
+        "MESH_LEFT_SKIPPED"
+      end
     end
 
     def status do
@@ -1174,6 +1233,7 @@ export function createClusterMesh({
 
   let active = false;
   let meshGen = 0;
+  let startGen = 0;
   let clusterId = null;
   let myNodeId = null;
   let myRole = "web";
@@ -1187,6 +1247,8 @@ export function createClusterMesh({
   let knownTopologyPeerRoles = new Map();
 
   let beamBootstrapped = false;
+  let beamBootstrapTouched = false;
+  let lastBootstrapShortName = "";
   let beamBootstrapPromise = null;
   let beamRetryTimer = null;
   let beamRetryAttempt = 0;
@@ -1440,7 +1502,7 @@ export function createClusterMesh({
 
     const myGen = meshGen;
     const nodeIdSnapshot = myNodeId;
-    beamBootstrapPromise = (async () => {
+    const myPromise = (async () => {
       try {
         const vm = typeof getVm === "function" ? getVm() : null;
         if (!vm && !evalElixir) {
@@ -1448,6 +1510,8 @@ export function createClusterMesh({
           return false;
         }
         const code = buildGuestMeshBootstrapElixir(nodeIdSnapshot, myRole);
+        beamBootstrapTouched = true;
+        lastBootstrapShortName = erlNodeShortName(nodeIdSnapshot);
         const bootRes = await runElixir(code);
         if (myGen !== meshGen || !active) return false;
         const expectedNode = erlNodeFullName(nodeIdSnapshot);
@@ -1479,10 +1543,13 @@ export function createClusterMesh({
         scheduleBeamBootstrapRetry();
         return false;
       } finally {
-        beamBootstrapPromise = null;
+        if (beamBootstrapPromise === myPromise) {
+          beamBootstrapPromise = null;
+        }
       }
     })();
-    return beamBootstrapPromise;
+    beamBootstrapPromise = myPromise;
+    return myPromise;
   }
 
   async function startGuestVsockRelay(vm, port) {
@@ -3182,8 +3249,9 @@ export function createClusterMesh({
     if (!SHA512_HEX_RE.test(normalizedRootHash)) {
       throw new Error("Cluster mesh requires a valid 128-hex expectedRootPubHash");
     }
-    stop();
+    stop({ clearPrimary: false });
     meshGen += 1;
+    startGen += 1;
     active = true;
     clusterId = cid;
     myNodeId = nodeId;
@@ -3377,8 +3445,13 @@ export function createClusterMesh({
     }
   }
 
-  function stop() {
+  function stop({ clearPrimary = true } = {}) {
+    const wasBootstrapped = beamBootstrapped;
+    const wasBootstrapTouched = beamBootstrapTouched;
+    const prevBootstrap = beamBootstrapPromise;
+    const prevShortName = myNodeId ? erlNodeShortName(myNodeId) : lastBootstrapShortName;
     meshGen += 1;
+    const stopStartGen = startGen;
     active = false;
     knownTopologyPeerIds.clear();
     knownTopologyPeerRoles.clear();
@@ -3402,6 +3475,7 @@ export function createClusterMesh({
     for (const pid of Array.from(peers.keys())) {
       teardownPeer(pid, { scheduleReconnect: false, disconnectBeam: true });
     }
+    const prevPeerQueues = Array.from(peerBeamOpQueues.values());
     portToPeer.clear();
     if (myNodeSecretKeyBytes) {
       try { myNodeSecretKeyBytes.fill(0); } catch {}
@@ -3421,6 +3495,17 @@ export function createClusterMesh({
       beamRetryTimer = null;
     }
     localErlNode = "";
+    if (clearPrimary && (wasBootstrapped || wasBootstrapTouched)) {
+      beamBootstrapTouched = false;
+      lastBootstrapShortName = "";
+      const waitables = [...prevPeerQueues, ...(prevBootstrap ? [prevBootstrap] : [])];
+      void Promise.allSettled(waitables).then(() => {
+        if (stopStartGen !== startGen) return;
+        return runElixir(
+          `if Code.ensure_loaded?(PhxPage.ClusterMesh), do: PhxPage.ClusterMesh.leave_cluster("${prevShortName}")`
+        ).catch(() => {});
+      });
+    }
     lightTidewave?.reset?.();
     if (hadRemotePg) {
       emitClusterPgChange(null);

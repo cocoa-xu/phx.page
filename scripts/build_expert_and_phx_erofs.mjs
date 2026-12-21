@@ -568,6 +568,9 @@ if [ -f /mnt/cache/phx-app/_build/dev/lib/demo/ebin/Elixir.Demo.FastLiveDebugger
   cp -a /mnt/app/mix.exs /workspace/app/mix.exs
   cp -a /mnt/app/config/. /workspace/app/config/
   cp -a /mnt/app/lib/. /workspace/app/lib/
+  rm -rf /workspace/app/priv/repo
+  mkdir -p /workspace/app/priv/repo
+  cp -a /mnt/app/priv/repo/. /workspace/app/priv/repo/
   [ -f /mnt/app/AGENTS.md ] && cp -a /mnt/app/AGENTS.md /workspace/app/AGENTS.md
 
   cd /workspace/app
@@ -584,6 +587,8 @@ if [ -f /mnt/cache/phx-app/_build/dev/lib/demo/ebin/Elixir.Demo.FastLiveDebugger
     mix ecto.create
     mix ecto.migrate
     mix run priv/repo/seeds.exs
+  else
+    mix ecto.migrate
   fi
 
   if [ "$DEPS_DIRTY" = "1" ]; then
@@ -594,6 +599,11 @@ if [ -f /mnt/cache/phx-app/_build/dev/lib/demo/ebin/Elixir.Demo.FastLiveDebugger
   else
     cp -a /workspace/app/config/. /mnt/cache/phx-app/config/
     cp -a /workspace/app/lib/. /mnt/cache/phx-app/lib/
+    rm -rf /mnt/cache/phx-app/priv/repo
+    mkdir -p /mnt/cache/phx-app/priv/repo
+    cp -a /workspace/app/priv/repo/. /mnt/cache/phx-app/priv/repo/
+    rm -f /mnt/cache/phx-app/demo_dev.db /mnt/cache/phx-app/demo_dev.db-wal /mnt/cache/phx-app/demo_dev.db-shm
+    cp -a /workspace/app/demo_dev.db* /mnt/cache/phx-app/
     rm -rf /mnt/cache/phx-app/_build/dev/lib/demo
     cp -a /workspace/app/_build/dev/lib/demo /mnt/cache/phx-app/_build/dev/lib/demo
   fi
@@ -761,7 +771,7 @@ cp -a /workspace/app/mix.lock /workspace/app/.expert/project.mix.lock
 # Drive Expert over stdio to pre-build namespaced engine, compile .expert/build, index SQLite, and verify hover+definition!
 set +e
 python3 - <<'PY'
-import json, os, select, subprocess, time
+import json, os, re, select, subprocess, time
 
 env = dict(os.environ)
 env.pop("SHELL", None)
@@ -845,7 +855,9 @@ deadline = t0 + 600
 lines = home_text.splitlines()
 target_line = next((i for i, l in enumerate(lines) if "Tasks.list_tasks()" in l), 9)
 target_col = lines[target_line].index("list_tasks") + 2
-assign_col = lines[target_line].index("assign") + 2
+assign_line = next((i for i, l in enumerate(lines) if re.search(r"\\bassign\\(", l)), target_line)
+m = re.search(r"\\bassign\\(", lines[assign_line])
+assign_col = m.start() + 2 if m else 0
 enum_line = next((i for i, l in enumerate(lines) if "Enum.filter(" in l), 21)
 enum_col = lines[enum_line].index("filter") + 2
 
@@ -869,7 +881,7 @@ def maybe_send_queries(now):
     if not hover_assign_ok:
         pending_hover_assign_id = next_req_id
         next_req_id += 1
-        send({"jsonrpc": "2.0", "id": pending_hover_assign_id, "method": "textDocument/hover", "params": {"textDocument": {"uri": home_uri}, "position": {"line": target_line, "character": assign_col}}})
+        send({"jsonrpc": "2.0", "id": pending_hover_assign_id, "method": "textDocument/hover", "params": {"textDocument": {"uri": home_uri}, "position": {"line": assign_line, "character": assign_col}}})
     if not hover_extra_ok:
         pending_hover_extra_id = next_req_id
         next_req_id += 1

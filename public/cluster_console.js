@@ -1174,18 +1174,10 @@ export function createClusterConsole({
     setNotice("");
     const pol = currentState.routingPolicy?.payload || {};
     const targetSlot = pol.mode === "blue-green" && pol.activeVariant === "green" ? "blue" : "green";
-    const alsoMigrate = Boolean(bgMigrateWithSwitchCheckbox.checked);
     void runExclusive("router-bg", async () => {
       try {
         await manager.setBlueGreen(targetSlot);
         selectedRouterTab = "blue-green";
-        if (alsoMigrate && currentState.connectionState === "connected") {
-          try {
-            manager.triggerRerouteViewers();
-            setNotice(`Switched live traffic to ${capitalizeWord(targetSlot)} and migrated active viewers`);
-            return;
-          } catch {}
-        }
         setNotice(`Switched live traffic to 100% ${capitalizeWord(targetSlot)}`);
       } catch (err) {
         setNotice(err?.message || "Failed to update routing policy", true);
@@ -1193,35 +1185,27 @@ export function createClusterConsole({
     });
   });
 
-  const btnBgMigrate = el(doc, "button", "btn", "Migrate active viewers");
+  const btnBgMigrate = el(doc, "button", "btn", "Move connected viewers");
   btnBgMigrate.type = "button";
   btnBgMigrate.addEventListener("click", () => {
     setNotice("");
     try {
       manager.triggerRerouteViewers();
-      setNotice("Requested active viewers to reconnect on the active pool");
+      setNotice("Requested connected viewers to reconnect on the active pool");
     } catch (err) {
-      setNotice(err?.message || "Failed to migrate active viewers", true);
+      setNotice(err?.message || "Failed to move connected viewers", true);
     }
   });
 
-  const bgMigrateWithSwitchLabel = el(doc, "label", "cc-checkbox-label");
-  const bgMigrateWithSwitchCheckbox = el(doc, "input");
-  bgMigrateWithSwitchCheckbox.type = "checkbox";
-  bgMigrateWithSwitchCheckbox.checked = false;
-  bgMigrateWithSwitchLabel.appendChild(bgMigrateWithSwitchCheckbox);
-  bgMigrateWithSwitchLabel.appendChild(el(doc, "span", "", "Also migrate active viewers"));
-
   bgActionsRow.appendChild(btnBgSwitch);
   bgActionsRow.appendChild(btnBgMigrate);
-  bgActionsRow.appendChild(bgMigrateWithSwitchLabel);
   bgPane.appendChild(bgActionsRow);
 
   const bgBriefNote = el(
     doc,
     "p",
     "cc-note cc-compact-note",
-    "Nodes in the same active pool share visitors by lowest load. Stage new nodes in standby before switching."
+    "Switch routes new visitors. Click Move connected viewers to reconnect existing visitors immediately."
   );
   bgPane.appendChild(bgBriefNote);
   routerSection.appendChild(bgPane);
@@ -2712,7 +2696,6 @@ export function createClusterConsole({
           : `Stage a ${capitalizeWord(standbySlot)} node first`;
       btnBgSwitch.disabled = !isController || standbyReadyCount === 0 || inFlightActions.has("router-bg");
       btnBgMigrate.disabled = !isController || connState !== "connected";
-      bgMigrateWithSwitchCheckbox.disabled = !isController || connState !== "connected";
 
       renderTrafficSlotAssignments(trafficWebNodes, isController);
 

@@ -4,21 +4,21 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>phx.page | Browser Sandbox for Phoenix</title>
-  <meta name="description" content="Your browser tab is a Phoenix server. Run Elixir, LiveDebugger, SQLite, and PostgreSQL 17 locally with direct WebRTC P2P live sharing." />
+  <meta name="description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17, SQLite, LiveDebugger, and P2P live sharing." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="phx.page" />
   <link rel="canonical" href="https://phx.page/" />
   <meta property="og:url" content="https://phx.page/" />
   <meta property="og:title" content="phx.page | Browser Sandbox for Phoenix" />
-  <meta property="og:description" content="Your browser tab is a Phoenix server. Run Elixir, LiveDebugger, SQLite, and PostgreSQL 17 locally with direct WebRTC P2P live sharing." />
+  <meta property="og:description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17, SQLite, LiveDebugger, and P2P live sharing." />
   <meta property="og:image" content="https://phx.page/og-image.png" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="phx.page browser workstation running Phoenix LiveView, LiveDebugger, SQLite, PostgreSQL 17, and WebRTC P2P live share" />
+  <meta property="og:image:alt" content="phx.page browser-native Phoenix LiveView workstation with distributed Elixir clusters, shared PostgreSQL 17, LiveDebugger, and P2P live sharing" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="phx.page | Browser Sandbox for Phoenix" />
-  <meta name="twitter:description" content="Your browser tab is a Phoenix server. Run Elixir, LiveDebugger, SQLite, and PostgreSQL 17 locally with direct WebRTC P2P live sharing." />
+  <meta name="twitter:description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17, SQLite, LiveDebugger, and P2P live sharing." />
   <meta name="twitter:image" content="https://phx.page/og-image.png" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="preload" href="/dist/manifest.json" as="fetch" crossorigin />
@@ -222,23 +222,43 @@
             </div>
           </div>
 
-          <!-- Module 4: Storage Bento Tile -->
+          <!-- Module 4 Storage Bento Tile -->
           <div id="storage-pill" class="mp-tile mp-storage-tile storage-browser" title="All files stay isolated inside browser OPFS">
-            <div class="mp-storage-info">
-              <span class="mp-storage-icon" aria-hidden="true">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M2.25 5.25A1.5 1.5 0 0 1 3.75 3.75h2.6l1.3 1.5h4.6a1.5 1.5 0 0 1 1.5 1.5v4.5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-6z"/>
-                </svg>
-              </span>
-              <span class="mp-storage-copy">
-                <span id="storage-label" class="mp-storage-label">Browser OPFS</span>
-                <span id="storage-sub" class="mp-storage-sub">Persistent</span>
-              </span>
+            <div class="mp-storage-head">
+              <div class="mp-storage-info">
+                <span class="mp-storage-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M2.25 5.25A1.5 1.5 0 0 1 3.75 3.75h2.6l1.3 1.5h4.6a1.5 1.5 0 0 1 1.5 1.5v4.5a1.5 1.5 0 0 1-1.5 1.5h-8.5a1.5 1.5 0 0 1-1.5-1.5v-6z"/>
+                  </svg>
+                </span>
+                <span class="mp-storage-copy">
+                  <span id="storage-label" class="mp-storage-label">Browser OPFS</span>
+                  <span id="storage-sub" class="mp-storage-sub">Persistent</span>
+                </span>
+              </div>
+              <div class="mp-storage-actions">
+                <button id="btn-storage-claim" class="mp-inline-btn primary hidden" type="button" title="Use persistent browser OPFS storage in this tab">Claim</button>
+                <button id="btn-mount-local" class="mp-inline-btn" type="button">Mount</button>
+                <button id="btn-unmount-local" class="mp-inline-btn danger hidden" type="button">Unmount</button>
+              </div>
             </div>
-            <div class="mp-storage-actions">
-              <button id="btn-storage-claim" class="mp-inline-btn primary hidden" type="button" title="Use persistent browser OPFS storage in this tab">Claim</button>
-              <button id="btn-mount-local" class="mp-inline-btn" type="button">Mount</button>
-              <button id="btn-unmount-local" class="mp-inline-btn danger hidden" type="button">Unmount</button>
+            <div id="storage-resilience-row" class="mp-storage-resilience hidden">
+              <div class="mp-storage-resilience-meta">
+                <span id="storage-persist-badge" class="mp-storage-persist-badge is-best-effort">Best-effort</span>
+                <span id="storage-quota-text" class="mp-storage-quota"></span>
+              </div>
+              <div class="mp-storage-resilience-actions">
+                <button id="btn-storage-protect" class="mp-link-btn hidden" type="button" title="Request persistent browser storage protection">Protect</button>
+                <button id="btn-storage-free-cache" class="mp-link-btn" type="button" title="Free cached VM snapshots and temporary logs">Free cache</button>
+              </div>
+            </div>
+            <div id="storage-pressure-warn" class="mp-storage-warn hidden" role="status" aria-live="polite">
+              <span>Browser storage is nearly full. Export .zip or free disk space to protect your database.</span>
+              <button id="btn-storage-warn-zip" class="mp-link-btn" type="button">Export .zip</button>
+            </div>
+            <div id="storage-safari-note" class="mp-storage-safari-note hidden">
+              <span>Safari clears unused sites after 7 days unless added to Home Screen.</span>
+              <button id="btn-storage-safari-zip" class="mp-link-btn" type="button">Download .zip</button>
             </div>
           </div>
 
@@ -349,6 +369,17 @@
     <div class="temp-storage-banner-actions">
       <button id="btn-claim-opfs" class="btn sm primary" type="button">Use storage here</button>
       <button id="btn-dismiss-temp-banner" class="btn sm" type="button">Keep temporary</button>
+    </div>
+  </div>
+
+  <div id="safari-storage-banner" class="safari-storage-banner hidden" role="status" aria-live="polite">
+    <div class="safari-storage-banner-left">
+      <span class="safari-storage-dot" aria-hidden="true"></span>
+      <span id="safari-storage-banner-text" class="safari-storage-banner-text">Saved locally. Safari clears unused sites after 7 days (add to Home Screen or export .zip to keep).</span>
+    </div>
+    <div class="safari-storage-banner-actions">
+      <button id="btn-safari-tip-zip" class="btn sm primary" type="button">Download .zip</button>
+      <button id="btn-safari-tip-dismiss" class="btn sm" type="button">Got it</button>
     </div>
   </div>
 

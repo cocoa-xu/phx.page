@@ -50,6 +50,16 @@ import {
   removeCachedSnap,
   isOpfsSnapCacheSupported,
   hasKwsnMagic,
+  makeSnapCacheFileName,
+  formatStorageQuota,
+  formatStorageBytes,
+  getStorageResilienceState,
+  requestStoragePersistence,
+  shouldShowSafariStorageTip,
+  dismissSafariStorageTip,
+  pruneOpfsSnapshotCache,
+  isTier1APressure,
+  isTier3Pressure,
 } from "/opfs_snap_cache.js";
 
 const RUNTIME_CFG = (typeof window !== "undefined" && window.__PHX_CONFIG__) || {};
@@ -245,6 +255,18 @@ const storageSub = $("storage-sub");
 const btnStorageClaim = $("btn-storage-claim");
 const btnMountLocal = $("btn-mount-local");
 const btnUnmountLocal = $("btn-unmount-local");
+const storageResilienceRowEl = $("storage-resilience-row");
+const storagePersistBadgeEl = $("storage-persist-badge");
+const storageQuotaTextEl = $("storage-quota-text");
+const btnStorageProtect = $("btn-storage-protect");
+const btnStorageFreeCache = $("btn-storage-free-cache");
+const storagePressureWarnEl = $("storage-pressure-warn");
+const btnStorageWarnZip = $("btn-storage-warn-zip");
+const storageSafariNoteEl = $("storage-safari-note");
+const btnStorageSafariZip = $("btn-storage-safari-zip");
+const safariStorageBannerEl = $("safari-storage-banner");
+const btnSafariTipZip = $("btn-safari-tip-zip");
+const btnSafariTipDismiss = $("btn-safari-tip-dismiss");
 const btnToggleSidebar = $("btn-toggle-sidebar");
 const btnShortcuts = $("btn-shortcuts");
 const btnMobileMoreMenu = $("btn-mobile-more-menu");
@@ -2328,6 +2350,7 @@ function setMachinePopoverOpen(open) {
     hideLiveQrHoverPopover();
     syncPanelToggleChips();
     syncMobileLayoutControls();
+    void refreshStorageResilienceUi();
     if (vm && workspaceDbInstance) {
       workspaceDbInstance.inspectDatabase().catch(() => {});
       if (lastDbInfo.engine === "postgres" || lastDbInfo.manualPostgresMode || lastDbInfo.postgresRunning) {
@@ -5790,6 +5813,248 @@ function updateStoragePill() {
   syncStorageBadge();
 }
 
+// ---- Storage Resilience (Persistence, Quota UI, Safari 7-Day Tip, 3-Tier GC) ----
+const STORAGE_VM_GC_DEBOUNCE_MS = 60_000;
+const STORAGE_SYNC_CHECK_DEBOUNCE_MS = 30_000;
+const STORAGE_NEARLY_FULL_MSG =
+  "Browser storage is nearly full. Export .zip or free disk space to protect your database.";
+
+let currentActiveSnapFileName = null;
+let lastStorageResilienceState = null;
+let lastVmStorageGcAtMs = 0;
+let lastSyncStorageCheckAtMs = 0;
+let storagePressureSweepInFlight = null;
+let storageFreeCacheInFlight = false;
+let safariStorageTipShownThisSession = false;
+let knownClusterRecordCount = -1;
+
+function hideSafariStorageBanner() {
+  safariStorageBannerEl?.classList.add("hidden");
+}
+
+function showSafariStorageBannerOnce() {
+  if (!safariStorageBannerEl || safariStorageTipShownThisSession) return;
+  safariStorageTipShownThisSession = true;
+  safariStorageBannerEl.classList.remove("hidden");
+}
+
+function renderStorageResilienceUi(state) {
+  if (!state) return;
+  lastStorageResilienceState = state;
+  const showRow = Boolean(state.supported);
+  storageResilienceRowEl?.classList.toggle("hidden", !showRow);
+
+  if (storagePersistBadgeEl) {
+    if (state.persisted === true) {
+      storagePersistBadgeEl.textContent = "Protected";
+      storagePersistBadgeEl.className = "mp-storage-persist-badge is-protected";
+      storagePersistBadgeEl.title = "Browser granted persistent storage protection";
+    } else {
+      storagePersistBadgeEl.textContent = "Best-effort";
+      storagePersistBadgeEl.className = "mp-storage-persist-badge is-best-effort";
+      storagePersistBadgeEl.title = "Browser may clear unused site data under disk pressure";
+    }
+  }
+
+  if (storageQuotaTextEl) {
+    const formatted = formatStorageQuota(state.usage, state.quota);
+    storageQuotaTextEl.textContent = formatted;
+    storageQuotaTextEl.title = formatted || "";
+  }
+
+  if (btnStorageProtect) {
+    const showProtect = Boolean(state.canPersist && state.persisted === false);
+    btnStorageProtect.classList.toggle("hidden", !showProtect);
+  }
+
+  if (btnStorageFreeCache) {
+    btnStorageFreeCache.disabled = storageFreeCacheInFlight;
+  }
+
+  const tier3Full = isTier3Pressure(state);
+  storagePressureWarnEl?.classList.toggle("hidden", !tier3Full);
+
+  const showSafariPopoverNote = Boolean(
+    state.isSafari && !state.isStandalone && state.persisted === false
+  );
+  storageSafariNoteEl?.classList.toggle("hidden", !showSafariPopoverNote);
+  if (state.persisted === true) {
+    hideSafariStorageBanner();
+  }
+}
+
+async function refreshStorageResilienceUi() {
+  try {
+    const state = await getStorageResilienceState();
+    renderStorageResilienceUi(state);
+    return state;
+  } catch {
+    return lastStorageResilienceState;
+  }
+}
+
+async function runStoragePressureGc(targetVm = vm, { force = false } = {}) {
+  if (!targetVm) return { ran: false, skipped: "no-vm" };
+  const nowMs = Date.now();
+  if (!force && nowMs - lastVmStorageGcAtMs < STORAGE_VM_GC_DEBOUNCE_MS) {
+    return { ran: false, skipped: "debounced" };
+  }
+  lastVmStorageGcAtMs = nowMs;
+  const vmGcScript = `
+    set -u
+    for dir in /var/log /tmp /data/logs; do
+      [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+      find -P "$dir" -maxdepth 2 -type f -size +256k \\( -name '*.log' -o -path '/var/log/*' \\) -exec sh -c 'for f do [ -f "$f" ] && [ ! -L "$f" ] && : > "$f" 2>/dev/null || true; done' _ {} + 2>/dev/null || true
+    done
+    if [ -d /tmp ] && [ ! -L /tmp ]; then
+      find -P /tmp -maxdepth 1 -type f -name 'phx-*' -mmin +5 -exec rm -f -- {} + 2>/dev/null || true
+    fi
+    if [ -d /data/pgdata/log ] && [ ! -L /data/pgdata/log ]; then
+      find -P /data/pgdata/log -maxdepth 1 -type f -mmin +5 -exec rm -f -- {} + 2>/dev/null || true
+    fi
+  `;
+  try {
+    await targetVm.exec("sh", ["-c", vmGcScript], { user: "root" });
+    return { ran: true };
+  } catch {
+    return { ran: false, skipped: "exec-error" };
+  }
+}
+
+async function runStoragePressureSweep({
+  atBoot = false,
+  keepCurrent = true,
+  forceVmGc = false,
+  targetVm = vm,
+} = {}) {
+  void atBoot;
+  const isStrongSweep = !keepCurrent || forceVmGc;
+  if (storagePressureSweepInFlight) {
+    if (!isStrongSweep) return storagePressureSweepInFlight;
+    while (storagePressureSweepInFlight) {
+      await storagePressureSweepInFlight.catch(() => {});
+    }
+  }
+  const run = async () => {
+    try {
+      const pruneRes = await pruneOpfsSnapshotCache({
+        activeFileName: currentActiveSnapFileName,
+        keepCurrent,
+        onlyIfPressured: keepCurrent,
+        onLog: logVm,
+      });
+      let state = pruneRes.stateAfter || (await getStorageResilienceState());
+      if (forceVmGc || isTier1APressure(state)) {
+        await runStoragePressureGc(targetVm, { force: forceVmGc });
+        state = await getStorageResilienceState();
+      }
+      renderStorageResilienceUi(state);
+      if (isTier3Pressure(state)) {
+        setSaveMetric(STORAGE_NEARLY_FULL_MSG, "pending");
+      }
+      return { pruneRes, state };
+    } catch {
+      return { pruneRes: null, state: lastStorageResilienceState };
+    }
+  };
+  let sweepPromise;
+  sweepPromise = run().finally(() => {
+    if (storagePressureSweepInFlight === sweepPromise) {
+      storagePressureSweepInFlight = null;
+    }
+  });
+  storagePressureSweepInFlight = sweepPromise;
+  return sweepPromise;
+}
+
+function maybeCheckStoragePressureBeforeSync() {
+  const nowMs = Date.now();
+  if (nowMs - lastSyncStorageCheckAtMs < STORAGE_SYNC_CHECK_DEBOUNCE_MS) return;
+  lastSyncStorageCheckAtMs = nowMs;
+  void (async () => {
+    const state = await getStorageResilienceState().catch(() => null);
+    if (!state) return;
+    renderStorageResilienceUi(state);
+    if (isTier1APressure(state)) {
+      await runStoragePressureSweep({ atBoot: false, keepCurrent: true });
+    }
+  })();
+}
+
+async function onRealUserPersistAction() {
+  try {
+    await requestStoragePersistence({ interactive: false });
+    const state = await refreshStorageResilienceUi();
+    if (shouldShowSafariStorageTip(state)) {
+      showSafariStorageBannerOnce();
+    }
+  } catch {}
+}
+
+btnStorageProtect?.addEventListener("click", async (ev) => {
+  ev.stopPropagation();
+  if (btnStorageProtect.disabled) return;
+  btnStorageProtect.disabled = true;
+  try {
+    const res = await requestStoragePersistence({ interactive: true });
+    const state = await refreshStorageResilienceUi();
+    if (res.persisted || state?.persisted) {
+      setSaveMetric("Browser storage protected", "ok");
+    } else {
+      setSaveMetric("Browser kept best-effort storage", "pending");
+    }
+  } finally {
+    btnStorageProtect.disabled = false;
+  }
+});
+
+btnStorageFreeCache?.addEventListener("click", async (ev) => {
+  ev.stopPropagation();
+  if (storageFreeCacheInFlight) return;
+  storageFreeCacheInFlight = true;
+  btnStorageFreeCache.disabled = true;
+  try {
+    const { pruneRes } = await runStoragePressureSweep({
+      atBoot: false,
+      keepCurrent: false,
+      forceVmGc: true,
+    });
+    const freed = pruneRes?.freedBytes || 0;
+    const msg =
+      freed > 0
+        ? `Freed ${formatStorageBytes(freed)} cached snapshot storage`
+        : "Cleaned temporary logs and snapshot cache";
+    setSaveMetric(msg, "ok");
+    logVm(`[storage] ${msg}`);
+  } finally {
+    storageFreeCacheInFlight = false;
+    btnStorageFreeCache.disabled = false;
+  }
+});
+
+btnSafariTipDismiss?.addEventListener("click", () => {
+  dismissSafariStorageTip();
+  hideSafariStorageBanner();
+});
+
+btnSafariTipZip?.addEventListener("click", () => {
+  dismissSafariStorageTip();
+  hideSafariStorageBanner();
+  exportFullZip().catch((err) => setSaveMetric(err?.message || "Export failed", "err"));
+});
+
+btnStorageSafariZip?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  setMachinePopoverOpen(false);
+  exportFullZip().catch((err) => setSaveMetric(err?.message || "Export failed", "err"));
+});
+
+btnStorageWarnZip?.addEventListener("click", (ev) => {
+  ev.stopPropagation();
+  setMachinePopoverOpen(false);
+  exportFullZip().catch((err) => setSaveMetric(err?.message || "Export failed", "err"));
+});
+
 async function execInVm(cmd) {
   if (!vm) throw new Error("VM is not running");
   const r = await vm.exec("sh", ["-c", cmd], { user: "root" });
@@ -6236,6 +6501,7 @@ const vmFileOps = {
       }
 
       if (syncOpfs && !abs.startsWith("/mnt/local") && myGen === bootGen) {
+        maybeCheckStoragePressureBeforeSync();
         workspaceDbInstance?.scheduleSyncToOpfs([cleanRel]);
       }
       return { ok: true, path: cleanRel, bytes: bytes.byteLength };
@@ -6291,6 +6557,7 @@ const vmFileOps = {
     if (isMixConfigPath(cleanRel)) {
       showMixDepsBanner(`${cleanRel} changed`);
     }
+    void onRealUserPersistAction();
     return { ok: true, path: cleanRel, totalMs: dt, reloaderMs: compileDt };
   },
 
@@ -6315,6 +6582,7 @@ const vmFileOps = {
     const wb = await getWorkbench();
     await wb.openFile(cleanRel, { focus: true });
     setSaveMetric(`Created ${cleanRel}`, "ok");
+    void onRealUserPersistAction();
     if (isMixConfigPath(cleanRel)) {
       showMixDepsBanner(`${cleanRel} changed`);
     }
@@ -6481,6 +6749,7 @@ const vmFileOps = {
     const wb = await getWorkbench();
     await wb.openFile(candidate, { focus: true });
     setSaveMetric(`Duplicated to ${candidate}`, "ok");
+    void onRealUserPersistAction();
     return { ok: true, path: candidate };
   },
 
@@ -6620,7 +6889,9 @@ const vmFileOps = {
       targetIsLocalMount ||
       (opfsPaths.length === 0 && writtenPaths.length > 0);
     if (opfsPaths.length > 0 && myGen === bootGen) {
+      maybeCheckStoragePressureBeforeSync();
       workspaceDbInstance?.scheduleSyncToOpfs(opfsPaths);
+      void onRealUserPersistAction();
     }
 
     await refreshFileTree({ defaultOpen: null });
@@ -7743,6 +8014,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   const hasValidRawSnapSha = /^[a-f0-9]{64}$/.test(rawSnapShaCandidate);
   const expectedRawSha256 = hasValidRawSnapSha ? rawSnapShaCandidate : null;
   const snapCacheKey = expectedRawSha256 || "";
+  currentActiveSnapFileName = makeSnapCacheFileName(snapPresetCacheId, snapCacheKey);
   const expectedRawBytes =
     typeof activeSnapCfg.rawBytes === "number" && activeSnapCfg.rawBytes > 0
       ? activeSnapCfg.rawBytes
@@ -8599,7 +8871,18 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       ? maybeImportFromUrlOrHash(myGen).catch(() => {})
       : Promise.resolve();
 
-    Promise.allSettled([opfsWorkspaceTask, memTask, importTask]);
+    Promise.allSettled([opfsWorkspaceTask, memTask, importTask]).then(() => {
+      if (myGen !== bootGen || vm !== nextVm) return;
+      const runBootStorageCheck = () => {
+        if (myGen !== bootGen || vm !== nextVm) return;
+        void runStoragePressureSweep({ atBoot: true, keepCurrent: true, targetVm: nextVm });
+      };
+      if (typeof requestIdleCallback === "function") {
+        requestIdleCallback(runBootStorageCheck, { timeout: 4000 });
+      } else {
+        setTimeout(runBootStorageCheck, 2000);
+      }
+    });
 
     // Zero-config baseline: auto-start Expert LSP on 8c-2g (unless user opted out), Off by default on 4c-1g
     const prefKey = `phx_poc_lsp_pref_${presetKey}`;
@@ -8790,12 +9073,14 @@ async function applyProjectTemplate(templateId) {
   try {
     await waitForOpfsWorkspaceReady(myGen);
     if (myGen !== bootGen) return;
+    maybeCheckStoragePressureBeforeSync();
     const wdb = await getWorkspaceDb(myGen, vm);
     if (myGen !== bootGen) return;
     const res = await wdb.applyTemplate(templateId, {
       onOutput: (chunk) => appendStreamingVmLog(chunk),
     });
     if (myGen !== bootGen) return;
+    void onRealUserPersistAction();
     hideMixDepsBanner();
     workbenchInstance?.clearCache();
     await refreshFileTree({ defaultOpen: DEFAULT_ENTRY_FILE });
@@ -10101,6 +10386,7 @@ async function handleSwitchDatabaseEngine(targetEngine) {
     }
     await waitForOpfsWorkspaceReady(myGen);
     if (myGen !== bootGen) return;
+    maybeCheckStoragePressureBeforeSync();
     const wdb = await getWorkspaceDb(myGen, vm);
     if (myGen !== bootGen) return;
     const res = await wdb.switchDatabaseEngine(targetEngine, {
@@ -10109,6 +10395,9 @@ async function handleSwitchDatabaseEngine(targetEngine) {
     });
     flushStreamingVmLog();
     if (myGen !== bootGen) return;
+    if (res?.ok !== false) {
+      void onRealUserPersistAction();
+    }
 
     const skippedDirtyPaths = syncWorkspaceChangedFilesToEditor(res?.changedFiles);
 
@@ -12557,7 +12846,10 @@ async function exportPlaygroundExs() {
   ]);
   const exs = exp.buildPlaygroundExs(src);
   exp.triggerDownload(new Blob([exs], { type: "text/plain;charset=utf-8" }), "repro.exs");
-  addAgentLog("status", "Downloaded single-file PhoenixPlayground repro.exs.");
+  addAgentLog(
+    "status",
+    "Downloaded lib/demo_web/live/home_live.ex only as repro.exs (use Download Full Project (.zip) for multi-file or Ecto apps)."
+  );
 }
 
 async function copyReproLink() {
@@ -12975,6 +13267,7 @@ async function importGitRepository(spec, expectedGen = bootGen) {
     if (myGen !== bootGen || !vm) return;
 
     setSaveMetric(`Writing ${extracted.files.length} files to project ${spec.projectSlug}...`, "pending");
+    maybeCheckStoragePressureBeforeSync();
     const wdb = await getWorkspaceDb(myGen, vm);
     if (myGen !== bootGen || !vm) return;
 
@@ -12986,6 +13279,7 @@ async function importGitRepository(spec, expectedGen = bootGen) {
       isPhoenix: extracted.isPhoenix,
     });
     if (myGen !== bootGen || !vm) return;
+    void onRealUserPersistAction();
 
     workbenchInstance?.clearCache();
     clearCachedDbConfigSnippet();
@@ -14962,6 +15256,13 @@ function getClusterSuite() {
             clusterConsoleInstance?.updateState(st);
             envPanelInstance?.updateState();
             syncClusterPgWithCurrentState(st);
+            const nextCount = Array.isArray(st?.clusters) ? st.clusters.length : 0;
+            if (knownClusterRecordCount >= 0 && nextCount > knownClusterRecordCount) {
+              void onRealUserPersistAction();
+            }
+            if (knownClusterRecordCount >= 0) {
+              knownClusterRecordCount = nextCount;
+            }
           },
           onClusterPgChange: (pgInfo) => void handleClusterPgChange(pgInfo),
           onSlotEnvChange: (slotEnv) => void handleClusterSlotEnvChange(slotEnv),
@@ -14973,6 +15274,9 @@ function getClusterSuite() {
         clusterManagerInstance = manager;
         manager.setVm(vm);
         await manager.init();
+        knownClusterRecordCount = Array.isArray(manager.getState()?.clusters)
+          ? manager.getState().clusters.length
+          : 0;
 
         if (clusterConsoleModal && clusterConsoleRoot) {
           clusterConsoleInstance = consoleMod.createClusterConsole({
@@ -15104,11 +15408,11 @@ exportDropdown = createDropdown($("export-dropdown"), {
     { value: "p2p", label: "Share Live Preview (P2P)", sub: "Live WebRTC link & QR from this tab" },
     { value: "cluster", label: "Cluster Console (PQC)", sub: "Multi-tab Blue/Green, A/B, and node enrollment" },
     { divider: true },
-    { value: "repro", label: "Share Bug Repro Link", sub: "Compressed URL hash, zero server" },
-    { value: "exs", label: "Export Single-File .exs", sub: "PhoenixPlayground runnable script" },
+    { value: "zip", label: "Download Full Project (.zip)", sub: "Complete Mix app, DB migrations, assets & config" },
+    { value: "exs", label: "Export HomeLive Only (.exs)", sub: "Only home_live.ex (use .zip for multi-file or DB apps)" },
+    { value: "repro", label: "Share Bug Repro Link", sub: "LiveView files only in URL hash, zero server" },
     { value: "import", label: "Import Repo or .exs URL", sub: "GitHub, GitLab, or raw .exs Gist" },
     { divider: true },
-    { value: "zip", label: "Download Mix Project (.zip)", sub: "Local dev (Tidewave + LiveDebugger)" },
     { value: "fly", label: "Deploy to Fly.io...", sub: "Graduate out of browser via fly launch" },
   ],
   onChange: (act) => {
@@ -15201,6 +15505,7 @@ async function init() {
   void handleStartupClusterEnrollment();
   renderShortcutsGrid();
   syncStorageBadge();
+  void refreshStorageResilienceUi();
   syncKeyPill();
   renderMachineDbStatus();
 

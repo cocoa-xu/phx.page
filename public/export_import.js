@@ -281,12 +281,24 @@ For SQLite persistence on Fly.io, attach a Fly Volume and set \`DATABASE_PATH\` 
 `;
 
 // ---- Single-file PhoenixPlayground .exs export & URL-hash Repro ----
+function hasProjectLocalReferences(source) {
+  const text = String(source ?? "");
+  const withoutHomeLive = text.replace(/\bDemoWeb\.HomeLive\b/g, "");
+  return /\buse\s+DemoWeb\b|\bDemoWeb\.[A-Z{]|\bDemo\.[A-Z{]/.test(withoutHomeLive);
+}
+
 export function buildPlaygroundExs(liveViewSource) {
-  return `Mix.install([
+  const trimmed = String(liveViewSource ?? "").trim();
+  const warningBanner = hasProjectLocalReferences(trimmed)
+    ? `# Notice that this export contains only lib/demo_web/live/home_live.ex.\n` +
+      `# This LiveView references project-local modules (such as Demo.* or DemoWeb.*).\n` +
+      `# Multi-file or Ecto apps need "Download Full Project (.zip)" from the Share menu to run locally.\n\n`
+    : "";
+  return `${warningBanner}Mix.install([
   {:phoenix_playground, "~> 0.1.9"}
 ])
 
-${liveViewSource.trim()}
+${trimmed}
 
 PhoenixPlayground.start(live: DemoWeb.HomeLive)
 `;

@@ -1307,7 +1307,7 @@ async function verifyExpertLsp(vm) {
       .filter((s) => /^\d+$/.test(s))
   );
 
-  // Read live home_live.ex from VM for exact positions
+  // Read live home_live.ex and tasks.ex from VM for exact positions
   const homeRes = await vm.exec("cat", ["/workspace/app/lib/demo_web/live/home_live.ex"], { user: "root" });
   const homeText = homeRes.stdout || "";
   const homeUri = "file:///workspace/app/lib/demo_web/live/home_live.ex";
@@ -1315,7 +1315,19 @@ async function verifyExpertLsp(vm) {
   const targetLine = lines.findIndex((l) => l.includes("Tasks.list_tasks()"));
   if (targetLine < 0) throw new Error("Could not find Tasks.list_tasks() in home_live.ex");
   const listTasksCol = lines[targetLine].indexOf("list_tasks") + 2;
-  const assignCol = lines[targetLine].indexOf("assign") + 2;
+  const assignLine = lines.findIndex((l) => /\bassign\(/.test(l));
+  if (assignLine < 0) throw new Error("Could not find assign( in home_live.ex");
+  const assignCol = lines[assignLine].search(/\bassign\(/) + 2;
+
+  const tasksRes = await vm.exec("cat", ["/workspace/app/lib/demo/tasks.ex"], { user: "root" });
+  const tasksText =
+    (tasksRes.stdout || "") ||
+    fs.readFileSync(path.join(POC_DIR, "app", "lib", "demo", "tasks.ex"), "utf8");
+  const expectedListTasksLine =
+    tasksText.split("\n").findIndex((l) => /^\s*def\s+list_tasks\b/.test(l)) + 1;
+  if (expectedListTasksLine < 1) {
+    throw new Error("Could not find def list_tasks in app/lib/demo/tasks.ex");
+  }
 
   const tStart = performance.now();
   // Note: unkernel vm.spawn() already calls setsid() so pid==pgid==sid; do NOT wrap in bare `setsid` (which forks & closes stdio).
@@ -1508,7 +1520,7 @@ async function verifyExpertLsp(vm) {
         const tc0 = performance.now();
         const res = await sendReq(
           "textDocument/hover",
-          { textDocument: { uri: homeUri }, position: { line: targetLine, character: assignCol } },
+          { textDocument: { uri: homeUri }, position: { line: assignLine, character: assignCol } },
           15000
         ).catch(() => null);
         const txt = formatHover(res?.contents).trim();
@@ -1547,8 +1559,10 @@ async function verifyExpertLsp(vm) {
         `Expert LSP incomplete: hoverTasks=${!!hoverTasksText}, hoverAssign=${!!hoverAssignText}, def=${JSON.stringify(defTarget)}\nstderr:\n${stderrTail.join("\n")}`
       );
     }
-    if (!defTarget.uri.endsWith("/lib/demo/tasks.ex") || defTarget.line !== 6) {
-      throw new Error(`Expected definition at tasks.ex:6, got ${defTarget.uri}:${defTarget.line}`);
+    if (!defTarget.uri.endsWith("/lib/demo/tasks.ex") || defTarget.line !== expectedListTasksLine) {
+      throw new Error(
+        `Expected definition at tasks.ex line ${expectedListTasksLine}, got ${defTarget.uri} line ${defTarget.line}`
+      );
     }
 
     // Measure memory DURING Expert LSP running
