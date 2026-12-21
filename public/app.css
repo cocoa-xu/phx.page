@@ -8344,6 +8344,15 @@ body.mobile-mode.stage-fullscreen .mobile-tabbar {
   display: none !important;
 }
 
+body.mobile-mode.mobile-kbd-open {
+  position: fixed;
+  top: var(--mobile-vv-top, 0px);
+  left: 0;
+  right: 0;
+  width: 100%;
+  height: var(--mobile-vh, 100dvh);
+}
+
 body.mobile-mode.mobile-kbd-open #mobile-tabbar {
   display: none !important;
 }
@@ -9353,6 +9362,34 @@ body.mobile-mode-split-h .dbv-sql-toolbar .dbv-btn {
 
 body.mobile-mode-split-v .dbv-sidebar {
   max-height: 84px;
+}
+
+body.mobile-mode.mobile-kbd-open .dbv-root[data-mode="sql"] .dbv-sidebar {
+  display: none;
+}
+
+body.mobile-mode.mobile-kbd-open .dbv-root[data-mode="sql"] .dbv-body {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+body.mobile-mode.mobile-kbd-open .dbv-root[data-mode="sql"] .dbv-sql-view {
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+}
+
+body.mobile-mode-split-v.mobile-kbd-open .dbv-sql-code-stage {
+  height: 64px;
+  min-height: 56px;
+  max-height: 76px;
+}
+
+body.mobile-mode-split-v.mobile-kbd-open .dbv-sql-toolbar {
+  padding: 3px 8px;
 }
 
 /* Env Panel Mobile Proportions (all row badges and buttons unified to --m-ctrl-xs 24px) */

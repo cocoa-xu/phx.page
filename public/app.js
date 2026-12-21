@@ -3644,6 +3644,7 @@ function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
       "mobile-kbd-open"
     );
     document.documentElement.style.removeProperty("--mobile-vh");
+    document.documentElement.style.removeProperty("--mobile-vv-top");
     mobileApplyingLayout = true;
     try {
       dock?.setMobileSplit(null);
@@ -3799,6 +3800,7 @@ function handleMobileViewportResize() {
   if (typeof window === "undefined") return;
   const mobileActive = isMobileModeActive();
   const vv = window.visualViewport;
+  const wasKbdOpen = Boolean(document.body?.classList?.contains("mobile-kbd-open"));
   const orientKey = (window.innerWidth || 0) > (window.innerHeight || 0) ? "landscape" : "portrait";
   if (orientKey !== mobileBaselineOrientation) {
     mobileBaselineOrientation = orientKey;
@@ -3815,15 +3817,18 @@ function handleMobileViewportResize() {
     mobileKbdDismissedWhileFocused = false;
   }
   let kbdOpen = false;
+  let pinchZoomed = false;
   if (mobileActive) {
     const coarseTouch = isCoarseTouchDevice();
     const coarseOrCompact = isCompactViewport() || coarseTouch;
     if (vv && Number.isFinite(vv.height) && vv.height > 0) {
       const scale = Number.isFinite(vv.scale) && vv.scale > 0 ? vv.scale : 1;
       const isPinchZoomed = scale > 1.05;
+      pinchZoomed = isPinchZoomed;
       if (isPinchZoomed) {
         // Keep full layout height while the user manually pinch-zooms so panning stays intact.
         document.documentElement.style.removeProperty("--mobile-vh");
+        document.documentElement.style.removeProperty("--mobile-vv-top");
       } else {
         document.documentElement.style.setProperty("--mobile-vh", `${Math.round(vv.height)}px`);
       }
@@ -3850,8 +3855,10 @@ function handleMobileViewportResize() {
         }
       }
       kbdOpen = (isFocusedEditable && coarseTouch && !mobileKbdDismissedWhileFocused) || viewportShrunk;
+      if (isPinchZoomed) kbdOpen = false;
     } else {
       document.documentElement.style.removeProperty("--mobile-vh");
+      document.documentElement.style.removeProperty("--mobile-vv-top");
       if (!isFocusedEditable && (window.innerHeight || 0) > 0) {
         mobileBaselineViewportHeight = window.innerHeight;
       }
@@ -3859,11 +3866,28 @@ function handleMobileViewportResize() {
     }
   } else {
     document.documentElement.style.removeProperty("--mobile-vh");
+    document.documentElement.style.removeProperty("--mobile-vv-top");
     if (!isFocusedEditable && (window.innerHeight || 0) > 0) {
       mobileBaselineViewportHeight = window.innerHeight;
     }
   }
+  if (mobileActive && !pinchZoomed && kbdOpen && vv && Number.isFinite(vv.height) && vv.height > 0) {
+    // --mobile-vh is already synced from vv.height above when not pinch-zoomed.
+    const vvOffsetTop = Number.isFinite(vv.offsetTop) ? Math.max(0, Math.round(vv.offsetTop)) : 0;
+    document.documentElement.style.setProperty("--mobile-vv-top", `${vvOffsetTop}px`);
+  } else {
+    document.documentElement.style.removeProperty("--mobile-vv-top");
+  }
   document.body?.classList?.toggle("mobile-kbd-open", kbdOpen);
+  if (wasKbdOpen && !kbdOpen && !pinchZoomed) {
+    requestAnimationFrame(() => {
+      if (!document.body?.classList?.contains("mobile-kbd-open")) {
+        try {
+          window.scrollTo(0, 0);
+        } catch {}
+      }
+    });
+  }
   scheduleMobileLayoutRefresh();
 }
 

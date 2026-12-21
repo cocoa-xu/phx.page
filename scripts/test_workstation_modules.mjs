@@ -15836,6 +15836,12 @@ await test("25.3 app.js and db_viewer.js gate DB polling on opfsWorkspaceInitSet
       addEventListener(ev, fn) {
         (this.listeners[ev] ||= []).push(fn);
       },
+      removeEventListener(ev, fn) {
+        const list = this.listeners[ev];
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
       closest() {
         return null;
       },
@@ -16299,6 +16305,338 @@ await test("25.5 Unified 12.5px code/SQL/DB/Logs/Env monospace scale, A-/A+ edit
   assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
   assert.equal(forbiddenSink.test(wbSrc), false, "editor_workbench.js must contain zero XSS sinks");
   assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  assert.equal(/[—–·：]/.test(cssSrc), false, "app.css must contain zero banned punctuation");
+  let braceDepth = 0;
+  for (const ch of cssSrc) {
+    if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth -= 1;
+    assert.ok(braceDepth >= 0, "app.css must never have unmatched closing brace");
+  }
+  assert.equal(braceDepth, 0, "app.css braces must remain balanced");
+});
+
+await test("25.6 iOS Safari SQL tab no-autofocus on mobile, visualViewport offsetTop pinning, keyboard-open SQL compaction, and hygiene", async () => {
+  const { createDatabaseViewer } = await import(pathToFileURL(path.join(ROOT, "public/db_viewer.js")).href);
+  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
+
+  // 1. Live createDatabaseViewer mobile SQL behavior without auto-focus and with .dbv-body scroll alignment
+  const mkNode = (tag) => {
+    const cls = new Set();
+    const attrs = new Map();
+    const node = {
+      tagName: tag.toUpperCase(),
+      isConnected: true,
+      children: [],
+      listeners: {},
+      style: {},
+      dataset: {},
+      textContent: "",
+      value: "",
+      disabled: false,
+      className: "",
+      scrollTop: 0,
+      scrollLeft: 0,
+      clientHeight: 160,
+      clientWidth: 320,
+      offsetWidth: 320,
+      focusCalls: 0,
+      _rect: { top: 0, bottom: 160, left: 0, right: 320, width: 320, height: 160 },
+      classList: {
+        add: (...names) => names.forEach((n) => cls.add(n)),
+        remove: (...names) => names.forEach((n) => cls.delete(n)),
+        toggle: (n, f) => {
+          const on = f === undefined ? !cls.has(n) : Boolean(f);
+          if (on) cls.add(n);
+          else cls.delete(n);
+          return on;
+        },
+        contains: (n) => cls.has(n),
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.has(k) ? attrs.get(k) : null;
+      },
+      append(...items) {
+        for (const it of items) {
+          if (it && it.tagName === "#FRAGMENT") this.children.push(...it.children);
+          else if (it !== undefined && it !== null) this.children.push(it);
+        }
+      },
+      replaceChildren(...items) {
+        this.children = [];
+        this.append(...items);
+      },
+      addEventListener(ev, fn) {
+        (this.listeners[ev] ||= []).push(fn);
+      },
+      removeEventListener(ev, fn) {
+        const list = this.listeners[ev];
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatch(ev) {
+        for (const fn of this.listeners[ev] || []) fn({ target: this });
+      },
+      getBoundingClientRect() {
+        return this._rect;
+      },
+      closest() {
+        return null;
+      },
+      focus() {
+        this.focusCalls += 1;
+      },
+    };
+    return node;
+  };
+  const findFirst = (rootNode, pred) => {
+    if (!rootNode) return null;
+    if (pred(rootNode)) return rootNode;
+    for (const c of rootNode.children || []) {
+      const hit = findFirst(c, pred);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevRO = globalThis.ResizeObserver;
+  const prevRAF = globalThis.requestAnimationFrame;
+  const prevCAF = globalThis.cancelAnimationFrame;
+  let coarseMatches = false;
+  let winScrollCalls = 0;
+  const observedTargets = [];
+  let resizeCb = null;
+  let resizeDisconnected = false;
+  let nextRafId = 0;
+  const pendingRafs = new Map();
+  const cancelledRafIds = [];
+  const bodyNode = mkNode("body");
+  globalThis.document = {
+    visibilityState: "visible",
+    body: bodyNode,
+    activeElement: null,
+    createElement: (tag) => mkNode(tag),
+    createElementNS: (_ns, tag) => mkNode(tag),
+    createDocumentFragment: () => mkNode("#FRAGMENT"),
+    createTextNode: (t) => {
+      const n = mkNode("#TEXT");
+      n.textContent = String(t);
+      return n;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = {
+    matchMedia: (q) => ({ matches: q.includes("pointer: coarse") ? coarseMatches : false }),
+    scrollTo: () => {
+      winScrollCalls += 1;
+    },
+  };
+  globalThis.ResizeObserver = class {
+    constructor(cb) {
+      resizeCb = cb;
+    }
+    observe(target) {
+      observedTargets.push(target);
+    }
+    disconnect() {
+      resizeDisconnected = true;
+    }
+  };
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = ++nextRafId;
+    pendingRafs.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => {
+    cancelledRafIds.push(id);
+    pendingRafs.delete(id);
+  };
+
+  try {
+    const mount = mkNode("div");
+    const viewer = createDatabaseViewer(mount, {
+      fetchImpl: async () => ({ ok: false, status: 503, headers: new Headers(), text: async () => "" }),
+    });
+    const sqlTabBtn = findFirst(mount, (n) => n.dataset?.mode === "sql");
+    const dataTabBtn = findFirst(mount, (n) => n.dataset?.mode === "data");
+    const sqlInput = findFirst(mount, (n) => String(n.className).includes("dbv-sql-input"));
+    const sqlCodeStage = findFirst(mount, (n) => String(n.className).includes("dbv-sql-code-stage"));
+    const dbvBody = findFirst(mount, (n) => String(n.className).includes("dbv-body"));
+    const sqlEditorWrap = findFirst(mount, (n) => String(n.className).includes("dbv-sql-editor-wrap"));
+    assert.ok(sqlTabBtn && dataTabBtn && sqlInput && sqlCodeStage && dbvBody && sqlEditorWrap, "DB viewer SQL elements must mount");
+    assert.ok(observedTargets.includes(sqlCodeStage), "sqlStageResizeObserver must observe sqlCodeStage");
+    assert.ok(observedTargets.includes(dbvBody), "sqlStageResizeObserver must observe .dbv-body");
+
+    // 1a. Mobile body.mobile-mode skips sqlInput.focus() on SQL tab tap
+    bodyNode.classList.add("mobile-mode");
+    coarseMatches = false;
+    sqlTabBtn.dispatch("click");
+    assert.equal(viewer.getState().mode, "sql", "Clicking SQL tab must switch to sql mode");
+    assert.equal(sqlInput.focusCalls, 0, "setMode('sql') must NOT auto-focus sqlInput when body.mobile-mode is active");
+
+    // 1b. Coarse-touch pointer skips sqlInput.focus() even without body.mobile-mode
+    dataTabBtn.dispatch("click");
+    bodyNode.classList.remove("mobile-mode");
+    coarseMatches = true;
+    sqlTabBtn.dispatch("click");
+    assert.equal(sqlInput.focusCalls, 0, "setMode('sql') must NOT auto-focus sqlInput on coarse-touch devices");
+
+    // 1c. Desktop fine pointer retains sqlInput.focus() on SQL tab tap
+    dataTabBtn.dispatch("click");
+    coarseMatches = false;
+    sqlTabBtn.dispatch("click");
+    assert.equal(sqlInput.focusCalls, 1, "setMode('sql') must keep auto-focusing sqlInput on desktop");
+
+    // 1d. Focusing sqlInput on mobile scrolls .dbv-body directly without calling window.scrollTo
+    bodyNode.classList.add("mobile-mode");
+    dbvBody.scrollTop = 120;
+    dbvBody.clientHeight = 140;
+    dbvBody._rect = { top: 300, bottom: 440, left: 0, right: 390, width: 390, height: 140 };
+    sqlEditorWrap._rect = { top: 220, bottom: 320, left: 0, right: 390, width: 390, height: 100 };
+    const focusListenersBefore = (sqlInput.listeners.focus || []).length;
+    sqlInput.dispatch("focus");
+    assert.equal(dbvBody.scrollTop, 40, "Focusing sqlInput on mobile must scroll .dbv-body to bring .dbv-sql-editor-wrap into view");
+    assert.equal(winScrollCalls, 0, "Mobile SQL focus scroll adjustment must NEVER call window.scrollTo");
+
+    // 1e. Repeated mobile focus cancels prior pending sqlFocusRaf before scheduling a new frame
+    const firstFocusRafId = nextRafId;
+    sqlInput.dispatch("focus");
+    const secondFocusRafId = nextRafId;
+    assert.ok(secondFocusRafId > firstFocusRafId, "Second mobile focus must schedule a fresh sqlFocusRaf");
+    assert.ok(cancelledRafIds.includes(firstFocusRafId), "Second mobile focus must cancel prior pending sqlFocusRaf");
+
+    // 1f. ResizeObserver on .dbv-body re-aligns .dbv-sql-editor-wrap after keyboard shrinks .dbv-body while sqlInput is active
+    dbvBody.scrollTop = 0;
+    dbvBody.clientHeight = 120;
+    dbvBody._rect = { top: 200, bottom: 320, left: 0, right: 390, width: 390, height: 120 };
+    sqlEditorWrap._rect = { top: 240, bottom: 340, left: 0, right: 390, width: 390, height: 100 };
+    globalThis.document.activeElement = null;
+    resizeCb();
+    assert.equal(dbvBody.scrollTop, 0, "ResizeObserver must not scroll .dbv-body when sqlInput is not active");
+    globalThis.document.activeElement = sqlInput;
+    resizeCb();
+    assert.equal(dbvBody.scrollTop, 20, "ResizeObserver on .dbv-body must scroll .dbv-sql-editor-wrap and toolbar into view when sqlInput is active");
+
+    // 1g. destroy() cancels pending sqlFocusRaf, removes focus listener, and disconnects ResizeObserver
+    viewer.destroy();
+    assert.ok(cancelledRafIds.includes(secondFocusRafId), "destroy() must cancel pending sqlFocusRaf");
+    assert.equal((sqlInput.listeners.focus || []).length, focusListenersBefore - 1, "destroy() must remove handleSqlMobileFocus listener from sqlInput");
+    assert.equal(resizeDisconnected, true, "destroy() must disconnect sqlStageResizeObserver");
+
+    // 1h. destroy() tolerates mock DOM nodes without removeEventListener via optional chaining
+    const mountNoRemove = mkNode("div");
+    const viewerNoRemove = createDatabaseViewer(mountNoRemove, {
+      fetchImpl: async () => ({ ok: false, status: 503, headers: new Headers(), text: async () => "" }),
+    });
+    const sqlInputNoRemove = findFirst(mountNoRemove, (n) => String(n.className).includes("dbv-sql-input"));
+    delete sqlInputNoRemove.removeEventListener;
+    assert.doesNotThrow(() => viewerNoRemove.destroy(), "destroy() must not throw when sqlInput lacks removeEventListener");
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+    if (prevWin === undefined) delete globalThis.window;
+    else globalThis.window = prevWin;
+    if (prevRO === undefined) delete globalThis.ResizeObserver;
+    else globalThis.ResizeObserver = prevRO;
+    if (prevRAF === undefined) delete globalThis.requestAnimationFrame;
+    else globalThis.requestAnimationFrame = prevRAF;
+    if (prevCAF === undefined) delete globalThis.cancelAnimationFrame;
+    else globalThis.cancelAnimationFrame = prevCAF;
+  }
+
+  // 2. db_viewer.js source assertions for ResizeObserver body observation and sqlFocusRaf cleanup
+  assert.ok(dbvSrc.includes("sqlStageResizeObserver.observe(body);"), "db_viewer.js must observe body in sqlStageResizeObserver");
+  assert.match(
+    dbvSrc,
+    /sqlStageResizeObserver = new globalThis\.ResizeObserver\(\(\) => \{[\s\S]{0,360}document\.activeElement === sqlInput[\s\S]{0,120}ensureSqlEditorVisibleInBody\(\);/,
+    "sqlStageResizeObserver callback must call ensureSqlEditorVisibleInBody when sqlInput is active on mobile"
+  );
+  assert.ok(dbvSrc.includes("let sqlFocusRaf = 0;"), "db_viewer.js must track sqlFocusRaf for cleanup");
+  assert.ok(
+    dbvSrc.includes('sqlInput.removeEventListener?.("focus", handleSqlMobileFocus);'),
+    "db_viewer.js destroy() must remove handleSqlMobileFocus with optional chaining"
+  );
+
+  // 3. app.js startup iOS viewport guard, non-redundant --mobile-vh and --mobile-vv-top pinning, keyboard-dismiss scroll reset, and pinch-zoom cleanup
+  assert.ok(appSrc.includes("\napplyIosNoAutozoomViewport();\n"), "app.js must call applyIosNoAutozoomViewport() unconditionally at startup");
+  assert.match(
+    appSrc,
+    /const wasKbdOpen = Boolean\(document\.body\?\.classList\?\.contains\("mobile-kbd-open"\)\);/,
+    "handleMobileViewportResize must track previous mobile-kbd-open state"
+  );
+  assert.match(
+    appSrc,
+    /if \(mobileActive && !pinchZoomed && kbdOpen && vv && Number\.isFinite\(vv\.height\) && vv\.height > 0\)\s*\{[\s\S]{0,220}vv\.offsetTop[\s\S]{0,120}setProperty\("--mobile-vv-top"/,
+    "handleMobileViewportResize must set --mobile-vv-top from visualViewport when keyboard is open and not pinch-zoomed"
+  );
+  const kbdPinBlockMatch = appSrc.match(
+    /if \(mobileActive && !pinchZoomed && kbdOpen && vv && Number\.isFinite\(vv\.height\) && vv\.height > 0\)\s*\{([\s\S]{0,400})\}\s*else\s*\{/
+  );
+  assert.ok(kbdPinBlockMatch, "handleMobileViewportResize must contain the keyboard-open --mobile-vv-top block");
+  assert.equal(
+    kbdPinBlockMatch[1].includes('setProperty("--mobile-vh"'),
+    false,
+    "handleMobileViewportResize must not redundantly double-write --mobile-vh inside the --mobile-vv-top block"
+  );
+  assert.match(
+    appSrc,
+    /if \(isPinchZoomed\)\s*\{[\s\S]{0,160}removeProperty\("--mobile-vh"\);\s*document\.documentElement\.style\.removeProperty\("--mobile-vv-top"\);/,
+    "handleMobileViewportResize must remove both --mobile-vh and --mobile-vv-top on pinch zoom"
+  );
+  assert.match(
+    appSrc,
+    /if \(wasKbdOpen && !kbdOpen && !pinchZoomed\)\s*\{\s*requestAnimationFrame\(\(\) => \{\s*if \(!document\.body\?\.classList\?\.contains\("mobile-kbd-open"\)\) \{\s*try \{\s*window\.scrollTo\(0, 0\);/,
+    "handleMobileViewportResize must reset window scroll cleanly via rAF when mobile keyboard closes"
+  );
+  assert.ok(
+    appSrc.includes('window.visualViewport?.addEventListener("resize", handleMobileViewportResize);') &&
+      appSrc.includes('window.visualViewport?.addEventListener("scroll", handleMobileViewportResize);'),
+    "app.js must listen to both visualViewport resize and scroll"
+  );
+
+  // 4. app.css fixed viewport pinning, hidden SQL sidebar during mobile-kbd-open, and compact split-v SQL stage
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\.mobile-kbd-open\s*\{\s*position:\s*fixed;\s*top:\s*var\(--mobile-vv-top,\s*0px\);\s*left:\s*0;\s*right:\s*0;\s*width:\s*100%;\s*height:\s*var\(--mobile-vh,\s*100dvh\);\s*\}/,
+    "app.css must pin body.mobile-mode.mobile-kbd-open to --mobile-vv-top and --mobile-vh"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\.mobile-kbd-open\s+\.dbv-root\[data-mode="sql"\]\s+\.dbv-sidebar\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide SQL sidebar while mobile keyboard is open"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\.mobile-kbd-open\s+\.dbv-sql-code-stage\s*\{\s*height:\s*64px;\s*min-height:\s*56px;\s*max-height:\s*76px;\s*\}/,
+    "app.css must compact split-v SQL stage to fit above the virtual keyboard"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\.mobile-kbd-open\s+\.dbv-sql-toolbar\s*\{\s*padding:\s*3px 8px;\s*\}/,
+    "app.css must compact split-v SQL toolbar padding while mobile keyboard is open"
+  );
+
+  // 5. dock_layout.js syncPortals stays relative to hostRect (no window.scrollY dependency)
+  assert.equal(/window\.scrollY|scrollY/.test(dockSrc), false, "dock_layout.js must not rely on window.scrollY in syncPortals");
+
+  // 6. Hygiene guards across all touched files
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const [name, src] of [
+    ["db_viewer.js", dbvSrc],
+    ["app.js", appSrc],
+  ]) {
+    assert.equal(forbiddenSink.test(src), false, `${name} must contain zero XSS sinks`);
+  }
+  assert.equal(/[—–·：]/.test(dbvSrc), false, "db_viewer.js must contain zero banned punctuation");
   assert.equal(/[—–·：]/.test(cssSrc), false, "app.css must contain zero banned punctuation");
   let braceDepth = 0;
   for (const ch of cssSrc) {

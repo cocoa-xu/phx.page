@@ -1908,6 +1908,43 @@ export function createDatabaseViewer(
     scheduleSqlScrollSync();
   }
 
+  function isMobileTouchViewport() {
+    const hasMobileMode = Boolean(
+      typeof document !== "undefined" && document.body?.classList?.contains?.("mobile-mode")
+    );
+    if (hasMobileMode) return true;
+    return Boolean(
+      typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(hover: none) and (pointer: coarse)")?.matches
+    );
+  }
+
+  function ensureSqlEditorVisibleInBody() {
+    if (destroyed || state.mode !== "sql") return;
+    if (
+      typeof body.getBoundingClientRect !== "function" ||
+      typeof sqlEditorWrap.getBoundingClientRect !== "function"
+    ) {
+      return;
+    }
+    const bodyRect = body.getBoundingClientRect();
+    const wrapRect = sqlEditorWrap.getBoundingClientRect();
+    if (!bodyRect || !wrapRect || bodyRect.height <= 0 || wrapRect.height <= 0) return;
+    const relTop = wrapRect.top - bodyRect.top + (Number(body.scrollTop) || 0);
+    const relBottom = wrapRect.bottom - bodyRect.top + (Number(body.scrollTop) || 0);
+    if (wrapRect.top < bodyRect.top) {
+      body.scrollTop = Math.max(0, Math.floor(relTop));
+    } else if (wrapRect.bottom > bodyRect.bottom) {
+      const maxTop = Math.max(0, Math.floor(relTop));
+      const target = Math.max(0, Math.ceil(relBottom - (Number(body.clientHeight) || bodyRect.height)));
+      body.scrollTop = Math.min(maxTop, target);
+    }
+    if (typeof sqlView.scrollTop === "number" && sqlView.scrollTop > 0) {
+      sqlView.scrollTop = 0;
+    }
+  }
+
   const isMacSql =
     typeof navigator !== "undefined" &&
     /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
@@ -2594,7 +2631,9 @@ export function createDatabaseViewer(
       }
       syncSqlHighlight();
       renderSqlView();
-      sqlInput.focus();
+      if (!isMobileTouchViewport()) {
+        sqlInput.focus();
+      }
       scheduleSqlScrollSync();
     }
   }
@@ -2846,8 +2885,28 @@ export function createDatabaseViewer(
     syncSqlHighlight();
   });
 
+  let sqlFocusRaf = 0;
+
+  function handleSqlMobileFocus() {
+    if (destroyed || !isMobileTouchViewport()) return;
+    ensureSqlEditorVisibleInBody();
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      if (sqlFocusRaf) {
+        if (typeof globalThis.cancelAnimationFrame === "function") {
+          globalThis.cancelAnimationFrame(sqlFocusRaf);
+        }
+        sqlFocusRaf = 0;
+      }
+      sqlFocusRaf = globalThis.requestAnimationFrame(() => {
+        sqlFocusRaf = 0;
+        if (!destroyed) ensureSqlEditorVisibleInBody();
+      });
+    }
+  }
+
   sqlInput.addEventListener("scroll", syncSqlScroll);
   sqlInput.addEventListener("focus", scheduleSqlScrollSync);
+  sqlInput.addEventListener("focus", handleSqlMobileFocus);
   sqlInput.addEventListener("blur", scheduleSqlScrollSync);
   sqlInput.addEventListener("keyup", syncSqlScroll);
   sqlInput.addEventListener("click", syncSqlScroll);
@@ -2861,9 +2920,17 @@ export function createDatabaseViewer(
       sqlStageResizeObserver = new globalThis.ResizeObserver(() => {
         if (!destroyed && state.mode === "sql") {
           scheduleSqlScrollSync();
+          if (
+            isMobileTouchViewport() &&
+            typeof document !== "undefined" &&
+            document.activeElement === sqlInput
+          ) {
+            ensureSqlEditorVisibleInBody();
+          }
         }
       });
       sqlStageResizeObserver.observe(sqlCodeStage);
+      sqlStageResizeObserver.observe(body);
     } catch {
       sqlStageResizeObserver = null;
     }
@@ -2950,6 +3017,13 @@ export function createDatabaseViewer(
         globalThis.cancelAnimationFrame(sqlScrollSyncRaf);
         sqlScrollSyncRaf = 0;
       }
+      if (sqlFocusRaf) {
+        if (typeof globalThis.cancelAnimationFrame === "function") {
+          globalThis.cancelAnimationFrame(sqlFocusRaf);
+        }
+        sqlFocusRaf = 0;
+      }
+      sqlInput.removeEventListener?.("focus", handleSqlMobileFocus);
       if (sqlStageResizeObserver) {
         try {
           sqlStageResizeObserver.disconnect();
