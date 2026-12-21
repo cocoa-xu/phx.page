@@ -158,6 +158,7 @@ defmodule Demo.BoardState do
   def handle_info({:nodeup, peer_node}, raw) do
     s = maybe_attach_cluster(raw)
     send_sync_hello(peer_node, s)
+    broadcast_local(:tasks_updated)
     {:noreply, s}
   end
 
@@ -166,6 +167,7 @@ defmodule Demo.BoardState do
     prev_tot = total_online(s)
     s2 = %{s | peer_online: Map.delete(s.peer_online, peer_node)}
     if total_online(s2) != prev_tot, do: broadcast_local({:online_updated, total_online(s2)})
+    broadcast_local(:tasks_updated)
     {:noreply, s2}
   end
 

@@ -69,6 +69,7 @@ export const MESH_MSG_BEAM_READY = 0x06;
 const MESH_HEADER_BYTES = 7;
 const PAIR_COOKIE_RE = /^c_[0-9a-f]{64}$/;
 const BEAM_ROLES = new Set(["control", "web", "worker"]);
+const VALID_MESH_ROLES = new Set(["control", "web", "worker", "db"]);
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 export function encodeMeshFrame(msgType, streamId, port = 0, payload = null) {
@@ -139,8 +140,9 @@ export function erlNodeFullName(nodeId) {
   return `${erlNodeShortName(nodeId)}@127.0.0.1`;
 }
 
-export function buildGuestMeshBootstrapElixir(myNodeId) {
+export function buildGuestMeshBootstrapElixir(myNodeId, myRole = "web") {
   const shortName = erlNodeShortName(myNodeId);
+  const safeRole = VALID_MESH_ROLES.has(myRole) ? myRole : "web";
   return `
 Code.compiler_options(ignore_module_conflict: true)
 
@@ -408,6 +410,7 @@ if Process.whereis(Demo.BoardState) != nil and not function_exported?(Demo.Board
       def handle_info({:nodeup, peer_node}, raw) do
         s = maybe_attach_cluster(raw)
         send_sync_hello(peer_node, s)
+        broadcast_local(:tasks_updated)
         {:noreply, s}
       end
 
@@ -416,6 +419,7 @@ if Process.whereis(Demo.BoardState) != nil and not function_exported?(Demo.Board
         prev_tot = total_online(s)
         s2 = %{s | peer_online: Map.delete(s.peer_online, peer_node)}
         if total_online(s2) != prev_tot, do: broadcast_local({:online_updated, total_online(s2)})
+        broadcast_local(:tasks_updated)
         {:noreply, s2}
       end
 
@@ -540,10 +544,106 @@ if Process.whereis(Demo.BoardState) != nil and not function_exported?(Demo.Board
   end
 end
 
+# Upgrade stock single-node Demo.Tasks in-memory (zero disk edits) so SQLite
+# cluster members automatically read/write via the control primary over BEAM RPC
+if Code.ensure_loaded?(Demo.Tasks) and
+     Code.ensure_loaded?(Demo.Tasks.Task) and
+     function_exported?(Demo.Tasks, :list_tasks, 0) and
+     function_exported?(Demo.Tasks, :cycle_status, 1) and
+     not function_exported?(Demo.Tasks, :cluster_aware?, 0) do
+  Code.compile_string(~S"""
+  defmodule Demo.Tasks do
+    import Ecto.Query
+    alias Demo.Repo
+    alias Demo.Tasks.Task
+
+    def cluster_aware?, do: true
+
+    def list_tasks do
+      with_primary(:list_tasks, [], fn ->
+        Task |> order_by([t], desc: t.id) |> Repo.all()
+      end)
+    end
+
+    def create_task(attrs) do
+      with_primary(:create_task, [attrs], fn ->
+        %Task{}
+        |> Task.changeset(attrs)
+        |> Repo.insert()
+      end)
+    end
+
+    def cycle_status(%Task{} = task) do
+      with_primary(:cycle_status, [task], fn ->
+        next =
+          case task.status do
+            "todo" -> "doing"
+            "doing" -> "done"
+            _ -> "todo"
+          end
+        task
+        |> Task.changeset(%{status: next})
+        |> Repo.update()
+      end)
+    end
+
+    def delete_task(%Task{} = task) do
+      with_primary(:delete_task, [task], fn ->
+        Repo.delete(task)
+      end)
+    end
+
+    def get_task(id) do
+      with_primary(:get_task, [id], fn ->
+        Repo.get(Task, id)
+      end)
+    end
+
+    def get_task!(id) do
+      with_primary(:get_task!, [id], fn ->
+        Repo.get!(Task, id)
+      end)
+    end
+
+    defp remote_primary do
+      if Node.alive?() and
+           function_exported?(Repo, :__adapter__, 0) and
+           Repo.__adapter__() == Ecto.Adapters.SQLite3 do
+        primary = :persistent_term.get(:phx_cluster_primary, nil)
+        if is_atom(primary) and primary != nil and primary != node() and primary in Node.list() do
+          primary
+        else
+          nil
+        end
+      else
+        nil
+      end
+    end
+
+    defp with_primary(fun, args, fallback_fn) do
+      case remote_primary() do
+        nil ->
+          fallback_fn.()
+        primary ->
+          case :rpc.call(primary, __MODULE__, fun, args, 5_000) do
+            {:badrpc, {:EXIT, {%Ecto.StaleEntryError{} = err, _stack}}} ->
+              raise err
+            {:badrpc, _reason} ->
+              fallback_fn.()
+            result ->
+              result
+          end
+      end
+    end
+  end
+  """)
+end
+
 unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
   Code.compile_string(~S"""
   defmodule PhxPage.ClusterMesh do
-    def ensure_distributed(short_name) when is_binary(short_name) do
+    def ensure_distributed(short_name, role \\\\ "web")
+        when is_binary(short_name) and is_binary(role) do
       {:ok, _} = PhxPage.VirtualEpmd.ensure_started()
       target = String.to_atom("\#{short_name}@127.0.0.1")
       if Node.alive?() do
@@ -553,6 +653,13 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
         end
       else
         start_net(target)
+      end
+      if role == "control" do
+        :persistent_term.put(:phx_cluster_primary, node())
+      else
+        if :persistent_term.get(:phx_cluster_primary, nil) == node() do
+          :persistent_term.erase(:phx_cluster_primary)
+        end
       end
       if Process.whereis(Demo.BoardState) != nil and function_exported?(Demo.BoardState, :enable_cluster_sync, 0) do
         try do Demo.BoardState.enable_cluster_sync() rescue _ -> :ok end
@@ -575,12 +682,15 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
       :ok
     end
 
-    def prepare_peer(peer_short, local_port, cookie_str)
-        when is_binary(peer_short) and is_integer(local_port) and is_binary(cookie_str) do
+    def prepare_peer(peer_short, local_port, cookie_str, peer_role \\\\ "web")
+        when is_binary(peer_short) and is_integer(local_port) and is_binary(cookie_str) and is_binary(peer_role) do
       {:ok, _} = PhxPage.VirtualEpmd.ensure_started()
       :ok = PhxPage.VirtualEpmd.register_peer(peer_short, local_port)
       peer_atom = String.to_atom("\#{peer_short}@127.0.0.1")
       :erlang.set_cookie(peer_atom, String.to_atom(cookie_str))
+      if peer_role == "control" and :persistent_term.get(:phx_cluster_primary, nil) != node() do
+        :persistent_term.put(:phx_cluster_primary, peer_atom)
+      end
       "MESH_PREPARED:" <> peer_short
     end
 
@@ -593,8 +703,13 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
             Process.sleep(250)
             Node.connect(peer_atom)
         end
-      if res == true and Process.whereis(Demo.BoardState) != nil and function_exported?(Demo.BoardState, :enable_cluster_sync, 0) do
-        try do Demo.BoardState.enable_cluster_sync() rescue _ -> :ok end
+      if res == true do
+        if Process.whereis(Demo.BoardState) != nil and function_exported?(Demo.BoardState, :enable_cluster_sync, 0) do
+          try do Demo.BoardState.enable_cluster_sync() rescue _ -> :ok end
+        end
+        if Process.whereis(Demo.PubSub) != nil do
+          try do Phoenix.PubSub.local_broadcast(Demo.PubSub, "board", :tasks_updated) rescue _ -> :ok end
+        end
       end
       if res == true, do: "MESH_LINKED:" <> peer_short, else: "MESH_PENDING:" <> peer_short
     end
@@ -604,10 +719,16 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
         PhxPage.VirtualEpmd.unregister_peer(peer_short)
       end
       peer_atom = String.to_atom("\#{peer_short}@127.0.0.1")
+      if :persistent_term.get(:phx_cluster_primary, nil) == peer_atom do
+        :persistent_term.erase(:phx_cluster_primary)
+      end
       if Node.alive?() do
         Node.disconnect(peer_atom)
         rand_cookie = :crypto.strong_rand_bytes(16) |> Base.encode16(case: :lower)
         :erlang.set_cookie(peer_atom, String.to_atom("revoked_\#{rand_cookie}"))
+      end
+      if Process.whereis(Demo.PubSub) != nil do
+        try do Phoenix.PubSub.local_broadcast(Demo.PubSub, "board", :tasks_updated) rescue _ -> :ok end
       end
       "MESH_DISCONNECTED:" <> peer_short
     end
@@ -620,7 +741,7 @@ unless Code.ensure_loaded?(PhxPage.ClusterMesh) do
   """)
 end
 
-apply(PhxPage.ClusterMesh, :ensure_distributed, ["${shortName}"])
+apply(PhxPage.ClusterMesh, :ensure_distributed, ["${shortName}", "${safeRole}"])
 `;
 }
 
@@ -1068,7 +1189,7 @@ export function createClusterMesh({
           scheduleBeamBootstrapRetry();
           return false;
         }
-        const code = buildGuestMeshBootstrapElixir(nodeIdSnapshot);
+        const code = buildGuestMeshBootstrapElixir(nodeIdSnapshot, myRole);
         const bootRes = await runElixir(code);
         if (myGen !== meshGen || !active) return false;
         const expectedNode = erlNodeFullName(nodeIdSnapshot);
@@ -1377,10 +1498,12 @@ export function createClusterMesh({
       if (peer.closed || peers.get(peer.nodeId) !== peer) return;
 
       const peerShort = erlNodeShortName(peer.nodeId);
+      const rawPeerRole = peer.session?.peerCert?.role;
+      const safePeerRole = VALID_MESH_ROLES.has(rawPeerRole) ? rawPeerRole : "web";
       await enqueuePeerBeamOp(peer.nodeId, async () => {
         if (peer.closed || peers.get(peer.nodeId) !== peer) return;
         const prepRes = await runElixir(
-          `PhxPage.ClusterMesh.prepare_peer("${peerShort}", ${relayPort}, "${pairCookie}")`
+          `PhxPage.ClusterMesh.prepare_peer("${peerShort}", ${relayPort}, "${pairCookie}", "${safePeerRole}")`
         );
         const prepTxt = extractEvalText(prepRes);
         if (prepTxt.includes("** (")) {

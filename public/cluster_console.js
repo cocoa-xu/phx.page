@@ -290,6 +290,8 @@ export function createClusterConsole({
   topbarBtnEl = null,
   topbarDotEl = null,
   topbarLabelEl = null,
+  getDbInfo = null,
+  onSwitchToPostgres = null,
   onClose = null,
   doc = typeof document !== "undefined" ? document : null,
 } = {}) {
@@ -298,6 +300,7 @@ export function createClusterConsole({
   }
 
   let currentState = manager.getState();
+  let dbInfo = typeof getDbInfo === "function" ? getDbInfo() : null;
   let activeTab = "nodes"; // "nodes" | "traffic" | "keys"
   let showOnboardingKeys = false;
   let showCreateForm = false;
@@ -582,6 +585,28 @@ export function createClusterConsole({
   createActions.appendChild(btnCreateSubmit);
   createSection.appendChild(createActions);
   scrollBody.appendChild(createSection);
+
+  // --- Restrained SQLite -> PostgreSQL 17 recommendation strip ---
+  const dbHintBar = el(doc, "div", "cc-db-hint hidden");
+  const dbHintText = el(
+    doc,
+    "span",
+    "cc-db-hint-text",
+    "Using local SQLite (demo tasks sync via primary). Switch to PostgreSQL 17 for full multi-node database sharing."
+  );
+  const btnSwitchPg17 = el(doc, "button", "btn sm", "Switch to PG 17");
+  btnSwitchPg17.type = "button";
+  btnSwitchPg17.addEventListener("click", () => {
+    if (btnSwitchPg17.disabled) return;
+    if (typeof onSwitchToPostgres === "function") {
+      void Promise.resolve(onSwitchToPostgres()).catch((err) => {
+        setNotice(err?.message || "Failed to switch to PostgreSQL 17", true);
+      });
+    }
+  });
+  dbHintBar.appendChild(dbHintText);
+  dbHintBar.appendChild(btnSwitchPg17);
+  scrollBody.appendChild(dbHintBar);
 
   // ==========================================================================
   // Empty Onboarding State (Shown on Nodes / Traffic when no clusters exist)
@@ -2435,6 +2460,20 @@ export function createClusterConsole({
     // Tab pane visibility
     const showEmpty = !hasCluster && !showOnboardingKeys;
     const showKeys = hasCluster ? activeTab === "keys" : showOnboardingKeys;
+    const liveDb = typeof getDbInfo === "function" ? getDbInfo() : dbInfo;
+    const showSqliteHint = Boolean(
+      liveDb &&
+        liveDb.engine !== "postgres" &&
+        liveDb.canUsePostgres &&
+        typeof onSwitchToPostgres === "function" &&
+        (showEmpty || (hasCluster && activeTab === "nodes"))
+    );
+    dbHintBar.classList.toggle("hidden", !showSqliteHint);
+    if (showSqliteHint) {
+      const switching = Boolean(liveDb.busy);
+      btnSwitchPg17.disabled = switching;
+      btnSwitchPg17.textContent = switching ? "Switching..." : "Switch to PG 17";
+    }
     emptySection.classList.toggle("hidden", !showEmpty);
     nodesTabPane.classList.toggle("hidden", !hasCluster || activeTab !== "nodes");
     trafficTabPane.classList.toggle("hidden", !hasCluster || activeTab !== "traffic");
@@ -2646,7 +2685,17 @@ export function createClusterConsole({
     render();
   }
 
+  function updateDbInfo(nextDbInfo) {
+    dbInfo = nextDbInfo || null;
+    if (isOpen()) {
+      render();
+    }
+  }
+
   function open() {
+    if (typeof getDbInfo === "function") {
+      dbInfo = getDbInfo();
+    }
     modalEl.classList.remove("hidden");
     render();
   }
@@ -2692,6 +2741,7 @@ export function createClusterConsole({
     close,
     isOpen,
     updateState,
+    updateDbInfo,
     switchTab,
     getActiveTab: () => activeTab,
     getRenderCount: () => renderCount,

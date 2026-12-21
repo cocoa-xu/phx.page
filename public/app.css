@@ -6342,6 +6342,31 @@ body.stage-fullscreen .stage-fs-btn:hover {
   background: rgba(167, 139, 250, 0.13);
   color: #c4b5fd;
 }
+.cc-db-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  margin-bottom: 12px;
+}
+.cc-db-hint-text {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+.cc-db-hint .btn {
+  flex-shrink: 0;
+}
+@media (max-width: 600px) {
+  .cc-db-hint {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
 @media (max-width: 600px) {
   .cc-flow-diagram {
     grid-template-columns: 1fr;

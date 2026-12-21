@@ -4271,5 +4271,18 @@ await runTest("19.3 Phase 2 Security Hardening: Root Pinning (Responder & Fail-C
   mB.stop();
 });
 
+await runTest("19.4 SQLite Demo.Tasks cluster RPC bootstrap + restrained PostgreSQL 17 recommendation strip", async () => {
+  const { buildGuestMeshBootstrapElixir } = await import("../public/cluster_mesh.js");
+  const bootCtrl = buildGuestMeshBootstrapElixir("aaaaaaaaaaaaaaaa", "control");
+  assert.ok(bootCtrl.includes("Demo.Tasks"), "Bootstrap must hot-upgrade stock Demo.Tasks");
+  assert.ok(bootCtrl.includes(":phx_cluster_primary"), "Bootstrap must track primary node");
+  assert.ok(bootCtrl.includes(`["n_aaaaaaaaaaaaaaaa", "control"]`), "Bootstrap must pass validated role");
+
+  const consoleSrc = fs.readFileSync(path.join(ROOT, "public/cluster_console.js"), "utf8");
+  assert.equal(/[—–·：]/.test(consoleSrc), false, "cluster_console.js must keep zero banned punctuation");
+  assert.ok(consoleSrc.includes("Switch to PG 17"), "Restrained PG 17 switch CTA must exist");
+  assert.ok(consoleSrc.includes("cc-db-hint"), "SQLite -> PG 17 hint bar must exist");
+});
+
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);
 if (failed > 0) process.exit(1);

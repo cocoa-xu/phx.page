@@ -7200,6 +7200,20 @@ function renderMachineDbStatus(info = lastDbInfo) {
   } else if (!pgVisible) {
     clearCachedDbConfigSnippet();
   }
+  clusterConsoleInstance?.updateDbInfo?.(buildClusterDbInfo());
+}
+
+function buildClusterDbInfo() {
+  const pgRun = Boolean(lastDbInfo.postgresRunning);
+  const pgAvail = Boolean(lastDbInfo.postgresAvailable);
+  const anyBusy =
+    bootGen > 0 && (pgActionInFlightGen === bootGen || dbActionInFlightGen === bootGen);
+  return {
+    engine: lastDbInfo.engine || "sqlite",
+    postgresRunning: pgRun,
+    canUsePostgres: Boolean(pgAvail || pgRun || getPostgresConfig()?.url),
+    busy: anyBusy,
+  };
 }
 
 async function flushDirtyEditorFiles() {
@@ -11414,6 +11428,11 @@ function getClusterSuite() {
             topbarBtnEl: btnClusterConsole,
             topbarDotEl: clusterBtnDot,
             topbarLabelEl: clusterBtnLabel,
+            getDbInfo: buildClusterDbInfo,
+            onSwitchToPostgres: async () => {
+              closeClusterConsoleModal();
+              await handleSwitchDatabaseEngine("postgres");
+            },
           });
           clusterConsoleInstance.updateState(manager.getState());
         }
