@@ -322,10 +322,10 @@ const BASE_CSS = `
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  height: 40px;
-  flex: 0 0 40px;
-  padding: 0 6px 0 8px;
+  gap: 5px;
+  height: 30px;
+  flex: 0 0 30px;
+  padding: 0 5px 0 6px;
   background: var(--bg-1, #0b0b0e);
   border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
   user-select: none;
@@ -335,7 +335,7 @@ const BASE_CSS = `
 .dock-mobile-pane-left {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 0 1 auto;
   overflow: hidden;
@@ -343,15 +343,15 @@ const BASE_CSS = `
 .dock-mobile-pane-picker {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 32px;
-  padding: 0 10px;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
   border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
-  border-radius: 7px;
+  border-radius: 6px;
   background: rgba(255, 255, 255, 0.045);
   color: var(--text-dim, #9c9ca6);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
   min-width: 0;
@@ -396,13 +396,13 @@ const BASE_CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
+  width: 24px;
+  height: 22px;
+  min-width: 24px;
   flex: 0 0 auto;
   padding: 0;
   border: 1px solid var(--border, rgba(255, 255, 255, 0.1));
-  border-radius: 7px;
+  border-radius: 6px;
   background: rgba(255, 255, 255, 0.045);
   color: var(--text-dim, #9c9ca6);
   cursor: pointer;
@@ -437,12 +437,12 @@ const BASE_CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 34px;
-  width: 34px;
-  height: 34px;
+  min-width: 26px;
+  width: 26px;
+  height: 24px;
   padding: 0;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text-dim, #9c9ca6);
   cursor: pointer;
@@ -465,8 +465,8 @@ const BASE_CSS = `
   min-height: 0;
 }
 .dock-mobile-collapsed-vertical {
-  flex: 0 0 40px;
-  height: 40px;
+  flex: 0 0 34px;
+  height: 34px;
   width: 100%;
   flex-direction: row;
   padding: 0 4px 0 8px;
@@ -478,8 +478,8 @@ const BASE_CSS = `
   border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
 }
 .dock-mobile-collapsed-horizontal {
-  flex: 0 0 40px;
-  width: 40px;
+  flex: 0 0 34px;
+  width: 34px;
   height: 100%;
   flex-direction: column;
   padding: 6px 0 4px;
@@ -503,7 +503,7 @@ const BASE_CSS = `
   background: transparent;
   color: inherit;
   font-family: inherit;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   touch-action: manipulation;
@@ -544,7 +544,7 @@ const BASE_CSS = `
 .dock-mobile-collapsed-hint {
   flex: 0 0 auto;
   margin-left: auto;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 400;
   color: var(--text-muted, #666672);
   white-space: nowrap;
@@ -556,16 +556,17 @@ const BASE_CSS = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  flex: 0 0 34px;
-  width: 34px;
-  height: 34px;
-  min-width: 34px;
-  min-height: 34px;
+  flex: 0 0 28px;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
   padding: 0;
   border: none;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text-dim, #9c9ca6);
+  font-size: 12px;
   cursor: pointer;
   touch-action: manipulation;
 }
@@ -576,9 +577,9 @@ const BASE_CSS = `
 }
 .dock-mobile-splitter {
   position: relative;
-  flex: 0 0 24px;
-  min-width: 24px;
-  min-height: 24px;
+  flex: 0 0 16px;
+  min-width: 16px;
+  min-height: 16px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -590,13 +591,13 @@ const BASE_CSS = `
 }
 .dock-mobile-splitter-vertical {
   width: 100%;
-  height: 24px;
+  height: 16px;
   cursor: row-resize;
   border-top: 1px solid var(--border, rgba(255, 255, 255, 0.08));
   border-bottom: 1px solid var(--border, rgba(255, 255, 255, 0.08));
 }
 .dock-mobile-splitter-horizontal {
-  width: 24px;
+  width: 16px;
   height: 100%;
   cursor: col-resize;
   border-left: 1px solid var(--border, rgba(255, 255, 255, 0.08));
@@ -609,12 +610,12 @@ const BASE_CSS = `
   transition: background-color 120ms ease;
 }
 .dock-mobile-splitter-vertical .dock-mobile-splitter-pill {
-  width: 36px;
-  height: 4px;
+  width: 32px;
+  height: 3px;
 }
 .dock-mobile-splitter-horizontal .dock-mobile-splitter-pill {
-  width: 4px;
-  height: 36px;
+  width: 3px;
+  height: 32px;
 }
 .dock-mobile-splitter:hover .dock-mobile-splitter-pill,
 .dock-mobile-splitter:focus-visible .dock-mobile-splitter-pill,
@@ -3951,7 +3952,7 @@ export function createDockLayout({
     newTermBtnEl.className = "dock-mobile-pane-new-term-btn dock-hidden";
     newTermBtnEl.title = "New Terminal";
     newTermBtnEl.setAttribute("aria-label", "New Terminal");
-    newTermBtnEl.appendChild(buildMobilePlusIcon(doc, 15));
+    newTermBtnEl.appendChild(buildMobilePlusIcon(doc, 13));
 
     leftEl.appendChild(pickerBtnEl);
     leftEl.appendChild(filesBtnEl);
@@ -3970,7 +3971,7 @@ export function createDockLayout({
       swapBtnEl.className = "dock-mobile-pane-action-btn dock-mobile-pane-swap-btn";
       swapBtnEl.title = "Swap panes";
       swapBtnEl.setAttribute("aria-label", "Swap panes");
-      swapBtnEl.appendChild(buildMobileSwapIcon(doc, "vertical", 15));
+      swapBtnEl.appendChild(buildMobileSwapIcon(doc, "vertical", 14));
       swapBtnEl.addEventListener("pointerdown", (ev) => {
         ev.stopPropagation();
       });
@@ -3998,7 +3999,7 @@ export function createDockLayout({
     collapseBtnEl.title = "Collapse pane";
     collapseBtnEl.setAttribute("aria-label", "Collapse pane");
     collapseBtnEl.setAttribute("data-mobile-collapse-slot", slot);
-    collapseBtnEl.appendChild(buildMobileChevronIcon(doc, slot === "primary" ? "up" : "down", 15));
+    collapseBtnEl.appendChild(buildMobileChevronIcon(doc, slot === "primary" ? "up" : "down", 14));
     collapseBtnEl.addEventListener("pointerdown", (ev) => {
       ev.stopPropagation();
     });
@@ -4056,7 +4057,7 @@ export function createDockLayout({
     const chevronEl = doc.createElement("span");
     chevronEl.className = "dock-mobile-collapsed-chevron";
     chevronEl.setAttribute("aria-hidden", "true");
-    chevronEl.appendChild(buildMobileChevronIcon(doc, slot === "primary" ? "down" : "up", 15));
+    chevronEl.appendChild(buildMobileChevronIcon(doc, slot === "primary" ? "down" : "up", 14));
 
     const labelEl = doc.createElement("span");
     labelEl.className = "dock-mobile-collapsed-label";
@@ -4089,7 +4090,7 @@ export function createDockLayout({
     closeBtnEl.title = "Close split pane";
     closeBtnEl.setAttribute("aria-label", "Close split pane");
     closeBtnEl.setAttribute("data-mobile-close-split-slot", slot);
-    closeBtnEl.appendChild(buildMobileCloseIcon(doc, 15));
+    closeBtnEl.appendChild(buildMobileCloseIcon(doc, 14));
 
     closeBtnEl.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -4161,7 +4162,7 @@ export function createDockLayout({
     if (bar.swapBtnEl) {
       bar.swapBtnEl.classList.toggle("dock-hidden", !canCollapseOrSwap);
       bar.swapBtnEl.disabled = !canCollapseOrSwap;
-      bar.swapBtnEl.replaceChildren(buildMobileSwapIcon(doc, dir, 15));
+      bar.swapBtnEl.replaceChildren(buildMobileSwapIcon(doc, dir, 14));
     }
 
     const collapseChevronDir =
@@ -4174,7 +4175,7 @@ export function createDockLayout({
           : "down";
     bar.collapseBtnEl.classList.toggle("dock-hidden", !canCollapseOrSwap);
     bar.collapseBtnEl.disabled = !canCollapseOrSwap;
-    bar.collapseBtnEl.replaceChildren(buildMobileChevronIcon(doc, collapseChevronDir, 15));
+    bar.collapseBtnEl.replaceChildren(buildMobileChevronIcon(doc, collapseChevronDir, 14));
   }
 
   function updateMobileCollapsedBar(bar, slot, dir, panelId) {
@@ -4188,7 +4189,7 @@ export function createDockLayout({
         : slot === "primary"
           ? "down"
           : "up";
-    bar.chevronEl.replaceChildren(buildMobileChevronIcon(doc, expandDir, 15));
+    bar.chevronEl.replaceChildren(buildMobileChevronIcon(doc, expandDir, 14));
     bar.labelEl.textContent = label;
     bar.expandBtnEl.setAttribute("aria-label", `Expand ${label} pane`);
     bar.expandBtnEl.title = `Expand ${label} pane`;

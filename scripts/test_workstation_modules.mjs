@@ -12753,12 +12753,32 @@ await test("24.5 prunePendingPanel fires onMaximizeChange(null) when pruning the
   assert.equal(dock.getMaximized(), null);
   assert.equal(maxEvents.at(-1), null, "prunePendingPanel must invoke onMaximizeChange(null) when pruning maximized panel");
 
-  // Also verify full 24px touch target on .dock-mobile-splitter without occluded ::before overhang
+  // Also verify sleek 16px touch target and 3px pill on .dock-mobile-splitter without occluded ::before overhang
   const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
   assert.match(
     dockSrc,
-    /\.dock-mobile-splitter\s*\{[\s\S]{0,160}flex:\s*0 0 24px;[\s\S]{0,120}min-width:\s*24px;[\s\S]{0,120}min-height:\s*24px;/,
-    "dock_layout.js must size .dock-mobile-splitter to a full 24px touch zone"
+    /\.dock-mobile-splitter\s*\{[\s\S]{0,160}flex:\s*0 0 16px;[\s\S]{0,120}min-width:\s*16px;[\s\S]{0,120}min-height:\s*16px;/,
+    "dock_layout.js must size .dock-mobile-splitter to a sleek 16px draggable zone"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-splitter-vertical\s*\{[^}]*height:\s*16px;[^}]*\}/,
+    "dock_layout.js must set vertical .dock-mobile-splitter height to 16px"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-splitter-horizontal\s*\{[^}]*width:\s*16px;[^}]*\}/,
+    "dock_layout.js must set horizontal .dock-mobile-splitter width to 16px"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-splitter-vertical\s+\.dock-mobile-splitter-pill\s*\{[^}]*width:\s*32px;[^}]*height:\s*3px;[^}]*\}/,
+    "dock_layout.js must size vertical splitter pill to 32x3px"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-splitter-horizontal\s+\.dock-mobile-splitter-pill\s*\{[^}]*width:\s*3px;[^}]*height:\s*32px;[^}]*\}/,
+    "dock_layout.js must size horizontal splitter pill to 3x32px"
   );
   assert.equal(dockSrc.includes(".dock-mobile-splitter::before"), false, "Occluded splitter ::before overhang must be removed");
 
@@ -13633,8 +13653,8 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-picker\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*4px;[^}]*font-size:\s*12px;[^}]*height:\s*28px;[^}]*\}/,
-    "app.css must compact split-h .dock-mobile-pane-picker"
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-picker\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*4px;[^}]*font-size:\s*12px;[^}]*height:\s*22px;[^}]*\}/,
+    "app.css must compact split-h .dock-mobile-pane-picker to 22px"
   );
   assert.match(
     cssSrc,
@@ -13643,8 +13663,8 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*padding:\s*0;[^}]*justify-content:\s*center;[^}]*\}/,
-    "app.css must render split-h Files button as a 28px icon pill"
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*24px;[^}]*min-width:\s*24px;[^}]*height:\s*22px;[^}]*padding:\s*0;[^}]*justify-content:\s*center;[^}]*\}/,
+    "app.css must render split-h Files button as a 24x22px icon pill"
   );
   assert.match(
     cssSrc,
@@ -13653,13 +13673,18 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-new-term-btn:not\(\.dock-hidden\),\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-action-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.icon-btn\.sm\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*\}/,
-    "app.css must size split-h pane bar icon actions to 28px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-new-term-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*24px;[^}]*min-width:\s*24px;[^}]*height:\s*22px;[^}]*border-radius:\s*6px;[^}]*\}/,
+    "app.css must size split new terminal button to 24x22px"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.logs-restart-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.key-pill\s*\{[^}]*height:\s*28px;[^}]*padding:\s*0 7px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
-    "app.css must compact split-h restart and key pill controls"
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-action-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.icon-btn\.sm\s*\{[^}]*width:\s*24px;[^}]*min-width:\s*24px;[^}]*height:\s*24px;[^}]*\}/,
+    "app.css must size split-h pane bar icon actions to 24x24px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.logs-restart-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.key-pill\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 7px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
+    "app.css must compact split-h restart and key pill controls to 22px"
   );
 
   // B2 showMobilePanel and terminal helpers default allowSwap to false and assignMobileSplitSlot forwards opts
@@ -13784,31 +13809,102 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
     "dock_layout.js .dock-mobile-collapsed-hint must set flex 0 0 auto"
   );
 
-  // M4 tightened split header heights and unclipped active tab underline
+  // M4 sleek mobile split chrome proportions (16px splitter, 34px collapsed strip, 30px pane bar, 34px split addr-bar, 26px split tabs) while keeping Single mode spacious
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-bar\s*\{[^}]*height:\s*36px;[^}]*flex:\s*0 0 36px;[^}]*\}/,
-    "app.css must tighten mobile pane bar to 36px"
+    /body\.mobile-mode\s+\.dock-mobile-splitter\s*\{[^}]*flex:\s*0 0 16px;[^}]*min-width:\s*16px;[^}]*min-height:\s*16px;[^}]*\}/,
+    "app.css must tighten mobile splitter to 16px"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-vertical\s*\{[^}]*flex:\s*0 0 34px;[^}]*height:\s*34px;[^}]*\}/,
+    "dock_layout.js must tighten vertical collapsed strip to 34px"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-horizontal\s*\{[^}]*flex:\s*0 0 34px;[^}]*width:\s*34px;[^}]*\}/,
+    "dock_layout.js must tighten horizontal collapsed strip to 34px"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-close\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px;[^}]*font-size:\s*12px;[^}]*\}/,
+    "dock_layout.js must size collapsed strip close button to 28x28px with 12px font"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-pane-action-btn\s*\{[^}]*width:\s*30px;[^}]*height:\s*30px;[^}]*\}/,
-    "app.css must size split-v pane action buttons to 30px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-bar\s*\{[^}]*height:\s*30px;[^}]*flex:\s*0 0 30px;[^}]*padding:\s*0 5px 0 6px;[^}]*gap:\s*5px;[^}]*\}/,
+    "app.css must tighten mobile pane bar to 30px"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-leaf\[data-active-kind="file"\]\s+\.dock-leaf-header,\s*body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-leaf\[data-active-kind="terminal"\]\s+\.dock-leaf-header\s*\{[^}]*height:\s*30px;[^}]*flex:\s*0 0 30px;[^}]*\}/,
-    "app.css must tighten split file and terminal leaf headers to 30px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-picker\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 8px;[^}]*gap:\s*5px;[^}]*font-size:\s*12px;[^}]*border-radius:\s*6px;[^}]*\}/,
+    "app.css must size mobile pane picker to 22px"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode-split-v\s+\.preview-addr-bar\s*\{[^}]*min-height:\s*42px;[^}]*padding:\s*4px 8px;[^}]*\}/,
-    "app.css must tighten split-v preview address bar to 42px"
+    /body\.mobile-mode\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 8px;[^}]*border-radius:\s*6px;[^}]*font-size:\s*12px;[^}]*\}/,
+    "app.css must size split Files button to 22px"
   );
   assert.match(
     cssSrc,
-    /body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-tab\s*\{[^}]*height:\s*100%;[^}]*\}/,
-    "app.css must set split .dock-tab height to 100% so active underline is never clipped"
+    /body\.mobile-mode\s+\.dock-mobile-pane-action-btn\s*\{[^}]*min-width:\s*26px;[^}]*width:\s*26px;[^}]*height:\s*24px;[^}]*border-radius:\s*6px;[^}]*\}/,
+    "app.css must size split pane action buttons to 26x24px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.icon-btn\.sm\s*\{[^}]*min-width:\s*26px;[^}]*width:\s*26px;[^}]*height:\s*24px;[^}]*border-radius:\s*6px;[^}]*\}/,
+    "app.css must size split pane tool icon buttons to 26x24px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.logs-restart-btn,\s*body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.key-pill\s*\{[^}]*height:\s*22px;[^}]*padding:\s*0 7px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
+    "app.css must size split pane restart and key pills to 22px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-leaf\[data-active-kind="file"\]\s+\.dock-leaf-header,\s*body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-leaf\[data-active-kind="terminal"\]\s+\.dock-leaf-header\s*\{[^}]*height:\s*26px;[^}]*flex:\s*0 0 26px;[^}]*\}/,
+    "app.css must tighten split file and terminal leaf headers to 26px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-tab\s*\{[^}]*height:\s*100%;[^}]*font-size:\s*12px;[^}]*padding:\s*0 9px;[^}]*\}/,
+    "app.css must set split .dock-tab height to 100% with 12px font so active underline is never clipped"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-addr-bar,\s*body\.mobile-mode-split-h\s+\.preview-addr-bar\s*\{[^}]*height:\s*34px;[^}]*min-height:\s*34px;[^}]*flex:\s*0 0 34px;[^}]*padding:\s*3px 6px;[^}]*gap:\s*4px;[^}]*\}/,
+    "app.css must tighten split preview address bar to 34px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-nav-btn,\s*body\.mobile-mode-split-h\s+\.preview-nav-btn,\s*body\.mobile-mode-split-v\s+\.preview-url-copy-btn,\s*body\.mobile-mode-split-h\s+\.preview-url-copy-btn\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*border-radius:\s*6px;[^}]*\}/,
+    "app.css must size split preview nav and copy buttons to 28x28px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-url-form,\s*body\.mobile-mode-split-h\s+\.preview-url-form\s*\{[^}]*height:\s*28px;[^}]*border-radius:\s*7px;[^}]*\}/,
+    "app.css must size split preview url form to 28px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-url-input,\s*body\.mobile-mode-split-h\s+\.preview-url-input\s*\{[^}]*width:\s*128\.2%;[^}]*height:\s*36px;[^}]*font-size:\s*16px;[^}]*line-height:\s*36px;[^}]*transform:\s*scale\(0\.78\);[^}]*transform-origin:\s*left center;[^}]*\}/,
+    "app.css must keep 16px anti-zoom font scaled to 0.78 on split preview url input"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-share-live-btn,[\s\S]{0,220}body\.mobile-mode-split-h\s+\.preview-share-stop-btn\s*\{[^}]*height:\s*28px;[^}]*font-size:\s*12px;[^}]*\}/,
+    "app.css must size split preview share buttons to 28px with 12px font"
+  );
+  // Single mode remains spacious and unchanged (48px topbar, 48px addr bar, 36px buttons)
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.topbar\s*\{[^}]*height:\s*calc\(48px \+ env\(safe-area-inset-top\)\);[^}]*\}/,
+    "app.css must keep Single mode topbar at 48px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.preview-addr-bar\s*\{[^}]*height:\s*48px;[^}]*min-height:\s*48px;[^}]*flex:\s*0 0 48px;[^}]*\}/,
+    "app.css must keep Single mode preview address bar at 48px"
   );
 
   // L1 live behavioral test proving onActivate fires when collapsed panel swaps directly into expanded slot
