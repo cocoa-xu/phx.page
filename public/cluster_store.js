@@ -559,7 +559,7 @@ function decryptVaultBlob(envelope, passphrase) {
 }
 
 // ----------------------------------------------------------------------------
-// Resilient Encrypted-Blob-Only IndexedDB Persistence Driver (CLAUDE-15)
+// Resilient Encrypted-Blob-Only IndexedDB Persistence Driver
 // ----------------------------------------------------------------------------
 
 function createEncryptedIdbBlobDriver(idbFactory, dbName) {
@@ -732,7 +732,7 @@ export function createClusterStore({
   let knownHasEncryptedBlob = false;
   let lastPersistenceError = null;
 
-  // Serialized atomic mutation queue (CLAUDE-2)
+  // Serialized atomic mutation queue
   let mutationChain = Promise.resolve();
   function enqueueMutation(fn) {
     const next = mutationChain.then(fn, fn);
@@ -834,7 +834,7 @@ export function createClusterStore({
     }
     try {
       await runWithCrossTabVaultLock(async () => {
-        // CLAUDE-DELTA-MEDIUM-2: Read-merge-write under cross-tab Web Lock so two tabs
+        // Read-merge-write under cross-tab Web Lock so two tabs
         // with the encrypted vault unlocked never drop each other's newly created roots/nodes.
         const existingBlob = await encryptedBlobDriver.readPrimaryBlob();
         if (existingBlob && existingBlob.format === CLUSTER_VAULT_BLOB_FORMAT) {

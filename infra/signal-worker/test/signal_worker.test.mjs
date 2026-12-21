@@ -1293,7 +1293,7 @@ test("live revocation kicks connected nodes (1008), triggers viewer cluster-host
   await h.send(ctrlConn.serverWs, { type: "cluster-revocation-update", revocationList: rev1 });
   assert.equal(ctrlConn.serverWs.sent.at(-1).code, "revocation_rejected");
 
-  // CLAUDE-3: Cumulative revocation kicks ONLY revoked nodes; healthy unrevoked sibling nodes with older cert epoch STAY connected!
+  // Cumulative revocation kicks ONLY revoked nodes; healthy unrevoked sibling nodes with older cert epoch STAY connected!
   const unrevokedSibling = fx.createNode({ label: "sibling-worker", role: "worker", variant: "primary", revocationEpoch: 1 });
   const siblingConn = await authClusterNode(h, clusterId, unrevokedSibling, { serveWeb: false });
   assert.equal(siblingConn.serverWs.closed, false);
@@ -1712,7 +1712,7 @@ test("single-use enrollment relay enforces Origin, knock proof, single joiner, s
   assert.equal(postExpiry.serverWs.sent.at(-1).code, "enroll_expired");
   assert.equal(postExpiry.serverWs.closeCode, 1008);
 
-  // 9. CLAUDE-9: Unburned joiner disconnect sends enroll-peer-left to controller so controller resets its pc
+  // 9. Unburned joiner disconnect sends enroll-peer-left to controller so controller resets its pc
   const gen3 = generateEnrollmentSecret();
   const pair3 = computeEnrollKnockPair(gen3.enrollSecret);
   const h3 = createHarness({}, null, { startTime: T0 });
@@ -1849,7 +1849,7 @@ test("HIGH-1 role serveWeb guard, HIGH-5 pipelined auth lock, control-only updat
   assert.equal(afterReset.serverWs.sent.some((m) => m.type === "cluster-node-ready"), true);
 });
 
-test("CLAUDE-4 signed monotonic viewerKeyPolicy, viewerKeyEpoch routing gate, key rotation kick, and CLAUDE-6 readyForWeb", async () => {
+test("signed monotonic viewerKeyPolicy, viewerKeyEpoch routing gate, key rotation kick, and readyForWeb", async () => {
   const T0 = 1_780_000_000_000;
   const fx = makeTestClusterFixture(T0);
   const h = createHarness({}, null, { startTime: T0 });
@@ -1893,7 +1893,7 @@ test("CLAUDE-4 signed monotonic viewerKeyPolicy, viewerKeyEpoch routing gate, ke
   });
   assert.deepEqual(ctrlConn.serverWs.sent.find((m) => m.type === "cluster-node-ready").viewerKeyPolicy, vkp1);
 
-  // CLAUDE-6: Node connects with readyForWeb: false -> NOT routable until cluster-node-state { serveWeb: true }
+  // Node connects with readyForWeb: false -> NOT routable until cluster-node-state { serveWeb: true }
   const webConn = await authClusterNode(h, clusterId, web1, {
     serveWeb: true,
     readyForWeb: false,
@@ -1911,7 +1911,7 @@ test("CLAUDE-4 signed monotonic viewerKeyPolicy, viewerKeyEpoch routing gate, ke
   assert.equal(v1Joined.type, "cluster-joined");
   assert.equal(v1Joined.targetNodeId, web1.nodeId);
 
-  // Compact topology check (CLAUDE-12): routine viewer join topology omits full signed policies
+  // Compact topology check: routine viewer join topology omits full signed policies
   const routineTopo = ctrlConn.serverWs.sent.at(-1);
   assert.equal(routineTopo.type, "cluster-topology");
   assert.equal(routineTopo.viewerKeyEpoch, 1);
@@ -1957,13 +1957,13 @@ test("CLAUDE-4 signed monotonic viewerKeyPolicy, viewerKeyEpoch routing gate, ke
   assert.equal(webConn.serverWs.sent.filter((m) => m.type === "peer-joined").length, peerJoinedCountBefore);
 });
 
-test("MEDIUM-1 DO alarm expired-node eviction, MEDIUM-3 storage fail-closed, CLAUDE-7 per-node viewer cap, CLAUDE-11 skew, and CLAUDE-16 reroute safety", async () => {
+test("DO alarm expired-node eviction, storage fail-closed, per-node viewer cap, clock skew, and reroute safety", async () => {
   const T0 = 1_780_000_000_000;
   const fx = makeTestClusterFixture(T0);
   const clusterId = fx.root.clusterId;
   const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
 
-  // 1. CLAUDE-11: 5 min clock skew tolerance on notBefore and challenge age, zero expiry grace
+  // 1. 5 min clock skew tolerance on notBefore and challenge age, zero expiry grace
   const skewedNode = fx.createNode({ label: "skew-web", role: "web", variant: "blue", issuedAt: T0, ttlMs: 600_000 });
   assert.equal(
     verifyNodeCertificate(skewedNode.cert, { expectedClusterId: clusterId, now: T0 - 250_000 }).ok,
@@ -2018,7 +2018,7 @@ test("MEDIUM-1 DO alarm expired-node eviction, MEDIUM-3 storage fail-closed, CLA
   assert.equal(vOnShort.serverWs.sent.at(-1).type, "cluster-host-failover");
   assert.equal(vOnShort.serverWs.sent.at(-1).remainingWebNodes, 1);
 
-  // 3. CLAUDE-7: MAX_VIEWERS_PER_NODE = 10 skips full node (blue1) and overflows to blue2
+  // 3. MAX_VIEWERS_PER_NODE = 10 skips full node (blue1) and overflows to blue2
   const blue1 = fx.createNode({ label: "blue-1", role: "web", variant: "blue", issuedAt: h.getNow(), ttlMs: 3_600_000 });
   const blue2 = fx.createNode({ label: "blue-2", role: "web", variant: "blue", issuedAt: h.getNow(), ttlMs: 3_600_000 });
   await authClusterNode(h, clusterId, blue1, { serveWeb: true });
@@ -2048,7 +2048,7 @@ test("MEDIUM-1 DO alarm expired-node eviction, MEDIUM-3 storage fail-closed, CLA
   await h.send(v12.serverWs, { type: "cluster-viewer-join", knockToken, requestedVariant: "blue" });
   assert.equal(v12.serverWs.sent.at(-1).targetNodeId, blue2.nodeId);
 
-  // 4. CLAUDE-16: manual-pin reroute does NOT kick viewers on healthy fallback when pinned node is offline,
+  // 4. manual-pin reroute does NOT kick viewers on healthy fallback when pinned node is offline,
   //    and reroute returns early without kicking viewers when 0 healthy web nodes exist.
   const offlinePinId = fx.createNode({ label: "offline-pin", role: "web", variant: "blue", issuedAt: h.getNow() }).nodeId;
   const offlinePinPolicy = signRoutingPolicy(fx.rootSec, fx.rootPub, {
@@ -2062,7 +2062,7 @@ test("MEDIUM-1 DO alarm expired-node eviction, MEDIUM-3 storage fail-closed, CLA
   await h.send(ctrlConn.serverWs, { type: "cluster-reroute-viewers" });
   assert.equal(v12.serverWs.closed, false, "Healthy viewer must NOT be kicked when manual-pin target is offline");
 
-  // CLAUDE-16: sticky=false uses fresh random seed in selectRouteTarget
+  // sticky=false uses fresh random seed in selectRouteTarget
   const nonStickyPolicy = {
     mode: "ab-weighted",
     clusterId,

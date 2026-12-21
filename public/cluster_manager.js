@@ -490,14 +490,14 @@ function defaultShareOrigin() {
   if (typeof window !== "undefined" && window.location?.origin) {
     return window.location.origin.replace(/\/+$/, "");
   }
-  return "https://live-staging.phx.page";
+  return "https://live.phx.page";
 }
 
 function defaultIdeOrigin() {
   if (typeof window !== "undefined" && window.location?.origin) {
     return window.location.origin.replace(/\/+$/, "");
   }
-  return "https://staging.phx.page";
+  return "https://phx.page";
 }
 
 function validateLabelOrFallback(label, fallback) {
@@ -1273,7 +1273,7 @@ export function createClusterManager({
     const nodeIdentity = generateNodeIdentity(now);
     const nodePubBytes = base64UrlToBytes(nodeIdentity.nodePubKeyB64);
 
-    // Backdate notBefore by 5 min to tolerate clock skew across devices (CLAUDE-11)
+    // Backdate notBefore by 5 min to tolerate clock skew across devices
     const nodeCert = signNodeCertificate(rootSecBytes, rootPubBytes, {
       clusterId: root.clusterId,
       nodePubKeyBytes: nodePubBytes,
@@ -1466,7 +1466,7 @@ export function createClusterManager({
     clearClusterTimers();
     clusterReconnectAttempt = 0;
 
-    // Cancel any pending connectCluster() promise so callers never hang (CLAUDE-14)
+    // Cancel any pending connectCluster() promise so callers never hang
     const cancelPending = pendingConnectReject;
     pendingConnectReject = null;
 
@@ -1509,7 +1509,7 @@ export function createClusterManager({
     const cached = cachedClusters.find((c) => c.clusterId === clusterId);
     const cachedEpoch = cached?.routingPolicy?.payload?.policyEpoch || 0;
     const incomingEpoch = incomingPolicy.payload.policyEpoch;
-    // Fast-path skip without ML-DSA-87 verify or store write when epoch has not strictly increased (CLAUDE-12)
+    // Fast-path skip without ML-DSA-87 verify or store write when epoch has not strictly increased
     if (!Number.isSafeInteger(incomingEpoch) || incomingEpoch <= cachedEpoch) {
       return;
     }
@@ -1537,7 +1537,7 @@ export function createClusterManager({
     const cached = cachedClusters.find((c) => c.clusterId === clusterId);
     const cachedEpoch = cached?.revocationList?.payload?.epoch || 0;
     const incomingEpoch = incomingRevList.payload.epoch;
-    // Fast-path skip without ML-DSA-87 verify or store write when epoch has not strictly increased (MEDIUM-2 / CLAUDE-12)
+    // Fast-path skip without ML-DSA-87 verify or store write when epoch has not strictly increased
     if (!Number.isSafeInteger(incomingEpoch) || incomingEpoch <= cachedEpoch) {
       return null;
     }
@@ -1648,7 +1648,7 @@ export function createClusterManager({
       throw new Error("Cluster connection cancelled");
     }
 
-    // Acquire per-node Web Lock so two tabs cannot battle over the same nodeId (CLAUDE-1)
+    // Acquire per-node Web Lock so two tabs cannot battle over the same nodeId
     const lockAcquired = await acquireNodeLock(clusterId, record.nodeIdentity.nodeId);
     if (myAttemptSeq !== clusterConnectAttemptSeq) {
       releaseActiveNodeLock();
@@ -1905,7 +1905,7 @@ export function createClusterManager({
               liveNodes = msg.nodes;
             }
 
-            // CLAUDE-6: Start/re-bind P2pHost SYNCHRONOUSLY before ANY await so early
+            // Start/re-bind P2pHost SYNCHRONOUSLY before ANY await so early
             // peer-joined frames arriving in the very next microtask are NEVER dropped!
             const cachedRec = cachedClusters.find((c) => c.clusterId === clusterId) || record;
             const nodeRole = cachedRec?.nodeCert?.payload?.role || "web";
@@ -2015,7 +2015,7 @@ export function createClusterManager({
             if (Array.isArray(msg.nodes)) {
               liveNodes = msg.nodes;
             }
-            // MEDIUM-2 + CLAUDE-12: ignore unsigned msg.revocationEpoch; verify signed objects only when epoch strictly increases
+            // Ignore unsigned msg.revocationEpoch; verify signed objects only when epoch strictly increases
             if (msg.routingPolicy) {
               await applyIncomingPolicyIfNewer(clusterId, msg.routingPolicy);
               if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
@@ -2070,7 +2070,7 @@ export function createClusterManager({
             const errMsg = String(msg.message || code || "Cluster signaling error");
             lastError = errMsg;
             log(`[cluster] Signaling error (${errMsg})`);
-            // CLAUDE-1: node_replaced is final (no 2s reconnect ping-pong loop!)
+            // node_replaced is final (no 2s reconnect ping-pong loop!)
             if (
               code === "node_replaced" ||
               code === "node_revoked" ||
@@ -2296,7 +2296,7 @@ export function createClusterManager({
     }
     await requireControllerRecord(clusterId);
 
-    // CLAUDE-3: Increment revocationList.epoch and append nodeId to cumulative
+    // Increment revocationList.epoch and append nodeId to cumulative
     // revokedNodeIds WITHOUT wiping healthy member nodes or disrupting active viewers.
     let signedRevList = null;
     await vault.updateCluster(clusterId, (cur) => {
@@ -2688,7 +2688,7 @@ export function createClusterManager({
                 }
                 const payload = inv.channel.decryptJson(packet.bytes);
 
-                // CLAUDE-8: Receive encrypted delivery acknowledgement from joiner
+                // Receive encrypted delivery acknowledgement from joiner
                 if (inv.status === "approving") {
                   if (payload?.t === "enroll_ack" && payload.ok === true) {
                     inv.ackReceived = true;
@@ -2844,7 +2844,7 @@ export function createClusterManager({
           return;
         }
 
-        // CLAUDE-9: Reset peer state cleanly on enroll-peer-left so retrying joiner succeeds
+        // Reset peer state cleanly on enroll-peer-left so retrying joiner succeeds
         if (msg.type === "enroll-peer-left") {
           if (inv.status === "handshaking" || inv.status === "awaiting_approval") {
             log(`[cluster] Enrollment joiner disconnected (${enrollId}); resetting invite for retry`);
@@ -2895,7 +2895,7 @@ export function createClusterManager({
         }
       };
 
-      // CLAUDE-9: Clean up dead invite when signaling WS errors/closes after enroll-ready
+      // Clean up dead invite when signaling WS errors/closes after enroll-ready
       ws.onerror = () => {
         if (!settled) {
           clearTimeout(openTimeout);
@@ -2972,7 +2972,7 @@ export function createClusterManager({
     }));
     cachedClusters = await vault.listClusters();
 
-    // Prepare CLAUDE-8 delivery ack promise BEFORE sending enroll_cert
+    // Prepare delivery ack promise BEFORE sending enroll_cert
     const ackPromise = new Promise((resolve) => {
       if (inv.ackReceived) {
         resolve(true);
@@ -3003,7 +3003,7 @@ export function createClusterManager({
     });
     await inv.framer.sendAead(encPayload);
 
-    // CLAUDE-8: Wait for joiner's encrypted enroll_ack AND DataChannel drain before burn & teardown
+    // Wait for joiner's encrypted enroll_ack AND DataChannel drain before burn & teardown
     await ackPromise;
     await waitForDcDrain(inv.dc, 1000);
 
@@ -3276,7 +3276,7 @@ export function createClusterManager({
                     }
                   }
 
-                  // CLAUDE-8: Acknowledge delivery over encrypted PqcAeadChannel before tearing down.
+                  // Acknowledge delivery over encrypted PqcAeadChannel before tearing down.
                   // Detach error/close handlers first so remote pc.close() after receiving enroll_ack
                   // cannot trigger Chrome's SCTP User-Initiated Abort RTCErrorEvent mid-drain.
                   dc.onerror = null;
@@ -3392,7 +3392,7 @@ export function createClusterManager({
         }
       };
 
-      // CLAUDE-9: Guard ws.onerror once PQC session is up so signaling blips never kill enrollment
+      // Guard ws.onerror once PQC session is up so signaling blips never kill enrollment
       ws.onerror = () => {
         if (settled || session) return;
         fail(new Error("Failed to connect to enrollment signaling"));

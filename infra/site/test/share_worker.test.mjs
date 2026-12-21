@@ -692,7 +692,7 @@ test("BLOCKER-1 sw.js isShareShellPath enables /c/<clusterId> host bridging and 
   assert.match(swSource, /isShareShellPath\s*\(\s*safePathname\s*,\s*\{\s*failClosed:\s*true\s*\}\s*\)/);
 });
 
-test("CLAUDE-5/7 & MEDIUM-3 share_viewer.js supports host-offline backoff recovery, approval-denied failover, background WS reattach, and immediate key-rotation teardown", async () => {
+test("share_viewer.js supports host-offline backoff recovery, approval-denied failover, background WS reattach, and immediate key-rotation teardown", async () => {
   const VALID_CLUSTER_ID = "abcdef234567abcdef234567ab";
   const VIEWER_KEY = "cluster_viewer_secret_key_0123456789abcdef";
   const NODE_A = "aaaa222233334444";

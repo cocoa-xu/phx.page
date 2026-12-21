@@ -1375,7 +1375,7 @@ await runTest("11.1 Cross-verification parity between public/cluster_crypto.js a
   assert.equal(workerVerify.verifyChallenge(challSig, controlPubBytes, { ...chall, now: NOW + 300_001 }).ok, false);
   assert.equal(workerVerify.verifyChallenge(challSig, webBluePubBytes, { ...chall, now: NOW + 1000 }).ok, false);
 
-  // Viewer key policy cross-verification parity (CLAUDE-4)
+  // Viewer key policy cross-verification parity
   const parityVkHash = computeClusterViewerKnockHash(clusterRoot.clusterId, clusterRoot.viewerKey);
   const parityVkPol = cryptoCore.signViewerKeyPolicy(rootSecBytes, rootPubBytes, {
     clusterId: clusterRoot.clusterId,
@@ -2133,7 +2133,7 @@ await runTest("15.1 Cluster signaling auth, traffic router mutations, monotonic 
   assert.equal(mgr.toggleDrain(true), true);
   assert.ok(receivedFrames.some((f) => f.type === "cluster-node-state" && f.draining === true));
 
-  // Monotonic node revocation + self-revocation guard (CLAUDE-3: no cluster-wide cert wipe)
+  // Monotonic node revocation + self-revocation guard (no cluster-wide cert wipe)
   await assert.rejects(() => mgr.revokeNode(rec.nodeIdentity.nodeId), /Cannot revoke/i);
   const rev2 = await mgr.revokeNode(peerWebNode.nodeId);
   assert.equal(rev2.payload.epoch, 2);
@@ -2411,10 +2411,10 @@ await runTest("16.2 cluster_console.js mounts safely with zero DOM XSS sinks and
 });
 
 // ============================================================================
-// 17. Cold Red Team & Opus Performance/Correctness Audit Regression Suite
+// 17. Security & Reliability Regression Suite
 // ============================================================================
 
-await runTest("17.1 HIGH-3 and CLAUDE-15 RAM-only default, encrypted-only IDB blob, lock wipe, and transient error recovery", async () => {
+await runTest("17.1 RAM-only default, encrypted-only IDB blob, lock wipe, and transient error recovery", async () => {
   let rawStoredBlob = null;
   let failNextWrite = false;
   const mockBlobDriver = {
@@ -2481,7 +2481,7 @@ await runTest("17.1 HIGH-3 and CLAUDE-15 RAM-only default, encrypted-only IDB bl
   mgr.destroy();
 });
 
-await runTest("17.2 HIGH-4, CLAUDE-1, CLAUDE-2 Multi-tab composite storage, atomic updateCluster, Web Lock contention, and node_replaced", async () => {
+await runTest("17.2 Multi-tab composite storage, atomic updateCluster, Web Lock contention, and node_replaced", async () => {
   // Two tabs sharing the SAME encrypted vault blob with independent sessionStorage pins!
   let sharedBlob = null;
   const makeDriver = () => ({
@@ -2556,7 +2556,7 @@ await runTest("17.2 HIGH-4, CLAUDE-1, CLAUDE-2 Multi-tab composite storage, atom
   const allNodesInVault = await tab1Store.listClusterNodes(ctrlRec.clusterId);
   assert.equal(allNodesInVault.length, 2);
 
-  // CLAUDE-2: Concurrent updateCluster mutations serialize cleanly without lost epochs
+  // Concurrent updateCluster mutations serialize cleanly without lost epochs
   await Promise.all([
     tab1Mgr.setBlueGreen("green"),
     tab1Mgr.setBlueGreen("blue"),
@@ -2565,7 +2565,7 @@ await runTest("17.2 HIGH-4, CLAUDE-1, CLAUDE-2 Multi-tab composite storage, atom
   const afterConcurrent = await tab1Store.getCluster(ctrlRec.clusterId);
   assert.equal(afterConcurrent.routingPolicy.payload.policyEpoch, 4);
 
-  // CLAUDE-1: Web Lock contention blocks second tab for same nodeId, and node_replaced stops reconnects
+  // Web Lock contention blocks second tab for same nodeId, and node_replaced stops reconnects
   const heldLocks = new Set();
   const mockLocks = {
     request(name, opts, cb) {
@@ -2827,7 +2827,7 @@ await runTest("17.3 HIGH-1 and HIGH-2 Least privilege for db/worker nodes, TOCTO
   offlineMgr.destroy();
 });
 
-await runTest("17.4 CLAUDE-9 enroll-peer-left resets controller invite for retrying joiner and post-ready WS close cleans up dead invite", async () => {
+await runTest("17.4 enroll-peer-left resets controller invite for retrying joiner and post-ready WS close cleans up dead invite", async () => {
   const { MockRTCPeerConnection } = createMockRtcEnvironment();
   const { MockEnrollWebSocket, getRoom } = createMockEnrollSignaling();
 
@@ -2882,8 +2882,8 @@ await runTest("17.4 CLAUDE-9 enroll-peer-left resets controller invite for retry
   retryMgr.destroy();
 });
 
-await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-14, CLAUDE-16 Unsigned epoch ignored, early peer-joined, clock skew, cancel connect, routing capacity & non-sticky", async () => {
-  // CLAUDE-4: signViewerKeyPolicy / verifyViewerKeyPolicy + rollback rejection
+await runTest("17.5 Unsigned epoch ignored, early peer-joined, clock skew, cancel connect, routing capacity & non-sticky", async () => {
+  // signViewerKeyPolicy / verifyViewerKeyPolicy + rollback rejection
   const vkHash1 = computeClusterViewerKnockHash(clusterRoot.clusterId, clusterRoot.viewerKey);
   const vkHash2 = computeClusterViewerKnockHash(clusterRoot.clusterId, cryptoCore.bytesToBase64Url(cryptoCore.randomBytes(32)));
   const vkPol1 = cryptoCore.signViewerKeyPolicy(rootSecBytes, rootPubBytes, {
@@ -2917,7 +2917,7 @@ await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-1
   tamperedVk.payload.viewerKnockHash = vkHash1;
   assert.equal(cryptoCore.verifyViewerKeyPolicy(tamperedVk, { expectedClusterId: clusterRoot.clusterId }).ok, false);
 
-  // CLAUDE-11: Default 5-min clock skew tolerance on notBefore, zero grace on expiresAt
+  // Default 5-min clock skew tolerance on notBefore, zero grace on expiresAt
   const futureCert = cryptoCore.signNodeCertificate(rootSecBytes, rootPubBytes, {
     nodePubKeyBytes: webBluePubBytes,
     label: "skew-web",
@@ -2938,7 +2938,7 @@ await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-1
     "Expiry must still have zero grace period"
   );
 
-  // CLAUDE-16: selectRouteTarget skips saturated nodes (>= maxViewersPerNode) and honors sticky: false
+  // selectRouteTarget skips saturated nodes (>= maxViewersPerNode) and honors sticky: false
   const fullBlue = { nodeId: "aaaaaaaaaaaaaaaa", role: "web", variant: "blue", viewerCount: 10 };
   const availGreen = { nodeId: "bbbbbbbbbbbbbbbb", role: "web", variant: "green", viewerCount: 2 };
   const pickedAvail = cryptoCore.selectRouteTarget(policyBlueGreen, [fullBlue, availGreen], {
@@ -2972,7 +2972,7 @@ await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-1
   assert.equal(pickRandBlue.variant, "blue");
   assert.equal(pickRandGreen.variant, "green");
 
-  // MEDIUM-2 + CLAUDE-6 + CLAUDE-14: Unsigned revocationEpoch ignored, early peer-joined handled synchronously, cancel connectCluster rejects
+  // Unsigned revocationEpoch ignored, early peer-joined handled synchronously, cancel connectCluster rejects
   const { MockRTCPeerConnection } = createMockRtcEnvironment();
   let wsRef = null;
   const sentSignals = [];
@@ -3022,7 +3022,7 @@ await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-1
   });
   await mgr.init();
   const rec = await mgr.createCluster({ name: "Skew & Early", variant: "blue", label: "web-blue" });
-  // CLAUDE-11: createCluster backdates notBefore by 5 min
+  // createCluster backdates notBefore by 5 min
   assert.ok(rec.nodeCert.payload.issuedAt - rec.nodeCert.payload.notBefore >= 4 * 60 * 1000);
 
   await mgr.connectCluster(rec.clusterId, { serveWeb: true });
@@ -3031,7 +3031,7 @@ await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-1
   // MEDIUM-2: unsigned MAX_SAFE_INTEGER revocationEpoch was completely ignored
   assert.equal(mgr.getState().revocationEpoch, 1);
 
-  // CLAUDE-6: Early peer-joined immediately produced a WebRTC offer
+  // Early peer-joined immediately produced a WebRTC offer
   assert.ok(
     sentSignals.some((f) => f.type === "signal" && f.target === "v_early_guest" && f.payload?.type === "offer"),
     "P2pHost must start synchronously before awaits so early peer-joined is never dropped"
@@ -3057,7 +3057,7 @@ await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-1
   // Release mgr lock before testing hangMgr on the same nodeId
   mgr.disconnectCluster();
 
-  // CLAUDE-14: Cancelling an in-flight connectCluster rejects immediately both synchronously and mid-socket (never hangs)
+  // Cancelling an in-flight connectCluster rejects immediately both synchronously and mid-socket (never hangs)
   class HangingWs {
     constructor() { this.readyState = 0; }
     send() {}
@@ -3082,7 +3082,7 @@ await runTest("17.5 MEDIUM-2, CLAUDE-4, CLAUDE-6, CLAUDE-11, CLAUDE-12, CLAUDE-1
   hangMgr.destroy();
 });
 
-await runTest("17.6 CLAUDE-13 and app.js HIGH-3 Console skips hidden renders, preserves DOM across unchanged fingerprints, and app.js locks cluster vault on untrusted import", async () => {
+await runTest("17.6 Console skips hidden renders, preserves DOM across unchanged fingerprints, and app.js locks cluster vault on untrusted import", async () => {
   function makeMockDoc() {
     function makeEl(tag, ns = null) {
       const classes = new Set();

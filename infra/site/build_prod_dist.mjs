@@ -134,6 +134,8 @@ const SHARE_BUNDLE_FILES = [
   "terms.html",
   "share_viewer.js",
   "p2p_protocol.js",
+  "cluster_crypto.js",
+  "vendor/pqc_core.min.mjs",
   "sw.js",
   "ws_shim.js",
 ];
@@ -272,7 +274,9 @@ function main() {
     if (!fs.existsSync(src)) {
       throw new Error(`Missing required share viewer file: ${src}`);
     }
-    fs.copyFileSync(src, path.join(shareOutDir, file));
+    const dst = path.join(shareOutDir, file);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
   }
 
   fs.writeFileSync(path.join(shareOutDir, "runtime_config.js"), SHARE_RUNTIME_CONFIG);

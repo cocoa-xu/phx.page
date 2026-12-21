@@ -316,7 +316,7 @@ export function createClusterConsole({
   let lastRenderedShareUrl = null;
   let feedbackTimer = null;
 
-  // CLAUDE-13: Fingerprint-diff trackers & per-action in-flight locks
+  // Fingerprint-diff trackers & per-action in-flight locks
   let lastClusterSelectFp = "";
   let lastPinSelectFp = "";
   let lastPendingApprovalsFp = "";
@@ -2461,7 +2461,7 @@ export function createClusterConsole({
     keyStateBtn.classList.toggle("hidden", !hasCluster && !isVaultLocked);
     tabBar.classList.toggle("hidden", !hasCluster);
 
-    // CLAUDE-13: Fingerprint-diff cluster selector options so open dropdowns stay open
+    // Fingerprint-diff cluster selector options so open dropdowns stay open
     const clusterFp = JSON.stringify({
       activeId: st.activeClusterId || "",
       list: clusters.map((c) => [c.clusterId, c.name, c.isController, c.role]),
@@ -2735,7 +2735,7 @@ export function createClusterConsole({
       stickyCheckbox.disabled = !isController || inFlightActions.has("router-sticky");
       btnApplyAb.disabled = !isController || inFlightActions.has("router-ab");
 
-      // CLAUDE-13: Fingerprint-diff Single Node dropdown options
+      // Fingerprint-diff Single Node dropdown options
       const pinFp = JSON.stringify({
         pinned: pol.pinnedNodeId || "",
         list: trafficWebNodes.map((n) => [
@@ -2782,7 +2782,7 @@ export function createClusterConsole({
   function updateState(nextState) {
     currentState = nextState || manager.getState();
     syncTopbarButton();
-    // CLAUDE-13: Skip full modal DOM rebuild when modal is hidden
+    // Skip full modal DOM rebuild when modal is hidden
     if (!isOpen()) {
       return;
     }
