@@ -159,6 +159,15 @@ function writePref(key, val) {
   }
 }
 
+function removePref(key) {
+  try {
+    window.localStorage.removeItem(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const $ = (id) => document.getElementById(id);
 
 const vmStatusEl = $("vm-status");
@@ -207,6 +216,11 @@ const btnMobileMenuCluster = $("btn-mobile-menu-cluster");
 const btnMobileMenuMachine = $("btn-mobile-menu-machine");
 const btnMobileMenuImport = $("btn-mobile-menu-import");
 const btnMobileMenuShortcuts = $("btn-mobile-menu-shortcuts");
+const mobilePanePickerSheetEl = $("mobile-pane-picker-sheet");
+const mobilePanePickerTitleEl = $("mobile-pane-picker-title");
+const btnMobilePanePickerClose = $("btn-mobile-pane-picker-close");
+const mobilePanePickerListEl = $("mobile-pane-picker-list");
+const btnMobilePanePickerFullscreen = $("btn-mobile-pane-picker-fullscreen");
 
 const dbStatusTextEl = $("db-status-text");
 const mpDbProgressEl = $("mp-db-progress");
@@ -2494,7 +2508,19 @@ const DEFAULT_ENTRY_FILE = "lib/demo_web/live/home_live.ex";
 const DEFAULT_ENTRY_PANEL_ID = `file:${DEFAULT_ENTRY_FILE}`;
 const MOBILE_LAYOUT_STORAGE_KEY = "phx_mobile_layout_mode";
 const MOBILE_SPLIT_RATIO_STORAGE_KEY = "phx_mobile_split_ratio";
+const MOBILE_SPLIT_PRIMARY_STORAGE_KEY = "phx_mobile_split_primary";
+const MOBILE_SPLIT_SECONDARY_STORAGE_KEY = "phx_mobile_split_secondary";
 const VALID_MOBILE_LAYOUT_MODES = new Set(["single", "split-v", "split-h", "desktop"]);
+const VALID_MOBILE_PANEL_KEYS = new Set([
+  "preview",
+  "code",
+  "database",
+  "env",
+  "logs",
+  "debugger",
+  "terminal",
+  "agent",
+]);
 const MOBILE_SECONDARY_PANELS = new Set(["database", "env", "logs", "debugger", "agent"]);
 
 const mobilePhoneMql =
@@ -2510,12 +2536,21 @@ let mobileActiveMode = "desktop";
 let lastNonDesktopMobileMode = "single";
 let mobileSinglePanelId = "preview";
 let mobileSecondaryPanelId = DEFAULT_ENTRY_PANEL_ID;
+let mobileSplitPrimaryKey = null;
+let mobileSplitSecondaryKey = null;
+let mobileSplitPairCustomized = false;
+let mobileSplitPrimaryPanelId = "preview";
+let mobileSplitSecondaryPanelId = DEFAULT_ENTRY_PANEL_ID;
+let mobileSplitFocusedSlot = "primary";
+let mobileSplitCollapsedSlot = null;
 let lastFilePanelId = DEFAULT_ENTRY_PANEL_ID;
 let lastTermPanelId = null;
 let mobileSplitRatio = DEFAULT_MOBILE_SPLIT_RATIO;
 let mobileExplorerOpen = false;
 let mobileToolsSheetOpen = false;
 let mobileMenuSheetOpen = false;
+let mobilePanePickerOpen = false;
+let mobilePanePickerSlot = "primary";
 let mobileApplyingLayout = false;
 
 function clampMobileSplitRatio(val) {
@@ -2546,7 +2581,49 @@ function saveMobileSplitRatio(ratio) {
   writePref(MOBILE_SPLIT_RATIO_STORAGE_KEY, clamped.toFixed(4));
 }
 
+function readSavedMobileSplitPair() {
+  const primary = readPref(MOBILE_SPLIT_PRIMARY_STORAGE_KEY);
+  const secondary = readPref(MOBILE_SPLIT_SECONDARY_STORAGE_KEY);
+  if (
+    VALID_MOBILE_PANEL_KEYS.has(primary) &&
+    VALID_MOBILE_PANEL_KEYS.has(secondary) &&
+    primary !== secondary
+  ) {
+    return { primaryKey: primary, secondaryKey: secondary, customized: true };
+  }
+  return { primaryKey: null, secondaryKey: null, customized: false };
+}
+
+function saveMobileSplitPair(primaryKey, secondaryKey) {
+  if (
+    !VALID_MOBILE_PANEL_KEYS.has(primaryKey) ||
+    !VALID_MOBILE_PANEL_KEYS.has(secondaryKey) ||
+    primaryKey === secondaryKey
+  ) {
+    return;
+  }
+  mobileSplitPrimaryKey = primaryKey;
+  mobileSplitSecondaryKey = secondaryKey;
+  mobileSplitPairCustomized = true;
+  writePref(MOBILE_SPLIT_PRIMARY_STORAGE_KEY, primaryKey);
+  writePref(MOBILE_SPLIT_SECONDARY_STORAGE_KEY, secondaryKey);
+}
+
+function clearSavedMobileSplitPair() {
+  mobileSplitPrimaryKey = null;
+  mobileSplitSecondaryKey = null;
+  mobileSplitPairCustomized = false;
+  removePref(MOBILE_SPLIT_PRIMARY_STORAGE_KEY);
+  removePref(MOBILE_SPLIT_SECONDARY_STORAGE_KEY);
+}
+
 mobileSplitRatio = readSavedMobileSplitRatio();
+{
+  const savedPair = readSavedMobileSplitPair();
+  mobileSplitPrimaryKey = savedPair.primaryKey;
+  mobileSplitSecondaryKey = savedPair.secondaryKey;
+  mobileSplitPairCustomized = savedPair.customized;
+}
 
 function isPhoneViewport() {
   if (mobilePhoneMql) return Boolean(mobilePhoneMql.matches);
@@ -2562,6 +2639,10 @@ function isMobileModeActive() {
   return mobileActiveMode !== "desktop";
 }
 
+function isMobileSplitMode(mode = mobileActiveMode) {
+  return mode === "split-v" || mode === "split-h";
+}
+
 function resolveEffectiveMobileLayoutMode() {
   if (!isCompactViewport()) return "desktop";
   const saved = readSavedMobileLayoutMode();
@@ -2574,9 +2655,37 @@ function resolveEffectiveMobileLayoutMode() {
   return "desktop";
 }
 
+function panelIdToLogicalKey(panelId) {
+  if (typeof panelId !== "string" || !panelId) return null;
+  if (panelId === "preview") return "preview";
+  if (panelId === "code" || panelId.startsWith("file:")) return "code";
+  if (panelId === "terminal" || panelId.startsWith("term:")) return "terminal";
+  if (MOBILE_SECONDARY_PANELS.has(panelId)) return panelId;
+  return null;
+}
+
 function isSecondaryMobilePanel(panelId) {
   if (typeof panelId !== "string" || !panelId) return false;
   return MOBILE_SECONDARY_PANELS.has(panelId) || panelId.startsWith("term:");
+}
+
+function getDefaultMobileSplitKeys(mode) {
+  if (mode === "split-h") {
+    return { primaryKey: "code", secondaryKey: "preview" };
+  }
+  return { primaryKey: "preview", secondaryKey: "code" };
+}
+
+function getEffectiveMobileSplitKeys(mode) {
+  if (
+    mobileSplitPairCustomized &&
+    VALID_MOBILE_PANEL_KEYS.has(mobileSplitPrimaryKey) &&
+    VALID_MOBILE_PANEL_KEYS.has(mobileSplitSecondaryKey) &&
+    mobileSplitPrimaryKey !== mobileSplitSecondaryKey
+  ) {
+    return { primaryKey: mobileSplitPrimaryKey, secondaryKey: mobileSplitSecondaryKey };
+  }
+  return getDefaultMobileSplitKeys(mode);
 }
 
 function syncMobileBackdrop() {
@@ -2584,7 +2693,11 @@ function syncMobileBackdrop() {
   const machineOpenMobile = (isMobileModeActive() || isPhoneViewport()) && isMachinePopoverOpen();
   const menuOpenCompact = isCompactViewport() && mobileMenuSheetOpen;
   const anyOverlay =
-    mobileExplorerOpen || mobileToolsSheetOpen || menuOpenCompact || machineOpenMobile;
+    mobileExplorerOpen ||
+    mobileToolsSheetOpen ||
+    mobilePanePickerOpen ||
+    menuOpenCompact ||
+    machineOpenMobile;
   mobileSheetBackdropEl.classList.toggle("hidden", !anyOverlay);
 }
 
@@ -2593,6 +2706,7 @@ function setMobileExplorerOpen(open) {
   if (next) {
     setMobileToolsSheetOpen(false);
     setMobileMenuSheetOpen(false);
+    setMobilePanePickerOpen(false);
     setMachinePopoverOpen(false);
   }
   mobileExplorerOpen = next;
@@ -2605,6 +2719,7 @@ function setMobileToolsSheetOpen(open) {
   if (next) {
     setMobileExplorerOpen(false);
     setMobileMenuSheetOpen(false);
+    setMobilePanePickerOpen(false);
     setMachinePopoverOpen(false);
     syncMobileToolsSheet();
   }
@@ -2620,6 +2735,7 @@ function setMobileMenuSheetOpen(open) {
   if (next) {
     setMobileExplorerOpen(false);
     setMobileToolsSheetOpen(false);
+    setMobilePanePickerOpen(false);
     setMachinePopoverOpen(false);
     syncMobileLayoutControls();
   }
@@ -2629,13 +2745,80 @@ function setMobileMenuSheetOpen(open) {
   syncMobileBackdrop();
 }
 
+function getMobileSplitSlotTitle(slot, mode = mobileActiveMode) {
+  if (mode === "split-h") {
+    return slot === "secondary" ? "Right pane" : "Left pane";
+  }
+  return slot === "secondary" ? "Bottom pane" : "Top pane";
+}
+
+function syncMobilePanePickerSheet() {
+  if (!mobilePanePickerSheetEl || !mobilePanePickerListEl) return;
+  if (mobilePanePickerTitleEl) {
+    mobilePanePickerTitleEl.textContent = getMobileSplitSlotTitle(mobilePanePickerSlot, mobileActiveMode);
+  }
+  const split = dock?.getMobileSplit?.();
+  const primaryId = split?.primaryPanelId || mobileSplitPrimaryPanelId;
+  const secondaryId = split?.secondaryPanelId || mobileSplitSecondaryPanelId;
+  const currentKey = panelIdToLogicalKey(
+    mobilePanePickerSlot === "secondary" ? secondaryId : primaryId
+  );
+  const otherKey = panelIdToLogicalKey(
+    mobilePanePickerSlot === "secondary" ? primaryId : secondaryId
+  );
+  mobilePanePickerListEl.querySelectorAll(".mobile-pane-picker-item[data-picker-panel]").forEach((btn) => {
+    const key = btn.dataset.pickerPanel;
+    const isActive = key === currentKey;
+    const isSwap = !isActive && key === otherKey;
+    btn.classList.toggle("active", isActive);
+    btn.classList.toggle("is-swap", isSwap);
+    btn.setAttribute("aria-current", isActive ? "true" : "false");
+    const badge = btn.querySelector(".mobile-pane-picker-badge");
+    if (badge) {
+      if (isActive) {
+        badge.textContent = "Active";
+        badge.className = "mobile-pane-picker-badge is-active";
+      } else if (isSwap) {
+        badge.textContent = "Swap";
+        badge.className = "mobile-pane-picker-badge is-swap";
+      } else {
+        badge.textContent = "";
+        badge.className = "mobile-pane-picker-badge hidden";
+      }
+    }
+  });
+}
+
+function setMobilePanePickerOpen(open, slot = null) {
+  const next = Boolean(open) && isMobileSplitMode();
+  if (next) {
+    if (slot === "primary" || slot === "secondary") {
+      mobilePanePickerSlot = slot;
+    }
+    setMobileExplorerOpen(false);
+    setMobileToolsSheetOpen(false);
+    setMobileMenuSheetOpen(false);
+    setMachinePopoverOpen(false);
+    syncMobilePanePickerSheet();
+  }
+  mobilePanePickerOpen = next;
+  mobilePanePickerSheetEl?.classList.toggle("hidden", !next);
+  syncMobileBackdrop();
+}
+
+function hideAllMobileSheets() {
+  mobileToolsSheetEl?.classList.add("hidden");
+  mobileMenuSheetEl?.classList.add("hidden");
+  mobilePanePickerSheetEl?.classList.add("hidden");
+}
+
 function closeMobileSheetsAndDrawer() {
   mobileExplorerOpen = false;
   mobileToolsSheetOpen = false;
   mobileMenuSheetOpen = false;
+  mobilePanePickerOpen = false;
   document.body.classList.remove("mobile-explorer-open");
-  mobileToolsSheetEl?.classList.add("hidden");
-  mobileMenuSheetEl?.classList.add("hidden");
+  hideAllMobileSheets();
   mobileTabMoreBtn?.setAttribute("aria-expanded", "false");
   btnMobileMoreMenu?.setAttribute("aria-expanded", "false");
   syncMobileBackdrop();
@@ -2660,6 +2843,47 @@ function resolveMobileCodePanelId() {
     return lastFilePanelId;
   }
   return null;
+}
+
+function resolveMobileTerminalPanelId() {
+  if (!dock) return lastTermPanelId;
+  if (lastTermPanelId && lastTermPanelId.startsWith("term:") && dock.isPanelOpen(lastTermPanelId)) {
+    return lastTermPanelId;
+  }
+  const openTerms = dock.getDynamicPanelIds("term:");
+  if (openTerms.length > 0) {
+    lastTermPanelId = openTerms[0];
+    return lastTermPanelId;
+  }
+  const pendingTerms = dock
+    .getPendingDynamicPanelIds()
+    .filter((id) => id.startsWith("term:"));
+  if (pendingTerms.length > 0) {
+    lastTermPanelId = pendingTerms[0];
+    return lastTermPanelId;
+  }
+  return null;
+}
+
+function resolveMobilePanelIdForKey(logicalKey, excludePanelId = null) {
+  if (!VALID_MOBILE_PANEL_KEYS.has(logicalKey)) return null;
+  if (logicalKey === "code") {
+    const codeId = resolveMobileCodePanelId();
+    return codeId && codeId !== excludePanelId ? codeId : null;
+  }
+  if (logicalKey === "terminal") {
+    const termId = resolveMobileTerminalPanelId();
+    return termId && termId !== excludePanelId ? termId : null;
+  }
+  return logicalKey !== excludePanelId ? logicalKey : null;
+}
+
+function pickFallbackMobilePanelId(excludePanelId = null) {
+  const candidates = ["preview", "agent", "logs", "database", "env", "debugger"];
+  for (const id of candidates) {
+    if (id !== excludePanelId) return id;
+  }
+  return "agent";
 }
 
 async function ensureMobileCodeFileOpen({ focus = true } = {}) {
@@ -2690,9 +2914,19 @@ function getActiveMobileContentPanelId() {
   }
   const split = dock?.getMobileSplit?.();
   if (split) {
-    return split.primaryPanelId === "preview" ? split.secondaryPanelId : split.primaryPanelId;
+    const activeSlot =
+      split.collapsedSlot === "primary"
+        ? "secondary"
+        : split.collapsedSlot === "secondary"
+          ? "primary"
+          : split.focusedSlot === "secondary"
+            ? "secondary"
+            : "primary";
+    return activeSlot === "secondary" ? split.secondaryPanelId : split.primaryPanelId;
   }
-  return mobileSecondaryPanelId || lastFilePanelId;
+  return mobileSplitFocusedSlot === "secondary"
+    ? mobileSplitSecondaryPanelId || lastFilePanelId
+    : mobileSplitPrimaryPanelId || "preview";
 }
 
 function syncMobileTabBar() {
@@ -2702,13 +2936,12 @@ function syncMobileTabBar() {
   if (!active) return;
 
   const currentId = getActiveMobileContentPanelId();
-  const isSingle = mobileActiveMode === "single";
-  const previewActive = isSingle ? currentId === "preview" : false;
+  const previewActive = currentId === "preview";
   const codeActive = typeof currentId === "string" && currentId.startsWith("file:");
   const moreActive = isSecondaryMobilePanel(currentId);
 
-  mobileTabPreviewBtn?.classList.toggle("active", previewActive || !isSingle);
-  mobileTabPreviewBtn?.setAttribute("aria-pressed", previewActive || !isSingle ? "true" : "false");
+  mobileTabPreviewBtn?.classList.toggle("active", previewActive);
+  mobileTabPreviewBtn?.setAttribute("aria-pressed", previewActive ? "true" : "false");
   mobileTabCodeBtn?.classList.toggle("active", codeActive);
   mobileTabCodeBtn?.setAttribute("aria-pressed", codeActive ? "true" : "false");
   mobileTabMoreBtn?.classList.toggle("active", moreActive || mobileToolsSheetOpen);
@@ -2757,47 +2990,295 @@ function scheduleMobileLayoutRefresh() {
   });
 }
 
-function buildMobileSplitSpec(mode, secondaryId) {
-  if (mode === "split-h") {
-    return {
-      direction: "horizontal",
-      primaryPanelId: secondaryId,
-      secondaryPanelId: "preview",
-      ratio: mobileSplitRatio,
-    };
+function buildMobileSplitSpec(mode, primaryPanelId, secondaryPanelId) {
+  const direction = mode === "split-h" ? "horizontal" : "vertical";
+  const collapsedSlot =
+    mobileSplitCollapsedSlot === "primary" || mobileSplitCollapsedSlot === "secondary"
+      ? mobileSplitCollapsedSlot
+      : null;
+  let focusedSlot = mobileSplitFocusedSlot === "secondary" ? "secondary" : "primary";
+  if (collapsedSlot && focusedSlot === collapsedSlot) {
+    focusedSlot = collapsedSlot === "primary" ? "secondary" : "primary";
   }
   return {
-    direction: "vertical",
-    primaryPanelId: "preview",
-    secondaryPanelId: secondaryId,
+    direction,
+    primaryPanelId,
+    secondaryPanelId,
     ratio: mobileSplitRatio,
+    focusedSlot,
+    collapsedSlot,
   };
 }
 
-function resolveInitialMobileSecondaryPanelId() {
-  if (
-    mobileActiveMode === "single" &&
-    mobileSinglePanelId &&
-    mobileSinglePanelId !== "preview" &&
-    (MOBILE_SECONDARY_PANELS.has(mobileSinglePanelId) ||
-      dock?.isPanelOpen(mobileSinglePanelId))
-  ) {
-    return mobileSinglePanelId;
+function commitMobileSplit(mode, primaryPanelId, secondaryPanelId, { persistPair = false } = {}) {
+  if (!dock || !primaryPanelId || !secondaryPanelId || primaryPanelId === secondaryPanelId) {
+    return null;
   }
-  if (
-    mobileSecondaryPanelId &&
-    mobileSecondaryPanelId !== "preview" &&
-    (MOBILE_SECONDARY_PANELS.has(mobileSecondaryPanelId) ||
-      dock?.isPanelOpen(mobileSecondaryPanelId))
-  ) {
-    return mobileSecondaryPanelId;
+  if (primaryPanelId.startsWith("file:")) lastFilePanelId = primaryPanelId;
+  else if (primaryPanelId.startsWith("term:")) lastTermPanelId = primaryPanelId;
+  if (secondaryPanelId.startsWith("file:")) lastFilePanelId = secondaryPanelId;
+  else if (secondaryPanelId.startsWith("term:")) lastTermPanelId = secondaryPanelId;
+
+  mobileSplitPrimaryPanelId = primaryPanelId;
+  mobileSplitSecondaryPanelId = secondaryPanelId;
+  if (secondaryPanelId !== "preview") {
+    mobileSecondaryPanelId = secondaryPanelId;
+  } else if (primaryPanelId !== "preview") {
+    mobileSecondaryPanelId = primaryPanelId;
   }
-  const openCode = resolveMobileCodePanelId();
-  if (openCode) return openCode;
-  return "agent";
+
+  if (persistPair) {
+    const pKey = panelIdToLogicalKey(primaryPanelId);
+    const sKey = panelIdToLogicalKey(secondaryPanelId);
+    if (pKey && sKey && pKey !== sKey) {
+      saveMobileSplitPair(pKey, sKey);
+    }
+  }
+
+  let applied = null;
+  mobileApplyingLayout = true;
+  try {
+    applied = dock.setMobileSplit(buildMobileSplitSpec(mode, primaryPanelId, secondaryPanelId));
+  } finally {
+    mobileApplyingLayout = false;
+  }
+  if (applied) {
+    mobileSplitPrimaryPanelId = applied.primaryPanelId;
+    mobileSplitSecondaryPanelId = applied.secondaryPanelId;
+    mobileSplitFocusedSlot = applied.focusedSlot === "secondary" ? "secondary" : "primary";
+    mobileSplitCollapsedSlot = applied.collapsedSlot || null;
+    const focusedPanelId =
+      mobileSplitFocusedSlot === "secondary" ? applied.secondaryPanelId : applied.primaryPanelId;
+    blurUnfocusedMobileSplitIframes(focusedPanelId);
+  }
+  syncMobileTabBar();
+  syncMobileToolsSheet();
+  if (mobilePanePickerOpen) {
+    syncMobilePanePickerSheet();
+  }
+  scheduleMobileLayoutRefresh();
+  return applied;
 }
 
-function showMobilePanel(panelId) {
+function assignMobileSplitSlot(
+  slot,
+  panelOrKey,
+  { persistPair = true, expandIfCollapsed = true, allowSwap = true } = {}
+) {
+  if (!dock || !isMobileSplitMode() || !panelOrKey) return false;
+  const targetSlot = slot === "secondary" ? "secondary" : "primary";
+  const otherSlot = targetSlot === "primary" ? "secondary" : "primary";
+  const targetKey = panelIdToLogicalKey(panelOrKey);
+  if (!targetKey) return false;
+
+  const isConcreteDynamic =
+    typeof panelOrKey === "string" &&
+    (panelOrKey.startsWith("file:") || panelOrKey.startsWith("term:"));
+
+  if (targetKey === "code" && !isConcreteDynamic) {
+    const existingCode = resolveMobileCodePanelId();
+    if (!existingCode) {
+      void ensureMobileCodeFileOpen({ focus: false }).then((openedId) => {
+        if (openedId && isMobileSplitMode()) {
+          assignMobileSplitSlot(targetSlot, openedId, { persistPair, expandIfCollapsed, allowSwap });
+        }
+      });
+      return true;
+    }
+    return assignMobileSplitSlot(targetSlot, existingCode, { persistPair, expandIfCollapsed, allowSwap });
+  }
+
+  if (targetKey === "terminal" && !isConcreteDynamic) {
+    const existingTerm = resolveMobileTerminalPanelId();
+    if (!existingTerm) {
+      void openNewTerminalPanel({
+        open: true,
+        focus: true,
+        mobileSplitSlot: targetSlot,
+        allowSwap,
+        persistPair,
+        expandIfCollapsed,
+      }).catch((err) =>
+        logVm(`[terminal] Failed to open terminal (${err.message})`)
+      );
+      return true;
+    }
+    return assignMobileSplitSlot(targetSlot, existingTerm, { persistPair, expandIfCollapsed, allowSwap });
+  }
+
+  const nextPanelId = isConcreteDynamic ? panelOrKey : resolveMobilePanelIdForKey(targetKey);
+  if (!nextPanelId) return false;
+
+  let cur = dock.getMobileSplit();
+  if (!cur) {
+    const defaults = getEffectiveMobileSplitKeys(mobileActiveMode);
+    const pInit = resolveMobilePanelIdForKey(defaults.primaryKey) || pickFallbackMobilePanelId(null);
+    const sInit = resolveMobilePanelIdForKey(defaults.secondaryKey, pInit) || pickFallbackMobilePanelId(pInit);
+    cur = { primaryPanelId: pInit, secondaryPanelId: sInit };
+  }
+
+  const curPrimary = cur.primaryPanelId;
+  const curSecondary = cur.secondaryPanelId;
+  const targetCurId = targetSlot === "primary" ? curPrimary : curSecondary;
+  const otherCurId = otherSlot === "primary" ? curPrimary : curSecondary;
+  const targetCurKey = panelIdToLogicalKey(targetCurId);
+  const otherCurKey = panelIdToLogicalKey(otherCurId);
+
+  let nextPrimary = curPrimary;
+  let nextSecondary = curSecondary;
+  let nextFocus = targetSlot;
+  let shouldPersist = persistPair;
+
+  if (targetKey === targetCurKey) {
+    if (targetSlot === "primary") nextPrimary = nextPanelId;
+    else nextSecondary = nextPanelId;
+    if (expandIfCollapsed && mobileSplitCollapsedSlot === targetSlot) {
+      mobileSplitCollapsedSlot = null;
+    }
+    shouldPersist = false;
+  } else if (targetKey === otherCurKey) {
+    if (allowSwap) {
+      if (targetSlot === "primary") {
+        nextPrimary = nextPanelId;
+        nextSecondary = targetCurId;
+      } else {
+        nextSecondary = nextPanelId;
+        nextPrimary = targetCurId;
+      }
+      if (expandIfCollapsed && mobileSplitCollapsedSlot === targetSlot) {
+        mobileSplitCollapsedSlot = null;
+      }
+    } else {
+      if (otherSlot === "primary") nextPrimary = nextPanelId;
+      else nextSecondary = nextPanelId;
+      nextFocus = otherSlot;
+      if (expandIfCollapsed && mobileSplitCollapsedSlot === otherSlot) {
+        mobileSplitCollapsedSlot = null;
+      }
+      shouldPersist = false;
+    }
+  } else {
+    if (targetSlot === "primary") nextPrimary = nextPanelId;
+    else nextSecondary = nextPanelId;
+    if (expandIfCollapsed && mobileSplitCollapsedSlot === targetSlot) {
+      mobileSplitCollapsedSlot = null;
+    }
+  }
+
+  if (nextPrimary === nextSecondary) {
+    if (targetSlot === "primary") {
+      nextSecondary = pickFallbackMobilePanelId(nextPrimary);
+    } else {
+      nextPrimary = pickFallbackMobilePanelId(nextSecondary);
+    }
+  }
+
+  mobileSplitFocusedSlot = nextFocus;
+  return Boolean(commitMobileSplit(mobileActiveMode, nextPrimary, nextSecondary, { persistPair: shouldPersist }));
+}
+
+function swapMobileSplitPanes() {
+  if (!dock || !isMobileSplitMode() || mobileSplitCollapsedSlot) return false;
+  const cur = dock.getMobileSplit();
+  if (!cur) return false;
+  mobileSplitFocusedSlot = mobileSplitFocusedSlot === "primary" ? "secondary" : "primary";
+  return Boolean(
+    commitMobileSplit(mobileActiveMode, cur.secondaryPanelId, cur.primaryPanelId, { persistPair: true })
+  );
+}
+
+function collapseMobileSplitPane(slot) {
+  if (!dock || !isMobileSplitMode()) return false;
+  if (slot !== "primary" && slot !== "secondary") return false;
+  if (mobileSplitCollapsedSlot !== null) return false;
+  const cur = dock.getMobileSplit();
+  if (!cur) return false;
+  mobileSplitCollapsedSlot = slot;
+  mobileSplitFocusedSlot = slot === "primary" ? "secondary" : "primary";
+  return Boolean(
+    commitMobileSplit(mobileActiveMode, cur.primaryPanelId, cur.secondaryPanelId, { persistPair: false })
+  );
+}
+
+function restoreMobileSplitPane(slot) {
+  if (!dock || !isMobileSplitMode()) return false;
+  const cur = dock.getMobileSplit();
+  if (!cur) return false;
+  mobileSplitCollapsedSlot = null;
+  mobileSplitFocusedSlot = slot === "secondary" ? "secondary" : "primary";
+  return Boolean(
+    commitMobileSplit(mobileActiveMode, cur.primaryPanelId, cur.secondaryPanelId, { persistPair: false })
+  );
+}
+
+function closeMobileSplitPane(slot) {
+  if (!dock || !isMobileSplitMode()) return false;
+  const cur = dock.getMobileSplit();
+  const remainingId =
+    slot === "primary"
+      ? cur?.secondaryPanelId || mobileSplitSecondaryPanelId
+      : cur?.primaryPanelId || mobileSplitPrimaryPanelId;
+  mobileSplitCollapsedSlot = null;
+  mobileSinglePanelId = remainingId || "preview";
+  applyMobileLayoutMode("single", { persist: true });
+  return true;
+}
+
+function focusMobileSplitSlotForPanel(panelId) {
+  if (!dock || !isMobileSplitMode() || !panelId) return;
+  const split = dock.getMobileSplit();
+  if (!split) return;
+  const slot =
+    split.primaryPanelId === panelId
+      ? "primary"
+      : split.secondaryPanelId === panelId
+        ? "secondary"
+        : null;
+  if (!slot || split.collapsedSlot === slot || split.focusedSlot === slot) return;
+  mobileSplitFocusedSlot = slot;
+  blurUnfocusedMobileSplitIframes(panelId);
+  mobileApplyingLayout = true;
+  try {
+    dock.setMobileSplit({ ...split, focusedSlot: slot });
+  } finally {
+    mobileApplyingLayout = false;
+  }
+  syncMobileTabBar();
+  syncMobileToolsSheet();
+}
+
+function blurUnfocusedMobileSplitIframes(focusedPanelId) {
+  try {
+    if (focusedPanelId !== "preview" && document.activeElement === previewFrame) {
+      previewFrame?.blur?.();
+    }
+    if (focusedPanelId !== "debugger" && document.activeElement === debuggerFrame) {
+      debuggerFrame?.blur?.();
+    }
+  } catch {}
+}
+
+function syncMobileSplitFocusFromActiveElement() {
+  if (
+    !isMobileSplitMode() ||
+    document.hidden ||
+    mobilePanePickerOpen ||
+    mobileToolsSheetOpen ||
+    mobileMenuSheetOpen ||
+    mobileExplorerOpen ||
+    isMachinePopoverOpen()
+  ) {
+    return;
+  }
+  const ae = document.activeElement;
+  if (ae === previewFrame) {
+    focusMobileSplitSlotForPanel("preview");
+  } else if (ae === debuggerFrame) {
+    focusMobileSplitSlotForPanel("debugger");
+  }
+}
+
+function showMobilePanel(panelId, opts = {}) {
   if (!dock || !isMobileModeActive() || !panelId) return false;
   if (panelId.startsWith("file:")) {
     lastFilePanelId = panelId;
@@ -2805,37 +3286,32 @@ function showMobilePanel(panelId) {
     lastTermPanelId = panelId;
   }
 
-  mobileApplyingLayout = true;
-  try {
-    if (mobileActiveMode === "single") {
+  if (mobileActiveMode === "single") {
+    mobileApplyingLayout = true;
+    try {
       mobileSinglePanelId = panelId;
       if (panelId !== "preview") {
         mobileSecondaryPanelId = panelId;
       }
       dock.setMaximized(panelId, { transient: true });
-    } else {
-      if (panelId === "preview") {
-        const cur = dock.getMobileSplit();
-        if (!cur) {
-          const sec = resolveInitialMobileSecondaryPanelId();
-          mobileSecondaryPanelId = sec;
-          dock.setMobileSplit(buildMobileSplitSpec(mobileActiveMode, sec));
-        } else {
-          dock.syncPortals();
-        }
-      } else {
-        mobileSecondaryPanelId = panelId;
-        dock.setMobileSplit(buildMobileSplitSpec(mobileActiveMode, panelId));
-      }
+    } finally {
+      mobileApplyingLayout = false;
     }
-  } finally {
-    mobileApplyingLayout = false;
+    syncMobileTabBar();
+    syncMobileToolsSheet();
+    scheduleMobileLayoutRefresh();
+    return true;
   }
 
-  syncMobileTabBar();
-  syncMobileToolsSheet();
-  scheduleMobileLayoutRefresh();
-  return true;
+  const targetSlot =
+    opts.slot === "primary" || opts.slot === "secondary"
+      ? opts.slot
+      : mobileSplitFocusedSlot;
+  return assignMobileSplitSlot(targetSlot, panelId, {
+    persistPair: opts.persistPair !== false,
+    expandIfCollapsed: opts.expandIfCollapsed !== false,
+    allowSwap: Boolean(opts.allowSwap),
+  });
 }
 
 function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
@@ -2852,6 +3328,7 @@ function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
   closeMobileSheetsAndDrawer();
 
   if (mode === "desktop") {
+    mobileSplitCollapsedSlot = null;
     document.body.classList.remove(
       "mobile-mode",
       "mobile-mode-single",
@@ -2885,9 +3362,15 @@ function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
     explorerPane.style.width = "";
   }
 
+  let pendingCodeSlot = null;
+  let pendingCodeFallbackId = null;
+  let pendingTermSlot = null;
+  let pendingTermFallbackId = null;
+
   mobileApplyingLayout = true;
   try {
     if (mode === "single") {
+      mobileSplitCollapsedSlot = null;
       if (prevMode === "desktop" && !mobileSinglePanelId) {
         mobileSinglePanelId = "preview";
       }
@@ -2902,36 +3385,81 @@ function applyMobileLayoutMode(nextMode, { persist = false } = {}) {
       dock?.setMobileSplit(null);
       dock?.setMaximized(target, { transient: true });
     } else {
-      const codeId = resolveMobileCodePanelId();
-      const targetSecondary =
-        prevMode === "single" &&
-        mobileSinglePanelId &&
-        mobileSinglePanelId !== "preview" &&
-        (MOBILE_SECONDARY_PANELS.has(mobileSinglePanelId) ||
-          dock?.isPanelOpen(mobileSinglePanelId))
-          ? mobileSinglePanelId
-          : mobileSecondaryPanelId &&
-              mobileSecondaryPanelId !== "preview" &&
-              (MOBILE_SECONDARY_PANELS.has(mobileSecondaryPanelId) ||
-                dock?.isPanelOpen(mobileSecondaryPanelId))
-            ? mobileSecondaryPanelId
-            : codeId || "agent";
-      mobileSecondaryPanelId = targetSecondary;
-      dock?.setMobileSplit(buildMobileSplitSpec(mode, targetSecondary));
-      if (!codeId && targetSecondary === "agent") {
-        void ensureMobileCodeFileOpen({ focus: false }).then((openedId) => {
-          if (
-            openedId &&
-            (mobileActiveMode === "split-v" || mobileActiveMode === "split-h") &&
-            mobileSecondaryPanelId === "agent"
-          ) {
-            showMobilePanel(openedId);
-          }
-        });
+      if (prevMode !== mode) {
+        mobileSplitCollapsedSlot = null;
+      }
+      const desired = getEffectiveMobileSplitKeys(mode);
+      let primaryId = resolveMobilePanelIdForKey(desired.primaryKey);
+      let secondaryId = resolveMobilePanelIdForKey(desired.secondaryKey, primaryId);
+
+      if (!primaryId) {
+        primaryId = pickFallbackMobilePanelId(secondaryId);
+        if (desired.primaryKey === "code") {
+          pendingCodeSlot = "primary";
+          pendingCodeFallbackId = primaryId;
+        } else if (desired.primaryKey === "terminal") {
+          pendingTermSlot = "primary";
+          pendingTermFallbackId = primaryId;
+        }
+      }
+      if (!secondaryId) {
+        secondaryId = pickFallbackMobilePanelId(primaryId);
+        if (desired.secondaryKey === "code") {
+          pendingCodeSlot = "secondary";
+          pendingCodeFallbackId = secondaryId;
+        } else if (desired.secondaryKey === "terminal") {
+          pendingTermSlot = "secondary";
+          pendingTermFallbackId = secondaryId;
+        }
+      }
+
+      mobileSplitPrimaryPanelId = primaryId;
+      mobileSplitSecondaryPanelId = secondaryId;
+      const applied = dock?.setMobileSplit(buildMobileSplitSpec(mode, primaryId, secondaryId));
+      if (applied) {
+        mobileSplitPrimaryPanelId = applied.primaryPanelId;
+        mobileSplitSecondaryPanelId = applied.secondaryPanelId;
+        mobileSplitFocusedSlot = applied.focusedSlot === "secondary" ? "secondary" : "primary";
+        mobileSplitCollapsedSlot = applied.collapsedSlot || null;
       }
     }
   } finally {
     mobileApplyingLayout = false;
+  }
+
+  if (pendingCodeSlot) {
+    const expectedSlot = pendingCodeSlot;
+    const expectedFallback = pendingCodeFallbackId;
+    void ensureMobileCodeFileOpen({ focus: false }).then((openedId) => {
+      if (!openedId || !isMobileSplitMode()) return;
+      const cur = dock?.getMobileSplit?.();
+      const curSlotId = expectedSlot === "primary" ? cur?.primaryPanelId : cur?.secondaryPanelId;
+      if (curSlotId === expectedFallback) {
+        assignMobileSplitSlot(expectedSlot, openedId, {
+          persistPair: false,
+          expandIfCollapsed: false,
+          allowSwap: false,
+        });
+      }
+    });
+  }
+  if (pendingTermSlot) {
+    const expectedSlot = pendingTermSlot;
+    const expectedFallback = pendingTermFallbackId;
+    void openNewTerminalPanel({ open: true, focus: false })
+      .then((openedId) => {
+        if (!openedId || !isMobileSplitMode()) return;
+        const cur = dock?.getMobileSplit?.();
+        const curSlotId = expectedSlot === "primary" ? cur?.primaryPanelId : cur?.secondaryPanelId;
+        if (curSlotId === expectedFallback) {
+          assignMobileSplitSlot(expectedSlot, openedId, {
+            persistPair: false,
+            expandIfCollapsed: false,
+            allowSwap: false,
+          });
+        }
+      })
+      .catch(() => {});
   }
 
   handleMobileViewportResize();
@@ -3541,18 +4069,45 @@ function allocateTerminalId(preferredId = null) {
   return { panelId: `term:${num}`, num };
 }
 
+function openTerminalInDock(
+  specOrId,
+  {
+    targetLeafId = null,
+    focus = true,
+    mobileSplitSlot = null,
+    allowSwap = false,
+    persistPair = true,
+    expandIfCollapsed = true,
+  } = {}
+) {
+  const panelId = typeof specOrId === "string" ? specOrId : specOrId?.id;
+  mobileApplyingLayout = isMobileModeActive();
+  try {
+    dock.openDynamicPanel(specOrId, { targetLeafId, preferredGroupKind: "terminal", focus });
+  } finally {
+    mobileApplyingLayout = false;
+  }
+  if (panelId && isMobileModeActive() && (focus || (mobileSplitSlot && isMobileSplitMode()))) {
+    showMobilePanel(panelId, { slot: mobileSplitSlot, allowSwap, persistPair, expandIfCollapsed });
+  }
+}
+
 async function openNewTerminalPanel({
   targetLeafId = null,
   preferredId = null,
   open = true,
   focus = true,
   skipWaitWorkspaceInit = false,
+  mobileSplitSlot = null,
+  allowSwap = false,
+  persistPair = true,
+  expandIfCollapsed = true,
 } = {}) {
   if (!dock) return null;
   const myGen = bootGen;
   if (preferredId && terminalSessions.has(preferredId)) {
     if (open) {
-      dock.openDynamicPanel(preferredId, { targetLeafId, preferredGroupKind: "terminal", focus });
+      openTerminalInDock(preferredId, { targetLeafId, focus, mobileSplitSlot, allowSwap, persistPair, expandIfCollapsed });
       const entry = terminalSessions.get(preferredId);
       requestAnimationFrame(() => {
         entry?.session?.fit();
@@ -3575,7 +4130,7 @@ async function openNewTerminalPanel({
   if (preferredId) {
     if (terminalSessions.has(preferredId)) {
       if (open) {
-        dock.openDynamicPanel(preferredId, { targetLeafId, preferredGroupKind: "terminal", focus });
+        openTerminalInDock(preferredId, { targetLeafId, focus, mobileSplitSlot, allowSwap, persistPair, expandIfCollapsed });
         const entry = terminalSessions.get(preferredId);
         requestAnimationFrame(() => {
           entry?.session?.fit();
@@ -3637,14 +4192,14 @@ async function openNewTerminalPanel({
 
   if (open) {
     setStageFullscreen(false);
-    dock.openDynamicPanel(spec, {
+    openTerminalInDock(spec, {
       targetLeafId,
-      preferredGroupKind: "terminal",
       focus,
+      mobileSplitSlot,
+      allowSwap,
+      persistPair,
+      expandIfCollapsed,
     });
-    if (focus && isMobileModeActive()) {
-      showMobilePanel(panelId);
-    }
     requestAnimationFrame(() => {
       session.fit();
       if (focus) session.focus();
@@ -3656,7 +4211,7 @@ async function openNewTerminalPanel({
   return panelId;
 }
 
-async function openOrFocusTerminal() {
+async function openOrFocusTerminal({ mobileSplitSlot = null, allowSwap = false } = {}) {
   if (!dock) return;
   const openTermIds = dock.getDynamicPanelIds("term:");
   if (openTermIds.length > 0) {
@@ -3665,10 +4220,7 @@ async function openOrFocusTerminal() {
         ? lastTermPanelId
         : openTermIds[0];
     setStageFullscreen(false);
-    dock.openDynamicPanel(firstId, { focus: true });
-    if (isMobileModeActive()) {
-      showMobilePanel(firstId);
-    }
+    openTerminalInDock(firstId, { focus: true, mobileSplitSlot, allowSwap });
     const entry = terminalSessions.get(firstId);
     requestAnimationFrame(() => {
       entry?.session?.fit();
@@ -3680,10 +4232,16 @@ async function openOrFocusTerminal() {
     .getPendingDynamicPanelIds()
     .filter((id) => id.startsWith("term:"));
   if (pendingTermIds.length > 0) {
-    await openNewTerminalPanel({ preferredId: pendingTermIds[0], open: true, focus: true });
+    await openNewTerminalPanel({
+      preferredId: pendingTermIds[0],
+      open: true,
+      focus: true,
+      mobileSplitSlot,
+      allowSwap,
+    });
     return;
   }
-  await openNewTerminalPanel({ focus: true });
+  await openNewTerminalPanel({ focus: true, mobileSplitSlot, allowSwap });
 }
 
 function rebindAllTerminals({ forceRespawn = false } = {}) {
@@ -3713,44 +4271,108 @@ async function restoreAllPendingDockPanels(wb, { skipWaitWorkspaceInit = false }
   });
 }
 
+function syncMobileSplitStateFromSpec(spec) {
+  mobileSplitPrimaryPanelId = spec.primaryPanelId;
+  mobileSplitSecondaryPanelId = spec.secondaryPanelId;
+  mobileSplitFocusedSlot = spec.focusedSlot === "secondary" ? "secondary" : "primary";
+  mobileSplitCollapsedSlot = spec.collapsedSlot || null;
+  if (spec.primaryPanelId?.startsWith("file:")) lastFilePanelId = spec.primaryPanelId;
+  else if (spec.primaryPanelId?.startsWith("term:")) lastTermPanelId = spec.primaryPanelId;
+  if (spec.secondaryPanelId?.startsWith("file:")) lastFilePanelId = spec.secondaryPanelId;
+  else if (spec.secondaryPanelId?.startsWith("term:")) lastTermPanelId = spec.secondaryPanelId;
+  syncMobileTabBar();
+  syncMobileToolsSheet();
+  if (mobilePanePickerOpen) syncMobilePanePickerSheet();
+}
+
+function recoverMobileSplitAfterRemoval() {
+  if (!dock || !isMobileSplitMode()) return;
+  const isAvailable = (id) =>
+    Boolean(
+      id &&
+        (id === "preview" ||
+          MOBILE_SECONDARY_PANELS.has(id) ||
+          dock.isPanelOpen(id))
+    );
+  let nextPrimary = isAvailable(mobileSplitPrimaryPanelId) ? mobileSplitPrimaryPanelId : null;
+  let nextSecondary = isAvailable(mobileSplitSecondaryPanelId) ? mobileSplitSecondaryPanelId : null;
+  if (!nextPrimary) {
+    if (mobileSplitCollapsedSlot === "primary") mobileSplitCollapsedSlot = null;
+    nextPrimary =
+      (nextSecondary !== "preview" ? "preview" : null) ||
+      pickFallbackMobilePanelId(nextSecondary);
+  }
+  if (!nextSecondary || nextSecondary === nextPrimary) {
+    if (mobileSplitCollapsedSlot === "secondary") mobileSplitCollapsedSlot = null;
+    const openCode = resolveMobileCodePanelId();
+    nextSecondary =
+      (openCode && openCode !== nextPrimary ? openCode : null) ||
+      pickFallbackMobilePanelId(nextPrimary);
+  }
+  commitMobileSplit(mobileActiveMode, nextPrimary, nextSecondary, { persistPair: false });
+}
+
 dock = createDockLayout({
   container: dockRootEl,
   portalHost: dockPortalHostEl,
   storageKey: DOCK_STORAGE_KEY,
   defaultLayoutFactory: createWorkstationDefaultLayout,
-  onNewTerminal: ({ targetLeafId } = {}) => {
-    void openNewTerminalPanel({ targetLeafId, focus: true }).catch((err) =>
+  onNewTerminal: ({ targetLeafId, slot } = {}) => {
+    void openNewTerminalPanel({
+      targetLeafId,
+      focus: true,
+      mobileSplitSlot: slot || null,
+      allowSwap: false,
+    }).catch((err) =>
       logVm(`[terminal] Failed to open terminal (${err.message})`)
     );
   },
-  onMobileFilesToggle: () => {
+  onMobileFilesToggle: ({ slot } = {}) => {
+    if (slot === "primary" || slot === "secondary") {
+      mobileSplitFocusedSlot = slot;
+    }
     setMobileExplorerOpen(!mobileExplorerOpen);
   },
   onMobileSplitRatioChange: (ratio) => {
     saveMobileSplitRatio(ratio);
   },
+  onMobileSplitPickerOpen: ({ slot } = {}) => {
+    setMobilePanePickerOpen(true, slot);
+  },
+  onMobileSplitSwap: () => {
+    swapMobileSplitPanes();
+  },
+  onMobileSplitCollapse: (slot) => {
+    collapseMobileSplitPane(slot);
+  },
+  onMobileSplitRestore: (slot) => {
+    restoreMobileSplitPane(slot);
+  },
+  onMobileSplitClose: (slot) => {
+    closeMobileSplitPane(slot);
+  },
+  onMobileSplitFocus: (slot, info) => {
+    if (slot === "primary" || slot === "secondary") {
+      mobileSplitFocusedSlot = slot;
+      const focusedPanelId =
+        info?.panelId ||
+        (slot === "secondary" ? mobileSplitSecondaryPanelId : mobileSplitPrimaryPanelId);
+      blurUnfocusedMobileSplitIframes(focusedPanelId);
+      syncMobileTabBar();
+      syncMobileToolsSheet();
+    }
+  },
   onMobileSplitChange: (spec) => {
     if (mobileApplyingLayout) return;
     if (spec) {
-      const secondary =
-        spec.primaryPanelId === "preview" ? spec.secondaryPanelId : spec.primaryPanelId;
-      if (secondary && secondary !== "preview") {
-        mobileSecondaryPanelId = secondary;
-        if (secondary.startsWith("file:")) lastFilePanelId = secondary;
-        else if (secondary.startsWith("term:")) lastTermPanelId = secondary;
-      }
-      syncMobileTabBar();
-      syncMobileToolsSheet();
+      syncMobileSplitStateFromSpec(spec);
       return;
     }
     if (
-      isMobileModeActive() &&
-      (mobileActiveMode === "split-v" || mobileActiveMode === "split-h") &&
+      isMobileSplitMode() &&
       !document.body.classList.contains("stage-fullscreen")
     ) {
-      const fallback = resolveMobileCodePanelId() || "agent";
-      mobileSecondaryPanelId = fallback;
-      showMobilePanel(fallback);
+      recoverMobileSplitAfterRemoval();
     }
   },
   panels: {
@@ -3837,9 +4459,47 @@ dock = createDockLayout({
     if (isMobileModeActive() && !mobileApplyingLayout) {
       if (panelId.startsWith("file:")) {
         setMobileExplorerOpen(false);
-        showMobilePanel(panelId);
+        if (isMobileSplitMode()) {
+          const cur = dock?.getMobileSplit?.();
+          if (cur && cur.primaryPanelId === panelId) {
+            if (cur.collapsedSlot === "primary") {
+              restoreMobileSplitPane("primary");
+            } else {
+              focusMobileSplitSlotForPanel(panelId);
+            }
+          } else if (cur && cur.secondaryPanelId === panelId) {
+            if (cur.collapsedSlot === "secondary") {
+              restoreMobileSplitPane("secondary");
+            } else {
+              focusMobileSplitSlotForPanel(panelId);
+            }
+          } else {
+            showMobilePanel(panelId, { allowSwap: false });
+          }
+        } else {
+          showMobilePanel(panelId);
+        }
       } else if (panelId.startsWith("term:")) {
-        showMobilePanel(panelId);
+        if (isMobileSplitMode()) {
+          const cur = dock?.getMobileSplit?.();
+          if (cur && cur.primaryPanelId === panelId) {
+            if (cur.collapsedSlot === "primary") {
+              restoreMobileSplitPane("primary");
+            } else {
+              focusMobileSplitSlotForPanel(panelId);
+            }
+          } else if (cur && cur.secondaryPanelId === panelId) {
+            if (cur.collapsedSlot === "secondary") {
+              restoreMobileSplitPane("secondary");
+            } else {
+              focusMobileSplitSlotForPanel(panelId);
+            }
+          } else {
+            showMobilePanel(panelId, { allowSwap: false });
+          }
+        } else {
+          showMobilePanel(panelId);
+        }
       }
     }
   },
@@ -3893,6 +4553,40 @@ if (mobileTabletMql) {
 }
 window.visualViewport?.addEventListener("resize", handleMobileViewportResize);
 window.visualViewport?.addEventListener("scroll", handleMobileViewportResize);
+window.addEventListener("blur", () => {
+  syncMobileSplitFocusFromActiveElement();
+  requestAnimationFrame(() => syncMobileSplitFocusFromActiveElement());
+});
+
+btnMobilePanePickerClose?.addEventListener("click", () => {
+  setMobilePanePickerOpen(false);
+});
+
+mobilePanePickerListEl?.addEventListener("click", (ev) => {
+  const btn = ev.target?.closest?.(".mobile-pane-picker-item[data-picker-panel]");
+  if (!btn) return;
+  const targetKey = btn.dataset.pickerPanel;
+  const slot = mobilePanePickerSlot;
+  setMobilePanePickerOpen(false);
+  if (!targetKey || !VALID_MOBILE_PANEL_KEYS.has(targetKey)) return;
+  assignMobileSplitSlot(slot, targetKey, {
+    persistPair: true,
+    expandIfCollapsed: true,
+    allowSwap: true,
+  });
+});
+
+btnMobilePanePickerFullscreen?.addEventListener("click", () => {
+  const split = dock?.getMobileSplit?.();
+  const targetId =
+    mobilePanePickerSlot === "secondary"
+      ? split?.secondaryPanelId || mobileSplitSecondaryPanelId
+      : split?.primaryPanelId || mobileSplitPrimaryPanelId;
+  setMobilePanePickerOpen(false);
+  mobileSplitCollapsedSlot = null;
+  mobileSinglePanelId = targetId || "preview";
+  applyMobileLayoutMode("single", { persist: true });
+});
 
 mobileTabPreviewBtn?.addEventListener("click", () => {
   closeMobileSheetsAndDrawer();
@@ -4141,6 +4835,9 @@ btnResetLayout?.addEventListener("click", () => {
   const preservedSinglePanelId = mobileSinglePanelId;
   if (inMobileMode) {
     saveMobileSplitRatio(DEFAULT_MOBILE_SPLIT_RATIO);
+    clearSavedMobileSplitPair();
+    mobileSplitCollapsedSlot = null;
+    mobileSplitFocusedSlot = "primary";
     mobileApplyingLayout = true;
     try {
       dock.resetLayout();
@@ -10593,7 +11290,7 @@ window.addEventListener("keydown", (ev) => {
       importModal.classList.add("hidden");
       return;
     }
-    if (mobileMenuSheetOpen || mobileToolsSheetOpen || mobileExplorerOpen) {
+    if (mobileMenuSheetOpen || mobileToolsSheetOpen || mobilePanePickerOpen || mobileExplorerOpen) {
       ev.preventDefault();
       closeMobileSheetsAndDrawer();
       return;

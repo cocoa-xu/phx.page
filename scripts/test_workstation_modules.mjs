@@ -12510,6 +12510,8 @@ await test("24.1 dock_layout.js setMobileSplit (vertical & horizontal), portal v
     primaryPanelId: "preview",
     secondaryPanelId: "file:lib/demo_web/live/home_live.ex",
     ratio: 0.48,
+    focusedSlot: "primary",
+    collapsedSlot: null,
   });
   assert.deepEqual(dock.getMobileSplit(), vSplit);
   assert.equal(dock.isPanelVisible("preview"), true);
@@ -13171,6 +13173,765 @@ await test("24.8 mobile preview prevents iOS input auto-zoom while preserving ma
   }
   assert.equal(/[—–·：]/.test(homeLiveSrc), false, "home_live.ex must contain zero banned punctuation");
   assert.equal(/[—–·：]/.test(rootHeexSrc), false, "root.html.heex must contain zero banned punctuation");
+});
+
+await test("24.9 dock_layout.js free split-pane pairs, pane header bars, 1-tap swap, collapse-to-edge, instant restore, and zero persistence mutation", () => {
+  const { doc } = makeMockDockDom();
+  const container = doc.createElement("div");
+  const portalHost = doc.createElement("div");
+  doc.body.appendChild(container);
+  doc.body.appendChild(portalHost);
+
+  const previewPortal = doc.createElement("div");
+  const debuggerPortal = doc.createElement("div");
+  const agentEl = doc.createElement("div");
+  const logsEl = doc.createElement("div");
+  const logsToolsEl = doc.createElement("div");
+  const dbEl = doc.createElement("div");
+  const envEl = doc.createElement("div");
+  portalHost.appendChild(previewPortal);
+  portalHost.appendChild(debuggerPortal);
+
+  const storeMap = new Map();
+  const memStorage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => {
+      storeMap.set(k, String(v));
+    },
+    removeItem: (k) => {
+      storeMap.delete(k);
+    },
+  };
+
+  const pickerEvents = [];
+  const swapEvents = [];
+  const collapseEvents = [];
+  const restoreEvents = [];
+  const closeEvents = [];
+  const focusEvents = [];
+  const newTermEvents = [];
+  const resizeEvents = [];
+  const activateEvents = [];
+
+  const dock = createDockLayout({
+    container,
+    portalHost,
+    storageKey: "test_free_split_dock_v1",
+    storage: memStorage,
+    sidebarOpen: true,
+    sidebarRatio: 0.2,
+    onMobileFilesToggle: () => {},
+    onNewTerminal: (info) => newTermEvents.push(info),
+    onMobileSplitPickerOpen: (info) => pickerEvents.push(info),
+    onMobileSplitSwap: (spec) => swapEvents.push(spec),
+    onMobileSplitCollapse: (slot, spec) => collapseEvents.push({ slot, spec }),
+    onMobileSplitRestore: (slot, spec) => restoreEvents.push({ slot, spec }),
+    onMobileSplitClose: (slot, info) => closeEvents.push({ slot, info }),
+    onMobileSplitFocus: (slot, info) => focusEvents.push({ slot, info }),
+    defaultLayoutFactory: () => ({
+      type: "split",
+      id: "root",
+      dir: "row",
+      ratio: 0.5,
+      first: { type: "leaf", id: "leaf-left", tabs: ["agent"], activeTab: "agent" },
+      second: { type: "leaf", id: "leaf-right", tabs: ["preview", "debugger", "logs", "database", "env"], activeTab: "preview" },
+    }),
+    panels: {
+      preview: {
+        title: "Live Preview",
+        portalEl: previewPortal,
+        closable: false,
+        onMountResize: (p) => resizeEvents.push(p.panelId),
+      },
+      debugger: {
+        title: "LiveDebugger",
+        portalEl: debuggerPortal,
+        closable: true,
+      },
+      agent: {
+        title: "AI Agent",
+        el: agentEl,
+        closable: true,
+      },
+      logs: {
+        title: "Logs",
+        el: logsEl,
+        headerToolsEl: logsToolsEl,
+        closable: true,
+      },
+      database: {
+        title: "Database",
+        el: dbEl,
+        closable: true,
+      },
+      env: {
+        title: "Env",
+        el: envEl,
+        closable: true,
+      },
+    },
+  });
+
+  const filePortal = doc.createElement("div");
+  dock.openDynamicPanel({
+    id: "file:lib/demo_web/live/home_live.ex",
+    title: "home_live.ex",
+    kind: "file",
+    contentEl: filePortal,
+    onMountResize: (p) => resizeEvents.push(p.panelId),
+    onActivate: (p) => activateEvents.push(p.panelId),
+  });
+  const termPortal = doc.createElement("div");
+  dock.openDynamicPanel({
+    id: "term:1",
+    title: "Terminal 1",
+    kind: "terminal",
+    contentEl: termPortal,
+    onMountResize: (p) => resizeEvents.push(p.panelId),
+  });
+  dock.save();
+  const baselineSaved = memStorage.getItem("test_free_split_dock_v1");
+
+  // 1. Arbitrary non-preview pair (Code + Logs in vertical split)
+  const codeLogs = dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "file:lib/demo_web/live/home_live.ex",
+    secondaryPanelId: "logs",
+    ratio: 0.54,
+    focusedSlot: "primary",
+    collapsedSlot: null,
+  });
+  assert.equal(codeLogs.primaryPanelId, "file:lib/demo_web/live/home_live.ex");
+  assert.equal(codeLogs.secondaryPanelId, "logs");
+  assert.equal(codeLogs.focusedSlot, "primary");
+  assert.equal(codeLogs.collapsedSlot, null);
+  assert.equal(dock.isPanelVisible("file:lib/demo_web/live/home_live.ex"), true);
+  assert.equal(dock.isPanelVisible("logs"), true);
+  assert.equal(dock.isPanelVisible("preview"), false);
+  assert.equal(previewPortal.classList.contains("dock-portal-hidden"), true);
+  assert.notEqual(previewPortal.style.display, "none");
+
+  const splitLayer = container.querySelector(".dock-mobile-split-layer");
+  const primaryPane = splitLayer.querySelector(".dock-mobile-split-primary");
+  const secondaryPane = splitLayer.querySelector(".dock-mobile-split-secondary");
+  const primaryPicker = primaryPane.querySelector(".dock-mobile-pane-picker");
+  const secondaryPicker = secondaryPane.querySelector(".dock-mobile-pane-picker");
+  assert.equal(primaryPicker.querySelector(".dock-mobile-pane-picker-label").textContent, "Code");
+  assert.equal(secondaryPicker.querySelector(".dock-mobile-pane-picker-label").textContent, "Logs");
+  assert.equal(primaryPicker.classList.contains("focused"), true);
+  assert.equal(secondaryPicker.classList.contains("focused"), false);
+  assert.equal(primaryPane.querySelector(".dock-mobile-pane-files-btn").classList.contains("dock-hidden"), false);
+  assert.equal(secondaryPane.querySelector(".dock-mobile-pane-files-btn").classList.contains("dock-hidden"), true);
+  assert.equal(secondaryPane.querySelector(".dock-mobile-pane-tools").contains(logsToolsEl), true);
+  assert.ok(primaryPane.querySelector(".dock-mobile-pane-swap-btn"), "Primary pane header must expose Swap button");
+  assert.equal(secondaryPane.querySelector(".dock-mobile-pane-swap-btn"), null, "Secondary pane header must not duplicate Swap button");
+
+  // Picker, Swap, Collapse, Focus callbacks
+  secondaryPane.dispatchEvent({ type: "pointerdown" });
+  assert.equal(dock.getMobileSplit().focusedSlot, "secondary");
+  assert.equal(focusEvents.at(-1).slot, "secondary");
+  assert.equal(secondaryPicker.classList.contains("focused"), true);
+
+  primaryPicker.dispatchEvent({ type: "click" });
+  assert.equal(pickerEvents.length, 1);
+  assert.equal(pickerEvents[0].slot, "primary");
+  assert.equal(pickerEvents[0].panelId, "file:lib/demo_web/live/home_live.ex");
+
+  primaryPane.querySelector(".dock-mobile-pane-swap-btn").dispatchEvent({ type: "click" });
+  assert.equal(swapEvents.length, 1);
+
+  primaryPane.querySelector(".dock-mobile-pane-collapse-btn").dispatchEvent({ type: "click" });
+  assert.equal(collapseEvents.length, 1);
+  assert.equal(collapseEvents[0].slot, "primary");
+
+  // 2. Collapse primary (Code portal hidden offscreen without unmounting, splitter hidden, collapsed strip visible)
+  const collapsedPrimary = dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "file:lib/demo_web/live/home_live.ex",
+    secondaryPanelId: "logs",
+    ratio: 0.54,
+    focusedSlot: "primary",
+    collapsedSlot: "primary",
+  });
+  assert.equal(collapsedPrimary.collapsedSlot, "primary");
+  assert.equal(collapsedPrimary.focusedSlot, "secondary", "Collapsing focused primary must auto-shift focus to secondary");
+  assert.equal(dock.isPanelVisible("file:lib/demo_web/live/home_live.ex"), false);
+  assert.equal(dock.isPanelVisible("logs"), true);
+  assert.equal(filePortal.parentNode, portalHost, "Collapsed portal must stay mounted inside portalHost");
+  assert.equal(filePortal.classList.contains("dock-portal-hidden"), true);
+  assert.equal(filePortal.style.visibility, "hidden");
+  assert.notEqual(filePortal.style.display, "none", "Collapsed portal must NEVER use display none");
+
+  const splitterEl = splitLayer.querySelector(".dock-mobile-splitter");
+  assert.equal(splitterEl.classList.contains("dock-hidden"), true, "Splitter must hide while a pane is collapsed");
+  const primaryCollapsedBar = splitLayer.querySelector(".dock-mobile-collapsed-primary");
+  assert.equal(primaryCollapsedBar.classList.contains("dock-hidden"), false);
+  assert.equal(primaryCollapsedBar.querySelector(".dock-mobile-collapsed-label").textContent, "Code");
+  assert.equal(primaryCollapsedBar.querySelector(".dock-mobile-collapsed-hint").textContent, "Tap to expand");
+  assert.equal(secondaryPane.querySelector(".dock-mobile-pane-collapse-btn").classList.contains("dock-hidden"), true);
+  assert.equal(secondaryPane.style.flex, "1 1 0%");
+
+  // Clicking expand area invokes onMobileSplitRestore("primary")
+  primaryCollapsedBar.querySelector(".dock-mobile-collapsed-expand").dispatchEvent({ type: "click" });
+  assert.equal(restoreEvents.length, 1);
+  assert.equal(restoreEvents[0].slot, "primary");
+
+  // Restoring clears collapsedSlot, restores exact ratio 0.54, re-shows portal, and fires onMountResize
+  resizeEvents.length = 0;
+  activateEvents.length = 0;
+  const restored = dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "file:lib/demo_web/live/home_live.ex",
+    secondaryPanelId: "logs",
+    ratio: 0.54,
+    focusedSlot: "primary",
+    collapsedSlot: null,
+  });
+  assert.equal(restored.collapsedSlot, null);
+  assert.equal(restored.ratio, 0.54);
+  assert.equal(restored.focusedSlot, "primary");
+  assert.equal(dock.isPanelVisible("file:lib/demo_web/live/home_live.ex"), true);
+  assert.equal(filePortal.classList.contains("dock-portal-visible"), true);
+  assert.equal(splitterEl.classList.contains("dock-hidden"), false);
+  assert.equal(primaryCollapsedBar.classList.contains("dock-hidden"), true);
+  assert.ok(resizeEvents.includes("file:lib/demo_web/live/home_live.ex"), "Restoring collapsed portal must trigger onMountResize");
+  assert.ok(activateEvents.includes("file:lib/demo_web/live/home_live.ex"), "Restoring collapsed portal must trigger onActivate");
+
+  // 3. Horizontal non-preview pair (AI + Database) + Terminal '+' button + secondary collapse & close button
+  dock.setMobileSplit({
+    direction: "horizontal",
+    primaryPanelId: "agent",
+    secondaryPanelId: "database",
+    ratio: 0.45,
+    focusedSlot: "primary",
+    collapsedSlot: null,
+  });
+  assert.equal(primaryPicker.querySelector(".dock-mobile-pane-picker-label").textContent, "AI");
+  assert.equal(secondaryPicker.querySelector(".dock-mobile-pane-picker-label").textContent, "Database");
+  assert.equal(dock.isPanelVisible("agent"), true);
+  assert.equal(dock.isPanelVisible("database"), true);
+
+  dock.setMobileSplit({
+    direction: "horizontal",
+    primaryPanelId: "term:1",
+    secondaryPanelId: "preview",
+    ratio: 0.45,
+    focusedSlot: "primary",
+    collapsedSlot: null,
+  });
+  const newTermBtn = primaryPane.querySelector(".dock-mobile-pane-new-term-btn");
+  assert.ok(newTermBtn && !newTermBtn.classList.contains("dock-hidden"), "Terminal split pane header must show + button");
+  newTermBtn.dispatchEvent({ type: "click" });
+  assert.equal(newTermEvents.length, 1);
+  assert.equal(newTermEvents[0].slot, "primary");
+
+  dock.setMobileSplit({
+    direction: "horizontal",
+    primaryPanelId: "term:1",
+    secondaryPanelId: "preview",
+    ratio: 0.45,
+    focusedSlot: "primary",
+    collapsedSlot: "secondary",
+  });
+  assert.equal(previewPortal.classList.contains("dock-portal-hidden"), true);
+  assert.notEqual(previewPortal.style.display, "none");
+  const secondaryCollapsedBar = splitLayer.querySelector(".dock-mobile-collapsed-secondary");
+  assert.equal(secondaryCollapsedBar.classList.contains("dock-hidden"), false);
+  assert.equal(secondaryCollapsedBar.classList.contains("dock-mobile-collapsed-horizontal"), true);
+  assert.equal(secondaryCollapsedBar.querySelector(".dock-mobile-collapsed-label").textContent, "Preview");
+
+  secondaryCollapsedBar.querySelector(".dock-mobile-collapsed-close").dispatchEvent({ type: "click" });
+  assert.equal(closeEvents.length, 1);
+  assert.equal(closeEvents[0].slot, "secondary");
+  assert.equal(closeEvents[0].info.remainingPanelId, "term:1");
+
+  // 4. Desktop dock storage remains 100% untouched
+  assert.equal(
+    memStorage.getItem("test_free_split_dock_v1"),
+    baselineSaved,
+    "Free split pane pairs, focus, and collapse state must NEVER mutate desktop dock persistence"
+  );
+
+  dock.destroy();
+});
+
+await test("24.10 ide.html pane picker sheet, dock_layout.js & app.css split header and collapsed strip styles, zero banned punctuation and XSS sinks", () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+
+  for (const id of [
+    'id="mobile-pane-picker-sheet"',
+    'id="mobile-pane-picker-title"',
+    'id="btn-mobile-pane-picker-close"',
+    'id="mobile-pane-picker-list"',
+    'id="btn-mobile-pane-picker-fullscreen"',
+  ]) {
+    assert.ok(htmlSrc.includes(id), `ide.html must include ${id}`);
+  }
+  for (const panel of ["preview", "code", "database", "env", "logs", "debugger", "terminal", "agent"]) {
+    assert.ok(
+      htmlSrc.includes(`data-picker-panel="${panel}"`),
+      `ide.html #mobile-pane-picker-sheet must list panel ${panel}`
+    );
+  }
+  assert.ok(htmlSrc.includes("Show full screen"), "ide.html pane picker sheet must include Show full screen footer action");
+
+  for (const token of [
+    ".dock-mobile-pane-bar",
+    ".dock-mobile-pane-picker",
+    ".dock-mobile-pane-action-btn",
+    ".dock-mobile-pane-new-term-btn",
+    ".dock-mobile-collapsed-bar",
+    "writing-mode: vertical-rl;",
+    'aria-label", "Swap panes"',
+    'aria-label", "Collapse pane"',
+    'aria-label", "Close split pane"',
+  ]) {
+    assert.ok(dockSrc.includes(token), `dock_layout.js must include ${token}`);
+  }
+
+  for (const token of [
+    ".mobile-pane-picker-sheet",
+    ".mobile-pane-picker-item",
+    ".mobile-pane-picker-badge.is-active",
+    ".mobile-pane-picker-badge.is-swap",
+    "body.mobile-mode .dock-mobile-pane-bar",
+    "body.mobile-mode .dock-mobile-pane-action-btn",
+    "body.mobile-mode .dock-mobile-collapsed-bar",
+    "body.mobile-mode .dock-mobile-split-pane .dock-leaf[data-active-panel=\"preview\"] .dock-leaf-header",
+  ]) {
+    assert.ok(cssSrc.includes(token), `app.css must include ${token}`);
+  }
+
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(dockSrc), false, "dock_layout.js must contain zero XSS sinks");
+  assert.equal(forbiddenSink.test(appSrc), false, "app.js must contain zero XSS sinks");
+});
+
+await test("24.11 app.js wires free split pair persistence, auto-swap, focused-pane bottom tab routing, iframe blur tracking, and collapse/restore/close handlers", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+
+  for (const token of [
+    'MOBILE_SPLIT_PRIMARY_STORAGE_KEY = "phx_mobile_split_primary"',
+    'MOBILE_SPLIT_SECONDARY_STORAGE_KEY = "phx_mobile_split_secondary"',
+    "function readSavedMobileSplitPair(",
+    "function saveMobileSplitPair(",
+    "function clearSavedMobileSplitPair(",
+    "function getDefaultMobileSplitKeys(",
+    "function getEffectiveMobileSplitKeys(",
+    "function assignMobileSplitSlot(",
+    "function swapMobileSplitPanes(",
+    "function collapseMobileSplitPane(",
+    "function restoreMobileSplitPane(",
+    "function closeMobileSplitPane(",
+    "function setMobilePanePickerOpen(",
+    "function syncMobilePanePickerSheet(",
+    "function focusMobileSplitSlotForPanel(",
+    "function syncMobileSplitFocusFromActiveElement(",
+    "function recoverMobileSplitAfterRemoval(",
+    "onMobileSplitPickerOpen:",
+    "onMobileSplitSwap:",
+    "onMobileSplitCollapse:",
+    "onMobileSplitRestore:",
+    "onMobileSplitClose:",
+    "onMobileSplitFocus:",
+  ]) {
+    assert.ok(appSrc.includes(token), `app.js must wire ${token}`);
+  }
+
+  // Verify default pairs on first entry (split-v preview/code, split-h code/preview)
+  assert.match(
+    appSrc,
+    /function getDefaultMobileSplitKeys\(mode\)\s*\{\s*if\s*\(mode === "split-h"\)\s*\{\s*return\s*\{\s*primaryKey:\s*"code",\s*secondaryKey:\s*"preview"\s*\};\s*\}\s*return\s*\{\s*primaryKey:\s*"preview",\s*secondaryKey:\s*"code"\s*\};\s*\}/,
+    "Default split pairs must be preview/code for split-v and code/preview for split-h"
+  );
+
+  // Verify collapseMobileSplitPane guards against collapsing both panes
+  assert.match(
+    appSrc,
+    /function collapseMobileSplitPane\(slot\)[\s\S]{0,180}if\s*\(mobileSplitCollapsedSlot !== null\)\s*return false;/,
+    "collapseMobileSplitPane must refuse collapsing when another pane is already collapsed"
+  );
+
+  // Verify closeMobileSplitPane switches cleanly to Single mode with persist: true
+  assert.match(
+    appSrc,
+    /function closeMobileSplitPane\(slot\)[\s\S]{0,360}applyMobileLayoutMode\("single",\s*\{\s*persist:\s*true\s*\}\);/,
+    "closeMobileSplitPane must exit into Single mode with persist true"
+  );
+
+  // Verify window blur tracks previewFrame and debuggerFrame focus
+  assert.match(
+    appSrc,
+    /if\s*\(ae === previewFrame\)\s*\{\s*focusMobileSplitSlotForPanel\("preview"\);\s*\}\s*else if\s*\(ae === debuggerFrame\)\s*\{\s*focusMobileSplitSlotForPanel\("debugger"\);\s*\}/,
+    "Window blur handler must sync mobileSplitFocusedSlot for previewFrame and debuggerFrame"
+  );
+
+  // Verify bottom tabbar no longer hardcodes Preview active in split mode
+  assert.equal(
+    appSrc.includes("previewActive || !isSingle"),
+    false,
+    "syncMobileTabBar must reflect focused split pane instead of hardcoding Preview active"
+  );
+});
+
+await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 M2 M3 M4 L1", () => {
+  const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+
+  // B1 pane bar flex scroll and narrow split-h compact rules
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-pane-left\s*\{[^}]*overflow:\s*hidden;[^}]*\}/,
+    "dock_layout.js .dock-mobile-pane-left must set overflow hidden"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-pane-picker\s*\{[^}]*overflow:\s*hidden;[^}]*\}/,
+    "dock_layout.js .dock-mobile-pane-picker must set overflow hidden"
+  );
+  const paneToolsBlock = /\.dock-mobile-pane-tools\s*\{([^}]*)\}/.exec(dockSrc);
+  assert.ok(paneToolsBlock, "dock_layout.js must define .dock-mobile-pane-tools");
+  assert.ok(
+    paneToolsBlock[1].includes("flex: 1 1 0%;") && paneToolsBlock[1].includes("justify-content: flex-start;"),
+    "dock_layout.js .dock-mobile-pane-tools must use flex 1 1 0% and justify-content flex-start"
+  );
+  assert.equal(
+    paneToolsBlock[1].includes("justify-content: flex-end;"),
+    false,
+    "dock_layout.js .dock-mobile-pane-tools must not use justify-content flex-end"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-pane-tools\s*>\s*\*\s*\{[^}]*margin-left:\s*auto;[^}]*flex:\s*0 0 auto;[^}]*\}/,
+    "dock_layout.js .dock-mobile-pane-tools > * must right-align when fitting and stay non-shrinking"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.agent-header-tools\s*\{[^}]*max-width:\s*none;[^}]*overflow:\s*visible;[^}]*\}/,
+    "app.css must unclip .agent-header-tools inside mobile pane tools"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-pane-tools\s+\.agent-tw-status\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide .agent-tw-status inside mobile pane tools"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-bar\s*\{[^}]*padding:\s*0 4px 0 6px;[^}]*gap:\s*4px;[^}]*\}/,
+    "app.css must compact split-h .dock-mobile-pane-bar"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-left\s*\{[^}]*gap:\s*4px;[^}]*\}/,
+    "app.css must compact split-h .dock-mobile-pane-left"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-picker\s*\{[^}]*padding:\s*0 6px;[^}]*gap:\s*4px;[^}]*font-size:\s*12px;[^}]*height:\s*28px;[^}]*\}/,
+    "app.css must compact split-h .dock-mobile-pane-picker"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-focus-dot\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide focus dot in split-h"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*padding:\s*0;[^}]*justify-content:\s*center;[^}]*\}/,
+    "app.css must render split-h Files button as a 28px icon pill"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-files-btn:not\(\.dock-hidden\)\s+span\s*\{\s*display:\s*none;\s*\}/,
+    "app.css must hide Files label span in split-h"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-new-term-btn:not\(\.dock-hidden\),\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-action-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.icon-btn\.sm\s*\{[^}]*width:\s*28px;[^}]*min-width:\s*28px;[^}]*height:\s*28px;[^}]*\}/,
+    "app.css must size split-h pane bar icon actions to 28px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.logs-restart-btn,\s*body\.mobile-mode-split-h\s+\.dock-mobile-pane-tools\s+\.key-pill\s*\{[^}]*height:\s*28px;[^}]*padding:\s*0 7px;[^}]*font-size:\s*11\.5px;[^}]*\}/,
+    "app.css must compact split-h restart and key pill controls"
+  );
+
+  // B2 showMobilePanel and terminal helpers default allowSwap to false and assignMobileSplitSlot forwards opts
+  assert.match(
+    appSrc,
+    /function showMobilePanel\(panelId,\s*opts = \{\}\)[\s\S]{0,1200}allowSwap:\s*Boolean\(opts\.allowSwap\)/,
+    "showMobilePanel must default allowSwap to false via Boolean(opts.allowSwap)"
+  );
+  assert.equal(
+    appSrc.includes("allowSwap: opts.allowSwap !== false"),
+    false,
+    "showMobilePanel must not default allowSwap to true"
+  );
+  assert.match(
+    appSrc,
+    /function openTerminalInDock\([\s\S]{0,220}allowSwap = false/,
+    "openTerminalInDock must default allowSwap to false"
+  );
+  assert.match(
+    appSrc,
+    /async function openNewTerminalPanel\(\{[\s\S]{0,260}allowSwap = false/,
+    "openNewTerminalPanel must default allowSwap to false"
+  );
+  assert.match(
+    appSrc,
+    /async function openOrFocusTerminal\(\{[\s\S]{0,120}allowSwap = false/,
+    "openOrFocusTerminal must default allowSwap to false"
+  );
+  assert.match(
+    appSrc,
+    /if \(targetKey === "terminal" && !isConcreteDynamic\)[\s\S]{0,260}openNewTerminalPanel\(\{[\s\S]{0,180}allowSwap,[\s\S]{0,60}persistPair,[\s\S]{0,60}expandIfCollapsed,/,
+    "assignMobileSplitSlot must forward allowSwap persistPair and expandIfCollapsed when spawning terminal"
+  );
+  assert.match(
+    appSrc,
+    /mobilePanePickerListEl\?\.addEventListener\("click"[\s\S]{0,420}assignMobileSplitSlot\(slot,\s*targetKey,\s*\{[\s\S]{0,120}allowSwap:\s*true/,
+    "Pane picker sheet must keep explicit allowSwap true"
+  );
+
+  // H1 opening already-assigned collapsed file or terminal restores its collapsed pane
+  assert.match(
+    appSrc,
+    /if \(panelId\.startsWith\("file:"\)\)[\s\S]{0,520}if \(cur && cur\.primaryPanelId === panelId\)\s*\{\s*if \(cur\.collapsedSlot === "primary"\)\s*\{\s*restoreMobileSplitPane\("primary"\);\s*\}\s*else\s*\{\s*focusMobileSplitSlotForPanel\(panelId\);\s*\}\s*\}\s*else if \(cur && cur\.secondaryPanelId === panelId\)\s*\{\s*if \(cur\.collapsedSlot === "secondary"\)\s*\{\s*restoreMobileSplitPane\("secondary"\);\s*\}\s*else\s*\{\s*focusMobileSplitSlotForPanel\(panelId\);\s*\}\s*\}/,
+    "onActivePanelChange file branch must restore collapsed primary or secondary slot"
+  );
+  assert.match(
+    appSrc,
+    /else if \(panelId\.startsWith\("term:"\)\)[\s\S]{0,520}if \(cur && cur\.primaryPanelId === panelId\)\s*\{\s*if \(cur\.collapsedSlot === "primary"\)\s*\{\s*restoreMobileSplitPane\("primary"\);\s*\}\s*else\s*\{\s*focusMobileSplitSlotForPanel\(panelId\);\s*\}\s*\}\s*else if \(cur && cur\.secondaryPanelId === panelId\)\s*\{\s*if \(cur\.collapsedSlot === "secondary"\)\s*\{\s*restoreMobileSplitPane\("secondary"\);\s*\}\s*else\s*\{\s*focusMobileSplitSlotForPanel\(panelId\);\s*\}\s*\}/,
+    "onActivePanelChange term branch must restore collapsed primary or secondary slot"
+  );
+
+  // H2 same-key switch does not persist or mark pair customized
+  assert.match(
+    appSrc,
+    /if \(targetKey === targetCurKey\)\s*\{[\s\S]{0,320}shouldPersist = false;\s*\}/,
+    "assignMobileSplitSlot must set shouldPersist false on same-key switch"
+  );
+
+  // M1 pendingTermSlot async restore guarded against mode and slot changes
+  assert.match(
+    appSrc,
+    /let pendingTermSlot = null;\s*let pendingTermFallbackId = null;/,
+    "applyMobileLayoutMode must track pendingTermFallbackId"
+  );
+  assert.match(
+    appSrc,
+    /if \(pendingTermSlot\)\s*\{\s*const expectedSlot = pendingTermSlot;\s*const expectedFallback = pendingTermFallbackId;\s*void openNewTerminalPanel\(\{\s*open:\s*true,\s*focus:\s*false\s*\}\)\s*\.then\(\(openedId\)\s*=>\s*\{\s*if \(!openedId \|\| !isMobileSplitMode\(\)\) return;\s*const cur = dock\?\.getMobileSplit\?\.\(\);\s*const curSlotId = expectedSlot === "primary" \? cur\?\.primaryPanelId : cur\?\.secondaryPanelId;\s*if \(curSlotId === expectedFallback\)\s*\{\s*assignMobileSplitSlot\(expectedSlot,\s*openedId,\s*\{\s*persistPair:\s*false,\s*expandIfCollapsed:\s*false,\s*allowSwap:\s*false,\s*\}\);/,
+    "applyMobileLayoutMode pendingTermSlot must guard against mode and slot changes"
+  );
+  assert.match(
+    appSrc,
+    /if \(panelId && isMobileModeActive\(\) && \(focus \|\| \(mobileSplitSlot && isMobileSplitMode\(\)\)\)\)/,
+    "openTerminalInDock must guard mobileSplitSlot routing with isMobileSplitMode"
+  );
+
+  // M2 iOS Safari false window blur focus flip guard and iframe blur
+  assert.match(
+    appSrc,
+    /function syncMobileSplitFocusFromActiveElement\(\)\s*\{\s*if\s*\(\s*!isMobileSplitMode\(\)\s*\|\|\s*document\.hidden\s*\|\|\s*mobilePanePickerOpen\s*\|\|\s*mobileToolsSheetOpen\s*\|\|\s*mobileMenuSheetOpen\s*\|\|\s*mobileExplorerOpen\s*\|\|\s*isMachinePopoverOpen\(\)\s*\)\s*\{\s*return;\s*\}/,
+    "syncMobileSplitFocusFromActiveElement must skip when hidden or any mobile sheet drawer or popover is open"
+  );
+  assert.match(
+    appSrc,
+    /function blurUnfocusedMobileSplitIframes\(focusedPanelId\)\s*\{\s*try\s*\{[\s\S]{0,260}previewFrame\?\.blur\?\.\(\);[\s\S]{0,180}debuggerFrame\?\.blur\?\.\(\);[\s\S]{0,40}\}\s*catch\s*\{\s*\}\s*\}/,
+    "app.js must safely blur unfocused previewFrame and debuggerFrame"
+  );
+  assert.match(
+    appSrc,
+    /function commitMobileSplit\([\s\S]{0,1800}blurUnfocusedMobileSplitIframes\(focusedPanelId\);/,
+    "commitMobileSplit must blur unfocused iframe when focus moves away"
+  );
+  assert.match(
+    appSrc,
+    /onMobileSplitFocus:\s*\(slot,\s*info\)\s*=>\s*\{[\s\S]{0,360}blurUnfocusedMobileSplitIframes\(focusedPanelId\);/,
+    "onMobileSplitFocus must blur unfocused iframe when focus moves away"
+  );
+
+  // M3 orthogonal vertical-rl alignment and overflow on collapsed strip
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-expand\s*\{[^}]*overflow:\s*hidden;[^}]*\}/,
+    "dock_layout.js .dock-mobile-collapsed-expand must set overflow hidden"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-horizontal\s+\.dock-mobile-collapsed-expand\s*\{[^}]*justify-content:\s*flex-start;[^}]*\}/,
+    "dock_layout.js horizontal collapsed expand must set justify-content flex-start"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-label\s*\{[^}]*min-width:\s*0;[^}]*\}/,
+    "dock_layout.js .dock-mobile-collapsed-label must set min-width 0"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-horizontal\s+\.dock-mobile-collapsed-label\s*\{[^}]*display:\s*block;[^}]*flex:\s*0 1 auto;[^}]*min-height:\s*0;[^}]*max-height:\s*100%;[^}]*line-height:\s*1;[^}]*\}/,
+    "dock_layout.js horizontal vertical-rl collapsed label must enforce block sizing and height clamping"
+  );
+  assert.match(
+    dockSrc,
+    /\.dock-mobile-collapsed-hint\s*\{[^}]*flex:\s*0 0 auto;[^}]*\}/,
+    "dock_layout.js .dock-mobile-collapsed-hint must set flex 0 0 auto"
+  );
+
+  // M4 tightened split header heights and unclipped active tab underline
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-pane-bar\s*\{[^}]*height:\s*36px;[^}]*flex:\s*0 0 36px;[^}]*\}/,
+    "app.css must tighten mobile pane bar to 36px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-pane-action-btn\s*\{[^}]*width:\s*30px;[^}]*height:\s*30px;[^}]*\}/,
+    "app.css must size split-v pane action buttons to 30px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-leaf\[data-active-kind="file"\]\s+\.dock-leaf-header,\s*body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-leaf\[data-active-kind="terminal"\]\s+\.dock-leaf-header\s*\{[^}]*height:\s*30px;[^}]*flex:\s*0 0 30px;[^}]*\}/,
+    "app.css must tighten split file and terminal leaf headers to 30px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode-split-v\s+\.preview-addr-bar\s*\{[^}]*min-height:\s*42px;[^}]*padding:\s*4px 8px;[^}]*\}/,
+    "app.css must tighten split-v preview address bar to 42px"
+  );
+  assert.match(
+    cssSrc,
+    /body\.mobile-mode\s+\.dock-mobile-split-pane\s+\.dock-tab\s*\{[^}]*height:\s*100%;[^}]*\}/,
+    "app.css must set split .dock-tab height to 100% so active underline is never clipped"
+  );
+
+  // L1 live behavioral test proving onActivate fires when collapsed panel swaps directly into expanded slot
+  const { doc } = makeMockDockDom();
+  const container = doc.createElement("div");
+  const portalHost = doc.createElement("div");
+  doc.body.appendChild(container);
+  doc.body.appendChild(portalHost);
+  const previewPortal = doc.createElement("div");
+  portalHost.appendChild(previewPortal);
+  const dbEl = doc.createElement("div");
+  const logsEl = doc.createElement("div");
+  const activated = [];
+
+  const dock = createDockLayout({
+    container,
+    portalHost,
+    storageKey: "test_l1_swap_collapsed_v1",
+    storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    defaultLayoutFactory: () => ({
+      type: "leaf",
+      id: "leaf-main",
+      tabs: ["preview", "database", "logs"],
+      activeTab: "preview",
+    }),
+    panels: {
+      preview: {
+        title: "Live Preview",
+        portalEl: previewPortal,
+        closable: false,
+        onActivate: (p) => activated.push(p.panelId),
+      },
+      database: {
+        title: "Database",
+        el: dbEl,
+        closable: true,
+        onActivate: (p) => activated.push(p.panelId),
+      },
+      logs: {
+        title: "Logs",
+        el: logsEl,
+        closable: true,
+        onActivate: (p) => activated.push(p.panelId),
+      },
+    },
+  });
+
+  // Start with primary preview expanded and secondary database collapsed
+  dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "preview",
+    secondaryPanelId: "database",
+    ratio: 0.5,
+    focusedSlot: "primary",
+    collapsedSlot: "secondary",
+  });
+  activated.length = 0;
+
+  // Swap collapsed secondary database directly into expanded primary while preview moves into collapsed secondary
+  dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "database",
+    secondaryPanelId: "preview",
+    ratio: 0.5,
+    focusedSlot: "primary",
+    collapsedSlot: "secondary",
+  });
+  assert.deepEqual(
+    activated,
+    ["database"],
+    "Swapping collapsed secondary directly into expanded primary must fire onActivate for database only"
+  );
+
+  // Symmetric case with primary logs collapsed and secondary database expanded
+  dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "logs",
+    secondaryPanelId: "database",
+    ratio: 0.5,
+    focusedSlot: "secondary",
+    collapsedSlot: "primary",
+  });
+  activated.length = 0;
+
+  dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "database",
+    secondaryPanelId: "logs",
+    ratio: 0.5,
+    focusedSlot: "secondary",
+    collapsedSlot: "primary",
+  });
+  assert.deepEqual(
+    activated,
+    ["logs"],
+    "Swapping collapsed primary directly into expanded secondary must fire onActivate for logs only"
+  );
+
+  // Swapping two already visible expanded panes must not re-fire onActivate
+  dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "preview",
+    secondaryPanelId: "logs",
+    ratio: 0.5,
+    focusedSlot: "primary",
+    collapsedSlot: null,
+  });
+  activated.length = 0;
+
+  dock.setMobileSplit({
+    direction: "vertical",
+    primaryPanelId: "logs",
+    secondaryPanelId: "preview",
+    ratio: 0.5,
+    focusedSlot: "secondary",
+    collapsedSlot: null,
+  });
+  assert.deepEqual(
+    activated,
+    [],
+    "Swapping two already visible expanded panes must not spuriously re-fire onActivate"
+  );
+  dock.destroy();
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
