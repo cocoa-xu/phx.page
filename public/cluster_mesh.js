@@ -41,8 +41,17 @@ const utf8Dec = new TextDecoder();
 
 export const ERLANG_DIST_PORT = 9100;
 export const POSTGRES_MESH_PORT = 5432;
+export const PG_TUNNEL_LOCAL_PORT = 15432;
 export const MESH_RELAY_PORT_MIN = 19101;
 export const MESH_RELAY_PORT_MAX = 19132;
+export const PG_DB_NAME_RE = /^[a-z][a-z0-9_]{0,62}$/;
+export const RESERVED_PG_DB_NAMES = Object.freeze(new Set(["postgres", "template0", "template1"]));
+export function isValidClusterPgDbName(name) {
+  return typeof name === "string" && PG_DB_NAME_RE.test(name) && !RESERVED_PG_DB_NAMES.has(name);
+}
+export const CLUSTER_ENV_KEY_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+export const MAX_SLOT_ENV_VARS = 16;
+export const MAX_SLOT_ENV_VAL_LEN = 512;
 export const MAX_MESH_PEERS = 32;
 export const MAX_UNKNOWN_PENDING_PEERS = 8;
 export const MAX_STREAMS_PER_PEER = 32;
@@ -65,12 +74,173 @@ export const MESH_MSG_DATA = 0x03;
 export const MESH_MSG_CLOSE = 0x04;
 export const MESH_MSG_OPEN_ERR = 0x05;
 export const MESH_MSG_BEAM_READY = 0x06;
+export const MESH_MSG_PG_ANNOUNCE = 0x07;
+export const MESH_MSG_SLOT_ENV = 0x08;
+export const MESH_MSG_NODE_ENV_STATE = 0x09;
 
 const MESH_HEADER_BYTES = 7;
 const PAIR_COOKIE_RE = /^c_[0-9a-f]{64}$/;
 const BEAM_ROLES = new Set(["control", "web", "worker"]);
 const VALID_MESH_ROLES = new Set(["control", "web", "worker", "db"]);
+const VALID_ENV_SLOTS = Object.freeze(["blue", "green", "canary"]);
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+const MAX_SLOT_ENV_EPOCH = 1_000_000_000;
+const MAX_SLOT_ENV_EPOCH_TAG_LEN = 128;
+
+function sanitizeSlotEnvEpochTag(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_SLOT_ENV_EPOCH_TAG_LEN) return "";
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return "";
+  return trimmed;
+}
+
+export const RESERVED_RUNTIME_ENV_PREFIXES = Object.freeze([
+  "LD_",
+  "ERL_",
+  "ELIXIR_",
+  "MIX_",
+  "HEX_",
+  "REBAR_",
+  "POSTGRES_",
+  "OPENSSL_",
+  "BASH_",
+  "SSL_",
+  "PHX_",
+  "RELEASE_",
+  "PG",
+]);
+
+export const RESERVED_RUNTIME_ENV_EXACT = Object.freeze(
+  new Set([
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "IFS",
+    "ENV",
+    "PROMPT_COMMAND",
+    "DATABASE_URL",
+    "CLUSTER_SLOT",
+    "NODE_OPTIONS",
+    "BINDIR",
+    "ROOTDIR",
+    "EMU",
+    "PROGNAME",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "TMPDIR",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS4",
+    "ZDOTDIR",
+    "FPATH",
+    "MAIL",
+    "MAILPATH",
+    "TERM",
+    "GLIBC_TUNABLES",
+    "SSLKEYLOGFILE",
+    "HEART_COMMAND",
+  ])
+);
+
+export const RESERVED_CLUSTER_ENV_KEYS = Object.freeze(
+  new Set([
+    ...RESERVED_RUNTIME_ENV_EXACT,
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "ERL_FLAGS",
+    "ERL_AFLAGS",
+    "ERL_ZFLAGS",
+    "ERL_LIBS",
+    "ELIXIR_ERL_OPTIONS",
+    "ELIXIR_EDITOR",
+    "MIX_ENV",
+    "MIX_HOME",
+    "HEX_HOME",
+    "HEX_MIRROR",
+    "BASH_ENV",
+    "PHX_DB_PATH",
+    "PGHOST",
+    "PGPORT",
+    "PGUSER",
+    "PGPASSWORD",
+    "PGDATABASE",
+    "PHX_PG_DATABASE",
+    "POSTGRES_HOST",
+    "POSTGRES_PORT",
+    "POSTGRES_USER",
+    "POSTGRES_PASSWORD",
+    "POSTGRES_DB",
+    "SSL_CERT_FILE",
+    "PHX_SECRET_KEY_BASE",
+  ])
+);
+
+export function isReservedRuntimeEnvKey(key) {
+  if (typeof key !== "string") return true;
+  const upper = key.trim().toUpperCase();
+  if (!upper) return true;
+  if (RESERVED_RUNTIME_ENV_EXACT.has(upper)) return true;
+  for (const prefix of RESERVED_RUNTIME_ENV_PREFIXES) {
+    if (upper.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+export function sanitizeClusterSlotEnv(rawEnv) {
+  const out = {};
+  if (!rawEnv || typeof rawEnv !== "object" || Array.isArray(rawEnv)) return out;
+  let count = 0;
+  for (const [k, v] of Object.entries(rawEnv)) {
+    if (count >= MAX_SLOT_ENV_VARS) break;
+    if (typeof k !== "string" || !CLUSTER_ENV_KEY_RE.test(k)) continue;
+    if (isReservedRuntimeEnvKey(k)) continue;
+    if (typeof v !== "string") continue;
+    if (v.length > MAX_SLOT_ENV_VAL_LEN || /[\u0000-\u001f\u007f]/.test(v)) continue;
+    out[k] = v;
+    count += 1;
+  }
+  return out;
+}
+
+export function sanitizeSlotEnvConfig(rawConfig) {
+  const epoch =
+    Number.isSafeInteger(rawConfig?.epoch) && rawConfig.epoch >= 0 ? rawConfig.epoch : 0;
+  const slots = {
+    blue: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+    green: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+    canary: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+  };
+  const srcSlots = rawConfig?.slots;
+  if (srcSlots && typeof srcSlots === "object") {
+    for (const slot of VALID_ENV_SLOTS) {
+      const entry = srcSlots[slot];
+      if (!entry || typeof entry !== "object") continue;
+      const rawProv = typeof entry.pgProviderNodeId === "string" ? entry.pgProviderNodeId.trim() : "";
+      const stagedEpoch =
+        Number.isSafeInteger(entry.stagedEpoch) && entry.stagedEpoch >= 0
+          ? entry.stagedEpoch
+          : 0;
+      const applyEpoch =
+        Number.isSafeInteger(entry.applyEpoch) && entry.applyEpoch >= 0
+          ? entry.applyEpoch
+          : 0;
+      slots[slot] = {
+        pgProviderNodeId: rawProv && NODE_ID_RE.test(rawProv) ? rawProv : "",
+        env: sanitizeClusterSlotEnv(entry.env),
+        stagedEpoch,
+        applyEpoch,
+      };
+    }
+  }
+  return { epoch, slots };
+}
 
 export function encodeMeshFrame(msgType, streamId, port = 0, payload = null) {
   const body =
@@ -112,7 +282,12 @@ export function decodeMeshFrame(rawBytes) {
   return { msgType, streamId, port, payload };
 }
 
-export function isMeshPortAllowedForPeer(localRole, peerCertPayload, targetPort) {
+export function isMeshPortAllowedForPeer(
+  localRole,
+  peerCertPayload,
+  targetPort,
+  opts = undefined
+) {
   if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
     return false;
   }
@@ -121,12 +296,22 @@ export function isMeshPortAllowedForPeer(localRole, peerCertPayload, targetPort)
     return BEAM_ROLES.has(localRole) && BEAM_ROLES.has(peerRole);
   }
   if (targetPort === POSTGRES_MESH_PORT) {
+    const pgShared =
+      opts && opts.localPgShared !== undefined ? Boolean(opts.localPgShared) : localRole === "db";
+    const providerAllowed = (localRole === "db" || localRole === "control") && pgShared;
     const allowed = Array.isArray(peerCertPayload?.allowedPorts)
       ? peerCertPayload.allowedPorts
       : [];
-    return localRole === "db" && BEAM_ROLES.has(peerRole) && allowed.includes(POSTGRES_MESH_PORT);
+    return providerAllowed && BEAM_ROLES.has(peerRole) && allowed.includes(POSTGRES_MESH_PORT);
   }
   return false;
+}
+
+function isValidRelayPort(port) {
+  return (
+    Number.isInteger(port) &&
+    ((port >= MESH_RELAY_PORT_MIN && port <= MESH_RELAY_PORT_MAX) || port === PG_TUNNEL_LOCAL_PORT)
+  );
 }
 
 export function erlNodeShortName(nodeId) {
@@ -969,10 +1154,15 @@ export function createClusterMesh({
   RTCPeerConnectionImpl = null,
   sendNodeSignal = null,
   onMeshStateChange = null,
+  onClusterPgChange = null,
+  onSlotEnvChange = null,
   onStatusLog = null,
+  signSlotEnvEpoch = null,
+  verifySlotEnvEpoch = null,
   handshakeTimeoutMs = MESH_HANDSHAKE_TIMEOUT_MS,
   connectTimeoutMs = MESH_CONNECT_TIMEOUT_MS,
   reconnectDelaysMs = MESH_RECONNECT_DELAYS_MS,
+  slotEnvWaitMs = 1500,
   now = null,
 } = {}) {
   const lightTidewave = evalElixir
@@ -994,12 +1184,30 @@ export function createClusterMesh({
   let revokedNodeIds = new Set();
   let iceServers = [];
   let knownTopologyPeerIds = new Set();
+  let knownTopologyPeerRoles = new Map();
 
   let beamBootstrapped = false;
   let beamBootstrapPromise = null;
   let beamRetryTimer = null;
   let beamRetryAttempt = 0;
   let localErlNode = "";
+
+  // Phase 3: Cluster Shared PostgreSQL 17 provider & staged per-slot env state (over PQC AEAD)
+  let localEffectiveSlot = "blue";
+  let localPgProvider = null; // null | { dbName }
+  let activeRemotePg = null; // null | { active: true, host: "127.0.0.1", port: 15432, dbName, providerNodeId, providerRole }
+  let pgVsockListener = null;
+  let pgTunnelPeer = null;
+  let pgTunnelVm = null;
+  let pgReconcileQueue = Promise.resolve();
+  let slotEnvConfig = sanitizeSlotEnvConfig(null);
+  let lastSlotEnvEpochTag = "";
+  let lastSlotEnvEpochTagEpoch = -1;
+  let slotEnvSignSeq = 0;
+  let initialSlotEnvSynced = false;
+  let slotEnvFallbackTimer = null;
+  let slotEnvFallbackExpired = false;
+  let localAppliedSlotEnv = { slot: "", epoch: 0, pgProviderNodeId: "", env: {} };
 
   // peerNodeId -> PeerLinkState
   const peers = new Map();
@@ -1085,6 +1293,14 @@ export function createClusterMesh({
         beamLinked: Boolean(p.beamLinked),
         erlNode: p.beamLinked ? erlNodeFullName(pid) : "",
         relayPort: p.relayPort || null,
+        pgRole: p.pgAnnounced?.role || "",
+        pgDbName: p.pgAnnounced?.dbName || "",
+        slot: p.envState?.slot || "",
+        appliedEnvEpoch: p.envState?.appliedEpoch ?? 0,
+        stale: Boolean(p.envState?.stale),
+        pgRemote: Boolean(p.envState?.pgRemoteNodeId),
+        pgRemoteNodeId: p.envState?.pgRemoteNodeId || "",
+        pgRemoteDbName: p.envState?.pgRemoteDbName || "",
       };
       if (p.pqcState === "pqc_ready" || p.pqcState === "beam_linked") {
         pqcConnectedCount += 1;
@@ -1093,6 +1309,36 @@ export function createClusterMesh({
         beamLinkedCount += 1;
       }
     }
+    const providers = [];
+    if (localPgProvider && (myRole === "db" || myRole === "control") && myNodeId) {
+      providers.push({
+        nodeId: myNodeId,
+        role: myRole,
+        dbName: localPgProvider.dbName,
+        isSelf: true,
+      });
+    }
+    for (const [pid, p] of peers.entries()) {
+      if (
+        !p.closed &&
+        (p.pqcState === "pqc_ready" || p.pqcState === "beam_linked") &&
+        p.pgAnnounced &&
+        !isPeerCertExpired(p)
+      ) {
+        providers.push({
+          nodeId: pid,
+          role: p.pgAnnounced.role,
+          dbName: p.pgAnnounced.dbName,
+          isSelf: false,
+        });
+      }
+    }
+    providers.sort((a, b) => {
+      const rA = a.role === "db" ? 0 : 1;
+      const rB = b.role === "db" ? 0 : 1;
+      if (rA !== rB) return rA - rB;
+      return a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0;
+    });
     return {
       active,
       clusterId,
@@ -1100,6 +1346,18 @@ export function createClusterMesh({
       erlNode: localErlNode,
       pqcConnectedCount,
       beamLinkedCount,
+      localSlot: localEffectiveSlot,
+      appliedEnvEpoch: localAppliedSlotEnv.epoch,
+      appliedEnv: { ...localAppliedSlotEnv.env },
+      appliedPgProviderNodeId: localAppliedSlotEnv.pgProviderNodeId,
+      localStale: isLocalEnvStale(),
+      pg: {
+        providing: Boolean(localPgProvider && (myRole === "db" || myRole === "control")),
+        localDbName: localPgProvider?.dbName || "",
+        remote: activeRemotePg ? { ...activeRemotePg } : null,
+        providers,
+      },
+      slotEnvConfig: sanitizeSlotEnvConfig(slotEnvConfig),
       peers: peerStates,
     };
   }
@@ -1228,7 +1486,7 @@ export function createClusterMesh({
   }
 
   async function startGuestVsockRelay(vm, port) {
-    if (!Number.isInteger(port) || port < MESH_RELAY_PORT_MIN || port > MESH_RELAY_PORT_MAX) {
+    if (!isValidRelayPort(port)) {
       throw new Error("Invalid mesh relay port");
     }
     if (!vm || typeof vm.exec !== "function") return;
@@ -1260,7 +1518,7 @@ export function createClusterMesh({
   }
 
   async function stopGuestVsockRelay(vm, port) {
-    if (!Number.isInteger(port) || port < MESH_RELAY_PORT_MIN || port > MESH_RELAY_PORT_MAX) {
+    if (!isValidRelayPort(port)) {
       return;
     }
     if (!vm || typeof vm.exec !== "function") return;
@@ -1361,6 +1619,8 @@ export function createClusterMesh({
     peer.nextStreamId = ((peer.nextStreamId + 2) >>> 0) || (peer.isInitiator ? 1 : 2);
     const entry = {
       streamId,
+      targetPort,
+      direction: "outbound",
       conn: vsockConn,
       reader: vsockConn.readable.getReader(),
       writer: vsockConn.writable.getWriter(),
@@ -1404,7 +1664,9 @@ export function createClusterMesh({
       sendMeshControlFrame(peer, MESH_MSG_OPEN_ERR, streamId, targetPort, null);
       return;
     }
-    if (!isMeshPortAllowedForPeer(myRole, peer.session?.peerCert, targetPort)) {
+    if (!isMeshPortAllowedForPeer(myRole, peer.session?.peerCert, targetPort, {
+      localPgShared: Boolean(localPgProvider),
+    })) {
       log(`[cluster-mesh] Blocked disallowed port ${targetPort} from peer ${peer.nodeId}`);
       sendMeshControlFrame(peer, MESH_MSG_OPEN_ERR, streamId, targetPort, null);
       return;
@@ -1418,6 +1680,8 @@ export function createClusterMesh({
     // Synchronously reserve stream slot BEFORE awaiting vm.connect (prevents TOCTOU cap bypass & collisions)
     const entry = {
       streamId,
+      targetPort,
+      direction: "inbound",
       conn: null,
       reader: null,
       writer: null,
@@ -1613,6 +1877,795 @@ export function createClusterMesh({
     }
   }
 
+  function sendPgAnnounceToPeer(peer) {
+    if (!peer || peer.closed || !peer.channel) return;
+    if (myRole !== "db" && myRole !== "control") return;
+    const msg = localPgProvider
+      ? { active: true, dbName: localPgProvider.dbName }
+      : { active: false };
+    const payloadBytes = utf8Enc.encode(JSON.stringify(msg));
+    sendMeshControlFrame(peer, MESH_MSG_PG_ANNOUNCE, 0, POSTGRES_MESH_PORT, payloadBytes);
+  }
+
+  function resolveSignedSlotEnvPayload(cfgSnapshot, myGen) {
+    const epoch = cfgSnapshot.epoch;
+    if (typeof signSlotEnvEpoch !== "function") {
+      return { payloadBytes: utf8Enc.encode(JSON.stringify(cfgSnapshot)), isAsync: false };
+    }
+    if (lastSlotEnvEpochTag && lastSlotEnvEpochTagEpoch === epoch) {
+      return {
+        payloadBytes: utf8Enc.encode(
+          JSON.stringify({ ...cfgSnapshot, epochTag: lastSlotEnvEpochTag })
+        ),
+        isAsync: false,
+      };
+    }
+    try {
+      const signed = signSlotEnvEpoch(epoch);
+      if (signed && typeof signed.then === "function") {
+        const promise = signed
+          .then((rawTag) => {
+            const tag = sanitizeSlotEnvEpochTag(rawTag);
+            if (myGen === meshGen && active && myRole === "control" && slotEnvConfig.epoch === epoch) {
+              lastSlotEnvEpochTag = tag;
+              lastSlotEnvEpochTagEpoch = tag ? epoch : -1;
+            }
+            const out = tag ? { ...cfgSnapshot, epochTag: tag } : cfgSnapshot;
+            return utf8Enc.encode(JSON.stringify(out));
+          })
+          .catch(() => utf8Enc.encode(JSON.stringify(cfgSnapshot)));
+        return { promise, isAsync: true };
+      }
+      const tag = sanitizeSlotEnvEpochTag(signed);
+      if (myGen === meshGen && active && myRole === "control" && slotEnvConfig.epoch === epoch) {
+        lastSlotEnvEpochTag = tag;
+        lastSlotEnvEpochTagEpoch = tag ? epoch : -1;
+      }
+      const out = tag ? { ...cfgSnapshot, epochTag: tag } : cfgSnapshot;
+      return { payloadBytes: utf8Enc.encode(JSON.stringify(out)), isAsync: false };
+    } catch {
+      return { payloadBytes: utf8Enc.encode(JSON.stringify(cfgSnapshot)), isAsync: false };
+    }
+  }
+
+  function sendSlotEnvToPeer(peer) {
+    if (!peer || peer.closed || !peer.channel) return;
+    if (!active || myRole !== "control") return;
+    const myGen = meshGen;
+    const seq = slotEnvSignSeq;
+    const cfgSnapshot = sanitizeSlotEnvConfig(slotEnvConfig);
+    const epoch = cfgSnapshot.epoch;
+    const sendOne = (payloadBytes) => {
+      if (myGen !== meshGen || !active || myRole !== "control") return;
+      if (peer.closed || !peer.channel || peers.get(peer.nodeId) !== peer) return;
+      if (seq !== slotEnvSignSeq || slotEnvConfig.epoch !== epoch) return;
+      sendMeshControlFrame(peer, MESH_MSG_SLOT_ENV, 0, 0, payloadBytes);
+    };
+    const resolved = resolveSignedSlotEnvPayload(cfgSnapshot, myGen);
+    if (resolved.isAsync) {
+      void resolved.promise.then(sendOne);
+    } else {
+      sendOne(resolved.payloadBytes);
+    }
+  }
+
+  function broadcastSlotEnvToPeers() {
+    if (!active || myRole !== "control") return;
+    const myGen = meshGen;
+    const seq = ++slotEnvSignSeq;
+    const cfgSnapshot = sanitizeSlotEnvConfig(slotEnvConfig);
+    const epoch = cfgSnapshot.epoch;
+    const sendAll = (payloadBytes) => {
+      if (myGen !== meshGen || !active || myRole !== "control") return;
+      if (seq !== slotEnvSignSeq || slotEnvConfig.epoch !== epoch) return;
+      for (const peer of peers.values()) {
+        if (!peer.closed && (peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked")) {
+          sendMeshControlFrame(peer, MESH_MSG_SLOT_ENV, 0, 0, payloadBytes);
+        }
+      }
+    };
+    const resolved = resolveSignedSlotEnvPayload(cfgSnapshot, myGen);
+    if (resolved.isAsync) {
+      void resolved.promise.then(sendAll);
+    } else {
+      sendAll(resolved.payloadBytes);
+    }
+  }
+
+  function envMapsEqual(a, b) {
+    const ka = Object.keys(a || {});
+    const kb = Object.keys(b || {});
+    if (ka.length !== kb.length) return false;
+    for (const k of ka) {
+      if (a[k] !== b[k]) return false;
+    }
+    return true;
+  }
+
+  function getMySlotTargetConfig() {
+    const slotKey = VALID_ENV_SLOTS.includes(localEffectiveSlot) ? localEffectiveSlot : "blue";
+    return (
+      slotEnvConfig?.slots?.[slotKey] || {
+        pgProviderNodeId: "",
+        env: {},
+        stagedEpoch: 0,
+        applyEpoch: 0,
+      }
+    );
+  }
+
+  function isLocalEnvStale() {
+    if (!active || myRole === "db") return false;
+    const cfg = getMySlotTargetConfig();
+    return (cfg.stagedEpoch || 0) > (localAppliedSlotEnv.epoch || 0);
+  }
+
+  function sendNodeEnvStateToPeer(peer) {
+    if (!peer || peer.closed || !peer.channel) return;
+    if (peer.pqcState !== "pqc_ready" && peer.pqcState !== "beam_linked") return;
+    const seenEpoch = slotEnvConfig.epoch || 0;
+    const seenEpochTag =
+      lastSlotEnvEpochTag && lastSlotEnvEpochTagEpoch === seenEpoch ? lastSlotEnvEpochTag : "";
+    const msg = {
+      slot: localEffectiveSlot,
+      appliedEpoch: localAppliedSlotEnv.epoch || 0,
+      seenEpoch,
+      seenEpochTag,
+      stale: isLocalEnvStale(),
+      pgProviderNodeId: localAppliedSlotEnv.pgProviderNodeId || "",
+      envKeys: Object.keys(localAppliedSlotEnv.env || {}).sort(),
+      pgRemoteNodeId: activeRemotePg?.providerNodeId || "",
+      pgRemoteDbName: activeRemotePg?.dbName || "",
+    };
+    const payloadBytes = utf8Enc.encode(JSON.stringify(msg));
+    sendMeshControlFrame(peer, MESH_MSG_NODE_ENV_STATE, 0, 0, payloadBytes);
+  }
+
+  function sendNodeEnvStateToPeers() {
+    for (const peer of peers.values()) {
+      if (!peer.closed && (peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked")) {
+        sendNodeEnvStateToPeer(peer);
+      }
+    }
+  }
+
+  function clearSlotEnvFallbackTimer() {
+    if (slotEnvFallbackTimer) {
+      clearTimeout(slotEnvFallbackTimer);
+      slotEnvFallbackTimer = null;
+    }
+  }
+
+  function hasPendingControlSlotEnv() {
+    if (myRole === "control" || myRole === "db" || initialSlotEnvSynced || slotEnvFallbackExpired) {
+      return false;
+    }
+    for (const [pid, role] of knownTopologyPeerRoles.entries()) {
+      if (role === "control" && !revokedNodeIds.has(pid)) return true;
+    }
+    for (const peer of peers.values()) {
+      if (peer.closed) continue;
+      const certRole = peer.session?.peerCert?.role;
+      if (certRole === "control") return true;
+      if (!certRole && !knownTopologyPeerRoles.has(peer.nodeId)) return true;
+    }
+    for (const pid of knownTopologyPeerIds) {
+      if (revokedNodeIds.has(pid)) continue;
+      if (!peers.has(pid) && !knownTopologyPeerRoles.has(pid)) return true;
+    }
+    return false;
+  }
+
+  function pickBestRemotePgProvider() {
+    if (!active || myRole === "db") return null;
+    const explicitTarget = localAppliedSlotEnv.pgProviderNodeId || "";
+
+    // If this slot explicitly pins itself to our own local PG provider, do NOT tunnel remotely
+    if (explicitTarget && explicitTarget === myNodeId) {
+      return null;
+    }
+
+    const candidates = [];
+    for (const peer of peers.values()) {
+      if (
+        peer.closed ||
+        (peer.pqcState !== "pqc_ready" && peer.pqcState !== "beam_linked") ||
+        !peer.pgAnnounced ||
+        isPeerCertExpired(peer)
+      ) {
+        continue;
+      }
+      const pRole = peer.pgAnnounced.role;
+      if (pRole !== "db" && pRole !== "control") continue;
+      if (myRole === "control" && pRole !== "db") continue;
+      candidates.push({
+        peer,
+        providerNodeId: peer.nodeId,
+        providerRole: pRole,
+        dbName: peer.pgAnnounced.dbName,
+      });
+    }
+
+    if (explicitTarget) {
+      return candidates.find((c) => c.providerNodeId === explicitTarget) || null;
+    }
+
+    // Default progressive mode: if control is already co-hosting local PG 17, keep control uninterrupted
+    // until user explicitly stages a dedicated DB node for a slot!
+    if (myRole === "control" && localPgProvider) {
+      return null;
+    }
+
+    if (candidates.length === 0) return null;
+    // Prefer co-located control PG 17 when no slot override is set (keeps Blue uninterrupted when
+    // a dedicated db node joins for Green staging); fall back to dedicated db node if control is not hosting PG.
+    candidates.sort((a, b) => {
+      const rankA = a.providerRole === "control" ? 0 : 1;
+      const rankB = b.providerRole === "control" ? 0 : 1;
+      if (rankA !== rankB) return rankA - rankB;
+      return a.providerNodeId < b.providerNodeId ? -1 : a.providerNodeId > b.providerNodeId ? 1 : 0;
+    });
+    const best = candidates[0];
+    if (myRole !== "control" && best.providerRole === "db" && hasPendingControlSlotEnv()) {
+      if (!slotEnvFallbackTimer) {
+        const myGen = meshGen;
+        slotEnvFallbackTimer = setTimeout(() => {
+          slotEnvFallbackTimer = null;
+          if (myGen !== meshGen || !active) return;
+          slotEnvFallbackExpired = true;
+          void reconcileRemotePgProvider();
+        }, Math.max(50, slotEnvWaitMs));
+        slotEnvFallbackTimer.unref?.();
+      }
+      return null;
+    }
+    return best;
+  }
+
+  function closeRemotePgTunnelSync() {
+    if (pgVsockListener) {
+      try { pgVsockListener.close?.(); } catch {}
+      pgVsockListener = null;
+    }
+    const prevPeer = pgTunnelPeer;
+    const prevVm = pgTunnelVm;
+    pgTunnelPeer = null;
+    pgTunnelVm = null;
+    if (prevPeer && !prevPeer.closed) {
+      for (const [sid, entry] of Array.from(prevPeer.streams.entries())) {
+        if (entry.direction === "outbound" && entry.targetPort === POSTGRES_MESH_PORT) {
+          closeStreamEntry(prevPeer, sid, { notifyRemote: true, gracefulDrain: false });
+        }
+      }
+    }
+    return prevVm;
+  }
+
+  function emitClusterPgChange(info) {
+    try {
+      onClusterPgChange?.(info ? { ...info } : null);
+    } catch {}
+  }
+
+  function emitSlotEnvChange({ apply = false, env = undefined, slot = undefined } = {}) {
+    try {
+      const cfg = getMySlotTargetConfig();
+      const stale = isLocalEnvStale();
+      const resolvedSlot = slot !== undefined ? slot : localEffectiveSlot;
+      const resolvedEnv =
+        env !== undefined
+          ? { ...env }
+          : apply
+            ? { ...localAppliedSlotEnv.env }
+            : { ...cfg.env };
+      onSlotEnvChange?.({
+        slot: resolvedSlot,
+        epoch: slotEnvConfig.epoch,
+        stagedEpoch: cfg.stagedEpoch || 0,
+        applyEpoch: cfg.applyEpoch || 0,
+        appliedEpoch: localAppliedSlotEnv.epoch || 0,
+        apply: Boolean(apply),
+        stale,
+        pgProviderNodeId: apply ? localAppliedSlotEnv.pgProviderNodeId : cfg.pgProviderNodeId,
+        env: resolvedEnv,
+        appliedEnv: { ...localAppliedSlotEnv.env },
+        appliedPgProviderNodeId: localAppliedSlotEnv.pgProviderNodeId,
+        allSlots: sanitizeSlotEnvConfig(slotEnvConfig),
+      });
+    } catch {}
+  }
+
+  function reconcileLocalSlotEnv() {
+    if (!active) return false;
+    clearSlotEnvFallbackTimer();
+    if (myRole === "db") {
+      initialSlotEnvSynced = true;
+      sendNodeEnvStateToPeers();
+      return false;
+    }
+    const cfg = getMySlotTargetConfig();
+    const wasSynced = initialSlotEnvSynced;
+    const shouldApplyNow =
+      (!wasSynced && myRole !== "control") ||
+      (wasSynced && localAppliedSlotEnv.slot !== localEffectiveSlot) ||
+      (cfg.applyEpoch || 0) > (localAppliedSlotEnv.epoch || 0);
+
+    initialSlotEnvSynced = true;
+
+    if (shouldApplyNow) {
+      const prev = localAppliedSlotEnv;
+      const nextEpoch = cfg.stagedEpoch || 0;
+      const changedEffective =
+        prev.pgProviderNodeId !== cfg.pgProviderNodeId ||
+        !envMapsEqual(prev.env, cfg.env) ||
+        nextEpoch > prev.epoch ||
+        (wasSynced && prev.slot !== localEffectiveSlot);
+
+      localAppliedSlotEnv = {
+        slot: localEffectiveSlot,
+        epoch: nextEpoch,
+        pgProviderNodeId: cfg.pgProviderNodeId,
+        env: { ...cfg.env },
+      };
+      sendNodeEnvStateToPeers();
+      let emittedApply = false;
+      if (changedEffective && (nextEpoch > 0 || wasSynced)) {
+        emitSlotEnvChange({ apply: true });
+        emittedApply = true;
+      }
+      void reconcileRemotePgProvider();
+      return emittedApply;
+    }
+
+    const stale = isLocalEnvStale();
+    sendNodeEnvStateToPeers();
+    if (stale) {
+      emitSlotEnvChange({ apply: false });
+    }
+    return false;
+  }
+
+  function reconcileRemotePgProvider() {
+    const myGen = meshGen;
+    const next = pgReconcileQueue
+      .catch(() => {})
+      .then(async () => {
+        if (myGen !== meshGen) return;
+        const best = pickBestRemotePgProvider();
+        const vm = typeof getVm === "function" ? getVm() : null;
+        const slotEnv = { ...localAppliedSlotEnv.env };
+
+        if (!best) {
+          const hadActive = Boolean(activeRemotePg);
+          const prevVm = closeRemotePgTunnelSync();
+          activeRemotePg = null;
+          if (prevVm) {
+            await stopGuestVsockRelay(prevVm, PG_TUNNEL_LOCAL_PORT);
+          } else if (vm) {
+            await stopGuestVsockRelay(vm, PG_TUNNEL_LOCAL_PORT);
+          }
+          if (hadActive) {
+            log("[cluster-mesh] Shared PostgreSQL 17 tunnel closed on 15432");
+            emitClusterPgChange(null);
+            sendNodeEnvStateToPeers();
+            emitMeshState();
+          }
+          return;
+        }
+
+        const envFp = JSON.stringify(slotEnv);
+        if (
+          activeRemotePg &&
+          activeRemotePg.providerNodeId === best.providerNodeId &&
+          activeRemotePg.dbName === best.dbName &&
+          pgTunnelPeer === best.peer &&
+          pgTunnelVm === vm
+        ) {
+          if (activeRemotePg.envFp !== envFp || activeRemotePg.slot !== localEffectiveSlot) {
+            activeRemotePg.slot = localEffectiveSlot;
+            activeRemotePg.env = slotEnv;
+            activeRemotePg.envFp = envFp;
+            emitMeshState();
+          }
+          return;
+        }
+
+        const prevVm = closeRemotePgTunnelSync();
+        if (prevVm && prevVm !== vm) {
+          await stopGuestVsockRelay(prevVm, PG_TUNNEL_LOCAL_PORT);
+        }
+
+        if (vm) {
+          const listenFn =
+            typeof vm?.vsock?.listen === "function"
+              ? vm.vsock.listen.bind(vm.vsock)
+              : typeof vm?.listen === "function"
+                ? vm.listen.bind(vm)
+                : null;
+          if (listenFn) {
+            pgVsockListener = listenFn(PG_TUNNEL_LOCAL_PORT, (conn) =>
+              handleOutboundVsockStream(best.peer, POSTGRES_MESH_PORT, conn)
+            );
+          }
+          try {
+            await startGuestVsockRelay(vm, PG_TUNNEL_LOCAL_PORT);
+          } catch (err) {
+            closeRemotePgTunnelSync();
+            log(`[cluster-mesh] Failed starting PG 17 tunnel relay 15432 (${err?.message || err})`);
+            return;
+          }
+        }
+
+        if (
+          myGen !== meshGen ||
+          !active ||
+          best.peer.closed ||
+          peers.get(best.providerNodeId) !== best.peer
+        ) {
+          const staleVm = closeRemotePgTunnelSync();
+          if (staleVm) await stopGuestVsockRelay(staleVm, PG_TUNNEL_LOCAL_PORT);
+          return;
+        }
+
+        pgTunnelPeer = best.peer;
+        pgTunnelVm = vm;
+        activeRemotePg = {
+          active: true,
+          host: "127.0.0.1",
+          port: PG_TUNNEL_LOCAL_PORT,
+          dbName: best.dbName,
+          providerNodeId: best.providerNodeId,
+          providerRole: best.providerRole,
+          slot: localEffectiveSlot,
+          env: slotEnv,
+          envFp,
+        };
+        log(
+          `[cluster-mesh] Shared PostgreSQL 17 tunnel ready on 127.0.0.1:${PG_TUNNEL_LOCAL_PORT} -> ${best.providerNodeId} (${best.dbName})`
+        );
+        emitClusterPgChange(activeRemotePg);
+        sendNodeEnvStateToPeers();
+        emitMeshState();
+      });
+    pgReconcileQueue = next.catch(() => {});
+    return next;
+  }
+
+  function setLocalPgProvider(info) {
+    if (!info || !info.active) {
+      const wasProviding = Boolean(localPgProvider);
+      localPgProvider = null;
+      for (const peer of peers.values()) {
+        if (peer.closed) continue;
+        for (const [sid, entry] of Array.from(peer.streams.entries())) {
+          if (entry.direction === "inbound" && entry.targetPort === POSTGRES_MESH_PORT) {
+            closeStreamEntry(peer, sid, { notifyRemote: true, gracefulDrain: false });
+          }
+        }
+        if (peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked") {
+          sendPgAnnounceToPeer(peer);
+        }
+      }
+      if (wasProviding) {
+        log("[cluster-mesh] Stopped sharing local PostgreSQL 17 with cluster");
+        emitMeshState();
+      }
+      void reconcileRemotePgProvider();
+      return true;
+    }
+
+    if (!active || (myRole !== "db" && myRole !== "control")) {
+      return false;
+    }
+    const dbName = typeof info.dbName === "string" ? info.dbName.trim() : "";
+    if (!isValidClusterPgDbName(dbName)) {
+      throw new Error("Invalid or reserved PostgreSQL database name for cluster provider");
+    }
+    const changed = !localPgProvider || localPgProvider.dbName !== dbName;
+    localPgProvider = { dbName };
+    for (const peer of peers.values()) {
+      if (!peer.closed && (peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked")) {
+        sendPgAnnounceToPeer(peer);
+      }
+    }
+    if (changed) {
+      log(`[cluster-mesh] Sharing local PostgreSQL 17 (${dbName}) with authenticated cluster peers`);
+      emitMeshState();
+    }
+    return true;
+  }
+
+  function stageSlotEnv(slot, { pgProviderNodeId = "", env = {} } = {}) {
+    if (!active || myRole !== "control") return false;
+    const cleanSlot = VALID_ENV_SLOTS.includes(slot) ? slot : "";
+    if (!cleanSlot) return false;
+    const nextEpoch = slotEnvConfig.epoch + 1;
+    const nextCfg = sanitizeSlotEnvConfig(slotEnvConfig);
+    nextCfg.epoch = nextEpoch;
+    const rawProv = typeof pgProviderNodeId === "string" ? pgProviderNodeId.trim() : "";
+    const prevSlot = nextCfg.slots[cleanSlot];
+    nextCfg.slots[cleanSlot] = {
+      pgProviderNodeId: rawProv && NODE_ID_RE.test(rawProv) ? rawProv : "",
+      env: sanitizeClusterSlotEnv(env),
+      stagedEpoch: nextEpoch,
+      applyEpoch: prevSlot.applyEpoch || 0,
+    };
+    slotEnvConfig = nextCfg;
+    lastSlotEnvEpochTag = "";
+    lastSlotEnvEpochTagEpoch = -1;
+    broadcastSlotEnvToPeers();
+    reconcileLocalSlotEnv();
+    emitMeshState();
+    return true;
+  }
+
+  function applySlotEnv(slot) {
+    if (!active || myRole !== "control") return false;
+    const cleanSlot = VALID_ENV_SLOTS.includes(slot) ? slot : "";
+    if (!cleanSlot) return false;
+    const nextEpoch = slotEnvConfig.epoch + 1;
+    const nextCfg = sanitizeSlotEnvConfig(slotEnvConfig);
+    nextCfg.epoch = nextEpoch;
+    const prevSlot = nextCfg.slots[cleanSlot];
+    const appliedEp = Math.max(prevSlot.stagedEpoch || 0, nextEpoch);
+    nextCfg.slots[cleanSlot] = {
+      ...prevSlot,
+      env: { ...prevSlot.env },
+      stagedEpoch: appliedEp,
+      applyEpoch: appliedEp,
+    };
+    slotEnvConfig = nextCfg;
+    lastSlotEnvEpochTag = "";
+    lastSlotEnvEpochTagEpoch = -1;
+    broadcastSlotEnvToPeers();
+    reconcileLocalSlotEnv();
+    emitMeshState();
+    return true;
+  }
+
+  function setSlotEnvConfig(nextConfig) {
+    if (!active || myRole !== "control") return false;
+    const clean = sanitizeSlotEnvConfig(nextConfig);
+    const prevSlots = slotEnvConfig.slots;
+    const rawSlots = nextConfig?.slots || {};
+    const mode = nextConfig?.mode === "stage" ? "stage" : "apply";
+    const nextEpoch = Math.max(slotEnvConfig.epoch + 1, clean.epoch || 1);
+    clean.epoch = nextEpoch;
+
+    for (const slot of VALID_ENV_SLOTS) {
+      const prev = prevSlots[slot];
+      const next = clean.slots[slot];
+      const rawEntry = rawSlots[slot];
+      const hasExplicitEpochs =
+        (Number.isSafeInteger(rawEntry?.stagedEpoch) && rawEntry.stagedEpoch > 0) ||
+        (Number.isSafeInteger(rawEntry?.applyEpoch) && rawEntry.applyEpoch > 0);
+      if (hasExplicitEpochs) {
+        next.stagedEpoch = Math.min(nextEpoch, next.stagedEpoch);
+        next.applyEpoch = Math.min(nextEpoch, next.applyEpoch);
+        if (mode === "apply" && next.stagedEpoch > next.applyEpoch && !rawEntry?.applyEpoch && rawEntry?.stagedEpoch === undefined) {
+          next.applyEpoch = next.stagedEpoch;
+        }
+      } else {
+        const changed =
+          prev.pgProviderNodeId !== next.pgProviderNodeId || !envMapsEqual(prev.env, next.env);
+        if (changed) {
+          next.stagedEpoch = nextEpoch;
+          next.applyEpoch = mode === "stage" ? prev.applyEpoch || 0 : nextEpoch;
+        } else {
+          next.stagedEpoch = prev.stagedEpoch || 0;
+          next.applyEpoch = prev.applyEpoch || 0;
+        }
+      }
+    }
+
+    slotEnvConfig = clean;
+    lastSlotEnvEpochTag = "";
+    lastSlotEnvEpochTagEpoch = -1;
+    broadcastSlotEnvToPeers();
+    reconcileLocalSlotEnv();
+    emitMeshState();
+    return true;
+  }
+
+  function restoreSlotEnvConfig(savedConfig, savedLocalApplied = null) {
+    if (!active || myRole !== "control") return false;
+    const clean = sanitizeSlotEnvConfig(savedConfig);
+    if (clean.epoch < slotEnvConfig.epoch) return false;
+    slotEnvConfig = clean;
+    lastSlotEnvEpochTag = "";
+    lastSlotEnvEpochTagEpoch = -1;
+    if (savedLocalApplied && typeof savedLocalApplied === "object") {
+      const rawProv =
+        typeof savedLocalApplied.pgProviderNodeId === "string"
+          ? savedLocalApplied.pgProviderNodeId.trim()
+          : "";
+      localAppliedSlotEnv = {
+        slot: VALID_ENV_SLOTS.includes(savedLocalApplied.slot)
+          ? savedLocalApplied.slot
+          : localEffectiveSlot,
+        epoch:
+          Number.isSafeInteger(savedLocalApplied.epoch) && savedLocalApplied.epoch >= 0
+            ? savedLocalApplied.epoch
+            : 0,
+        pgProviderNodeId: rawProv && NODE_ID_RE.test(rawProv) ? rawProv : "",
+        env: sanitizeClusterSlotEnv(savedLocalApplied.env),
+      };
+    }
+    broadcastSlotEnvToPeers();
+    const didEmitApply = reconcileLocalSlotEnv();
+    if (
+      !didEmitApply &&
+      (Object.keys(localAppliedSlotEnv.env).length > 0 ||
+        Boolean(localAppliedSlotEnv.pgProviderNodeId) ||
+        Boolean(localEffectiveSlot))
+    ) {
+      emitSlotEnvChange({
+        apply: true,
+        env: { ...localAppliedSlotEnv.env },
+        slot: localEffectiveSlot,
+      });
+      void reconcileRemotePgProvider();
+    }
+    emitMeshState();
+    return true;
+  }
+
+  function setLocalEffectiveSlot(slot) {
+    const clean = VALID_ENV_SLOTS.includes(slot) ? slot : "blue";
+    if (clean === localEffectiveSlot) return;
+    localEffectiveSlot = clean;
+    if (active && (myRole === "control" || initialSlotEnvSynced)) {
+      reconcileLocalSlotEnv();
+      emitMeshState();
+    }
+  }
+
+  function handlePgAnnounce(peer, payload) {
+    const peerRole = peer.session?.peerCert?.role;
+    if (peerRole !== "db" && peerRole !== "control") {
+      log(`[cluster-mesh] Ignored unauthorized PG announce from ${peer.nodeId} (${peerRole || "unknown"})`);
+      return;
+    }
+    if (myRole === "db") return;
+    if (myRole === "control" && peerRole !== "db") return;
+    if (!payload || payload.byteLength > 512) return;
+
+    let msg;
+    try {
+      msg = JSON.parse(utf8Dec.decode(payload));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+
+    if (msg.active === true) {
+      if (typeof msg.dbName !== "string" || !isValidClusterPgDbName(msg.dbName)) {
+        log(`[cluster-mesh] Ignored invalid or reserved dbName in PG announce from ${peer.nodeId}`);
+        return;
+      }
+      peer.pgAnnounced = { dbName: msg.dbName, role: peerRole };
+    } else {
+      peer.pgAnnounced = null;
+    }
+    emitMeshState();
+    void reconcileRemotePgProvider();
+  }
+
+  function handleSlotEnvMsg(peer, payload) {
+    // ONLY verified ML-DSA-87 control plane nodes may distribute staged slot env config
+    const peerRole = peer.session?.peerCert?.role;
+    if (peerRole !== "control") {
+      log(`[cluster-mesh] Ignored unauthorized slot env config from ${peer.nodeId} (${peerRole || "unknown"})`);
+      return;
+    }
+    if (!payload || payload.byteLength > 16 * 1024) return;
+    let raw;
+    try {
+      raw = JSON.parse(utf8Dec.decode(payload));
+    } catch {
+      return;
+    }
+    const clean = sanitizeSlotEnvConfig(raw);
+    const cleanTag = sanitizeSlotEnvEpochTag(raw?.epochTag);
+    if (clean.epoch < slotEnvConfig.epoch) {
+      sendNodeEnvStateToPeer(peer);
+      return;
+    }
+    if (initialSlotEnvSynced && clean.epoch === slotEnvConfig.epoch) {
+      if (cleanTag && lastSlotEnvEpochTagEpoch !== clean.epoch) {
+        lastSlotEnvEpochTag = cleanTag;
+        lastSlotEnvEpochTagEpoch = clean.epoch;
+      }
+      sendNodeEnvStateToPeer(peer);
+      return;
+    }
+    slotEnvConfig = clean;
+    lastSlotEnvEpochTag = cleanTag;
+    lastSlotEnvEpochTagEpoch = cleanTag ? clean.epoch : -1;
+    reconcileLocalSlotEnv();
+    emitMeshState();
+  }
+
+  function handleNodeEnvState(peer, payload) {
+    if (!payload || payload.byteLength > 4096) return;
+    let msg;
+    try {
+      msg = JSON.parse(utf8Dec.decode(payload));
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
+    const slot = typeof msg.slot === "string" && VALID_ENV_SLOTS.includes(msg.slot) ? msg.slot : "";
+    const appliedEpoch =
+      Number.isSafeInteger(msg.appliedEpoch) && msg.appliedEpoch >= 0 ? msg.appliedEpoch : 0;
+    const seenEpoch =
+      Number.isSafeInteger(msg.seenEpoch) && msg.seenEpoch >= 0 ? msg.seenEpoch : 0;
+    const seenEpochTag = sanitizeSlotEnvEpochTag(msg.seenEpochTag);
+    const stale = Boolean(msg.stale);
+    const rawProvId = typeof msg.pgProviderNodeId === "string" ? msg.pgProviderNodeId.trim() : "";
+    const pgProviderNodeId = rawProvId && NODE_ID_RE.test(rawProvId) ? rawProvId : "";
+    const envKeys = [];
+    if (Array.isArray(msg.envKeys)) {
+      for (const k of msg.envKeys) {
+        if (envKeys.length >= MAX_SLOT_ENV_VARS) break;
+        if (typeof k === "string" && CLUSTER_ENV_KEY_RE.test(k) && !isReservedRuntimeEnvKey(k)) {
+          envKeys.push(k);
+        }
+      }
+    }
+    const rawPgId = typeof msg.pgRemoteNodeId === "string" ? msg.pgRemoteNodeId.trim() : "";
+    const pgRemoteNodeId = rawPgId && NODE_ID_RE.test(rawPgId) ? rawPgId : "";
+    const rawPgDb = typeof msg.pgRemoteDbName === "string" ? msg.pgRemoteDbName.trim() : "";
+    const pgRemoteDbName = rawPgDb && isValidClusterPgDbName(rawPgDb) ? rawPgDb : "";
+    peer.envState = {
+      slot,
+      appliedEpoch,
+      seenEpoch,
+      stale,
+      pgProviderNodeId,
+      envKeys,
+      pgRemoteNodeId,
+      pgRemoteDbName,
+    };
+    const peerRole = peer.session?.peerCert?.role || "";
+    if (
+      myRole === "control" &&
+      peerRole !== "db" &&
+      VALID_MESH_ROLES.has(peerRole) &&
+      typeof verifySlotEnvEpoch === "function" &&
+      Number.isSafeInteger(seenEpoch) &&
+      seenEpoch > slotEnvConfig.epoch &&
+      seenEpoch <= MAX_SLOT_ENV_EPOCH &&
+      seenEpochTag
+    ) {
+      const myGen = meshGen;
+      const candidateEpoch = seenEpoch;
+      const candidateTag = seenEpochTag;
+      const adoptVerifiedEpoch = (verified) => {
+        if (verified !== true) return;
+        if (myGen !== meshGen || !active || myRole !== "control") return;
+        if (peer.closed || peers.get(peer.nodeId) !== peer) return;
+        if (candidateEpoch <= slotEnvConfig.epoch || candidateEpoch > MAX_SLOT_ENV_EPOCH) return;
+        slotEnvConfig = {
+          ...slotEnvConfig,
+          epoch: candidateEpoch,
+        };
+        lastSlotEnvEpochTag = candidateTag;
+        lastSlotEnvEpochTagEpoch = candidateEpoch;
+        emitMeshState();
+      };
+      try {
+        const res = verifySlotEnvEpoch(candidateEpoch, candidateTag);
+        if (res && typeof res.then === "function") {
+          void res.then(adoptVerifiedEpoch).catch(() => {});
+        } else {
+          adoptVerifiedEpoch(res);
+        }
+      } catch {}
+    }
+    emitMeshState();
+  }
+
   function handleMeshAeadBytes(peer, aeadBytes) {
     if (peer.closed || !peer.channel || peers.get(peer.nodeId) !== peer) return;
     if (isPeerCertExpired(peer)) {
@@ -1641,6 +2694,21 @@ export function createClusterMesh({
       peer.beamConnectInFlight = false;
       peer.beamConnectAttempt = 0;
       void maybeConnectBeamNodes(peer);
+      return;
+    }
+
+    if (msgType === MESH_MSG_PG_ANNOUNCE) {
+      handlePgAnnounce(peer, payload);
+      return;
+    }
+
+    if (msgType === MESH_MSG_SLOT_ENV) {
+      handleSlotEnvMsg(peer, payload);
+      return;
+    }
+
+    if (msgType === MESH_MSG_NODE_ENV_STATE) {
+      handleNodeEnvState(peer, payload);
       return;
     }
 
@@ -1710,6 +2778,9 @@ export function createClusterMesh({
     peer.closed = true;
     peer.pqcState = "closed";
     peer.beamLinked = false;
+    const hadPgAnnouncement = Boolean(peer.pgAnnounced || pgTunnelPeer === peer);
+    peer.pgAnnounced = null;
+    peer.envState = null;
 
     if (peer.connectTimer) {
       clearTimeout(peer.connectTimer);
@@ -1777,6 +2848,9 @@ export function createClusterMesh({
     }
 
     emitMeshState();
+    if (hadPgAnnouncement) {
+      void reconcileRemotePgProvider();
+    }
 
     if (
       scheduleReconnect &&
@@ -1839,6 +2913,8 @@ export function createClusterMesh({
       relayPort: null,
       vsockListener: null,
       pairCookie: "",
+      pgAnnounced: null,
+      envState: null,
       remoteDescSet: false,
       pendingCandidates: [],
       streams: new Map(),
@@ -1901,6 +2977,13 @@ export function createClusterMesh({
                 if (peer.closed || peers.get(peer.nodeId) !== peer) return;
                 schedulePeerCertExpiry(peer);
                 log(`[cluster-mesh] PQC mutual auth verified with ${peer.nodeId}`);
+                if (myRole === "control") {
+                  sendSlotEnvToPeer(peer);
+                }
+                if (localPgProvider && (myRole === "db" || myRole === "control")) {
+                  sendPgAnnounceToPeer(peer);
+                }
+                sendNodeEnvStateToPeer(peer);
                 emitMeshState();
                 triggerPrepareBeamForPeer(peer);
               } else {
@@ -1924,6 +3007,13 @@ export function createClusterMesh({
                   }
                   schedulePeerCertExpiry(peer);
                   log(`[cluster-mesh] PQC mutual auth verified with ${peer.nodeId}`);
+                  if (myRole === "control") {
+                    sendSlotEnvToPeer(peer);
+                  }
+                  if (localPgProvider && (myRole === "db" || myRole === "control")) {
+                    sendPgAnnounceToPeer(peer);
+                  }
+                  sendNodeEnvStateToPeer(peer);
                   emitMeshState();
                   triggerPrepareBeamForPeer(peer);
                 } else {
@@ -2108,8 +3198,24 @@ export function createClusterMesh({
     }
     iceServers = Array.isArray(servers) ? servers.slice() : [];
     knownTopologyPeerIds = new Set();
+    knownTopologyPeerRoles = new Map();
+    clearSlotEnvFallbackTimer();
+    slotEnvFallbackExpired = false;
     beamBootstrapped = false;
     localErlNode = "";
+    if (myRole === "control") {
+      initialSlotEnvSynced = true;
+      const curCfg = getMySlotTargetConfig();
+      localAppliedSlotEnv = {
+        slot: localEffectiveSlot,
+        epoch: curCfg.stagedEpoch || 0,
+        pgProviderNodeId: curCfg.pgProviderNodeId || "",
+        env: { ...(curCfg.env || {}) },
+      };
+    } else {
+      initialSlotEnvSynced = false;
+      localAppliedSlotEnv = { slot: "", epoch: 0, pgProviderNodeId: "", env: {} };
+    }
     emitMeshState();
     void ensureGuestBeamBootstrapped();
   }
@@ -2125,13 +3231,22 @@ export function createClusterMesh({
       iceServers = nextIceServers.slice();
     }
     const nextPeerIds = new Set();
+    const nextPeerRoles = new Map();
     for (const n of nodesList || []) {
       if (!n || typeof n.nodeId !== "string" || !NODE_ID_RE.test(n.nodeId)) continue;
       if (n.nodeId === myNodeId) continue;
       if (revokedNodeIds.has(n.nodeId)) continue;
       nextPeerIds.add(n.nodeId);
+      if (typeof n.role === "string" && VALID_MESH_ROLES.has(n.role)) {
+        nextPeerRoles.set(n.nodeId, n.role);
+      }
     }
     knownTopologyPeerIds = nextPeerIds;
+    knownTopologyPeerRoles = nextPeerRoles;
+    if (slotEnvFallbackTimer && !hasPendingControlSlotEnv()) {
+      clearSlotEnvFallbackTimer();
+      void reconcileRemotePgProvider();
+    }
 
     // Tear down peers that departed topology
     for (const existingId of Array.from(peers.keys())) {
@@ -2241,6 +3356,13 @@ export function createClusterMesh({
     lightTidewave?.reset?.();
     beamBootstrapped = false;
     beamBootstrapPromise = null;
+    void reconcileRemotePgProvider();
+    if (
+      Object.keys(localAppliedSlotEnv.env || {}).length > 0 ||
+      (myRole !== "db" && Boolean(localAppliedSlotEnv.slot))
+    ) {
+      emitSlotEnvChange({ apply: true });
+    }
     const ok = await ensureGuestBeamBootstrapped();
     if (!ok) return;
     for (const peer of peers.values()) {
@@ -2259,6 +3381,24 @@ export function createClusterMesh({
     meshGen += 1;
     active = false;
     knownTopologyPeerIds.clear();
+    knownTopologyPeerRoles.clear();
+    clearSlotEnvFallbackTimer();
+    slotEnvFallbackExpired = false;
+    const hadAppliedEnv = Object.keys(localAppliedSlotEnv.env || {}).length > 0;
+    const hadAppliedSlot = Boolean(localAppliedSlotEnv.slot);
+    localPgProvider = null;
+    slotEnvConfig = sanitizeSlotEnvConfig(null);
+    lastSlotEnvEpochTag = "";
+    lastSlotEnvEpochTagEpoch = -1;
+    slotEnvSignSeq += 1;
+    initialSlotEnvSynced = false;
+    localAppliedSlotEnv = { slot: "", epoch: 0, pgProviderNodeId: "", env: {} };
+    const hadRemotePg = Boolean(activeRemotePg);
+    const prevPgVm = closeRemotePgTunnelSync();
+    activeRemotePg = null;
+    if (prevPgVm) {
+      void stopGuestVsockRelay(prevPgVm, PG_TUNNEL_LOCAL_PORT);
+    }
     for (const pid of Array.from(peers.keys())) {
       teardownPeer(pid, { scheduleReconnect: false, disconnectBeam: true });
     }
@@ -2282,6 +3422,12 @@ export function createClusterMesh({
     }
     localErlNode = "";
     lightTidewave?.reset?.();
+    if (hadRemotePg) {
+      emitClusterPgChange(null);
+    }
+    if (hadAppliedEnv || hadAppliedSlot) {
+      emitSlotEnvChange({ apply: true, env: {}, slot: "" });
+    }
     emitMeshState();
   }
 
@@ -2291,6 +3437,12 @@ export function createClusterMesh({
     isActiveFor,
     syncTopology,
     updateRevocations,
+    setLocalPgProvider,
+    setSlotEnvConfig,
+    restoreSlotEnvConfig,
+    stageSlotEnv,
+    applySlotEnv,
+    setLocalEffectiveSlot,
     handleNodeSignal,
     rebootstrapGuestBeam,
     getStatus: getMeshStatus,

@@ -1234,6 +1234,7 @@ function matchesStaticShellNormalized(rawPathname) {
     pathname === "/cluster_manager.js" ||
     pathname === "/cluster_mesh.js" ||
     pathname === "/cluster_console.js" ||
+    pathname === "/env_panel.js" ||
     pathname === "/vendor/pqc_core.min.mjs" ||
     pathname === "/qr_svg.js" ||
     pathname === "/runtime_config.js" ||

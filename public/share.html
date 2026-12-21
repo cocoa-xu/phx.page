@@ -75,6 +75,7 @@
       background: var(--bg-1);
       border-bottom: 1px solid var(--border);
       user-select: none;
+      overflow: visible;
       z-index: 30;
     }
 
@@ -82,11 +83,19 @@
       display: none;
     }
 
-    .bar-left, .bar-right {
+    .bar-left {
       display: flex;
       align-items: center;
       gap: 8px;
       min-width: 0;
+      overflow: visible;
+    }
+
+    .bar-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: 0 0 auto;
     }
 
     .brand {
@@ -111,6 +120,7 @@
       display: inline-flex;
       align-items: center;
       gap: 6px;
+      padding: 3px 0;
       color: var(--text-dim);
       font-size: 11px;
       white-space: nowrap;
@@ -178,10 +188,10 @@
       background: rgba(245, 165, 36, 0.08);
     }
 
-    .badge.cluster-node {
-      max-width: 140px;
-      overflow: hidden;
-      text-overflow: ellipsis;
+    .badge.offline {
+      color: var(--red);
+      border-color: rgba(255, 97, 102, 0.28);
+      background: rgba(255, 97, 102, 0.08);
     }
 
     .badge.variant-blue {
@@ -221,52 +231,48 @@
       cursor: pointer;
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 4px;
       transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
     }
 
-    .bar-btn:hover {
+    .bar-btn:hover,
+    .more-btn[aria-expanded="true"] {
       background: rgba(255, 255, 255, 0.06);
       color: var(--text);
       border-color: var(--border);
     }
 
-    .bar-btn:focus-visible, .primary-btn:focus-visible, .floating-pill:focus-visible, .info-btn:focus-visible {
+    .more-btn {
+      width: 24px;
+      padding: 0;
+    }
+
+    .bar-btn:focus-visible,
+    .popover-action-btn:focus-visible,
+    .floating-pill:focus-visible {
       outline: none;
     }
 
-    .info-btn {
-      appearance: none;
-      width: 18px;
-      height: 18px;
-      flex: 0 0 18px;
-      padding: 0;
-      border: 1px solid transparent;
-      border-radius: 50%;
-      background: transparent;
-      color: var(--text-muted);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
-      transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
+    .bar-btn:focus-visible,
+    .popover-action-btn:focus-visible {
+      border-color: var(--border-hi);
     }
 
-    .info-btn:hover,
-    .info-btn[aria-expanded="true"] {
-      color: var(--text);
-      background: rgba(255, 255, 255, 0.07);
-      border-color: var(--border);
+    .primary-btn:focus-visible,
+    .details-about-link:focus-visible {
+      outline: 1.5px solid var(--accent);
+      outline-offset: 2px;
     }
 
-    .info-popover {
+    .details-popover {
       position: fixed;
       top: 34px;
-      left: 10px;
+      right: 10px;
       z-index: 50;
-      width: max-content;
-      max-width: min(260px, calc(100vw - 16px));
-      padding: 10px 12px;
+      width: min(276px, calc(100vw - 16px));
+      max-height: calc(100dvh - 44px);
+      overflow-y: auto;
       border-radius: 10px;
       border: 1px solid rgba(255, 255, 255, 0.14);
       background: rgba(14, 14, 18, 0.96);
@@ -276,22 +282,100 @@
       user-select: text;
     }
 
-    .info-popover-title {
-      font-size: 12px;
+    .details-section {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .details-section:last-child {
+      border-bottom: 0;
+    }
+
+    .details-label {
+      font-size: 10px;
+      font-weight: 500;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin: 0 0 6px;
+    }
+
+    .details-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 20px;
+    }
+
+    .details-metric {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .details-node-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .details-actions {
+      padding: 8px 10px;
+    }
+
+    .popover-action-btn {
+      appearance: none;
+      width: 100%;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      cursor: pointer;
+      transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+    }
+
+    .popover-action-btn:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.08);
+      border-color: var(--border-hi);
+    }
+
+    .popover-action-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .details-about-title {
+      font-size: 11.5px;
       font-weight: 600;
       letter-spacing: -0.01em;
       color: var(--text);
-      margin: 0 0 5px;
+      margin: 0 0 4px;
     }
 
-    .info-popover-body {
-      margin: 0 0 8px;
-      font-size: 11.5px;
+    .details-about-body {
+      margin: 0 0 7px;
+      font-size: 11px;
       line-height: 1.48;
       color: var(--text-dim);
     }
 
-    .info-popover-link {
+    .details-about-link {
       display: inline-flex;
       align-items: center;
       font-size: 11px;
@@ -299,13 +383,9 @@
       text-decoration: none;
     }
 
-    .info-popover-link:hover {
+    .details-about-link:hover {
       text-decoration: underline;
       text-underline-offset: 2px;
-    }
-
-    .info-popover-link:focus-visible {
-      outline: none;
     }
 
     .stage {
@@ -463,26 +543,21 @@
         gap: 6px;
         padding: 0 8px;
       }
-      .bar-left, .bar-right {
+      .bar-left {
         gap: 6px;
+      }
+      .bar-right {
+        gap: 2px;
       }
       .bar-btn {
         padding: 0 5px;
       }
-      #rtt-badge {
-        display: none !important;
+      .more-btn {
+        width: 24px;
+        padding: 0;
       }
-    }
-
-    @media (max-width: 460px) {
-      #cluster-node-badge {
-        display: none !important;
-      }
-    }
-
-    @media (max-width: 400px) {
-      #mode-badge {
-        display: none !important;
+      .details-popover {
+        right: 8px;
       }
     }
 
@@ -510,27 +585,51 @@
           <span id="status-dot" class="dot connecting" aria-hidden="true"></span>
           <span id="status-text">Initializing...</span>
         </span>
-        <span id="cluster-node-badge" class="badge cluster-node hidden"></span>
-        <button id="info-btn" class="info-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="info-popover" aria-label="About this preview" title="About this preview">
-          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="8" cy="8" r="6.25"/>
-            <path d="M8 5.2v3.3"/>
-            <circle cx="8" cy="10.9" r="0.65" fill="currentColor" stroke="none"/>
+      </div>
+      <div class="bar-right">
+        <button id="collapse-btn" class="bar-btn" type="button" title="Hide preview bar">Hide</button>
+        <button id="more-btn" class="bar-btn more-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="details-popover" aria-label="Preview details" title="Preview details">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true">
+            <circle cx="3.25" cy="8" r="1.25"/>
+            <circle cx="8" cy="8" r="1.25"/>
+            <circle cx="12.75" cy="8" r="1.25"/>
           </svg>
         </button>
       </div>
-      <div class="bar-right">
-        <span id="mode-badge" class="badge hidden"></span>
-        <span id="rtt-badge" class="badge hidden"></span>
-        <button id="reload-btn" class="bar-btn" type="button" title="Reload preview">Reload</button>
-        <button id="collapse-btn" class="bar-btn" type="button" title="Hide preview bar">Hide</button>
-      </div>
     </header>
 
-    <div id="info-popover" class="info-popover hidden" role="dialog" aria-label="About this preview">
-      <div class="info-popover-title">Browser-hosted preview</div>
-      <p class="info-popover-body">Served directly from another user's browser tab via phx.page. Not affiliated with phx.page or Phoenix. Avoid entering sensitive credentials.</p>
-      <a class="info-popover-link" href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Disclaimer</a>
+    <div id="details-popover" class="details-popover hidden" role="dialog" aria-label="Preview details">
+      <div class="details-section">
+        <div class="details-label">Connection</div>
+        <div class="details-row">
+          <span id="mode-badge" class="badge">Connecting</span>
+          <span id="rtt-badge" class="details-metric hidden"></span>
+        </div>
+      </div>
+
+      <div id="details-cluster-section" class="details-section hidden">
+        <div class="details-label">Cluster route</div>
+        <div class="details-row">
+          <span id="cluster-slot-badge" class="badge hidden"></span>
+          <span id="cluster-node-label" class="details-node-label"></span>
+        </div>
+      </div>
+
+      <div class="details-section details-actions">
+        <button id="reload-btn" class="popover-action-btn" type="button" disabled>
+          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.25 8a5.25 5.25 0 1 1-1.36-3.54"/>
+            <path d="M13.25 3.25v3h-3"/>
+          </svg>
+          <span>Reload preview</span>
+        </button>
+      </div>
+
+      <div class="details-section details-about">
+        <div class="details-about-title">Browser-hosted preview</div>
+        <p class="details-about-body">Served directly from another user's browser tab via phx.page. Not affiliated with phx.page or Phoenix. Avoid entering sensitive credentials.</p>
+        <a class="details-about-link" href="/terms" target="_blank" rel="noopener noreferrer">Terms &amp; Disclaimer</a>
+      </div>
     </div>
 
     <button id="floating-pill" class="floating-pill hidden" type="button" aria-label="Show preview bar" title="Show preview bar">
@@ -545,7 +644,7 @@
         <div class="overlay-card">
           <div class="overlay-head">
             <span id="overlay-dot" class="dot connecting" aria-hidden="true"></span>
-            <h1 id="overlay-title" class="overlay-title">Connecting to Live Share…</h1>
+            <h1 id="overlay-title" class="overlay-title">Connecting to Live Share...</h1>
           </div>
           <p id="overlay-detail" class="overlay-detail">Establishing encrypted peer-to-peer connection to the host browser.</p>
           <div id="overlay-actions" class="overlay-actions hidden">

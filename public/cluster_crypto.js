@@ -88,7 +88,9 @@ const DOM_PQC_PSK = utf8Enc.encode("phx-psk-v1:");
 const DOM_PQC_SAS = utf8Enc.encode("phx-pqc-sas-v1\0");
 const DOM_PQC_FRAME = utf8Enc.encode("phx-pqc-frame-v1\0");
 const DOM_ERL_DIST_COOKIE = utf8Enc.encode("phx-erl-dist-cookie-v1");
+const DOM_SLOT_ENV_EPOCH_KEY = utf8Enc.encode("phx.page/cluster-slot-env-epoch/v1");
 const DOM_BACKUP_AAD = utf8Enc.encode("phx.cluster.backup/1\0");
+const MAX_SLOT_ENV_EPOCH = 1_000_000_000;
 
 const DIR_PREFIX_I2R = new Uint8Array([0x69, 0x32, 0x72, 0x00]); // "i2r\0"
 const DIR_PREFIX_R2I = new Uint8Array([0x72, 0x32, 0x69, 0x00]); // "r2i\0"
@@ -2280,6 +2282,70 @@ export function derivePairErlangCookie(session) {
     ikm.fill(0);
     derived.fill(0);
   }
+}
+
+export function createSlotEnvEpochAuth({ clusterId, rootSecretKeyB64 }) {
+  if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
+    throw new Error("createSlotEnvEpochAuth requires a valid clusterId");
+  }
+  if (typeof rootSecretKeyB64 !== "string" || !rootSecretKeyB64) {
+    throw new Error("createSlotEnvEpochAuth requires rootSecretKeyB64");
+  }
+  const rootSecBytes = base64UrlToBytes(rootSecretKeyB64);
+  if (rootSecBytes.length !== ML_DSA_87_SEC_BYTES) {
+    rootSecBytes.fill(0);
+    throw new Error("createSlotEnvEpochAuth requires a valid ML-DSA-87 root secret key");
+  }
+  let rawMacKey = null;
+  try {
+    rawMacKey = hkdf(sha512, rootSecBytes, utf8Enc.encode(clusterId), DOM_SLOT_ENV_EPOCH_KEY, 32);
+  } finally {
+    rootSecBytes.fill(0);
+  }
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    rawMacKey.fill(0);
+    throw new Error("WebCrypto SubtleCrypto is required for slot env epoch MAC");
+  }
+  const hmacKeyPromise = subtle
+    .importKey("raw", rawMacKey, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"])
+    .finally(() => {
+      rawMacKey.fill(0);
+    });
+  hmacKeyPromise.catch(() => {});
+
+  function buildPayloadBytes(epoch) {
+    return utf8Enc.encode(`phx.page/slot-env-epoch/v1|${clusterId}|${String(epoch)}`);
+  }
+
+  async function signSlotEnvEpoch(epoch) {
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch > MAX_SLOT_ENV_EPOCH) {
+      return "";
+    }
+    const key = await hmacKeyPromise;
+    const sigBuf = await subtle.sign("HMAC", key, buildPayloadBytes(epoch));
+    return bytesToBase64Url(new Uint8Array(sigBuf));
+  }
+
+  async function verifySlotEnvEpoch(epoch, tag) {
+    if (!Number.isSafeInteger(epoch) || epoch < 0 || epoch > MAX_SLOT_ENV_EPOCH) {
+      return false;
+    }
+    if (typeof tag !== "string" || tag.length === 0 || tag.length > 128) {
+      return false;
+    }
+    let tagBytes;
+    try {
+      tagBytes = base64UrlToBytes(tag);
+    } catch {
+      return false;
+    }
+    if (tagBytes.length !== 32) return false;
+    const key = await hmacKeyPromise;
+    return await subtle.verify("HMAC", key, tagBytes, buildPayloadBytes(epoch));
+  }
+
+  return { signSlotEnvEpoch, verifySlotEnvEpoch };
 }
 
 // ----------------------------------------------------------------------------

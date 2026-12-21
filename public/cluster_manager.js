@@ -37,6 +37,7 @@ import {
   buildClusterShareUrl,
   buildEnrollmentUrl,
   parseEnrollmentLocation,
+  createSlotEnvEpochAuth,
 } from "./cluster_crypto.js";
 
 import {
@@ -599,6 +600,8 @@ export function createClusterManager({
   locksImpl = null,
   onStateChange = null,
   onEnrollmentApprovalRequest = null,
+  onClusterPgChange = null,
+  onSlotEnvChange = null,
   onStatusLog = null,
   doc = null,
   useSubdomain = false,
@@ -645,7 +648,16 @@ export function createClusterManager({
   let currentVm = null;
   let p2pHost = null;
   let clusterMesh = null;
+  let clusterMeshScopeKey = "";
   let localViewerCount = 0;
+  let desiredLocalPgProvider = null; // null | { active: true, dbName }
+  const desiredSlotEnvByCluster = new Map(); // clusterId -> { config, localApplied }
+
+  function defaultAllowedPortsForRole(role) {
+    if (role === "control" || role === "web") return [4000, 5432];
+    if (role === "worker") return [5432];
+    return [];
+  }
 
   const activeInvites = new Map();
   const pendingApprovals = new Map();
@@ -806,6 +818,11 @@ export function createClusterManager({
   function getState() {
     const activeRec = getActiveRecordCached();
     const activeSummary = summarizeCluster(activeRec);
+    const meshStatus = clusterMesh ? clusterMesh.getStatus() : null;
+    const activeDesiredSlotEnv =
+      activeClusterId ? desiredSlotEnvByCluster.get(activeClusterId)?.config || null : null;
+    const activeMeshSlotEnv =
+      meshStatus && meshStatus.clusterId === activeClusterId ? meshStatus.slotEnvConfig : null;
     return {
       clusters: cachedClusters.map(summarizeCluster),
       activeClusterId,
@@ -821,7 +838,10 @@ export function createClusterManager({
       revokedNodeIds: activeSummary?.revokedNodeIds || [],
       activeInvite: getFirstActiveInviteSummary(),
       pendingEnrollments: getPendingApprovalsList(),
-      mesh: clusterMesh ? clusterMesh.getStatus() : null,
+      mesh: meshStatus,
+      slotEnvConfig: activeMeshSlotEnv || activeDesiredSlotEnv || null,
+      appliedEnvEpoch: meshStatus?.appliedEnvEpoch ?? 0,
+      localStale: Boolean(meshStatus?.localStale),
       vaultStatus: typeof vault.getVaultStatus === "function" ? vault.getVaultStatus() : { mode: "ram", locked: false, hasEncryptedVault: false },
     };
   }
@@ -854,16 +874,74 @@ export function createClusterManager({
     return await refreshCacheFromStore();
   }
 
-  function ensureClusterMeshInstance() {
-    if (clusterMesh) return clusterMesh;
+  function ensureClusterMeshInstance(rec = null) {
     if (typeof createClusterMesh !== "function") return null;
+    const cid = rec?.clusterId || activeClusterId || "";
+    const role = rec?.nodeCert?.payload?.role || (rec?.isController ? "control" : "web");
+    const hasRootSecret = Boolean(
+      role === "control" && rec?.isController && rec?.rootKeypair?.rootSecretKeyB64
+    );
+    const scopeKey = `${cid}|${role}|${hasRootSecret ? "ctrl" : "member"}`;
+    if (clusterMesh && clusterMeshScopeKey === scopeKey) return clusterMesh;
+    if (clusterMesh) {
+      try {
+        clusterMesh.stop();
+      } catch {}
+      clusterMesh = null;
+      clusterMeshScopeKey = "";
+    }
+    let epochAuth = null;
+    if (hasRootSecret && CLUSTER_ID_RE.test(cid)) {
+      try {
+        epochAuth = createSlotEnvEpochAuth({
+          clusterId: cid,
+          rootSecretKeyB64: rec.rootKeypair.rootSecretKeyB64,
+        });
+      } catch (err) {
+        log(`[cluster-mesh] Failed deriving slot env epoch MAC (${err?.message || err})`);
+      }
+    }
+    clusterMeshScopeKey = scopeKey;
     clusterMesh = createClusterMesh({
       getVm: () => currentVm,
       RTCPeerConnectionImpl: PcCtor,
       sendNodeSignal: (targetNodeId, payload) =>
         sendClusterWs({ type: "signal", target: targetNodeId, payload }),
-      onMeshStateChange: () => {
+      ...(epochAuth
+        ? {
+            signSlotEnvEpoch: epochAuth.signSlotEnvEpoch,
+            verifySlotEnvEpoch: epochAuth.verifySlotEnvEpoch,
+          }
+        : {}),
+      onMeshStateChange: (meshStatus) => {
+        if (meshStatus?.active && meshStatus.clusterId && meshStatus.slotEnvConfig) {
+          const rec = cachedClusters.find((c) => c.clusterId === meshStatus.clusterId);
+          if (
+            rec?.isController &&
+            (meshStatus.slotEnvConfig.epoch > 0 || desiredSlotEnvByCluster.has(meshStatus.clusterId))
+          ) {
+            desiredSlotEnvByCluster.set(meshStatus.clusterId, {
+              config: meshStatus.slotEnvConfig,
+              localApplied: {
+                slot: meshStatus.localSlot || "blue",
+                epoch: meshStatus.appliedEnvEpoch || 0,
+                pgProviderNodeId: meshStatus.appliedPgProviderNodeId || "",
+                env: { ...(meshStatus.appliedEnv || {}) },
+              },
+            });
+          }
+        }
         emitState();
+      },
+      onClusterPgChange: (pgInfo) => {
+        try {
+          onClusterPgChange?.(pgInfo);
+        } catch {}
+      },
+      onSlotEnvChange: (slotEnv) => {
+        try {
+          onSlotEnvChange?.(slotEnv);
+        } catch {}
       },
       onStatusLog: (line) => log(line),
     });
@@ -898,6 +976,201 @@ export function createClusterManager({
     if (clusterMesh && connectionState === "connected") {
       void clusterMesh.rebootstrapGuestBeam?.();
     }
+  }
+
+  function setLocalPgProvider(info) {
+    desiredLocalPgProvider = info && info.active ? { active: true, dbName: info.dbName } : null;
+    if (clusterMesh && connectionState === "connected") {
+      try {
+        return clusterMesh.setLocalPgProvider?.(desiredLocalPgProvider) ?? false;
+      } catch (err) {
+        log(`[cluster-mesh] Failed updating local PG provider (${err?.message || err})`);
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function syncLocalSlotToMesh(rec, policy) {
+    if (!clusterMesh || !rec?.nodeCert?.payload) return;
+    const eff = getEffectiveNodeVariant(
+      { nodeId: rec.nodeIdentity?.nodeId, variant: rec.nodeCert.payload.variant || "blue" },
+      policy || rec.routingPolicy || null
+    );
+    clusterMesh.setLocalEffectiveSlot?.(eff);
+  }
+
+  function buildSlotEnvBase(cid = activeClusterId) {
+    const meshStatus = clusterMesh?.getStatus?.();
+    const meshSlotCfg =
+      meshStatus && meshStatus.clusterId === cid ? meshStatus.slotEnvConfig : null;
+    const savedEntry = cid ? desiredSlotEnvByCluster.get(cid) : null;
+    const base = meshSlotCfg || savedEntry?.config || {
+      epoch: 0,
+      slots: {
+        blue: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+        green: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+        canary: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 },
+      },
+    };
+    const cloneSlot = (s) => ({
+      pgProviderNodeId: typeof s?.pgProviderNodeId === "string" ? s.pgProviderNodeId : "",
+      env: s?.env && typeof s.env === "object" ? { ...s.env } : {},
+      stagedEpoch: Number.isSafeInteger(s?.stagedEpoch) && s.stagedEpoch >= 0 ? s.stagedEpoch : 0,
+      applyEpoch: Number.isSafeInteger(s?.applyEpoch) && s.applyEpoch >= 0 ? s.applyEpoch : 0,
+    });
+    return {
+      epoch: Number.isSafeInteger(base.epoch) && base.epoch >= 0 ? base.epoch : 0,
+      slots: {
+        blue: cloneSlot(base.slots?.blue),
+        green: cloneSlot(base.slots?.green),
+        canary: cloneSlot(base.slots?.canary),
+      },
+    };
+  }
+
+  function snapshotMeshLocalApplied(meshStatus, fallback = null) {
+    if (!meshStatus || typeof meshStatus !== "object") return fallback;
+    return {
+      slot: meshStatus.localSlot || "blue",
+      epoch: Number.isSafeInteger(meshStatus.appliedEnvEpoch) ? meshStatus.appliedEnvEpoch : 0,
+      pgProviderNodeId:
+        typeof meshStatus.appliedPgProviderNodeId === "string"
+          ? meshStatus.appliedPgProviderNodeId
+          : "",
+      env:
+        meshStatus.appliedEnv && typeof meshStatus.appliedEnv === "object"
+          ? { ...meshStatus.appliedEnv }
+          : {},
+    };
+  }
+
+  function stageSlotEnv(slot, { pgProviderNodeId = "", env = {} } = {}) {
+    const activeRec = getActiveRecordCached();
+    if (!activeRec || !activeRec.isController) {
+      throw new Error("Only the control node can stage slot environment settings");
+    }
+    const cid = activeRec.clusterId;
+    const cleanSlot = ["blue", "green", "canary"].includes(slot) ? slot : "green";
+    const cleanProv = typeof pgProviderNodeId === "string" ? pgProviderNodeId.trim() : "";
+    const cleanEnv = env && typeof env === "object" && !Array.isArray(env) ? { ...env } : {};
+    const prevSaved = desiredSlotEnvByCluster.get(cid) || null;
+
+    if (
+      clusterMesh &&
+      connectionState === "connected" &&
+      clusterMesh.isActiveFor?.(cid, activeRec.nodeIdentity?.nodeId) &&
+      typeof clusterMesh.stageSlotEnv === "function"
+    ) {
+      clusterMesh.stageSlotEnv(cleanSlot, { pgProviderNodeId: cleanProv, env: cleanEnv });
+      const st = clusterMesh.getStatus?.();
+      const updatedCfg = st?.slotEnvConfig || prevSaved?.config || null;
+      if (updatedCfg) {
+        desiredSlotEnvByCluster.set(cid, {
+          config: updatedCfg,
+          localApplied: snapshotMeshLocalApplied(st, prevSaved?.localApplied || null),
+        });
+      }
+      emitState();
+      return updatedCfg;
+    }
+
+    const nextConfig = buildSlotEnvBase(cid);
+    nextConfig.epoch += 1;
+    const prevSlot = nextConfig.slots[cleanSlot];
+    nextConfig.slots[cleanSlot] = {
+      pgProviderNodeId: cleanProv,
+      env: cleanEnv,
+      stagedEpoch: nextConfig.epoch,
+      applyEpoch: prevSlot.applyEpoch || 0,
+    };
+    desiredSlotEnvByCluster.set(cid, {
+      config: nextConfig,
+      localApplied: prevSaved?.localApplied || null,
+    });
+    if (
+      clusterMesh &&
+      connectionState === "connected" &&
+      clusterMesh.isActiveFor?.(cid, activeRec.nodeIdentity?.nodeId)
+    ) {
+      clusterMesh.setSlotEnvConfig?.({ ...nextConfig, mode: "stage" });
+      const st = clusterMesh.getStatus?.();
+      if (st?.slotEnvConfig) {
+        desiredSlotEnvByCluster.set(cid, {
+          config: st.slotEnvConfig,
+          localApplied: snapshotMeshLocalApplied(st, prevSaved?.localApplied || null),
+        });
+      }
+    }
+    emitState();
+    return desiredSlotEnvByCluster.get(cid)?.config || nextConfig;
+  }
+
+  function applySlotEnv(slot) {
+    const activeRec = getActiveRecordCached();
+    if (!activeRec || !activeRec.isController) {
+      throw new Error("Only the control node can apply slot environment settings");
+    }
+    const cid = activeRec.clusterId;
+    const cleanSlot = ["blue", "green", "canary"].includes(slot) ? slot : "green";
+    const prevSaved = desiredSlotEnvByCluster.get(cid) || null;
+
+    if (
+      clusterMesh &&
+      connectionState === "connected" &&
+      clusterMesh.isActiveFor?.(cid, activeRec.nodeIdentity?.nodeId) &&
+      typeof clusterMesh.applySlotEnv === "function"
+    ) {
+      clusterMesh.applySlotEnv(cleanSlot);
+      const st = clusterMesh.getStatus?.();
+      const updatedCfg = st?.slotEnvConfig || prevSaved?.config || null;
+      if (updatedCfg) {
+        desiredSlotEnvByCluster.set(cid, {
+          config: updatedCfg,
+          localApplied: snapshotMeshLocalApplied(st, prevSaved?.localApplied || null),
+        });
+      }
+      emitState();
+      return updatedCfg;
+    }
+
+    const nextConfig = buildSlotEnvBase(cid);
+    nextConfig.epoch += 1;
+    const prevSlot = nextConfig.slots[cleanSlot];
+    const appliedEp = Math.max(prevSlot.stagedEpoch || 0, nextConfig.epoch);
+    nextConfig.slots[cleanSlot] = {
+      ...prevSlot,
+      stagedEpoch: appliedEp,
+      applyEpoch: appliedEp,
+    };
+    desiredSlotEnvByCluster.set(cid, {
+      config: nextConfig,
+      localApplied: prevSaved?.localApplied || null,
+    });
+    if (
+      clusterMesh &&
+      connectionState === "connected" &&
+      clusterMesh.isActiveFor?.(cid, activeRec.nodeIdentity?.nodeId)
+    ) {
+      clusterMesh.setSlotEnvConfig?.({ ...nextConfig, mode: "apply" });
+      const st = clusterMesh.getStatus?.();
+      if (st?.slotEnvConfig) {
+        desiredSlotEnvByCluster.set(cid, {
+          config: st.slotEnvConfig,
+          localApplied: snapshotMeshLocalApplied(st, prevSaved?.localApplied || null),
+        });
+      }
+    }
+    emitState();
+    return desiredSlotEnvByCluster.get(cid)?.config || nextConfig;
+  }
+
+  function updateSlotEnv(slot, { pgProviderNodeId = "", env = {}, apply = false } = {}) {
+    const res = stageSlotEnv(slot, { pgProviderNodeId, env });
+    if (apply) {
+      return applySlotEnv(slot);
+    }
+    return res;
   }
 
   function sendClusterWs(obj) {
@@ -956,6 +1229,9 @@ export function createClusterManager({
 
   async function lockEncryptedVault() {
     disconnectCluster();
+    clusterMesh = null;
+    clusterMeshScopeKey = "";
+    desiredSlotEnvByCluster.clear();
     for (const eid of Array.from(activeInvites.keys())) {
       cancelEnrollmentInvite(eid);
     }
@@ -1005,7 +1281,7 @@ export function createClusterManager({
       role: "control",
       variant: resolvedVariant,
       meshIp: "10.42.0.1",
-      allowedPorts: [4000],
+      allowedPorts: defaultAllowedPortsForRole("control"),
       issuedAt: now,
       notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
       expiresAt: now + CONTROL_CERT_TTL_MS,
@@ -1088,6 +1364,7 @@ export function createClusterManager({
     for (const [eid, inv] of Array.from(activeInvites.entries())) {
       if (inv.clusterId === clusterId) cancelEnrollmentInvite(eid);
     }
+    desiredSlotEnvByCluster.delete(clusterId);
     await vault.deleteCluster(clusterId);
     await refreshCacheFromStore();
     log(`[cluster] Deleted cluster ${clusterId} from vault`);
@@ -1143,7 +1420,7 @@ export function createClusterManager({
           role: "control",
           variant: cur.nodeCert?.payload?.variant || "blue",
           meshIp: cur.nodeCert?.payload?.meshIp || "10.42.0.1",
-          allowedPorts: [4000],
+          allowedPorts: defaultAllowedPortsForRole("control"),
           issuedAt: now,
           notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
           expiresAt: now + CONTROL_CERT_TTL_MS,
@@ -1667,7 +1944,7 @@ export function createClusterManager({
             // Phase 2: Start or reuse PQC Node-to-Node WebRTC Mesh SYNCHRONOUSLY before
             // any await so early node-to-node WebRTC offers are NEVER dropped, and transient
             // signaling WS reconnects preserve live direct BEAM links!
-            const meshInst = ensureClusterMeshInstance();
+            const meshInst = ensureClusterMeshInstance(cachedRec);
             if (meshInst && cachedRec?.nodeIdentity?.nodeSecretKeyB64 && cachedRec?.nodeCert) {
               try {
                 const alreadyActive =
@@ -1685,6 +1962,24 @@ export function createClusterManager({
                     iceServers: activeIceServers,
                   });
                 }
+                if (desiredLocalPgProvider?.active) {
+                  try {
+                    meshInst.setLocalPgProvider?.(desiredLocalPgProvider);
+                  } catch {}
+                }
+                // Apply ONLY already-verified cached policy synchronously; msg.routingPolicy
+                // will be ML-DSA-87 verified via applyIncomingPolicyIfNewer immediately below.
+                syncLocalSlotToMesh(cachedRec, cachedRec.routingPolicy);
+                const savedSlotEntry = desiredSlotEnvByCluster.get(clusterId) || null;
+                if (!alreadyActive && savedSlotEntry?.config && cachedRec.isController) {
+                  try {
+                    if (typeof meshInst.restoreSlotEnvConfig === "function") {
+                      meshInst.restoreSlotEnvConfig(savedSlotEntry.config, savedSlotEntry.localApplied);
+                    } else {
+                      meshInst.setSlotEnvConfig?.(savedSlotEntry.config);
+                    }
+                  } catch {}
+                }
                 meshInst.syncTopology(liveNodes, activeIceServers);
               } catch (err) {
                 log(`[cluster-mesh] Failed to start mesh (${err?.message || err})`);
@@ -1695,6 +1990,8 @@ export function createClusterManager({
             if (msg.routingPolicy) {
               await applyIncomingPolicyIfNewer(clusterId, msg.routingPolicy);
               if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
+              const curForSlot = cachedClusters.find((c) => c.clusterId === clusterId);
+              if (curForSlot) syncLocalSlotToMesh(curForSlot, curForSlot.routingPolicy);
             }
             if (msg.revocationList) {
               const verifiedRevList = await applyIncomingRevocationIfNewer(clusterId, msg.revocationList);
@@ -1722,6 +2019,8 @@ export function createClusterManager({
             if (msg.routingPolicy) {
               await applyIncomingPolicyIfNewer(clusterId, msg.routingPolicy);
               if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
+              const curForSlot = cachedClusters.find((c) => c.clusterId === clusterId);
+              if (curForSlot) syncLocalSlotToMesh(curForSlot, curForSlot.routingPolicy);
             }
             if (msg.revocationList) {
               const verifiedRevList = await applyIncomingRevocationIfNewer(clusterId, msg.revocationList);
@@ -1839,6 +2138,8 @@ export function createClusterManager({
     });
     cachedClusters = await vault.listClusters();
     if (activeClusterId === clusterId && connectionState === "connected") {
+      const curForSlot = cachedClusters.find((c) => c.clusterId === clusterId);
+      if (curForSlot) syncLocalSlotToMesh(curForSlot, signedPolicy);
       sendClusterWs({ type: "cluster-policy-update", routingPolicy: signedPolicy });
     }
     emitState();
@@ -2649,7 +2950,7 @@ export function createClusterManager({
       label: finalLabel,
       role: finalRole,
       variant: finalVariant,
-      allowedPorts: webAllowed ? [4000] : [],
+      allowedPorts: defaultAllowedPortsForRole(finalRole),
       issuedAt: now,
       notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
       expiresAt: now + validDays * 24 * 60 * 60 * 1000,
@@ -3268,7 +3569,7 @@ export function createClusterManager({
       label: finalLabel,
       role: finalRole,
       variant: finalVariant,
-      allowedPorts: webAllowed ? [4000] : [],
+      allowedPorts: defaultAllowedPortsForRole(finalRole),
       issuedAt: now,
       notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
       expiresAt: now + boundedDays * 24 * 60 * 60 * 1000,
@@ -3418,11 +3719,14 @@ export function createClusterManager({
 
   function destroy() {
     disconnectCluster();
+    clusterMesh = null;
+    clusterMeshScopeKey = "";
     for (const eid of Array.from(activeInvites.keys())) {
       cancelEnrollmentInvite(eid);
     }
     activeInvites.clear();
     pendingApprovals.clear();
+    desiredSlotEnvByCluster.clear();
   }
 
   return {
@@ -3430,6 +3734,10 @@ export function createClusterManager({
     getState,
     setVm,
     notifyGuestBeamRestarted,
+    setLocalPgProvider,
+    stageSlotEnv,
+    applySlotEnv,
+    updateSlotEnv,
     selectCluster,
     createCluster,
     connectCluster,

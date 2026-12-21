@@ -61,7 +61,6 @@ const ETAG_CACHE_MAX_ENTRIES = 64;
 const ETAG_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 const ETAG_CACHE_MAX_ENTRY_BYTES = 4 * 1024 * 1024;
 const DEFAULT_SHARE_TITLE = "phx.page | Live Preview";
-const INFO_POPOVER_CLOSE_DELAY_MS = 220;
 const REDUNDANT_TITLE_PREFIX_RE = /^phx\.page(?:\s*[|·:\-–—]\s*|\s+|$)/i;
 
 export function sanitizeGuestTitle(rawTitle) {
@@ -77,6 +76,50 @@ export function sanitizeGuestTitle(rawTitle) {
   }
   if (!clean) return "";
   return Array.from(clean).slice(0, 72).join("").trim();
+}
+
+export function sanitizeClusterNodeLabel(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  const clean = raw
+    .slice(0, 512)
+    .replace(/[\u0000-\u001F\u007F\u200E\u200F\u061C\u202A-\u202E\u2066-\u2069]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return "";
+  return Array.from(clean).slice(0, 64).join("").trim();
+}
+
+export function resolveClusterRouteDisplay({
+  state = "connecting",
+  variant = null,
+  nodeLabel = null,
+  fallbackText = "",
+} = {}) {
+  if (state === "live") {
+    const cleanVariant =
+      typeof variant === "string" && VALID_VARIANTS.includes(variant) ? variant : "";
+    const cleanLabel = sanitizeClusterNodeLabel(nodeLabel);
+    return {
+      verified: true,
+      variant: cleanVariant,
+      nodeLabel: cleanLabel,
+      fallbackText: cleanVariant || cleanLabel ? "" : fallbackText || "Live",
+    };
+  }
+  const defaultFallback =
+    state === "authenticating"
+      ? "Authenticating..."
+      : state === "reconnecting"
+        ? "Selecting node..."
+        : state === "offline" || state === "denied" || state === "error"
+          ? "No active node"
+          : "Connecting...";
+  return {
+    verified: false,
+    variant: "",
+    nodeLabel: "",
+    fallbackText: fallbackText || defaultFallback,
+  };
 }
 
 export function pruneShareSecretStorage(currentRoomId = null, storage = null) {
@@ -1321,8 +1364,12 @@ export function createP2pViewerClient({
         if (msg.type === "cluster-joined") {
           if (typeof msg.targetNodeId === "string" && msg.targetNodeId) {
             activeTargetNodeId = msg.targetNodeId;
-            activeVariant = typeof msg.variant === "string" ? msg.variant : null;
-            activeNodeLabel = typeof msg.label === "string" ? msg.label : null;
+            activeVariant =
+              typeof msg.variant === "string" && VALID_VARIANTS.includes(msg.variant)
+                ? msg.variant
+                : null;
+            const cleanLabel = sanitizeClusterNodeLabel(msg.label);
+            activeNodeLabel = cleanLabel || null;
           }
           if (msg.iceServers) {
             activeIceServers = mergeIceServers(msg.iceServers, baseIceServers);
@@ -1818,13 +1865,15 @@ function bootShareViewerPage() {
   const hairlineBar = document.getElementById("hairline-bar");
   const statusDot = document.getElementById("status-dot");
   const statusText = document.getElementById("status-text");
-  const clusterNodeBadge = document.getElementById("cluster-node-badge");
+  const collapseBtn = document.getElementById("collapse-btn");
+  const moreBtn = document.getElementById("more-btn");
+  const detailsPopover = document.getElementById("details-popover");
+  const detailsClusterSection = document.getElementById("details-cluster-section");
+  const clusterSlotBadge = document.getElementById("cluster-slot-badge");
+  const clusterNodeLabel = document.getElementById("cluster-node-label");
   const modeBadge = document.getElementById("mode-badge");
   const rttBadge = document.getElementById("rtt-badge");
   const reloadBtn = document.getElementById("reload-btn");
-  const collapseBtn = document.getElementById("collapse-btn");
-  const infoBtn = document.getElementById("info-btn");
-  const infoPopover = document.getElementById("info-popover");
   const floatingPill = document.getElementById("floating-pill");
   const pillDot = document.getElementById("pill-dot");
   const viewerFrame = document.getElementById("viewer-frame");
@@ -1875,23 +1924,86 @@ function bootShareViewerPage() {
     }
   }
 
-  function updateClusterBadge(variant, nodeLabel) {
-    if (!clusterNodeBadge) return;
-    clusterNodeBadge.classList.remove("variant-blue", "variant-green", "variant-canary", "variant-primary");
-    if (!variant && !nodeLabel) {
-      clusterNodeBadge.textContent = "";
-      clusterNodeBadge.classList.add("hidden");
+  function formatVariantLabel(variant) {
+    if (variant === "blue") return "Blue";
+    if (variant === "green") return "Green";
+    if (variant === "canary") return "Canary";
+    if (variant === "primary") return "Primary";
+    return "";
+  }
+
+  function formatConnectionModeLabel(rawMode) {
+    if (rawMode === "Relay") return "TURN Relay";
+    if (rawMode === "LAN") return "LAN";
+    if (rawMode === "P2P Direct") return "P2P Direct";
+    return typeof rawMode === "string" && rawMode.trim() ? rawMode.trim() : "Connecting";
+  }
+
+  function updateLatencyUI(rttMs) {
+    if (!rttBadge) return;
+    if (typeof rttMs === "number" && Number.isFinite(rttMs)) {
+      rttBadge.textContent = `${rttMs} ms`;
+      rttBadge.classList.remove("hidden");
+    } else {
+      rttBadge.textContent = "";
+      rttBadge.classList.add("hidden");
+    }
+  }
+
+  function updateConnectionUI(rawMode, kind = "connecting") {
+    if (modeBadge) {
+      modeBadge.classList.remove("direct", "relay", "offline");
+      modeBadge.textContent = formatConnectionModeLabel(rawMode);
+      if (kind === "direct" || kind === "relay" || kind === "offline") {
+        modeBadge.classList.add(kind);
+      }
+    }
+    if (kind === "connecting" || kind === "offline") {
+      updateLatencyUI(null);
+    }
+  }
+
+  function updateReloadButtonState(isLive) {
+    if (reloadBtn) {
+      reloadBtn.disabled = !isLive;
+    }
+  }
+
+  function updateClusterRouteUI(state, variant, nodeLabel, fallbackText = "") {
+    if (!detailsClusterSection) return;
+    if (!isClusterMode) {
+      detailsClusterSection.classList.add("hidden");
       return;
     }
-    const cleanVariant = typeof variant === "string" && VALID_VARIANTS.includes(variant) ? variant : "";
-    const cleanLabel = typeof nodeLabel === "string" ? nodeLabel.trim() : "";
-    if (cleanVariant) {
-      clusterNodeBadge.classList.add(`variant-${cleanVariant}`);
+    detailsClusterSection.classList.remove("hidden");
+    const route = resolveClusterRouteDisplay({ state, variant, nodeLabel, fallbackText });
+    const cleanVariant = route.variant;
+    const cleanLabel = sanitizeClusterNodeLabel(route.nodeLabel);
+
+    if (clusterSlotBadge) {
+      clusterSlotBadge.classList.remove("variant-blue", "variant-green", "variant-canary", "variant-primary");
+      if (cleanVariant) {
+        clusterSlotBadge.classList.add(`variant-${cleanVariant}`);
+        clusterSlotBadge.textContent = formatVariantLabel(cleanVariant);
+        clusterSlotBadge.classList.remove("hidden");
+      } else {
+        clusterSlotBadge.textContent = "";
+        clusterSlotBadge.classList.add("hidden");
+      }
     }
-    clusterNodeBadge.textContent = cleanLabel || cleanVariant;
-    clusterNodeBadge.title =
-      cleanLabel && cleanVariant ? `${cleanLabel} (${cleanVariant})` : cleanLabel || cleanVariant;
-    clusterNodeBadge.classList.remove("hidden");
+
+    if (clusterNodeLabel) {
+      const displayNode = cleanLabel || (!cleanVariant ? route.fallbackText : "");
+      if (displayNode) {
+        clusterNodeLabel.textContent = displayNode;
+        clusterNodeLabel.title = displayNode;
+        clusterNodeLabel.classList.remove("hidden");
+      } else {
+        clusterNodeLabel.textContent = "";
+        clusterNodeLabel.title = "";
+        clusterNodeLabel.classList.add("hidden");
+      }
+    }
   }
 
   // 1. Parse /c/<clusterId>, <clusterId>.<host>, /s/<roomId>, or query params and #k=...
@@ -1960,110 +2072,71 @@ function bootShareViewerPage() {
     }
   });
 
-  // Subtle circle-exclamation info popover (desktop hover w/ 220ms grace + mobile tap)
-  let infoOpen = false;
-  let infoPinned = false;
-  let infoOpenedByHoverAt = 0;
-  let infoCloseTimer = null;
+  // Initialize popover state for single-tab vs cluster mode
+  updateConnectionUI("Connecting", "connecting");
+  updateClusterRouteUI("connecting", null, null, "Connecting...");
+  updateReloadButtonState(false);
 
-  const canHoverPointer = () =>
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+  // Details popover anchored right under the more button
+  let detailsOpen = false;
 
-  function cancelInfoClose() {
-    if (infoCloseTimer !== null) {
-      clearTimeout(infoCloseTimer);
-      infoCloseTimer = null;
-    }
+  function positionDetailsPopover() {
+    if (!moreBtn || !detailsPopover || !detailsOpen) return;
+    const rect = moreBtn.getBoundingClientRect();
+    const barBottom = hairlineBar ? hairlineBar.getBoundingClientRect().bottom : rect.bottom;
+    const vw = window.innerWidth;
+    const popW = detailsPopover.offsetWidth || Math.min(276, vw - 16);
+    const maxRight = Math.max(8, vw - popW - 8);
+    const right = Math.round(Math.max(8, Math.min(vw - rect.right, maxRight)));
+    const top = Math.round(Math.max(rect.bottom, barBottom) + 6);
+    detailsPopover.style.left = "auto";
+    detailsPopover.style.right = `${right}px`;
+    detailsPopover.style.top = `${top}px`;
   }
 
-  function positionInfoPopover() {
-    if (!infoBtn || !infoPopover || !infoOpen) return;
-    const rect = infoBtn.getBoundingClientRect();
-    const popW = infoPopover.offsetWidth || 260;
-    const maxLeft = Math.max(8, window.innerWidth - popW - 8);
-    const left = Math.round(Math.max(8, Math.min(rect.left, maxLeft)));
-    const top = Math.round(rect.bottom + 6);
-    infoPopover.style.left = `${left}px`;
-    infoPopover.style.top = `${top}px`;
+  function openDetailsPopover() {
+    if (!moreBtn || !detailsPopover) return;
+    detailsOpen = true;
+    detailsPopover.classList.remove("hidden");
+    moreBtn.setAttribute("aria-expanded", "true");
+    positionDetailsPopover();
   }
 
-  function openInfoPopover({ pin = false } = {}) {
-    if (!infoBtn || !infoPopover) return;
-    cancelInfoClose();
-    infoOpen = true;
-    if (pin) infoPinned = true;
-    infoPopover.classList.remove("hidden");
-    infoBtn.setAttribute("aria-expanded", "true");
-    positionInfoPopover();
+  function closeDetailsPopover() {
+    if (!detailsOpen) return;
+    detailsOpen = false;
+    detailsPopover?.classList.add("hidden");
+    moreBtn?.setAttribute("aria-expanded", "false");
   }
 
-  function closeInfoPopover() {
-    cancelInfoClose();
-    if (!infoOpen) return;
-    infoOpen = false;
-    infoPinned = false;
-    infoPopover?.classList.add("hidden");
-    infoBtn?.setAttribute("aria-expanded", "false");
-  }
-
-  function scheduleInfoClose() {
-    if (infoPinned || !infoOpen) return;
-    cancelInfoClose();
-    infoCloseTimer = setTimeout(() => {
-      infoCloseTimer = null;
-      closeInfoPopover();
-    }, INFO_POPOVER_CLOSE_DELAY_MS);
-  }
-
-  infoBtn?.addEventListener("mouseenter", () => {
-    if (!canHoverPointer()) return;
-    cancelInfoClose();
-    if (!infoOpen) {
-      infoOpenedByHoverAt = Date.now();
-      openInfoPopover({ pin: false });
-    }
-  });
-  infoBtn?.addEventListener("mouseleave", () => {
-    if (!canHoverPointer()) return;
-    scheduleInfoClose();
-  });
-  infoPopover?.addEventListener("mouseenter", () => {
-    if (!canHoverPointer()) return;
-    cancelInfoClose();
-  });
-  infoPopover?.addEventListener("mouseleave", () => {
-    if (!canHoverPointer()) return;
-    scheduleInfoClose();
-  });
-  infoBtn?.addEventListener("click", (ev) => {
+  moreBtn?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    if (infoOpen && (infoPinned || Date.now() - infoOpenedByHoverAt > 350)) {
-      closeInfoPopover();
+    if (detailsOpen) {
+      closeDetailsPopover();
     } else {
-      openInfoPopover({ pin: true });
+      openDetailsPopover();
     }
   });
   document.addEventListener("pointerdown", (ev) => {
-    if (!infoOpen) return;
+    if (!detailsOpen) return;
     const target = ev.target;
-    if (infoBtn?.contains(target) || infoPopover?.contains(target)) return;
-    closeInfoPopover();
+    if (moreBtn?.contains(target) || detailsPopover?.contains(target)) return;
+    closeDetailsPopover();
   });
   window.addEventListener("blur", () => {
-    if (infoOpen) closeInfoPopover();
+    if (detailsOpen) closeDetailsPopover();
   });
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && infoOpen) {
-      closeInfoPopover();
-      infoBtn?.focus();
+    if (ev.key === "Escape" && detailsOpen) {
+      closeDetailsPopover();
+      moreBtn?.focus();
     }
   });
-  window.addEventListener("resize", positionInfoPopover);
+  window.addEventListener("resize", positionDetailsPopover);
 
   // Collapse / expand subtle top hairline
   collapseBtn?.addEventListener("click", () => {
-    closeInfoPopover();
+    closeDetailsPopover();
     hairlineBar?.classList.add("collapsed");
     floatingPill?.classList.remove("hidden");
   });
@@ -2076,6 +2149,8 @@ function bootShareViewerPage() {
     ? Boolean(clusterId && CLUSTER_ID_RE.test(clusterId))
     : Boolean(roomId && ROOM_ID_RE.test(roomId));
   if (!validIdentifier) {
+    updateConnectionUI("Offline", "offline");
+    updateClusterRouteUI("offline", null, null, "No active node");
     updateStatusUI("offline", "Invalid link");
     showOverlay(
       "offline",
@@ -2089,6 +2164,8 @@ function bootShareViewerPage() {
   }
 
   if (!secret) {
+    updateConnectionUI("Offline", "offline");
+    updateClusterRouteUI("offline", null, null, "No active node");
     updateStatusUI("offline", "Missing key");
     showOverlay(
       "offline",
@@ -2101,6 +2178,8 @@ function bootShareViewerPage() {
 
   // 2. Service Worker availability check (distinguish in-app WebView vs plain HTTP)
   if (!hasServiceWorker) {
+    updateConnectionUI("Offline", "offline");
+    updateClusterRouteUI("offline", null, null, "No active node");
     const isSecure =
       window.isSecureContext === true ||
       window.location.protocol === "https:" ||
@@ -2182,6 +2261,7 @@ function bootShareViewerPage() {
   }
 
   reloadBtn?.addEventListener("click", () => {
+    closeDetailsPopover();
     if (!activeClient || activeClient.getState().state !== "live") return;
     try {
       if (viewerFrame?.contentWindow) {
@@ -2335,14 +2415,6 @@ function bootShareViewerPage() {
     }
   }
 
-  function hideLiveStatsBadges() {
-    modeBadge?.classList.add("hidden");
-    rttBadge?.classList.add("hidden");
-    if (!isClusterMode) {
-      updateClusterBadge(null, null);
-    }
-  }
-
   function connectTunnel() {
     clearDeniedRetryCooldown();
     if (activeClient) {
@@ -2353,10 +2425,11 @@ function bootShareViewerPage() {
     frameBooted = false;
     pendingFailoverReloadPath = null;
     resetShareTitle();
-    hideLiveStatsBadges();
-    updateClusterBadge(null, null);
+    updateConnectionUI("Connecting", "connecting");
+    updateClusterRouteUI("connecting", null, null, "Connecting...");
+    updateReloadButtonState(false);
 
-    updateStatusUI("connecting", "Connecting");
+    updateStatusUI("connecting", "Connecting...");
     showOverlay("connecting", "Connecting to Live Share", "Negotiating encrypted WebRTC DataChannel with host", false);
 
     const client = createP2pViewerClient({
@@ -2368,15 +2441,18 @@ function bootShareViewerPage() {
       viewerSeedHex: clusterViewerSeedHex,
       onClusterTarget: ({ variant, label }) => {
         if (activeClient !== client) return;
-        updateClusterBadge(variant, label);
+        const curState = client.getState().state;
+        updateClusterRouteUI(curState, variant, label);
       },
       onClusterFailover: () => {
         if (activeClient !== client) return;
         if (frameBooted && pendingFailoverReloadPath === null) {
           pendingFailoverReloadPath = captureCurrentFramePath();
         }
-        updateClusterBadge(null, null);
-        updateStatusUI("connecting", "Reconnecting to healthy node...");
+        updateConnectionUI("Connecting", "connecting");
+        updateClusterRouteUI("reconnecting", null, null, "Selecting node...");
+        updateReloadButtonState(false);
+        updateStatusUI("connecting", "Reconnecting...");
         showOverlay(
           "connecting",
           "Reconnecting to healthy node...",
@@ -2386,12 +2462,20 @@ function bootShareViewerPage() {
       },
       onStateChange: (st) => {
         if (activeClient !== client) return;
-        if (st.state !== "live") hideLiveStatsBadges();
+        updateReloadButtonState(st.state === "live");
         if (st.state === "connecting") {
-          updateStatusUI("connecting", "Connecting");
+          updateConnectionUI("Connecting", "connecting");
+          if (isClusterMode) {
+            updateClusterRouteUI("connecting", null, null, "Connecting...");
+          }
+          updateStatusUI("connecting", "Connecting...");
           showOverlay("connecting", "Connecting to Live Share", "Negotiating encrypted WebRTC DataChannel with host", false);
         } else if (st.state === "waiting_approval") {
-          updateStatusUI("connecting", "Waiting");
+          updateConnectionUI("Connecting", "connecting");
+          if (isClusterMode) {
+            updateClusterRouteUI("connecting", null, null, "Connecting...");
+          }
+          updateStatusUI("connecting", "Waiting for host...");
           showOverlay(
             "connecting",
             "Waiting for host approval",
@@ -2399,13 +2483,22 @@ function bootShareViewerPage() {
             false
           );
         } else if (st.state === "authenticating") {
-          updateStatusUI("connecting", "Authenticating");
+          updateConnectionUI("Connecting", "connecting");
+          if (isClusterMode) {
+            updateClusterRouteUI("authenticating", null, null, "Authenticating...");
+          }
+          updateStatusUI("connecting", "Authenticating...");
           showOverlay("connecting", "Authenticating tunnel", "Verifying HMAC-SHA256 shared secret with host", false);
         } else if (st.state === "live") {
-          const liveLabel = isClusterMode && st.variant ? `Live (${st.variant})` : "Live";
-          updateStatusUI("live", liveLabel);
+          updateStatusUI("live", "Live");
+          if (st.mode) {
+            updateConnectionUI(st.mode, st.mode === "Relay" ? "relay" : "direct");
+          }
+          if (typeof st.rttMs === "number" && Number.isFinite(st.rttMs)) {
+            updateLatencyUI(st.rttMs);
+          }
           if (isClusterMode) {
-            updateClusterBadge(st.variant, st.nodeLabel);
+            updateClusterRouteUI("live", st.variant, st.nodeLabel);
           }
           hideOverlay();
           if (!frameBooted) {
@@ -2417,20 +2510,21 @@ function bootShareViewerPage() {
           }
         } else if (st.state === "reconnecting") {
           resetShareTitle();
+          updateConnectionUI("Connecting", "connecting");
+          updateStatusUI("connecting", "Reconnecting...");
           if (isClusterMode) {
-            updateStatusUI("connecting", st.error || "Reconnecting to healthy node...");
+            updateClusterRouteUI("reconnecting", null, null, "Selecting node...");
             showOverlay(
               "connecting",
               st.error || "Reconnecting to healthy node...",
               "Switching to a healthy cluster web node",
               false
             );
-          } else {
-            updateStatusUI("connecting", "Reconnecting");
           }
         } else if (st.state === "denied") {
           resetShareTitle();
-          updateClusterBadge(null, null);
+          updateConnectionUI("Offline", "offline");
+          updateClusterRouteUI("denied", null, null, "No active node");
           updateStatusUI("offline", "Declined");
           showOverlay(
             "offline",
@@ -2451,8 +2545,9 @@ function bootShareViewerPage() {
           }
         } else if (st.state === "offline") {
           resetShareTitle();
-          updateClusterBadge(null, null);
-          updateStatusUI("offline", isClusterMode ? "Cluster offline" : "Host offline");
+          updateConnectionUI("Offline", "offline");
+          updateClusterRouteUI("offline", null, null, "No active node");
+          updateStatusUI("offline", "Offline");
           showOverlay(
             "offline",
             isClusterMode ? "Cluster nodes offline" : "Host went offline",
@@ -2464,7 +2559,8 @@ function bootShareViewerPage() {
           );
         } else if (st.state === "error") {
           resetShareTitle();
-          updateClusterBadge(null, null);
+          updateConnectionUI("Offline", "offline");
+          updateClusterRouteUI("error", null, null, "No active node");
           updateStatusUI("offline", "Error");
           showOverlay(
             "offline",
@@ -2476,14 +2572,11 @@ function bootShareViewerPage() {
       },
       onStats: ({ mode, rttMs }) => {
         if (activeClient !== client) return;
-        if (mode && modeBadge) {
-          modeBadge.textContent = mode;
-          modeBadge.classList.remove("hidden", "direct", "relay");
-          modeBadge.classList.add(mode === "Relay" ? "relay" : "direct");
+        if (mode) {
+          updateConnectionUI(mode, mode === "Relay" ? "relay" : "direct");
         }
-        if (typeof rttMs === "number" && Number.isFinite(rttMs) && rttBadge) {
-          rttBadge.textContent = `${rttMs} ms`;
-          rttBadge.classList.remove("hidden");
+        if (typeof rttMs === "number" && Number.isFinite(rttMs)) {
+          updateLatencyUI(rttMs);
         }
       },
     });
@@ -2504,8 +2597,8 @@ function bootShareViewerPage() {
   // 4. Boot Service Worker -> Connect WebRTC Tunnel
   (async () => {
     try {
-      updateStatusUI("connecting", "Starting SW…");
-      showOverlay("connecting", "Initializing preview bridge…", "Activating local Service Worker for Phoenix live preview.", false);
+      updateStatusUI("connecting", "Connecting...");
+      showOverlay("connecting", "Initializing preview bridge...", "Activating local Service Worker for Phoenix live preview.", false);
       await ensureServiceWorkerReady("/sw.js");
 
       navigator.serviceWorker.addEventListener("message", onSwMessage);
@@ -2526,7 +2619,10 @@ function bootShareViewerPage() {
 
       connectTunnel();
     } catch (err) {
-      updateStatusUI("offline", "SW Error");
+      updateConnectionUI("Offline", "offline");
+      updateClusterRouteUI("error", null, null, "No active node");
+      updateReloadButtonState(false);
+      updateStatusUI("offline", "Error");
       showOverlay(
         "offline",
         "Service Worker error",

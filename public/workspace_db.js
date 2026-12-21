@@ -32,6 +32,68 @@ const MCP_REQUEST_TIMEOUT_MS = 4000;
 const SLUG_RE = /^[a-z][a-z0-9_-]{0,40}$/;
 const PG_DB_NAME_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const RESERVED_PG_DBS = new Set(["postgres", "template0", "template1"]);
+const VALID_CLUSTER_SLOTS = new Set(["blue", "green", "canary"]);
+export const RESERVED_RUNTIME_ENV_PREFIXES = Object.freeze([
+  "LD_",
+  "ERL_",
+  "ELIXIR_",
+  "MIX_",
+  "HEX_",
+  "REBAR_",
+  "POSTGRES_",
+  "OPENSSL_",
+  "BASH_",
+  "SSL_",
+  "PHX_",
+  "RELEASE_",
+  "PG",
+]);
+export const RESERVED_RUNTIME_ENV_EXACT = Object.freeze(
+  new Set([
+    "PATH",
+    "HOME",
+    "SHELL",
+    "USER",
+    "IFS",
+    "ENV",
+    "PROMPT_COMMAND",
+    "DATABASE_URL",
+    "CLUSTER_SLOT",
+    "NODE_OPTIONS",
+    "BINDIR",
+    "ROOTDIR",
+    "EMU",
+    "PROGNAME",
+    "GCONV_PATH",
+    "HOSTALIASES",
+    "TMPDIR",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS4",
+    "ZDOTDIR",
+    "FPATH",
+    "MAIL",
+    "MAILPATH",
+    "TERM",
+    "GLIBC_TUNABLES",
+    "SSLKEYLOGFILE",
+    "HEART_COMMAND",
+  ])
+);
+export function isReservedRuntimeEnvKey(key) {
+  if (typeof key !== "string") return true;
+  const upper = key.trim().toUpperCase();
+  if (!upper) return true;
+  if (RESERVED_RUNTIME_ENV_EXACT.has(upper)) return true;
+  for (const prefix of RESERVED_RUNTIME_ENV_PREFIXES) {
+    if (upper.startsWith(prefix)) return true;
+  }
+  return false;
+}
 const OTP_APP_RE = /^[a-z][a-z0-9_]{0,62}$/;
 const REPO_MODULE_RE = /^[A-Z][A-Za-z0-9_]*(\.[A-Z][A-Za-z0-9_]*)*$/;
 const MIX_DEP_NAME_RE = /^[a-z][a-z0-9_]{0,63}$/;
@@ -3122,6 +3184,10 @@ export function createWorkspaceDbController({
   let workspaceInitOk = false;
   let opfsMounted = checkDataDiskPersistent();
   let manualPostgresMode = false;
+  let remoteClusterPg = null; // In-memory only: { host: "127.0.0.1", port: 15432, dbName, providerNodeId, providerRole }
+  let clusterCustomEnv = {}; // Strictly sanitized per-slot app env vars from control plane
+  let clusterEffectiveSlot = ""; // Trusted runtime deployment slot ("blue" | "green" | "canary" | "")
+  let preRemotePgBackup = null; // Original local workspace files/meta before attaching remote cluster PG
   let pendingSyncTimer = null;
   let pendingSyncPaths = new Set();
   let pendingFullSync = false;
@@ -3442,24 +3508,56 @@ export function createWorkspaceDbController({
     return `${PROJECTS_ROOT}/${sanitizeSlug(project.slug)}`;
   }
 
+  const CLUSTER_APP_ENV_KEY_RE = /^[A-Z][A-Z0-9_]{0,63}$/;
+
+  function normalizeClusterSlot(rawSlot) {
+    if (typeof rawSlot !== "string") return "";
+    const s = rawSlot.trim().toLowerCase();
+    return VALID_CLUSTER_SLOTS.has(s) ? s : "";
+  }
+
+  function sanitizeClusterAppEnv(rawEnv) {
+    const out = {};
+    if (!rawEnv || typeof rawEnv !== "object" || Array.isArray(rawEnv)) return out;
+    let count = 0;
+    for (const [k, v] of Object.entries(rawEnv)) {
+      if (count >= 16) break;
+      if (typeof k !== "string" || !CLUSTER_APP_ENV_KEY_RE.test(k)) continue;
+      if (isReservedRuntimeEnvKey(k)) continue;
+      if (typeof v !== "string" || v.length > 512 || /[\u0000-\u001f\u007f]/.test(v)) continue;
+      out[k] = v;
+      count += 1;
+    }
+    return out;
+  }
+
   function buildDbEnvExports(project = activeProject, opts = undefined) {
-    const dbName = getDbName(project);
-    const dbUrl = `postgres://postgres:postgres@127.0.0.1:5432/${dbName}`;
+    const useRemotePg =
+      Boolean(remoteClusterPg) &&
+      project?.slug === activeProject.slug &&
+      opts?.ignoreRemoteClusterPg !== true;
+    const dbName = useRemotePg ? remoteClusterPg.dbName : getDbName(project);
+    const pgHost = useRemotePg && remoteClusterPg.host === "127.0.0.1" ? "127.0.0.1" : "127.0.0.1";
+    const pgPort =
+      useRemotePg && Number.isInteger(remoteClusterPg.port) && remoteClusterPg.port === 15432
+        ? "15432"
+        : "5432";
+    const dbUrl = `postgres://postgres:postgres@${pgHost}:${pgPort}/${dbName}`;
     const pgExports = [
       `export DATABASE_URL=${shellQuote(dbUrl)}`,
-      `export PGHOST="127.0.0.1"`,
-      `export PGPORT="5432"`,
+      `export PGHOST="${pgHost}"`,
+      `export PGPORT="${pgPort}"`,
       `export PGUSER="postgres"`,
       `export PGPASSWORD="postgres"`,
       `export PGDATABASE=${shellQuote(dbName)}`,
       `export PHX_PG_DATABASE=${shellQuote(dbName)}`,
-      `export POSTGRES_HOST="127.0.0.1"`,
-      `export POSTGRES_PORT="5432"`,
+      `export POSTGRES_HOST="${pgHost}"`,
+      `export POSTGRES_PORT="${pgPort}"`,
       `export POSTGRES_USER="postgres"`,
       `export POSTGRES_PASSWORD="postgres"`,
       `export POSTGRES_DB=${shellQuote(dbName)}`,
     ];
-    if (project.dbEngine === "postgres") {
+    if (useRemotePg || project.dbEngine === "postgres") {
       return [`unset PHX_DB_PATH`, ...pgExports].join("\n");
     }
     const includePostgres =
@@ -3474,6 +3572,15 @@ export function createWorkspaceDbController({
       `unset DATABASE_URL PHX_PG_DATABASE PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE POSTGRES_HOST POSTGRES_PORT POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB`,
       `export PHX_DB_PATH=${shellQuote(sqlitePath)}`,
     ].join("\n");
+  }
+
+  function buildClusterCustomEnvExports() {
+    const clean = sanitizeClusterAppEnv(clusterCustomEnv);
+    const lines = [];
+    for (const [k, v] of Object.entries(clean)) {
+      lines.push(`export ${k}=${shellQuote(v)}`);
+    }
+    return lines;
   }
 
   function buildHexMixHomeExports() {
@@ -3500,6 +3607,14 @@ export function createWorkspaceDbController({
     ];
     if (activeSessionSecretKeyBase && SAFE_SESSION_SECRET_RE.test(activeSessionSecretKeyBase)) {
       lines.push(`export PHX_SECRET_KEY_BASE=${shellQuote(activeSessionSecretKeyBase)}`);
+    }
+    if (clusterEffectiveSlot && VALID_CLUSTER_SLOTS.has(clusterEffectiveSlot)) {
+      lines.push(`export CLUSTER_SLOT=${shellQuote(clusterEffectiveSlot)}`);
+    } else {
+      lines.push("unset CLUSTER_SLOT");
+    }
+    for (const envLine of buildClusterCustomEnvExports()) {
+      lines.push(envLine);
     }
     lines.push("");
     return lines.join("\n");
@@ -4051,6 +4166,16 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       ...(customDbName ? { customDbName } : {}),
       ...(savedPgDbName ? { savedPgDbName } : {}),
     };
+    if (
+      remoteClusterPg &&
+      preRemotePgBackup?.prevProject &&
+      clean.slug === sanitizeSlug(preRemotePgBackup.prevProject.slug) &&
+      clean.dbEngine === "postgres" &&
+      preRemotePgBackup.prevProject.dbEngine !== "postgres"
+    ) {
+      log("Skipping OPFS active_project.json write for ephemeral remote cluster PostgreSQL 17 state");
+      return activeProject;
+    }
     if (!opfsMounted) {
       activeProject = { ...clean, customDbName, savedPgDbName };
       return activeProject;
@@ -5278,6 +5403,14 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     }
 
     const projDir = getProjectDir(activeProject);
+    const ephemeralRemotePgPaths =
+      remoteClusterPg && Array.isArray(preRemotePgBackup?.files) && preRemotePgBackup.files.length > 0
+        ? new Set(
+            preRemotePgBackup.files
+              .map((f) => String(f?.relPath || "").replace(/^\/+/, ""))
+              .filter(Boolean)
+          )
+        : null;
 
     if (isIncremental) {
       const validPaths = [];
@@ -5286,6 +5419,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         const check = validateRelativeUploadPath(clean);
         if (!check.ok) continue;
         if (isSyncExcludedRelPath(check.path)) continue;
+        if (ephemeralRemotePgPaths && ephemeralRemotePgPaths.has(check.path)) continue;
         validPaths.push(check.path);
       }
       if (validPaths.length === 0) return { synced: 0 };
@@ -5326,6 +5460,16 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     }
 
     // Full source mirror via shared exclusion filter (non-destructive, symlink-safe)
+    const ephemeralRemotePgGuardSh = ephemeralRemotePgPaths
+      ? [
+          `is_ephemeral_remote_pg_rel() {`,
+          `  case "$1" in`,
+          ...Array.from(ephemeralRemotePgPaths).map((p) => `    ${shellQuote(p)}) return 0 ;;`),
+          `    *) return 1 ;;`,
+          `  esac`,
+          `}`,
+        ].join("\n")
+      : `is_ephemeral_remote_pg_rel() { return 1; }`;
     const fullRes = await runExec(
       `
       set -e
@@ -5337,6 +5481,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       fi
       mkdir -p "$PROJ_DIR"
       ${WORKSPACE_SYNC_HELPERS_SH}
+      ${ephemeralRemotePgGuardSh}
       resolve_root_realpath "$WORKSPACE_APP" || true
       resolve_root_realpath "$PROJ_DIR"
       _list_file="$(umask 077 && mktemp /tmp/phx_fullsync_list.XXXXXX)"
@@ -5359,6 +5504,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         _rel="\${_entry#./}"
         [ -n "$_rel" ] || continue
         if is_excluded_rel "$_rel"; then continue; fi
+        if is_ephemeral_remote_pg_rel "$_rel"; then continue; fi
         if ! is_safe_contained_path "$WORKSPACE_APP" "$_rel" || ! is_safe_contained_path "$PROJ_DIR" "$_rel"; then
           continue
         fi
@@ -5373,6 +5519,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         _rel="\${_entry#./}"
         [ -n "$_rel" ] || continue
         if is_excluded_rel "$_rel"; then continue; fi
+        if is_ephemeral_remote_pg_rel "$_rel"; then continue; fi
         if ! is_safe_contained_path "$PROJ_DIR" "$_rel" || ! is_safe_contained_path "$WORKSPACE_APP" "$_rel"; then
           continue
         fi
@@ -5664,6 +5811,23 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       manualPostgresMode = false;
     }
 
+    if (remoteClusterPg) {
+      const info = {
+        engine: "postgres",
+        dbName: remoteClusterPg.dbName,
+        pathOrHost: `postgres://postgres@${remoteClusterPg.host}:${remoteClusterPg.port}/${remoteClusterPg.dbName}`,
+        sizeBytes: 0,
+        exists: true,
+        postgresRunning: true,
+        postgresAvailable: pick("PG_AVAIL") === "1",
+        opfsMounted,
+        manualPostgresMode: false,
+        remoteClusterPg: { ...remoteClusterPg },
+      };
+      emitDbChange(info);
+      return info;
+    }
+
     const info = {
       engine,
       dbName,
@@ -5677,6 +5841,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       postgresAvailable: pick("PG_AVAIL") === "1",
       opfsMounted,
       manualPostgresMode,
+      remoteClusterPg: null,
     };
 
     emitDbChange(info);
@@ -6031,6 +6196,9 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     if (targetEngine !== "postgres" && targetEngine !== "sqlite") {
       throw new Error("Target database engine must be postgres or sqlite");
     }
+    const wasRemotePg = Boolean(remoteClusterPg);
+    const prevRemote = remoteClusterPg;
+    const prevBackup = preRemotePgBackup;
     const emitStep = (msg) => {
       if (typeof onStep === "function" && !isControllerDisposed()) {
         try {
@@ -6142,7 +6310,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       emitStep("Mounting and starting PostgreSQL 17");
       await _startPostgresInternal({ dbName: targetPgDbName, ensureDb: false });
 
-      if (activeProject.dbEngine === "postgres" && repoInfo.adapter === "postgres") {
+      if (!wasRemotePg && activeProject.dbEngine === "postgres" && repoInfo.adapter === "postgres") {
         if (!activeProject.dbDeleted) {
           await _startPostgresInternal({ dbName: targetPgDbName, ensureDb: true });
         }
@@ -6161,6 +6329,8 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
 
       if (!repoInfo.canAutoSwitch) {
         await _startPostgresInternal({ dbName: targetPgDbName, ensureDb: true });
+        remoteClusterPg = null;
+        preRemotePgBackup = null;
         manualPostgresMode = true;
         await writePhxEnvFile(activeProject, { includePostgres: true });
         const db = await _inspectDatabaseInternal();
@@ -6200,6 +6370,8 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
           (!mixPatch.ok && mixPatch.reason) ||
           "Automatic PostgreSQL configuration patching is unavailable";
         await _startPostgresInternal({ dbName: targetPgDbName, ensureDb: true });
+        remoteClusterPg = null;
+        preRemotePgBackup = null;
         manualPostgresMode = true;
         await writePhxEnvFile(activeProject, { includePostgres: true });
         const db = await _inspectDatabaseInternal();
@@ -6298,6 +6470,8 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         }
 
         // Keep activeProject updated in memory only; defer active_project.json commit until verified!
+        remoteClusterPg = null;
+        preRemotePgBackup = null;
         manualPostgresMode = false;
         const nextProject = {
           ...activeProject,
@@ -6388,9 +6562,13 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         restarted = true;
         committed = true;
 
-        const syncPaths = ranDepsGet
-          ? Array.from(new Set([...changedPaths, "mix.lock"]))
-          : changedPaths;
+        const ephemeralPaths =
+          wasRemotePg && Array.isArray(prevBackup?.files)
+            ? prevBackup.files.map((f) => f.relPath).filter(Boolean)
+            : [];
+        const syncPaths = Array.from(
+          new Set([...changedPaths, ...ephemeralPaths, ...(ranDepsGet ? ["mix.lock"] : [])])
+        );
         if (opfsMounted) {
           try {
             if (workspaceInitOk && syncPaths.length > 0) {
@@ -6452,10 +6630,15 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
             buildSafeClearAppBuildSh(repoInfo.otpApp, { touchSources: true }),
             "switchDatabaseEngineRollbackBuild"
           ).catch(() => {});
+          remoteClusterPg = prevRemote;
+          preRemotePgBackup = prevBackup;
           activeProject = prevProject;
           manualPostgresMode = prevManual;
           await writePhxEnvFile(prevProject, { includePostgres: prevManual }).catch(() => {});
-          if (prevProject.dbEngine === "sqlite" && !prevManual) {
+          if (
+            (!prevRemote && prevProject.dbEngine === "sqlite" && !prevManual) ||
+            (prevRemote && prevBackup?.prevProject?.dbEngine === "sqlite")
+          ) {
             await _stopPostgresInternal().catch(() => {});
           }
           if (stoppedPhoenix) {
@@ -6502,7 +6685,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     }
 
     // Target "sqlite"
-    if (activeProject.dbEngine === "sqlite" && repoInfo.adapter !== "postgres") {
+    if (!wasRemotePg && activeProject.dbEngine === "sqlite" && repoInfo.adapter !== "postgres") {
       const preDb = await _inspectDatabaseInternal();
       const wasManualOrRunning = Boolean(manualPostgresMode || preDb.postgresRunning);
       manualPostgresMode = false;
@@ -6522,6 +6705,8 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     }
 
     if (!repoInfo.canAutoSwitch) {
+      remoteClusterPg = null;
+      preRemotePgBackup = null;
       manualPostgresMode = false;
       await _stopPostgresInternal().catch(() => {});
       await writePhxEnvFile(activeProject, { includePostgres: false });
@@ -6562,6 +6747,8 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         (!testPatch.ok && testPatch.reason) ||
         (!mixPatch.ok && mixPatch.reason) ||
         "Automatic SQLite configuration patching is unavailable";
+      remoteClusterPg = null;
+      preRemotePgBackup = null;
       manualPostgresMode = false;
       await _stopPostgresInternal().catch(() => {});
       await writePhxEnvFile(activeProject, { includePostgres: false });
@@ -6687,6 +6874,8 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       }
 
       // Keep activeProject updated in memory only; defer active_project.json commit until verified!
+      remoteClusterPg = null;
+      preRemotePgBackup = null;
       manualPostgresMode = false;
       activeProject = nextProject;
       await writePhxEnvFile(nextProject, { includePostgres: false });
@@ -6839,10 +7028,12 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
           buildSafeClearAppBuildSh(repoInfo.otpApp, { touchSources: true }),
           "switchDatabaseEngineRollbackBuild"
         ).catch(() => {});
+        remoteClusterPg = prevRemote;
+        preRemotePgBackup = prevBackup;
         activeProject = prevProject;
         manualPostgresMode = prevManual;
         await writePhxEnvFile(prevProject, { includePostgres: prevManual }).catch(() => {});
-        if (prevProject.dbEngine === "postgres") {
+        if (prevProject.dbEngine === "postgres" && !prevRemote) {
           await _startPostgresInternal({
             dbName: getDbName(prevProject),
             ensureDb: !prevProject.dbDeleted,
@@ -6891,6 +7082,9 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
 
   async function _downloadDatabaseInternal() {
     assertNotDisposed("downloadDatabase");
+    if (remoteClusterPg) {
+      throw new Error("Cannot modify local database while connected to shared cluster PostgreSQL 17");
+    }
     const engine = activeProject.dbEngine === "postgres" ? "postgres" : "sqlite";
     const dbName = validatePostgresDbName(getDbName(activeProject));
     const slug = activeProject.slug;
@@ -7004,6 +7198,9 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     rollbackTimeoutMs = 25000,
   } = {}) {
     assertNotDisposed("resetDatabase");
+    if (remoteClusterPg) {
+      throw new Error("Cannot modify local database while connected to shared cluster PostgreSQL 17");
+    }
     if (mode !== "migrate" && mode !== "empty") {
       throw new Error(`Invalid database reset mode (${String(mode)})`);
     }
@@ -7372,6 +7569,9 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
 
   async function _deleteDatabaseInternal({ timeoutMs = 30000 } = {}) {
     assertNotDisposed("deleteDatabase");
+    if (remoteClusterPg) {
+      throw new Error("Cannot modify local database while connected to shared cluster PostgreSQL 17");
+    }
     const engine = activeProject.dbEngine === "postgres" ? "postgres" : "sqlite";
     const dbName = validatePostgresDbName(getDbName(activeProject));
     const sqlitePath = getSqlitePath(activeProject);
@@ -7662,6 +7862,11 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     { projectName = null, slug = null, onOutput = null, rollbackTimeoutMs = 45000 } = {}
   ) {
     assertNotDisposed("applyTemplate");
+    if (remoteClusterPg) {
+      throw new Error(
+        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17. Disconnect from the cluster first."
+      );
+    }
     const validTemplates = new Set(["example-sqlite", "blank-sqlite", "blank-postgres"]);
     if (!validTemplates.has(templateId)) {
       throw new Error(
@@ -8321,6 +8526,11 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     { restart = true, onOutput = null, rollbackTimeoutMs = 30000 } = {}
   ) {
     assertNotDisposed("switchProject");
+    if (remoteClusterPg) {
+      throw new Error(
+        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17. Disconnect from the cluster first."
+      );
+    }
     const prevProject = { ...activeProject };
     const prevWorkspaceInitOk = workspaceInitOk;
     const targetSlug = sanitizeSlug(slug);
@@ -8640,6 +8850,11 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     rollbackTimeoutMs = 30000,
   } = {}) {
     assertNotDisposed("importExternalProject");
+    if (remoteClusterPg) {
+      throw new Error(
+        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17. Disconnect from the cluster first."
+      );
+    }
     if (!Array.isArray(files) || files.length === 0) {
       throw new Error("No files to import");
     }
@@ -9500,6 +9715,462 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     return runExclusive("deleteDatabase", () => _deleteDatabaseInternal(opts));
   }
 
+  async function _setClusterSlotInternal(
+    rawSlot,
+    { restartIfChanged = false, onOutput = null } = {}
+  ) {
+    assertNotDisposed("setClusterSlot");
+    const nextSlot = normalizeClusterSlot(rawSlot);
+    if (nextSlot === clusterEffectiveSlot) {
+      return { ok: true, changed: false, slot: clusterEffectiveSlot };
+    }
+    clusterEffectiveSlot = nextSlot;
+    await writePhxEnvFile(activeProject, { includePostgres: manualPostgresMode });
+    let restart = null;
+    if (restartIfChanged) {
+      restart = await _restartPhoenixInternal({
+        fetchDeps: false,
+        needCompile: false,
+        onOutput,
+      });
+    }
+    return { ok: true, changed: true, slot: clusterEffectiveSlot, restart };
+  }
+
+  async function _setClusterCustomEnvInternal(
+    rawEnv,
+    { slot = undefined, restartIfChanged = false, onOutput = null } = {}
+  ) {
+    assertNotDisposed("setClusterCustomEnv");
+    const nextEnv = sanitizeClusterAppEnv(rawEnv);
+    const nextSlot = slot !== undefined ? normalizeClusterSlot(slot) : clusterEffectiveSlot;
+    const prevFp = JSON.stringify(clusterCustomEnv);
+    const nextFp = JSON.stringify(nextEnv);
+    if (prevFp === nextFp && nextSlot === clusterEffectiveSlot) {
+      return { ok: true, changed: false, env: { ...clusterCustomEnv }, slot: clusterEffectiveSlot };
+    }
+    clusterCustomEnv = nextEnv;
+    clusterEffectiveSlot = nextSlot;
+    await writePhxEnvFile(activeProject, { includePostgres: manualPostgresMode });
+    let restart = null;
+    if (restartIfChanged) {
+      restart = await _restartPhoenixInternal({
+        fetchDeps: false,
+        needCompile: false,
+        onOutput,
+      });
+    }
+    return { ok: true, changed: true, env: { ...clusterCustomEnv }, slot: clusterEffectiveSlot, restart };
+  }
+
+  async function _attachRemoteClusterPostgresInternal(
+    pgInfo,
+    { onOutput = null, onStep = null, rollbackTimeoutMs = 25000 } = {}
+  ) {
+    assertNotDisposed("attachRemoteClusterPostgres");
+    if (!pgInfo || typeof pgInfo !== "object") {
+      throw new Error("Remote cluster PostgreSQL info is required");
+    }
+    const host = pgInfo.host === "127.0.0.1" ? "127.0.0.1" : "";
+    const port = Number(pgInfo.port);
+    if (!host || !Number.isInteger(port) || port !== 15432) {
+      throw new Error("Remote cluster PostgreSQL must target loopback tunnel 127.0.0.1:15432");
+    }
+    const targetPgDbName = validatePostgresDbName(pgInfo.dbName);
+    const nextCustomEnv =
+      pgInfo.env !== undefined ? sanitizeClusterAppEnv(pgInfo.env) : clusterCustomEnv;
+    const nextSlot =
+      pgInfo.slot !== undefined ? normalizeClusterSlot(pgInfo.slot) : clusterEffectiveSlot;
+
+    const emitStep = (msg) => {
+      if (typeof onStep === "function" && !isControllerDisposed()) {
+        try {
+          onStep(String(msg || ""));
+        } catch {}
+      }
+    };
+
+    const nextRemote = {
+      host,
+      port,
+      dbName: targetPgDbName,
+      providerNodeId: String(pgInfo.providerNodeId || ""),
+      providerRole: String(pgInfo.providerRole || "control"),
+    };
+
+    if (
+      remoteClusterPg &&
+      remoteClusterPg.host === nextRemote.host &&
+      remoteClusterPg.port === nextRemote.port &&
+      remoteClusterPg.dbName === nextRemote.dbName &&
+      remoteClusterPg.providerNodeId === nextRemote.providerNodeId &&
+      JSON.stringify(clusterCustomEnv) === JSON.stringify(nextCustomEnv) &&
+      clusterEffectiveSlot === nextSlot &&
+      activeProject.dbEngine === "postgres"
+    ) {
+      const db = await _inspectDatabaseInternal();
+      return { ok: true, switched: false, alreadyActive: true, changedFiles: [], db };
+    }
+
+    emitStep("Inspecting project for cluster PostgreSQL 17");
+    const repoInfo = await _inspectProjectRepoInternal();
+
+    // Fast path: already compiled for Ecto.Adapters.Postgres -> just update /tmp/phx_env.sh and restart Phoenix!
+    if (repoInfo.adapter === "postgres") {
+      const prevRemote = remoteClusterPg;
+      const prevEnv = clusterCustomEnv;
+      const prevSlot = clusterEffectiveSlot;
+      const prevProject = { ...activeProject };
+      remoteClusterPg = nextRemote;
+      clusterCustomEnv = nextCustomEnv;
+      clusterEffectiveSlot = nextSlot;
+      activeProject = {
+        ...activeProject,
+        dbEngine: "postgres",
+        dbDeleted: false,
+      };
+      try {
+        emitStep("Updating DATABASE_URL to cluster PostgreSQL 17");
+        await writePhxEnvFile(activeProject, { includePostgres: false });
+        emitStep("Restarting Phoenix on shared PostgreSQL 17");
+        const restartRes = await _restartPhoenixInternal({
+          fetchDeps: false,
+          needCompile: false,
+          callerManagesRollback: true,
+          onOutput,
+        });
+        if (!restartRes?.ok) {
+          throw new Error(restartRes?.error || "Failed restarting Phoenix for cluster PostgreSQL 17");
+        }
+        const db = await _inspectDatabaseInternal();
+        return {
+          ok: true,
+          switched: true,
+          fastPath: true,
+          changedFiles: [],
+          db,
+          restart: restartRes,
+        };
+      } catch (err) {
+        if (err?.code === "WORKSPACE_DISPOSED") throw err;
+        remoteClusterPg = prevRemote;
+        clusterCustomEnv = prevEnv;
+        clusterEffectiveSlot = prevSlot;
+        activeProject = prevProject;
+        await writePhxEnvFile(prevProject, { includePostgres: manualPostgresMode }).catch(() => {});
+        await _restartPhoenixInternal({
+          fetchDeps: false,
+          needCompile: false,
+        }).catch(() => {});
+        await _inspectDatabaseInternal().catch(() => {});
+        throw err;
+      }
+    }
+
+    if (!repoInfo.canAutoSwitch) {
+      throw new Error(repoInfo.reason || "Project cannot auto-switch to cluster PostgreSQL 17");
+    }
+
+    const repoPatch = patchRepoExAdapter(repoInfo.repoExContent, "postgres");
+    const devPatch = patchDevExsRepoConfig(repoInfo.devExsContent, {
+      otpApp: repoInfo.otpApp,
+      repoModule: repoInfo.repoModule,
+      targetEngine: "postgres",
+      dbName: targetPgDbName,
+    });
+    const testPatch = repoInfo.hasTestExs
+      ? patchTestExsRepoConfig(repoInfo.testExsContent, {
+          otpApp: repoInfo.otpApp,
+          repoModule: repoInfo.repoModule,
+          targetEngine: "postgres",
+          dbName: targetPgDbName,
+        })
+      : { ok: true, content: "", changed: false };
+    const mixPatch = ensureMixDep(repoInfo.mixExsContent, "postgrex", ">= 0.0.0");
+
+    if (!repoPatch.ok || !devPatch.ok || !testPatch.ok || !mixPatch.ok) {
+      throw new Error(
+        (!repoPatch.ok && repoPatch.reason) ||
+          (!devPatch.ok && devPatch.reason) ||
+          (!testPatch.ok && testPatch.reason) ||
+          (!mixPatch.ok && mixPatch.reason) ||
+          "Automatic PostgreSQL configuration patching is unavailable"
+      );
+    }
+
+    const patchPlan = [];
+    if (repoPatch.changed) {
+      patchPlan.push({
+        relPath: repoInfo.repoFile,
+        original: repoInfo.repoExContent,
+        next: repoPatch.content,
+      });
+    }
+    if (devPatch.changed) {
+      patchPlan.push({
+        relPath: "config/dev.exs",
+        original: repoInfo.devExsContent,
+        next: devPatch.content,
+      });
+    }
+    if (repoInfo.hasTestExs && testPatch.changed) {
+      patchPlan.push({
+        relPath: "config/test.exs",
+        original: repoInfo.testExsContent,
+        next: testPatch.content,
+      });
+    }
+    if (mixPatch.changed) {
+      patchPlan.push({
+        relPath: "mix.exs",
+        original: repoInfo.mixExsContent,
+        next: mixPatch.content,
+      });
+    }
+
+    const prevRemote = remoteClusterPg;
+    const prevEnv = clusterCustomEnv;
+    const prevSlot = clusterEffectiveSlot;
+    const prevProject = { ...activeProject };
+    const prevManual = manualPostgresMode;
+    const savedBackup = preRemotePgBackup || {
+      files: patchPlan.map((p) => ({ relPath: p.relPath, original: p.original })),
+      prevProject,
+      otpApp: repoInfo.otpApp || "demo",
+    };
+
+    const pgSteps = [
+      "Stop Phoenix server",
+      "Configure Ecto for cluster PG 17",
+      "Compile for PostgreSQL 17",
+      "Start Phoenix on shared PG 17",
+    ];
+    let stoppedPhoenix = false;
+    let restarted = false;
+
+    try {
+      emitServerState("restarting", "Connecting to cluster PostgreSQL 17", {
+        title: "Connecting to Cluster PostgreSQL 17",
+        steps: pgSteps,
+        activeIndex: 0,
+      });
+      emitStep("Stopping Phoenix server");
+      stoppedPhoenix = true;
+      await stopPhoenixProcess();
+      await runExec(
+        buildSafeClearAppBuildSh(repoInfo.otpApp),
+        "attachRemotePgClearBuild"
+      ).catch((err) => {
+        if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      });
+
+      emitServerState("restarting", "Configuring Ecto for cluster PostgreSQL 17", {
+        title: "Connecting to Cluster PostgreSQL 17",
+        steps: pgSteps,
+        activeIndex: 1,
+      });
+      emitStep("Updating repo.ex and dev.exs");
+      for (const item of patchPlan) {
+        await writeWorkspaceTextFileAtomic(item.relPath, item.next, "attachRemotePgPatch");
+      }
+
+      manualPostgresMode = false;
+      remoteClusterPg = nextRemote;
+      clusterCustomEnv = nextCustomEnv;
+      clusterEffectiveSlot = nextSlot;
+      activeProject = {
+        ...activeProject,
+        dbEngine: "postgres",
+        dbDeleted: false,
+      };
+      await writePhxEnvFile(activeProject, { includePostgres: false });
+
+      emitServerState("compiling", "Compiling for shared PostgreSQL 17", {
+        title: "Connecting to Cluster PostgreSQL 17",
+        steps: pgSteps,
+        activeIndex: 2,
+      });
+      emitStep("Compiling for shared PostgreSQL 17");
+      const depsGetLines = mixPatch.changed
+        ? ["mix deps.get"]
+        : ["if [ ! -d deps/postgrex ]; then", "  mix deps.get", "fi"];
+      const mixScript = [
+        "set -e",
+        buildMixEnvHeader(activeProject, { includePostgres: false }),
+        ...depsGetLines,
+        "mix do compile, ecto.migrate",
+      ].join("\n");
+      const migRes = await runStreamingShell(mixScript, { cwd: WORKSPACE_APP_DIR, onOutput });
+      if (migRes.code !== 0) {
+        throw new Error(
+          migRes.stderr?.trim() ||
+            migRes.stdout?.trim() ||
+            "Failed compiling or migrating against shared cluster PostgreSQL 17"
+        );
+      }
+
+      emitServerState("starting", "Starting Phoenix on shared PostgreSQL 17", {
+        title: "Connecting to Cluster PostgreSQL 17",
+        steps: pgSteps,
+        activeIndex: 3,
+      });
+      emitStep("Starting Phoenix on shared PostgreSQL 17");
+      const restartRes = await _restartPhoenixInternal({
+        fetchDeps: false,
+        needCompile: false,
+        skipStop: true,
+        callerManagesRollback: true,
+        onOutput,
+      });
+      if (!restartRes?.ok) {
+        throw new Error(restartRes?.error || "Failed restarting Phoenix on shared PostgreSQL 17");
+      }
+
+      restarted = true;
+      preRemotePgBackup = savedBackup;
+      const changedFiles = patchPlan.map((p) => ({ path: p.relPath, content: p.next }));
+      const db = await _inspectDatabaseInternal();
+      return {
+        ok: true,
+        switched: true,
+        changedFiles,
+        db,
+        restart: restartRes,
+      };
+    } catch (err) {
+      if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      log(`Rolling back failed remote cluster PG attach (${err?.message || err})...`);
+      for (const item of patchPlan) {
+        await writeWorkspaceTextFileAtomic(
+          item.relPath,
+          item.original,
+          "attachRemotePgRollback"
+        ).catch(() => {});
+      }
+      await runExec(
+        buildSafeClearAppBuildSh(repoInfo.otpApp, { touchSources: true }),
+        "attachRemotePgRollbackBuild"
+      ).catch(() => {});
+      remoteClusterPg = prevRemote;
+      clusterCustomEnv = prevEnv;
+      clusterEffectiveSlot = prevSlot;
+      activeProject = prevProject;
+      manualPostgresMode = prevManual;
+      await writePhxEnvFile(prevProject, { includePostgres: prevManual }).catch(() => {});
+      if (stoppedPhoenix) {
+        await stopPhoenixProcess().catch(() => {});
+        try {
+          await startPhoenixSupervisor({ needCompile: true });
+          restarted = true;
+          await pollPhoenixReady(rollbackTimeoutMs).catch(() => {});
+        } catch {
+          await runExec(`rm -f ${shellQuote(PHX_RESTART_FLAG)}`, "attachRemotePgCleanup").catch(() => {});
+        }
+      }
+      await _inspectDatabaseInternal().catch(() => {});
+      throw err;
+    } finally {
+      if (!isControllerDisposed() && !restarted && stoppedPhoenix) {
+        await runExec(`rm -f ${shellQuote(PHX_RESTART_FLAG)}`, "attachRemotePgCleanup").catch(() => {});
+      }
+    }
+  }
+
+  async function _detachRemoteClusterPostgresInternal({
+    revertToLocal = false,
+    clearCustomEnv = false,
+    clearSlot = false,
+    onOutput = null,
+    onStep = null,
+  } = {}) {
+    assertNotDisposed("detachRemoteClusterPostgres");
+    const wasRemote = Boolean(remoteClusterPg);
+    const backup = preRemotePgBackup;
+    remoteClusterPg = null;
+    if (clearCustomEnv === true) {
+      clusterCustomEnv = {};
+    }
+    if (clearSlot === true) {
+      clusterEffectiveSlot = "";
+    }
+    preRemotePgBackup = null;
+
+    if (!wasRemote) {
+      return { ok: true, detached: false, changedFiles: [] };
+    }
+
+    if (revertToLocal && backup && Array.isArray(backup.files) && backup.files.length > 0) {
+      if (typeof onStep === "function") {
+        try { onStep("Restoring local database configuration"); } catch {}
+      }
+      await stopPhoenixProcess().catch(() => {});
+      for (const f of backup.files) {
+        await writeWorkspaceTextFileAtomic(f.relPath, f.original, "detachRemotePgRestore").catch(() => {});
+      }
+      await runExec(
+        buildSafeClearAppBuildSh(backup.otpApp || "demo", { touchSources: true }),
+        "detachRemotePgClearBuild"
+      ).catch(() => {});
+      activeProject = { ...backup.prevProject };
+      await writePhxEnvFile(activeProject, { includePostgres: false }).catch(() => {});
+      const restartRes = await _restartPhoenixInternal({
+        fetchDeps: false,
+        needCompile: true,
+        skipStop: true,
+        onOutput,
+      });
+      const db = await _inspectDatabaseInternal().catch(() => null);
+      return {
+        ok: Boolean(restartRes?.ok),
+        detached: true,
+        changedFiles: backup.files.map((f) => ({ path: f.relPath, content: f.original })),
+        db,
+        restart: restartRes,
+      };
+    }
+
+    await writePhxEnvFile(activeProject, { includePostgres: manualPostgresMode }).catch(() => {});
+    let restartRes = null;
+    if (revertToLocal) {
+      if (typeof onStep === "function") {
+        try { onStep("Restarting Phoenix on local database"); } catch {}
+      }
+      restartRes = await _restartPhoenixInternal({
+        fetchDeps: false,
+        needCompile: false,
+        onOutput,
+      });
+    }
+    const db = await _inspectDatabaseInternal().catch(() => null);
+    return {
+      ok: restartRes ? Boolean(restartRes.ok) : true,
+      detached: true,
+      changedFiles: [],
+      db,
+      ...(restartRes ? { restart: restartRes } : {}),
+    };
+  }
+
+  function setClusterSlot(rawSlot, opts = {}) {
+    return runExclusive("setClusterSlot", () => _setClusterSlotInternal(rawSlot, opts));
+  }
+
+  function setClusterCustomEnv(rawEnv, opts = {}) {
+    return runExclusive("setClusterCustomEnv", () => _setClusterCustomEnvInternal(rawEnv, opts));
+  }
+
+  function attachRemoteClusterPostgres(pgInfo, opts = {}) {
+    return runExclusive("attachRemoteClusterPostgres", () =>
+      _attachRemoteClusterPostgresInternal(pgInfo, opts)
+    );
+  }
+
+  function detachRemoteClusterPostgres(opts = {}) {
+    return runExclusive("detachRemoteClusterPostgres", () =>
+      _detachRemoteClusterPostgresInternal(opts)
+    );
+  }
+
   function applyTemplate(templateId, opts = {}) {
     return runExclusive("applyTemplate", () => _applyTemplateInternal(templateId, opts));
   }
@@ -9541,6 +10212,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     isWorkspaceInitOk,
     isOpfsMounted,
     buildDbEnvExports,
+    buildPhxEnvScript,
     initOpfsWorkspace,
     syncWorkspaceToOpfs,
     scheduleSyncToOpfs,
@@ -9559,6 +10231,13 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     inspectProjectRepo,
     getDatabaseConfigSnippet,
     switchDatabaseEngine,
+    attachRemoteClusterPostgres,
+    detachRemoteClusterPostgres,
+    setClusterSlot,
+    getClusterSlot: () => clusterEffectiveSlot,
+    setClusterCustomEnv,
+    getClusterCustomEnv: () => ({ ...clusterCustomEnv }),
+    getRemoteClusterPg: () => (remoteClusterPg ? { ...remoteClusterPg } : null),
     downloadDatabase,
     resetDatabase,
     deleteDatabase,

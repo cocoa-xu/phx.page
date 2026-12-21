@@ -9,7 +9,7 @@
 // ============================================================================
 
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -37,6 +37,7 @@ import {
 import {
   DEFAULT_PROJECT,
   WORKSPACE_SYNC_HELPERS_SH,
+  isReservedRuntimeEnvKey,
   sanitizeSlug,
   slugToDbName,
   validatePostgresDbName,
@@ -1866,6 +1867,7 @@ await test("sw.js isStaticShellPath includes all new workstation paths", () => {
     'pathname === "/hex_picker.js"',
     'pathname === "/workspace_db.js"',
     'pathname === "/pkg_proxy.js"',
+    'pathname === "/env_panel.js"',
     'pathname.startsWith("/vendor/")',
   ]) {
     assert.ok(sw.includes(p), `Missing in sw.js isStaticShellPath: ${p}`);
@@ -11536,6 +11538,596 @@ await test("22.9 MEDIUM-5: Phoenix umbrella root detection via apps/*/mix.exs an
   assert.equal(res2.isElixir, true);
   assert.equal(res2.isPhoenix, true);
   assert.equal(res2.suggestedOpenFile, "apps/web/lib/web_web/router.ex");
+});
+
+await test("22.10 Phase 3 workspace_db attachRemoteClusterPostgres, setClusterCustomEnv, detachRemoteClusterPostgres, OPFS safety, and rollback", async () => {
+  const baseRepoEx = `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.SQLite3\nend\n`;
+  const baseDevExs = `import Config\n\nconfig :demo, Demo.Repo,\n  database: System.get_env("PHX_DB_PATH") || Path.expand("../demo_dev.db", __DIR__),\n  pool_size: 5\n`;
+  const baseMixExs = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, version: "0.1.0", deps: deps()]\n  defp deps, do: [\n    {:phoenix, "~> 1.8"},\n    {:ecto_sqlite3, ">= 0.0.0"}\n  ]\nend\n`;
+
+  const makeHarness = ({ failMigrate = false } = {}) => {
+    const files = new Map([
+      ["lib/demo/repo.ex", baseRepoEx],
+      ["config/dev.exs", baseDevExs],
+      ["mix.exs", baseMixExs],
+    ]);
+    let phxEnvContent = "";
+    let opfsMetaWrites = 0;
+    let mixCompileCalls = 0;
+    let supervisorStarts = 0;
+
+    const decodeB64Write = (cmd) => {
+      const m = /printf '%s' '([^']+)' \| base64 -d > '([^']+)'/.exec(cmd);
+      if (!m) return null;
+      return { text: Buffer.from(m[1], "base64").toString("utf8"), target: m[2] };
+    };
+
+    const ctrl = createWorkspaceDbController({
+      fetchImpl: async () => {
+        throw new Error("offline");
+      },
+      execInVm: async (cmd) => {
+        if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+          opfsMetaWrites += 1;
+        }
+        if (cmd.includes("/.phx_project.json") && cmd.includes("base64 -d")) {
+          opfsMetaWrites += 1;
+        }
+        if (cmd.includes("'/tmp/phx_env.sh'") && cmd.includes("base64 -d")) {
+          const w = decodeB64Write(cmd);
+          if (w) phxEnvContent = w.text;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("mv -f --") && cmd.includes("base64 -d") && cmd.includes("/workspace/app/")) {
+          const w = decodeB64Write(cmd);
+          const dstM = /mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+          if (w && dstM) files.set(dstM[1], w.text);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+          const out = [
+            `MIX_EXS_B64=${b64(files.get("mix.exs") || "")}`,
+            `DEV_EXS_B64=${b64(files.get("config/dev.exs") || "")}`,
+            `TEST_EXS_B64=`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(files.get("lib/demo/repo.ex") || "")}`,
+          ].join("\n") + "\n";
+          return { code: 0, stdout: out, stderr: "" };
+        }
+        if (cmd.includes("PG_AVAIL=")) {
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=0\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+        }
+        if (cmd.includes("mix do compile, ecto.migrate")) {
+          mixCompileCalls += 1;
+          if (failMigrate) return { code: 1, stdout: "", stderr: "remote pg unreachable" };
+          return { code: 0, stdout: "Migrated\n", stderr: "" };
+        }
+        if (cmd.includes("phx-server-loop") && cmd.includes("setsid")) {
+          supervisorStarts += 1;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+          return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    return {
+      ctrl,
+      files,
+      getPhxEnv: () => phxEnvContent,
+      getOpfsMetaWrites: () => opfsMetaWrites,
+      getMixCompileCalls: () => mixCompileCalls,
+      getSupervisorStarts: () => supervisorStarts,
+    };
+  };
+
+  // A. Validation + full attach + fastPath switch + setClusterCustomEnv + detach revertToLocal
+  const h = makeHarness();
+  await assert.rejects(
+    () => h.ctrl.attachRemoteClusterPostgres({ host: "10.0.0.2", port: 15432, dbName: "demo_dev" }),
+    /loopback tunnel 127\.0\.0\.1:15432/i
+  );
+  await assert.rejects(
+    () => h.ctrl.attachRemoteClusterPostgres({ host: "127.0.0.1", port: 5432, dbName: "demo_dev" }),
+    /loopback tunnel 127\.0\.0\.1:15432/i
+  );
+  await assert.rejects(
+    () => h.ctrl.attachRemoteClusterPostgres({ host: "127.0.0.1", port: 15432, dbName: "postgres" }),
+    /Reserved PostgreSQL/i
+  );
+
+  const attachRes = await h.ctrl.attachRemoteClusterPostgres({
+    host: "127.0.0.1",
+    port: 15432,
+    dbName: "demo_dev",
+    providerNodeId: "aaaaaaaaaaaaaaaa",
+    providerRole: "control",
+    env: {
+      APP_RELEASE: "green-v2",
+      FEATURE_FLAG: "on",
+      PATH: "/evil",
+      LD_PRELOAD: "/evil.so",
+      DATABASE_URL: "postgres://evil/db",
+      PHX_SECRET_KEY_BASE: "bad",
+      BAD_CTRL: "line1\nline2",
+    },
+  });
+  assert.equal(attachRes.ok, true);
+  assert.equal(attachRes.switched, true);
+  assert.equal(h.getMixCompileCalls(), 1);
+  assert.equal(h.getOpfsMetaWrites(), 0, "Remote cluster PG attach MUST remain in-memory only (zero OPFS metadata writes)");
+  assert.ok(h.files.get("lib/demo/repo.ex").includes("Ecto.Adapters.Postgres"));
+  assert.ok(h.files.get("config/dev.exs").includes('System.get_env("DATABASE_URL")'));
+  assert.ok(h.files.get("mix.exs").includes(":postgrex"));
+  assert.ok(
+    h.getPhxEnv().includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:15432/demo_dev'"),
+    `Expected tunnel DATABASE_URL in /tmp/phx_env.sh, got:\n${h.getPhxEnv()}`
+  );
+  assert.ok(h.getPhxEnv().includes('export PGPORT="15432"'));
+  assert.ok(h.getPhxEnv().includes("export APP_RELEASE='green-v2'"));
+  assert.ok(h.getPhxEnv().includes("export FEATURE_FLAG='on'"));
+  assert.equal(h.getPhxEnv().includes("LD_PRELOAD"), false);
+  assert.equal(h.getPhxEnv().includes("BAD_CTRL"), false);
+  assert.equal(h.getPhxEnv().includes("postgres://evil/db"), false);
+  assert.equal(h.ctrl.getRemoteClusterPg()?.providerNodeId, "aaaaaaaaaaaaaaaa");
+  assert.equal(attachRes.db?.remoteClusterPg?.port, 15432);
+
+  // Idempotent repeat attach does NOT restart
+  const startsBeforeRepeat = h.getSupervisorStarts();
+  const repeatRes = await h.ctrl.attachRemoteClusterPostgres({
+    host: "127.0.0.1",
+    port: 15432,
+    dbName: "demo_dev",
+    providerNodeId: "aaaaaaaaaaaaaaaa",
+    providerRole: "control",
+    env: { APP_RELEASE: "green-v2", FEATURE_FLAG: "on" },
+  });
+  assert.equal(repeatRes.alreadyActive, true);
+  assert.equal(repeatRes.switched, false);
+  assert.equal(h.getSupervisorStarts(), startsBeforeRepeat);
+
+  // Switching to a dedicated DB node while already compiled for Postgres takes fastPath (zero recompile)
+  const fastRes = await h.ctrl.attachRemoteClusterPostgres({
+    host: "127.0.0.1",
+    port: 15432,
+    dbName: "staging_db",
+    providerNodeId: "bbbbbbbbbbbbbbbb",
+    providerRole: "db",
+    env: { APP_RELEASE: "green-v3" },
+  });
+  assert.equal(fastRes.ok, true);
+  assert.equal(fastRes.fastPath, true);
+  assert.equal(h.getMixCompileCalls(), 1, "Fast-path PG provider switch must NOT re-run mix compile");
+  assert.ok(h.getPhxEnv().includes("export DATABASE_URL='postgres://postgres:postgres@127.0.0.1:15432/staging_db'"));
+  assert.ok(h.getPhxEnv().includes("export APP_RELEASE='green-v3'"));
+
+  // setClusterCustomEnv updates /tmp/phx_env.sh, strips reserved keys, and restarts only when changed
+  const startsBeforeEnv = h.getSupervisorStarts();
+  const envRes1 = await h.ctrl.setClusterCustomEnv(
+    { APP_RELEASE: "green-v4", PATH: "/bad", ERL_FLAGS: "-bad" },
+    { restartIfChanged: true }
+  );
+  assert.equal(envRes1.changed, true);
+  assert.deepEqual(envRes1.env, { APP_RELEASE: "green-v4" });
+  assert.equal(h.getSupervisorStarts(), startsBeforeEnv + 1);
+  assert.ok(h.getPhxEnv().includes("export APP_RELEASE='green-v4'"));
+  assert.equal(h.getPhxEnv().includes("ERL_FLAGS"), false);
+
+  const envRes2 = await h.ctrl.setClusterCustomEnv({ APP_RELEASE: "green-v4" }, { restartIfChanged: true });
+  assert.equal(envRes2.changed, false);
+  assert.equal(h.getSupervisorStarts(), startsBeforeEnv + 1);
+
+  // detachRemoteClusterPostgres({ revertToLocal: true }) restores original SQLite files while preserving active slot env (HIGH-4)
+  const detachRes = await h.ctrl.detachRemoteClusterPostgres({ revertToLocal: true });
+  assert.equal(detachRes.ok, true);
+  assert.equal(detachRes.detached, true);
+  assert.equal(h.ctrl.getRemoteClusterPg(), null);
+  assert.equal(h.files.get("lib/demo/repo.ex"), baseRepoEx);
+  assert.equal(h.files.get("config/dev.exs"), baseDevExs);
+  assert.equal(h.files.get("mix.exs"), baseMixExs);
+  assert.ok(h.getPhxEnv().includes("unset DATABASE_URL"));
+  assert.ok(h.getPhxEnv().includes("export APP_RELEASE='green-v4'"), "Temporary remote PG detach must preserve active slot env unless clearCustomEnv:true");
+  assert.equal(h.getOpfsMetaWrites(), 0, "Detach must preserve OPFS metadata untouched");
+  const clearedRes = await h.ctrl.setClusterCustomEnv({}, { restartIfChanged: false });
+  assert.equal(clearedRes.changed, true);
+  assert.equal(h.getPhxEnv().includes("APP_RELEASE"), false);
+  h.ctrl.dispose();
+
+  // B. Rollback on attach failure restores files, clears remoteClusterPg, and recovers local supervisor
+  const hFail = makeHarness({ failMigrate: true });
+  await assert.rejects(
+    () =>
+      hFail.ctrl.attachRemoteClusterPostgres({
+        host: "127.0.0.1",
+        port: 15432,
+        dbName: "demo_dev",
+        providerNodeId: "cccccccccccccccc",
+        providerRole: "control",
+        env: { APP_RELEASE: "broken" },
+      }),
+    /remote pg unreachable/i
+  );
+  assert.equal(hFail.ctrl.getRemoteClusterPg(), null, "Failed attach must roll back remoteClusterPg");
+  assert.equal(hFail.ctrl.getActiveProject().dbEngine, "sqlite", "Failed attach must roll back activeProject.dbEngine");
+  assert.equal(hFail.files.get("lib/demo/repo.ex"), baseRepoEx, "Failed attach must restore repo.ex");
+  assert.equal(hFail.files.get("config/dev.exs"), baseDevExs, "Failed attach must restore config/dev.exs");
+  assert.equal(hFail.files.get("mix.exs"), baseMixExs, "Failed attach must restore mix.exs");
+  assert.ok(hFail.getPhxEnv().includes("unset DATABASE_URL"), "Failed attach must restore SQLite env");
+  assert.equal(hFail.getSupervisorStarts(), 1, "Failed attach must restart local supervisor on rollback");
+  assert.equal(hFail.getOpfsMetaWrites(), 0, "Failed attach must never touch OPFS metadata");
+  hFail.ctrl.dispose();
+});
+
+await test("Phase 3 POSIX /bin/sh injection regression: buildPhxEnvScript safely single-quotes hostile env values without command execution or PATH hijacking", async () => {
+  const pwnFile = "/tmp/phx_env_pwn_test";
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-env-sh-test-"));
+  const envScriptPath = path.join(tmpDir, "phx_env.sh");
+  try {
+    fs.rmSync(pwnFile, { force: true });
+
+    const ctrl = createWorkspaceDbController({
+      execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+    });
+    const hostileEnv = {
+      A: "A;PATH=1",
+      B: "'; export PATH=/evil; echo '",
+      C: `$(touch ${pwnFile})`,
+      D: "`id`",
+      PATH: "/evil/path",
+      CLUSTER_SLOT: "hijack",
+      PHX_SECRET_KEY_BASE: "hijack",
+      DATABASE_URL: "postgres://evil/db",
+    };
+    const setRes = await ctrl.setClusterCustomEnv(hostileEnv, { restartIfChanged: false });
+    assert.equal(setRes.ok, true);
+    assert.equal(setRes.changed, true);
+    assert.deepEqual(setRes.env, {
+      A: hostileEnv.A,
+      B: hostileEnv.B,
+      C: hostileEnv.C,
+      D: hostileEnv.D,
+    });
+    assert.deepEqual(ctrl.getClusterCustomEnv(), setRes.env);
+
+    const script = ctrl.buildPhxEnvScript();
+    assert.equal(script.includes("CLUSTER_SLOT="), false, "Reserved CLUSTER_SLOT must be stripped");
+    assert.equal(script.includes("PHX_SECRET_KEY_BASE="), false, "Reserved PHX_SECRET_KEY_BASE must be stripped");
+    assert.equal(script.includes("/evil/path"), false, "Reserved PATH must be stripped");
+    fs.writeFileSync(envScriptPath, script, { mode: 0o600 });
+
+    const out = execFileSync(
+      "/bin/sh",
+      [
+        "-eu",
+        "-c",
+        'ORIG_PATH="$PATH"; . "$1"; printf "%s\\0%s\\0%s\\0%s\\0%s\\0%s" "$A" "$B" "$C" "$D" "$PATH" "$ORIG_PATH"',
+        "--",
+        envScriptPath,
+      ],
+      { encoding: "utf8" }
+    );
+    const parts = out.split("\0");
+    assert.equal(parts.length, 6, "Expected 6 NUL-delimited values from POSIX /bin/sh");
+    assert.equal(parts[0], "A;PATH=1", "$A must equal literal A;PATH=1");
+    assert.equal(parts[1], "'; export PATH=/evil; echo '", "$B must equal literal single-quote breakout attempt");
+    assert.equal(parts[2], `$(touch ${pwnFile})`, "$C must equal literal command substitution payload");
+    assert.equal(parts[3], "`id`", "$D must equal literal backtick payload");
+    assert.equal(parts[4], parts[5], "$PATH must remain 100% unchanged after sourcing phx_env.sh");
+    assert.equal(fs.existsSync(pwnFile), false, "Command substitution must NEVER execute /tmp/phx_env_pwn_test");
+    ctrl.dispose();
+  } finally {
+    fs.rmSync(pwnFile, { force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+await test("22.11 Phase 3 Cold Red Team Remediation (HIGH-3..6 & MEDIUM-7) in workspace_db.js", async () => {
+  // HIGH-3: Comprehensive runtime env var denylist
+  for (const blocked of [
+    "LD_PRELOAD", "LD_ANY", "ERL_CRASH_DUMP", "ELIXIR_FOO", "MIX_BUILD_PATH", "HEX_API_KEY",
+    "POSTGRES_INITDB_ARGS", "OPENSSL_CONF", "BASH_ENV", "SSL_CERT_DIR", "PHX_HOST", "RELEASE_NODE",
+    "PGHOSTADDR", "PGOPTIONS", "PGSERVICE", "PGSERVICEFILE", "PGPASSFILE", "PGDATA", "PGSSLMODE",
+    "PATH", "HOME", "SHELL", "USER", "IFS", "ENV", "PROMPT_COMMAND", "DATABASE_URL", "CLUSTER_SLOT",
+    "NODE_OPTIONS", "BINDIR", "ROOTDIR", "EMU", "PROGNAME", "GCONV_PATH", "HOSTALIASES", "TMPDIR",
+    "CDPATH", "SHELLOPTS", "PS4", "ZDOTDIR", "FPATH", "MAIL", "MAILPATH", "TERM",
+  ]) {
+    assert.equal(isReservedRuntimeEnvKey(blocked), true, `workspace_db must block ${blocked}`);
+  }
+  assert.equal(isReservedRuntimeEnvKey("APP_RELEASE"), false);
+  assert.equal(isReservedRuntimeEnvKey("STRIPE_SECRET_KEY"), false);
+
+  const sqliteRepoEx = `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.SQLite3\nend\n`;
+  const sqliteDevExs = `import Config\n\nconfig :demo, Demo.Repo,\n  database: System.get_env("PHX_DB_PATH") || Path.expand("../demo_dev.db", __DIR__),\n  pool_size: 5\n`;
+  const sqliteMixExs = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, version: "0.1.0", deps: deps()]\n  defp deps, do: [\n    {:phoenix, "~> 1.8"},\n    {:ecto_sqlite3, ">= 0.0.0"}\n  ]\nend\n`;
+  const pgRepoEx = `defmodule Demo.Repo do\n  use Ecto.Repo,\n    otp_app: :demo,\n    adapter: Ecto.Adapters.Postgres\nend\n`;
+  const pgDevExs = `import Config\n\nconfig :demo, Demo.Repo,\n  url: System.get_env("DATABASE_URL"),\n  pool_size: 5\n`;
+  const pgMixExs = `defmodule Demo.MixProject do\n  use Mix.Project\n  def project, do: [app: :demo, version: "0.1.0", deps: deps()]\n  defp deps, do: [\n    {:phoenix, "~> 1.8"},\n    {:postgrex, ">= 0.0.0"}\n  ]\nend\n`;
+
+  const makeHarness = ({
+    startAsPg = false,
+    failFastPathRestartOnce = false,
+    failStartPostgres = false,
+  } = {}) => {
+    const files = new Map([
+      ["lib/demo/repo.ex", startAsPg ? pgRepoEx : sqliteRepoEx],
+      ["config/dev.exs", startAsPg ? pgDevExs : sqliteDevExs],
+      ["mix.exs", startAsPg ? pgMixExs : sqliteMixExs],
+    ]);
+    let phxEnvContent = "";
+    let opfsMetaWrites = 0;
+    let supervisorStarts = 0;
+    let inspectCount = 0;
+    let failedOnce = false;
+    const syncCommands = [];
+
+    const decodeB64Write = (cmd) => {
+      const m = /printf '%s' '([^']+)' \| base64 -d > '([^']+)'/.exec(cmd);
+      if (!m) return null;
+      return { text: Buffer.from(m[1], "base64").toString("utf8"), target: m[2] };
+    };
+
+    const ctrl = createWorkspaceDbController({
+      fetchImpl: async () => { throw new Error("offline"); },
+      execInVm: async (cmd) => {
+        if (cmd.includes("OPFS_MOUNTED=") && cmd.includes("ACTIVE_PROJECT_JSON")) {
+          const meta = JSON.stringify({
+            slug: "example_task_board",
+            name: "Task Board",
+            template: startAsPg ? "example-postgres" : "example-sqlite",
+            dbEngine: startAsPg ? "postgres" : "sqlite",
+            dbDeleted: false,
+          });
+          return { code: 0, stdout: `OPFS_MOUNTED=1\n${meta}\n`, stderr: "" };
+        }
+        if (cmd.includes("MODE=SEEDED")) {
+          return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\nAPP_BUILD_HIT=1\n", stderr: "" };
+        }
+        if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+          opfsMetaWrites += 1;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("/.phx_project.json") && cmd.includes("base64 -d")) {
+          opfsMetaWrites += 1;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("'/tmp/phx_env.sh'") && cmd.includes("base64 -d")) {
+          const w = decodeB64Write(cmd);
+          if (w) phxEnvContent = w.text;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("mv -f --") && cmd.includes("base64 -d") && cmd.includes("/workspace/app/")) {
+          const w = decodeB64Write(cmd);
+          const dstM = /mv -f -- '[^']+' '\/workspace\/app\/([^']+)'/.exec(cmd);
+          if (w && dstM) files.set(dstM[1], w.text);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("PROJ_DIR=") && (cmd.includes("copy_file_atomic_safe") || cmd.includes("is_ephemeral_remote_pg_rel"))) {
+          syncCommands.push(cmd);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("MIX_EXS_B64") && cmd.includes("REPO_FILE_B64=")) {
+          const b64 = (s) => Buffer.from(s, "utf8").toString("base64");
+          const out = [
+            `MIX_EXS_B64=${b64(files.get("mix.exs") || "")}`,
+            `DEV_EXS_B64=${b64(files.get("config/dev.exs") || "")}`,
+            `TEST_EXS_B64=`,
+            `REPO_FILE_B64=${b64("lib/demo/repo.ex")}`,
+            `REPO_CONTENT_B64=${b64(files.get("lib/demo/repo.ex") || "")}`,
+          ].join("\n") + "\n";
+          return { code: 0, stdout: out, stderr: "" };
+        }
+        if (cmd.includes("PG_OK")) {
+          if (failStartPostgres) return { code: 1, stdout: "PG_MISSING\n", stderr: "PG image missing" };
+          return { code: 0, stdout: "PG_OK\n", stderr: "" };
+        }
+        if (cmd.includes("PG_AVAIL=")) {
+          inspectCount += 1;
+          return { code: 0, stdout: "OPFS_MOUNTED=1\nPG_AVAIL=1\nPG_RUN=1\nEXISTS=1\nSIZE=4096\n", stderr: "" };
+        }
+        if (cmd.includes("mix do compile")) {
+          return { code: 0, stdout: "Migrated\n", stderr: "" };
+        }
+        if (cmd.includes("phx-server-loop") && cmd.includes("setsid")) {
+          supervisorStarts += 1;
+          if (failFastPathRestartOnce && !failedOnce) {
+            failedOnce = true;
+            return { code: 1, stdout: "", stderr: "simulated supervisor start error" };
+          }
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+          return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    });
+    return {
+      ctrl,
+      files,
+      syncCommands,
+      getPhxEnv: () => phxEnvContent,
+      getOpfsMetaWrites: () => opfsMetaWrites,
+      getSupervisorStarts: () => supervisorStarts,
+      getInspectCount: () => inspectCount,
+    };
+  };
+
+  // 1. HIGH-5: Fast-path attach (already Postgres, backup === null) -> detach(revertToLocal:true) MUST restart Phoenix on local 5432
+  {
+    const h = makeHarness({ startAsPg: true });
+    const att = await h.ctrl.attachRemoteClusterPostgres({
+      host: "127.0.0.1",
+      port: 15432,
+      dbName: "staging_db",
+      providerNodeId: "dddddddddddddddd",
+      providerRole: "db",
+      slot: "green",
+      env: { APP_RELEASE: "fast-v1", PGOPTIONS: "-c evil=1", BINDIR: "/evil" },
+    });
+    assert.equal(att.ok, true);
+    assert.equal(att.fastPath, true);
+    assert.ok(h.getPhxEnv().includes("export CLUSTER_SLOT='green'"), "MEDIUM-7: attach must export CLUSTER_SLOT");
+    assert.equal(h.getPhxEnv().includes("PGOPTIONS"), false);
+    assert.equal(h.getPhxEnv().includes("BINDIR"), false);
+
+    const startsBeforeDetach = h.getSupervisorStarts();
+    const det = await h.ctrl.detachRemoteClusterPostgres({ revertToLocal: true, clearCustomEnv: true, clearSlot: true });
+    assert.equal(det.ok, true);
+    assert.equal(det.detached, true);
+    assert.equal(h.getSupervisorStarts(), startsBeforeDetach + 1, "HIGH-5: Fast-path detach MUST restart Phoenix on local 5432");
+    assert.ok(h.getPhxEnv().includes('export PGPORT="5432"'), "Fast-path detach must restore PGPORT=5432");
+    assert.equal(h.getPhxEnv().includes("APP_RELEASE"), false, "clearCustomEnv:true must wipe APP_RELEASE");
+    assert.ok(h.getPhxEnv().includes("unset CLUSTER_SLOT"), "clearSlot:true must unset CLUSTER_SLOT");
+    h.ctrl.dispose();
+  }
+
+  // 2. HIGH-5: Fast-path attach failure rollback MUST restart Phoenix & inspect database
+  {
+    const h = makeHarness({ startAsPg: true, failFastPathRestartOnce: true });
+    const inspectBefore = h.getInspectCount();
+    await assert.rejects(
+      () =>
+        h.ctrl.attachRemoteClusterPostgres({
+          host: "127.0.0.1",
+          port: 15432,
+          dbName: "staging_db",
+          providerNodeId: "eeeeeeeeeeeeeeee",
+          providerRole: "db",
+          slot: "canary",
+          env: { APP_RELEASE: "broken" },
+        }),
+      /simulated supervisor start error|Failed restarting Phoenix/i
+    );
+    assert.equal(h.ctrl.getRemoteClusterPg(), null, "Failed fast-path attach must revert remoteClusterPg");
+    assert.equal(h.ctrl.getClusterSlot(), "", "Failed fast-path attach must revert clusterEffectiveSlot");
+    assert.equal(h.getSupervisorStarts(), 2, "Failed fast-path attach must invoke rollback Phoenix restart");
+    assert.ok(h.getInspectCount() > inspectBefore, "Failed fast-path attach must re-inspect database");
+    h.ctrl.dispose();
+  }
+
+  // 3. HIGH-6: Local DB action guards, OPFS sync exclusion of ephemeral PG files, & switchDatabaseEngine recovery/commit
+  {
+    const h = makeHarness({ startAsPg: false, failStartPostgres: true });
+    await h.ctrl.initOpfsWorkspace();
+    const metaWritesAfterInit = h.getOpfsMetaWrites();
+
+    await h.ctrl.attachRemoteClusterPostgres({
+      host: "127.0.0.1",
+      port: 15432,
+      dbName: "demo_dev",
+      providerNodeId: "aaaaaaaaaaaaaaaa",
+      providerRole: "control",
+      slot: "green",
+      env: { APP_RELEASE: "r1" },
+    });
+    assert.equal(h.getOpfsMetaWrites(), metaWritesAfterInit, "Attach must not write OPFS meta");
+
+    // Local DB destructive/download operations MUST reject cleanly while remoteClusterPg is active
+    await assert.rejects(() => h.ctrl.downloadDatabase(), /shared cluster PostgreSQL 17/i);
+    await assert.rejects(() => h.ctrl.resetDatabase(), /shared cluster PostgreSQL 17/i);
+    await assert.rejects(() => h.ctrl.deleteDatabase(), /shared cluster PostgreSQL 17/i);
+
+    // NEW-M6: Project switch, template apply, and external import MUST reject while remoteClusterPg is active
+    await assert.rejects(
+      () => h.ctrl.switchProject("other_app"),
+      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17/i
+    );
+    await assert.rejects(
+      () => h.ctrl.applyTemplate("blank-sqlite"),
+      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17/i
+    );
+    await assert.rejects(
+      () =>
+        h.ctrl.importExternalProject({
+          slug: "imported_app",
+          files: [{ relPath: "README.md", bytes: new TextEncoder().encode("hi") }],
+        }),
+      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17/i
+    );
+
+    // NEW-M1: Expanded runtime env denylist in workspace_db.js
+    for (const k of [
+      "REBAR_PROFILE",
+      "REBAR_CACHE_DIR",
+      "PS0",
+      "PS1",
+      "PS2",
+      "BASHOPTS",
+      "GLIBC_TUNABLES",
+      "SSLKEYLOGFILE",
+      "HEART_COMMAND",
+    ]) {
+      assert.equal(isReservedRuntimeEnvKey(k), true, `workspace_db must block ${k}`);
+    }
+
+    // Incremental OPFS sync MUST skip temporarily PG-patched files while syncing normal files
+    const incOnlyPatched = await h.ctrl.syncWorkspaceToOpfs(["lib/demo/repo.ex", "config/dev.exs", "mix.exs"]);
+    assert.equal(incOnlyPatched.synced, 0, "Incremental OPFS sync must skip ephemeral PG-patched files");
+    const incMixed = await h.ctrl.syncWorkspaceToOpfs(["lib/demo/repo.ex", "lib/demo/custom.ex"]);
+    assert.equal(incMixed.synced, 1, "Incremental OPFS sync must still sync unrelated user files");
+    assert.equal(h.syncCommands.at(-1).includes("lib/demo/repo.ex"), false);
+    assert.ok(h.syncCommands.at(-1).includes("lib/demo/custom.ex"));
+
+    // Full OPFS sync script MUST guard ephemeral PG-patched files via is_ephemeral_remote_pg_rel
+    await h.ctrl.syncWorkspaceToOpfs(null);
+    assert.ok(h.syncCommands.at(-1).includes("is_ephemeral_remote_pg_rel"));
+    assert.ok(h.syncCommands.at(-1).includes("'lib/demo/repo.ex') return 0 ;;"));
+
+    // switchDatabaseEngine("postgres") failing during _startPostgresInternal MUST leave remoteClusterPg intact
+    await assert.rejects(() => h.ctrl.switchDatabaseEngine("postgres"), /PostgreSQL|PG image/i);
+    assert.equal(h.ctrl.getRemoteClusterPg()?.providerNodeId, "aaaaaaaaaaaaaaaa", "Failed local PG start must preserve remoteClusterPg");
+    h.ctrl.dispose();
+  }
+
+  // 4. HIGH-6: switchDatabaseEngine("postgres") from ephemeral remoteClusterPg MUST NOT fast-return alreadyActive
+  {
+    const h = makeHarness({ startAsPg: false, failStartPostgres: false });
+    await h.ctrl.initOpfsWorkspace();
+    const metaBefore = h.getOpfsMetaWrites();
+    await h.ctrl.attachRemoteClusterPostgres({
+      host: "127.0.0.1",
+      port: 15432,
+      dbName: "demo_dev",
+      providerNodeId: "aaaaaaaaaaaaaaaa",
+      providerRole: "control",
+    });
+    const sw = await h.ctrl.switchDatabaseEngine("postgres");
+    assert.equal(sw.ok, true);
+    assert.equal(sw.alreadyActive, undefined, "Switching from remote PG to local PG MUST NOT fast-return alreadyActive");
+    assert.equal(sw.switched, true);
+    assert.equal(h.ctrl.getRemoteClusterPg(), null);
+    assert.ok(h.getOpfsMetaWrites() > metaBefore, "Committed local PG switch must persist active_project.json to OPFS");
+    assert.ok(h.getPhxEnv().includes('export PGPORT="5432"'));
+    h.ctrl.dispose();
+  }
+
+  // 5. MEDIUM-7: setClusterSlot validated export in POSIX /bin/sh
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-slot-sh-"));
+    try {
+      const ctrl = createWorkspaceDbController({
+        execInVm: async () => ({ code: 0, stdout: "", stderr: "" }),
+      });
+      await ctrl.setClusterSlot("canary", { restartIfChanged: false });
+      const s1 = path.join(tmpDir, "env1.sh");
+      fs.writeFileSync(s1, ctrl.buildPhxEnvScript(), { mode: 0o600 });
+      const out1 = execFileSync("/bin/sh", ["-eu", "-c", '. "$1"; printf "%s" "$CLUSTER_SLOT"', "--", s1], { encoding: "utf8" });
+      assert.equal(out1, "canary");
+
+      // Invalid slot injection is rejected and unsets CLUSTER_SLOT
+      await ctrl.setClusterSlot("green;touch /tmp/pwn", { restartIfChanged: false });
+      assert.equal(ctrl.getClusterSlot(), "");
+      const s2 = path.join(tmpDir, "env2.sh");
+      fs.writeFileSync(s2, ctrl.buildPhxEnvScript(), { mode: 0o600 });
+      const out2 = execFileSync("/bin/sh", ["-eu", "-c", 'export CLUSTER_SLOT=stale; . "$1"; printf "%s" "${CLUSTER_SLOT:-UNSET}"', "--", s2], { encoding: "utf8" });
+      assert.equal(out2, "UNSET");
+      ctrl.dispose();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

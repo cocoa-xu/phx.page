@@ -232,6 +232,7 @@ const dragSidebar = $("drag-sidebar");
 const dockRootEl = $("dock-root");
 const dockPortalHostEl = $("dock-portal-host");
 const panelDatabaseEl = $("panel-database");
+const panelEnvEl = $("panel-env");
 const agentZone = $("agent-zone");
 const agentHeaderToolsEl = $("agent-header-tools");
 const panelLogsEl = $("panel-logs");
@@ -1562,6 +1563,8 @@ let workspaceDbVm = null;
 let dbViewerInstance = null;
 let dbViewerPromise = null;
 let dbViewerFirstRefreshDone = false;
+let envPanelInstance = null;
+let envPanelPromise = null;
 let terminalModulePromise = null;
 let hexPickerModulePromise = null;
 
@@ -2380,7 +2383,7 @@ function createWorkstationDefaultLayout() {
     second: {
       type: "leaf",
       id: "leaf-stage",
-      tabs: ["preview", "debugger", "database", "logs"],
+      tabs: ["preview", "debugger", "database", "env", "logs"],
       activeTab: "preview",
     },
   };
@@ -2408,6 +2411,36 @@ function buildDatabaseTabIcon(doc = document) {
   const band = doc.createElementNS(ns, "path");
   band.setAttribute("d", "M3 8c0 1.1 2.24 2 5 2s5-.9 5-2");
   svg.append(top, mid, band);
+  return svg;
+}
+
+function buildEnvTabIcon(doc = document) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = doc.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.45");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const lines = doc.createElementNS(ns, "path");
+  lines.setAttribute("d", "M2.5 4.5h3.5M9.5 4.5h4M2.5 8h7M13 8h.5M2.5 11.5h2M8 11.5h5.5");
+  const c1 = doc.createElementNS(ns, "circle");
+  c1.setAttribute("cx", "7.75");
+  c1.setAttribute("cy", "4.5");
+  c1.setAttribute("r", "1.5");
+  const c2 = doc.createElementNS(ns, "circle");
+  c2.setAttribute("cx", "11.25");
+  c2.setAttribute("cy", "8");
+  c2.setAttribute("r", "1.5");
+  const c3 = doc.createElementNS(ns, "circle");
+  c3.setAttribute("cx", "6.25");
+  c3.setAttribute("cy", "11.5");
+  c3.setAttribute("r", "1.5");
+  svg.append(lines, c1, c2, c3);
   return svg;
 }
 
@@ -2550,6 +2583,195 @@ function focusDatabasePanel() {
   }
   dock?.openPanel("database");
   dock?.activatePanel("database");
+}
+
+function focusEnvPanel() {
+  setStageFullscreen(false);
+  if (dock?.getMaximized() && dock.getMaximized() !== "env") {
+    dock.setMaximized(null);
+  }
+  dock?.openPanel("env");
+  dock?.activatePanel("env");
+}
+
+function resolveClusterNodeSlot(node, policy) {
+  const validSlots = ["blue", "green", "canary"];
+  const slotsMap = policy?.payload?.nodeSlots || policy?.nodeSlots || null;
+  const nid = typeof node?.nodeId === "string" ? node.nodeId : "";
+  if (slotsMap && nid && Object.prototype.hasOwnProperty.call(slotsMap, nid)) {
+    const ov = slotsMap[nid];
+    if (validSlots.includes(ov)) return ov;
+  }
+  if (validSlots.includes(node?.variant)) return node.variant;
+  return "blue";
+}
+
+function buildEnvPanelState() {
+  const dbInfo = buildClusterDbInfo();
+  const clState = clusterManagerInstance?.getState?.() || null;
+  const activeCluster = clState?.activeCluster || null;
+  const isClusterConnected = Boolean(activeCluster && clState?.connectionState === "connected");
+  const mesh = clState?.mesh || null;
+  const myNodeId = activeCluster?.nodeId || "";
+  const myRole = activeCluster?.role || "";
+  const routingPolicy = clState?.routingPolicy || null;
+
+  const effectiveSlot =
+    isClusterConnected && myRole !== "db"
+      ? mesh?.localSlot ||
+        resolveClusterNodeSlot({ nodeId: myNodeId, variant: activeCluster?.variant }, routingPolicy)
+      : "";
+
+  const effectiveEnv = {};
+  const remotePg = dbInfo.remoteClusterPg || (isClusterConnected ? mesh?.pg?.remote || null : null);
+  const isRemotePg = Boolean(remotePg && remotePg.active !== false);
+  const isLocalPg = !isRemotePg && (dbInfo.engine === "postgres" || dbInfo.postgresRunning);
+
+  if (isRemotePg) {
+    const dbName = remotePg.dbName || dbInfo.dbName || "demo_dev";
+    const pgHost = remotePg.host || "127.0.0.1";
+    const pgPort = String(remotePg.port || 15432);
+    effectiveEnv.DATABASE_URL = `postgres://postgres:postgres@${pgHost}:${pgPort}/${dbName}`;
+    effectiveEnv.PGHOST = pgHost;
+    effectiveEnv.PGPORT = pgPort;
+    effectiveEnv.PGDATABASE = dbName;
+  } else if (isLocalPg) {
+    const dbName = dbInfo.dbName || "demo_dev";
+    effectiveEnv.DATABASE_URL = `postgres://postgres:postgres@127.0.0.1:5432/${dbName}`;
+    effectiveEnv.PGHOST = "127.0.0.1";
+    effectiveEnv.PGPORT = "5432";
+    effectiveEnv.PGDATABASE = dbName;
+  } else if (dbInfo.pathOrHost) {
+    effectiveEnv.PHX_DB_PATH = dbInfo.pathOrHost;
+  }
+
+  if (effectiveSlot) {
+    effectiveEnv.CLUSTER_SLOT = effectiveSlot;
+  }
+
+  const activeCustomEnv =
+    isClusterConnected && mesh?.appliedEnv && typeof mesh.appliedEnv === "object"
+      ? mesh.appliedEnv
+      : workspaceDbInstance?.getClusterCustomEnv?.() || {};
+  for (const [k, v] of Object.entries(activeCustomEnv)) {
+    if (typeof k === "string" && typeof v === "string") {
+      effectiveEnv[k] = v;
+    }
+  }
+
+  const rawNodes = Array.isArray(clState?.nodes) ? clState.nodes : [];
+  const nodesById = new Map();
+  for (const n of rawNodes) {
+    if (!n || !n.nodeId) continue;
+    const isSelf = n.nodeId === myNodeId;
+    const peerMesh = !isSelf ? mesh?.peers?.[n.nodeId] || null : null;
+    nodesById.set(n.nodeId, {
+      ...n,
+      effectiveSlot: resolveClusterNodeSlot(n, routingPolicy),
+      appliedEnvEpoch: isSelf
+        ? Number.isFinite(mesh?.appliedEnvEpoch)
+          ? mesh.appliedEnvEpoch
+          : 0
+        : Number.isFinite(peerMesh?.appliedEnvEpoch)
+          ? peerMesh.appliedEnvEpoch
+          : 0,
+      stale: isSelf ? Boolean(mesh?.localStale) : Boolean(peerMesh?.stale),
+    });
+  }
+  if (isClusterConnected && myNodeId && !nodesById.has(myNodeId)) {
+    const selfStub = {
+      nodeId: myNodeId,
+      label: activeCluster?.label || myNodeId,
+      role: myRole || "web",
+      variant: activeCluster?.variant || "blue",
+    };
+    nodesById.set(myNodeId, {
+      ...selfStub,
+      effectiveSlot: resolveClusterNodeSlot(selfStub, routingPolicy),
+      appliedEnvEpoch: Number.isFinite(mesh?.appliedEnvEpoch) ? mesh.appliedEnvEpoch : 0,
+      stale: Boolean(mesh?.localStale),
+    });
+  }
+
+  const rawProviders = Array.isArray(mesh?.pg?.providers) ? mesh.pg.providers : [];
+  const pgProviders = rawProviders.map((p) => {
+    const nodeMeta = nodesById.get(p.nodeId) || activeCluster?.knownNodes?.[p.nodeId] || null;
+    const label = (p.isSelf ? activeCluster?.label : null) || nodeMeta?.label || p.nodeId;
+    return { ...p, label };
+  });
+
+  const slotEnvConfig = mesh?.slotEnvConfig || clState?.slotEnvConfig || null;
+
+  return {
+    dbInfo,
+    effectiveEnv,
+    effectiveSlot,
+    effectiveEnvEpoch: Number.isFinite(mesh?.appliedEnvEpoch) ? mesh.appliedEnvEpoch : 0,
+    cluster: {
+      active: isClusterConnected,
+      connected: isClusterConnected,
+      isController: Boolean(activeCluster?.isController),
+      clusterId: activeCluster?.clusterId || "",
+      nodeId: myNodeId,
+      role: myRole,
+      nodes: Array.from(nodesById.values()),
+      pgProviders,
+      slotEnvConfig,
+    },
+  };
+}
+
+async function ensureEnvPanelMounted() {
+  if (!panelEnvEl) return null;
+  if (!envPanelInstance) {
+    if (!envPanelPromise) {
+      envPanelPromise = import("/env_panel.js")
+        .then(({ createEnvPanel }) => {
+          envPanelInstance = createEnvPanel({
+            containerEl: panelEnvEl,
+            getState: buildEnvPanelState,
+            onStageSlotEnv: async (slot, payload) => {
+              const suite = await getClusterSuite();
+              return suite.manager.stageSlotEnv(slot, payload);
+            },
+            onApplySlotEnv: async (slot) => {
+              const suite = await getClusterSuite();
+              return suite.manager.applySlotEnv(slot);
+            },
+            onSwitchToPostgres: async () => {
+              await handleSwitchDatabaseEngine("postgres");
+            },
+            onOpenClusterConsole: () => {
+              void openClusterConsoleModal();
+            },
+          });
+          envPanelInstance.setVisible(dock?.isPanelVisible("env") ?? false);
+          return envPanelInstance;
+        })
+        .catch((err) => {
+          envPanelPromise = null;
+          logVm(`[env] Failed to load Env panel (${err.message})`);
+          throw err;
+        });
+    }
+    await envPanelPromise;
+  }
+  envPanelInstance?.updateState();
+  return envPanelInstance;
+}
+
+function handleEnvPanelVisibility(visible) {
+  if (visible) {
+    void ensureEnvPanelMounted()
+      .then((panel) => {
+        if (!panel) return;
+        panel.setVisible(true);
+        panel.updateState();
+      })
+      .catch(() => {});
+  } else if (envPanelInstance) {
+    envPanelInstance.setVisible(false);
+  }
 }
 
 // ---- Lazy Database Explorer Panel ----
@@ -2841,6 +3063,19 @@ dock = createDockLayout({
         handleDatabasePanelVisibility(visible);
       },
     },
+    env: {
+      title: "Env",
+      el: panelEnvEl,
+      icon: buildEnvTabIcon,
+      closable: true,
+      defaultPlacement: { anchorPanelId: "preview", position: "center" },
+      onActivate: () => {
+        void ensureEnvPanelMounted().catch(() => {});
+      },
+      onVisibilityChange: (visible) => {
+        handleEnvPanelVisibility(visible);
+      },
+    },
     logs: {
       title: "Logs",
       el: panelLogsEl,
@@ -2878,6 +3113,9 @@ dock = createDockLayout({
 $("dock-initial-panels")?.remove();
 applySidebarFromDock();
 syncPanelToggleChips();
+if (dock?.isPanelVisible("env")) {
+  void ensureEnvPanelMounted().catch(() => {});
+}
 
 if (typeof ResizeObserver !== "undefined" && panelPreviewEl) {
   const previewResizeObserver = new ResizeObserver(() => {
@@ -4532,7 +4770,10 @@ async function teardownActiveVm({ skipOpfsFlush = false } = {}) {
     currentOpfsWorkspaceTask = Promise.resolve();
     currentOpfsInitOnlyPromise = Promise.resolve();
     p2pHostInstance?.setVm(null);
+    clusterManagerInstance?.setLocalPgProvider?.({ active: false });
     clusterManagerInstance?.setVm(null);
+    clusterDbAutoStartAttemptedKey = "";
+    clusterCtrlPgAutoShareKey = "";
 
     if (skipOpfsFlush) {
       try { prevWdb?.dispose?.(); } catch {}
@@ -5193,6 +5434,8 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   closeDbResetModal({ restoreFocus: false });
   closeDbConfirmModal({ restoreFocus: false });
   clearCachedDbConfigSnippet();
+  clusterDbAutoStartAttemptedKey = "";
+  clusterCtrlPgAutoShareKey = "";
   lastDbInfo = {
     ...lastDbInfo,
     engine: "sqlite",
@@ -5200,6 +5443,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     postgresRunning: false,
     exists: false,
     sizeBytes: 0,
+    remoteClusterPg: null,
   };
   renderMachineDbStatus();
 
@@ -5272,6 +5516,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     postgresRunning: false,
     exists: false,
     sizeBytes: 0,
+    remoteClusterPg: null,
   };
   clearCachedDbConfigSnippet();
   renderMachineDbStatus();
@@ -5943,6 +6188,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
           if (initRes?.db) {
             renderMachineDbStatus(initRes.db);
           }
+          syncClusterPgWithCurrentState();
           if (opfsMountedInVm && (initRes?.project?.dbEngine === "postgres" || initRes?.project?.dbEngine === "sqlite")) {
             writePref("phx_poc_last_db_engine", initRes.project.dbEngine);
           }
@@ -6837,6 +7083,7 @@ let lastDbInfo = {
   postgresAvailable: false,
   opfsMounted: false,
   manualPostgresMode: false,
+  remoteClusterPg: null,
 };
 let pgActionInFlightGen = 0;
 let dbActionInFlightGen = 0;
@@ -7116,6 +7363,7 @@ function renderMachineDbStatus(info = lastDbInfo) {
     if (
       opfsWorkspaceInitDone &&
       opfsMountedInVm &&
+      !info.remoteClusterPg &&
       (info.engine === "postgres" || info.engine === "sqlite")
     ) {
       writePref("phx_poc_last_db_engine", info.engine);
@@ -7123,29 +7371,35 @@ function renderMachineDbStatus(info = lastDbInfo) {
   }
   const pgRun = Boolean(lastDbInfo.postgresRunning);
   const pgAvail = Boolean(lastDbInfo.postgresAvailable);
+  const isRemotePg = Boolean(
+    lastDbInfo.remoteClusterPg && lastDbInfo.remoteClusterPg.active !== false
+  );
   const isPgEngine = lastDbInfo.engine === "postgres";
   const isManualPg = Boolean(lastDbInfo.manualPostgresMode && !isPgEngine);
-  const pgVisible = isPgEngine || isManualPg || pgRun;
-  const showStopManualPg = Boolean(!isPgEngine && (isManualPg || pgRun));
+  const pgVisible = isRemotePg || isPgEngine || isManualPg || pgRun;
+  const showStopManualPg = Boolean(!isRemotePg && !isPgEngine && (isManualPg || pgRun));
   const pgBusy = bootGen > 0 && pgActionInFlightGen === bootGen;
   const dbBusy = bootGen > 0 && dbActionInFlightGen === bootGen;
   const anyBusy = pgBusy || dbBusy;
   const canUsePg = pgAvail || pgRun || Boolean(getPostgresConfig()?.url);
+  const remotePgTip = "Connected to cluster PostgreSQL 17 (managed by control node)";
 
   // Keep SQLite active in segmented control during manual Postgres mode so Inspect/Download/Reset/Delete stay honest
   if (btnDbSqlite) {
-    btnDbSqlite.classList.toggle("active", !isPgEngine);
-    btnDbSqlite.setAttribute("aria-checked", !isPgEngine ? "true" : "false");
-    btnDbSqlite.disabled = anyBusy;
-    btnDbSqlite.title = "Switch project database to SQLite";
+    btnDbSqlite.classList.toggle("active", !isPgEngine && !isRemotePg);
+    btnDbSqlite.setAttribute("aria-checked", !isPgEngine && !isRemotePg ? "true" : "false");
+    btnDbSqlite.disabled = anyBusy || isRemotePg;
+    btnDbSqlite.title = isRemotePg ? remotePgTip : "Switch project database to SQLite";
   }
   if (btnDbPostgres) {
-    btnDbPostgres.classList.toggle("active", isPgEngine);
-    btnDbPostgres.setAttribute("aria-checked", isPgEngine ? "true" : "false");
-    btnDbPostgres.disabled = anyBusy || !canUsePg;
-    btnDbPostgres.title = !canUsePg
-      ? "PostgreSQL 17 image is not included in this build"
-      : "Switch project database to PostgreSQL 17";
+    btnDbPostgres.classList.toggle("active", isPgEngine || isRemotePg);
+    btnDbPostgres.setAttribute("aria-checked", isPgEngine || isRemotePg ? "true" : "false");
+    btnDbPostgres.disabled = anyBusy || isRemotePg || !canUsePg;
+    btnDbPostgres.title = isRemotePg
+      ? remotePgTip
+      : !canUsePg
+        ? "PostgreSQL 17 image is not included in this build"
+        : "Switch project database to PostgreSQL 17";
   }
   if (dbStatusTextEl) {
     if (dbStatusOverride?.text) {
@@ -7179,6 +7433,9 @@ function renderMachineDbStatus(info = lastDbInfo) {
     mpDbNameEl.title = lastDbInfo.pathOrHost || lastDbInfo.dbName || "";
   }
   if (mpDbPortEl) {
+    const pgPortLabel = lastDbInfo.remoteClusterPg?.port || 5432;
+    mpDbPortEl.textContent = String(pgPortLabel);
+    mpDbPortEl.title = `127.0.0.1:${pgPortLabel}`;
     mpDbPortEl.classList.toggle("hidden", !pgVisible);
   }
   if (mpDbSizeEl) {
@@ -7187,12 +7444,22 @@ function renderMachineDbStatus(info = lastDbInfo) {
   if (mpDbManualNoteEl) {
     mpDbManualNoteEl.classList.toggle("hidden", !isManualPg);
   }
-  if (btnMpDbDownload) btnMpDbDownload.disabled = anyBusy || !lastDbInfo.exists;
-  if (btnMpDbReset) btnMpDbReset.disabled = anyBusy;
-  if (btnMpDbDelete) btnMpDbDelete.disabled = anyBusy || !lastDbInfo.exists;
+  if (btnMpDbDownload) {
+    btnMpDbDownload.disabled = anyBusy || isRemotePg || !lastDbInfo.exists;
+    btnMpDbDownload.title = isRemotePg ? remotePgTip : "Download active database file";
+  }
+  if (btnMpDbReset) {
+    btnMpDbReset.disabled = anyBusy || isRemotePg;
+    btnMpDbReset.title = isRemotePg ? remotePgTip : "Reset active database";
+  }
+  if (btnMpDbDelete) {
+    btnMpDbDelete.disabled = anyBusy || isRemotePg || !lastDbInfo.exists;
+    btnMpDbDelete.title = isRemotePg ? remotePgTip : "Delete active database";
+  }
   if (mpPortsRowEl) {
+    const pgPortLabel = lastDbInfo.remoteClusterPg?.port || 5432;
     mpPortsRowEl.textContent = pgVisible
-      ? "App 4000, Debugger 4007, Postgres 5432"
+      ? `App 4000, Debugger 4007, Postgres ${pgPortLabel}`
       : "App 4000, Debugger 4007";
   }
   if (pgVisible && vm && workspaceDbInstance && !anyBusy) {
@@ -7201,6 +7468,7 @@ function renderMachineDbStatus(info = lastDbInfo) {
     clearCachedDbConfigSnippet();
   }
   clusterConsoleInstance?.updateDbInfo?.(buildClusterDbInfo());
+  envPanelInstance?.updateState();
 }
 
 function buildClusterDbInfo() {
@@ -7208,12 +7476,39 @@ function buildClusterDbInfo() {
   const pgAvail = Boolean(lastDbInfo.postgresAvailable);
   const anyBusy =
     bootGen > 0 && (pgActionInFlightGen === bootGen || dbActionInFlightGen === bootGen);
+  const remotePg = workspaceDbInstance?.getRemoteClusterPg?.() || lastDbInfo.remoteClusterPg || null;
   return {
     engine: lastDbInfo.engine || "sqlite",
+    dbName: remotePg?.dbName || lastDbInfo.dbName || "demo_dev",
+    pathOrHost: lastDbInfo.pathOrHost || "",
     postgresRunning: pgRun,
     canUsePostgres: Boolean(pgAvail || pgRun || getPostgresConfig()?.url),
     busy: anyBusy,
+    remoteClusterPg: remotePg,
   };
+}
+
+function syncWorkspaceChangedFilesToEditor(changedFiles) {
+  const skippedDirtyPaths = [];
+  if (Array.isArray(changedFiles) && workbenchInstance?.syncExternalFile) {
+    const dirtyNow = new Set(
+      getDirtyEditorFiles()
+        .map((item) => (typeof item === "string" ? item : item?.path))
+        .filter(Boolean)
+        .map((p) => p.replace(/^\/+/, ""))
+    );
+    for (const entry of changedFiles) {
+      if (entry && typeof entry.path === "string" && typeof entry.content === "string") {
+        const cleanPath = entry.path.replace(/^\/+/, "");
+        if (dirtyNow.has(cleanPath)) {
+          skippedDirtyPaths.push(cleanPath);
+          continue;
+        }
+        workbenchInstance.syncExternalFile(cleanPath, entry.content);
+      }
+    }
+  }
+  return skippedDirtyPaths;
 }
 
 async function flushDirtyEditorFiles() {
@@ -7292,25 +7587,7 @@ async function handleSwitchDatabaseEngine(targetEngine) {
     flushStreamingVmLog();
     if (myGen !== bootGen) return;
 
-    const skippedDirtyPaths = [];
-    if (Array.isArray(res?.changedFiles) && workbenchInstance?.syncExternalFile) {
-      const dirtyNow = new Set(
-        getDirtyEditorFiles()
-          .map((item) => (typeof item === "string" ? item : item?.path))
-          .filter(Boolean)
-          .map((p) => p.replace(/^\/+/, ""))
-      );
-      for (const entry of res.changedFiles) {
-        if (entry && typeof entry.path === "string" && typeof entry.content === "string") {
-          const cleanPath = entry.path.replace(/^\/+/, "");
-          if (dirtyNow.has(cleanPath)) {
-            skippedDirtyPaths.push(cleanPath);
-            continue;
-          }
-          workbenchInstance.syncExternalFile(cleanPath, entry.content);
-        }
-      }
-    }
+    const skippedDirtyPaths = syncWorkspaceChangedFilesToEditor(res?.changedFiles);
 
     if (res?.ok !== false) {
       writePref("phx_pg_pref", targetEngine === "postgres" ? "1" : "0");
@@ -7319,6 +7596,18 @@ async function handleSwitchDatabaseEngine(targetEngine) {
     dbStatusOverride = null;
     clearCachedDbConfigSnippet();
     if (res?.db) renderMachineDbStatus(res.db);
+    if (res?.ok !== false) {
+      if (targetEngine === "postgres") {
+        clusterCtrlPgAutoShareKey = "";
+        clusterManagerInstance?.setLocalPgProvider?.({
+          active: true,
+          dbName: res?.db?.dbName || lastDbInfo.dbName || "demo_dev",
+        });
+      } else if (targetEngine === "sqlite") {
+        clusterCtrlPgAutoShareKey = "";
+        clusterManagerInstance?.setLocalPgProvider?.({ active: false });
+      }
+    }
     if (typeof res?.configSnippet === "string" && res.configSnippet && targetEngine === "postgres") {
       cachedDbConfigSnippet = res.configSnippet;
       cachedDbConfigSnippetKey = getDbConfigCacheKey();
@@ -11368,6 +11657,312 @@ let clusterManagerInstance = null;
 let clusterConsoleInstance = null;
 let clusterJoinDialogInstance = null;
 
+let clusterPgSyncInFlight = false;
+let clusterPgSyncPending = false;
+let clusterPgDesiredInfo = null;
+let clusterSlotEnvInFlight = false;
+let clusterSlotEnvPending = false;
+let clusterSlotEnvDesired = null;
+let clusterDbAutoStartInFlight = false;
+let clusterDbAutoStartAttemptedKey = "";
+let clusterCtrlPgAutoShareKey = "";
+
+function handleClusterPgChange(pgInfo) {
+  clusterPgDesiredInfo = pgInfo
+    ? { ...pgInfo, env: pgInfo.env ? { ...pgInfo.env } : undefined }
+    : null;
+  clusterPgSyncPending = true;
+  if (clusterPgSyncInFlight) return;
+  void drainClusterPgChangeQueue();
+}
+
+async function drainClusterPgChangeQueue() {
+  if (clusterPgSyncInFlight) return;
+  clusterPgSyncInFlight = true;
+  try {
+    while (clusterPgSyncPending) {
+      const myGen = bootGen;
+      if (!vm || myGen <= 0) break;
+      clusterPgSyncPending = false;
+      const desired = clusterPgDesiredInfo;
+
+      try {
+        await waitForOpfsWorkspaceReady(myGen);
+        if (myGen !== bootGen || !vm) {
+          clusterPgSyncPending = true;
+          break;
+        }
+        const wdb = await getWorkspaceDb(myGen, vm);
+        if (myGen !== bootGen || !vm) {
+          clusterPgSyncPending = true;
+          break;
+        }
+
+        if (desired?.active) {
+          logVm(
+            `[cluster-pg] Attaching shared PostgreSQL 17 (${desired.dbName}) via ${desired.providerNodeId} on 127.0.0.1:${desired.port}`
+          );
+          const res = await wdb.attachRemoteClusterPostgres(desired, {
+            onOutput: (chunk) => appendStreamingVmLog(chunk),
+            onStep: (stepText) => {
+              if (myGen === bootGen) {
+                setSaveMetric(stepText, "pending");
+              }
+            },
+          });
+          flushStreamingVmLog();
+          if (myGen !== bootGen) continue;
+
+          const skippedDirty = syncWorkspaceChangedFilesToEditor(res?.changedFiles);
+          clearCachedDbConfigSnippet();
+          if (res?.db) renderMachineDbStatus(res.db);
+          if (res?.switched || res?.restart) {
+            afterPhoenixServerReload(res.ok !== false, res.restart?.error, res.restart?.nifHint);
+          } else {
+            dbViewerInstance?.resetSession();
+          }
+          if (dbViewerInstance) {
+            dbViewerInstance.refresh().catch(() => {});
+          }
+          if (skippedDirty.length > 0) {
+            logVm(`[cluster-pg] Kept unsaved editor edits for ${skippedDirty.join(", ")}`);
+          }
+          if (res?.switched) {
+            setSaveMetric(`Connected to cluster PostgreSQL 17 (${desired.dbName})`, "ok");
+          }
+        } else if (wdb.getRemoteClusterPg?.()) {
+          const disconnectedFromCluster =
+            clusterManagerInstance?.getState?.()?.connectionState !== "connected";
+          logVm("[cluster-pg] Shared PostgreSQL 17 disconnected; reverting to local database");
+          const res = await wdb.detachRemoteClusterPostgres({
+            revertToLocal: true,
+            clearCustomEnv: disconnectedFromCluster,
+            clearSlot: disconnectedFromCluster,
+            onOutput: (chunk) => appendStreamingVmLog(chunk),
+            onStep: (stepText) => {
+              if (myGen === bootGen) {
+                setSaveMetric(stepText, "pending");
+              }
+            },
+          });
+          flushStreamingVmLog();
+          if (myGen !== bootGen) continue;
+
+          const skippedDirty = syncWorkspaceChangedFilesToEditor(res?.changedFiles);
+          clearCachedDbConfigSnippet();
+          if (res?.db) renderMachineDbStatus(res.db);
+          if (res?.detached || res?.restart) {
+            afterPhoenixServerReload(res.ok !== false, res.restart?.error, res.restart?.nifHint);
+          } else {
+            dbViewerInstance?.resetSession();
+          }
+          if (dbViewerInstance) {
+            dbViewerInstance.refresh().catch(() => {});
+          }
+          if (skippedDirty.length > 0) {
+            logVm(`[cluster-pg] Kept unsaved editor edits for ${skippedDirty.join(", ")}`);
+          }
+          if (res?.detached) {
+            setSaveMetric("Reverted to local database", "ok");
+          }
+        }
+        envPanelInstance?.updateState();
+      } catch (err) {
+        flushStreamingVmLog();
+        if (err?.code === "WORKSPACE_DISPOSED" || myGen !== bootGen) continue;
+        const msg = err?.message || String(err);
+        logVm(`[cluster-pg] Shared PostgreSQL sync failed (${msg})`);
+        setSaveMetric(`Cluster PostgreSQL sync failed (${msg})`, "err");
+      }
+    }
+  } finally {
+    clusterPgSyncInFlight = false;
+    if (clusterPgSyncPending && vm && bootGen > 0) {
+      void drainClusterPgChangeQueue();
+    } else if (!clusterPgSyncPending && clusterSlotEnvPending && vm && bootGen > 0) {
+      void drainClusterSlotEnvQueue();
+    }
+  }
+}
+
+function handleClusterSlotEnvChange(slotEnv) {
+  envPanelInstance?.updateState();
+  if (!slotEnv || slotEnv.apply !== true) return;
+  clusterSlotEnvDesired = {
+    ...slotEnv,
+    env: slotEnv.env ? { ...slotEnv.env } : {},
+  };
+  clusterSlotEnvPending = true;
+  if (clusterPgSyncInFlight || clusterPgSyncPending) return;
+  if (clusterSlotEnvInFlight) return;
+  void drainClusterSlotEnvQueue();
+}
+
+async function drainClusterSlotEnvQueue() {
+  if (clusterSlotEnvInFlight) return;
+  if (clusterPgSyncInFlight || clusterPgSyncPending) return;
+  clusterSlotEnvInFlight = true;
+  try {
+    while (clusterSlotEnvPending) {
+      if (clusterPgSyncInFlight || clusterPgSyncPending) break;
+      const myGen = bootGen;
+      if (!vm || myGen <= 0) break;
+      clusterSlotEnvPending = false;
+      const desired = clusterSlotEnvDesired;
+
+      try {
+        await waitForOpfsWorkspaceReady(myGen);
+        if (myGen !== bootGen || !vm || clusterPgSyncInFlight || clusterPgSyncPending) {
+          clusterSlotEnvPending = true;
+          break;
+        }
+        const wdb = await getWorkspaceDb(myGen, vm);
+        if (myGen !== bootGen || !vm || clusterPgSyncInFlight || clusterPgSyncPending) {
+          clusterSlotEnvPending = true;
+          break;
+        }
+
+        const res = await wdb.setClusterCustomEnv(desired?.env || {}, {
+          slot: typeof desired?.slot === "string" ? desired.slot : undefined,
+          restartIfChanged: true,
+          onOutput: (chunk) => appendStreamingVmLog(chunk),
+        });
+        flushStreamingVmLog();
+        if (myGen !== bootGen) {
+          clusterSlotEnvPending = true;
+          break;
+        }
+        envPanelInstance?.updateState();
+        if (res?.changed && res?.restart) {
+          afterPhoenixServerReload(
+            res.restart.ok !== false,
+            res.restart.error,
+            res.restart.nifHint
+          );
+        }
+      } catch (err) {
+        flushStreamingVmLog();
+        if (err?.code === "WORKSPACE_DISPOSED" || myGen !== bootGen) {
+          if (clusterSlotEnvDesired) clusterSlotEnvPending = true;
+          break;
+        }
+        const msg = err?.message || String(err);
+        logVm(`[cluster-env] Failed applying slot environment (${msg})`);
+      }
+    }
+  } finally {
+    clusterSlotEnvInFlight = false;
+    if (
+      clusterSlotEnvPending &&
+      vm &&
+      bootGen > 0 &&
+      !clusterPgSyncInFlight &&
+      !clusterPgSyncPending
+    ) {
+      void drainClusterSlotEnvQueue();
+    }
+  }
+}
+
+async function maybeAutoStartDedicatedDbNode(st) {
+  const myGen = bootGen;
+  if (!vm || myGen <= 0) return;
+  const dbKey = `${myGen}:${st?.activeCluster?.clusterId || ""}:${st?.activeCluster?.nodeId || ""}`;
+  if (clusterDbAutoStartInFlight || clusterDbAutoStartAttemptedKey === dbKey) return;
+  clusterDbAutoStartInFlight = true;
+  clusterDbAutoStartAttemptedKey = dbKey;
+  try {
+    await waitForOpfsWorkspaceReady(myGen);
+    if (myGen !== bootGen || !vm) return;
+    const wdb = await getWorkspaceDb(myGen, vm);
+    if (myGen !== bootGen || !vm) return;
+    logVm("[cluster-pg] Auto-starting local PostgreSQL 17 for dedicated DB node (demo_dev)");
+    const pgRes = await wdb.startPostgres({ dbName: "demo_dev", ensureDb: true });
+    if (myGen !== bootGen) return;
+    if (pgRes?.db) renderMachineDbStatus(pgRes.db);
+    const curState = clusterManagerInstance?.getState?.();
+    if (curState?.connectionState === "connected" && curState?.activeCluster?.role === "db") {
+      clusterManagerInstance.setLocalPgProvider({ active: true, dbName: "demo_dev" });
+    }
+  } catch (err) {
+    if (err?.code !== "WORKSPACE_DISPOSED" && myGen === bootGen) {
+      logVm(`[cluster-pg] Dedicated DB node PostgreSQL 17 start failed (${err?.message || err})`);
+    }
+  } finally {
+    clusterDbAutoStartInFlight = false;
+  }
+}
+
+function syncClusterPgWithCurrentState(st = clusterManagerInstance?.getState?.()) {
+  if (opfsWorkspaceInitDone && vm && bootGen > 0) {
+    if (clusterPgSyncPending && !clusterPgSyncInFlight) {
+      void drainClusterPgChangeQueue();
+    } else if (clusterSlotEnvPending && !clusterPgSyncInFlight && !clusterSlotEnvInFlight) {
+      void drainClusterSlotEnvQueue();
+    }
+  }
+  if (!st) return;
+  const clusterEnvSyncBusy =
+    clusterPgSyncInFlight ||
+    clusterPgSyncPending ||
+    clusterSlotEnvInFlight ||
+    clusterSlotEnvPending;
+  if (st.connectionState !== "connected") {
+    clusterDbAutoStartAttemptedKey = "";
+    clusterCtrlPgAutoShareKey = "";
+    if (
+      !clusterEnvSyncBusy &&
+      workspaceDbInstance &&
+      !workspaceDbInstance.isDisposed?.() &&
+      workspaceDbInstance.getClusterSlot?.()
+    ) {
+      void workspaceDbInstance.setClusterSlot("", { restartIfChanged: false }).catch(() => {});
+    }
+    return;
+  }
+  const activeSlot =
+    st.activeCluster?.role !== "db"
+      ? st.mesh?.localSlot ||
+        resolveClusterNodeSlot(
+          { nodeId: st.activeCluster?.nodeId, variant: st.activeCluster?.variant },
+          st.routingPolicy
+        )
+      : "";
+  if (
+    !clusterEnvSyncBusy &&
+    workspaceDbInstance &&
+    !workspaceDbInstance.isDisposed?.() &&
+    opfsWorkspaceInitDone &&
+    activeSlot !== (workspaceDbInstance.getClusterSlot?.() || "")
+  ) {
+    void workspaceDbInstance.setClusterSlot(activeSlot, { restartIfChanged: false }).catch(() => {});
+  }
+  if (
+    st.activeCluster?.role === "control" &&
+    lastDbInfo.engine === "postgres" &&
+    lastDbInfo.postgresRunning &&
+    !lastDbInfo.remoteClusterPg &&
+    !st.mesh?.pg?.providing
+  ) {
+    const dbName = lastDbInfo.dbName || "demo_dev";
+    const key = `${bootGen}:${st.activeCluster.clusterId || ""}:${st.activeCluster.nodeId || ""}:${dbName}`;
+    if (clusterCtrlPgAutoShareKey !== key) {
+      clusterCtrlPgAutoShareKey = key;
+      try {
+        clusterManagerInstance?.setLocalPgProvider?.({ active: true, dbName });
+      } catch (err) {
+        logVm(`[cluster-pg] Failed advertising local PostgreSQL 17 (${err?.message || err})`);
+      }
+    }
+  } else if (
+    st.activeCluster?.role === "db" &&
+    !st.mesh?.pg?.providing &&
+    vm
+  ) {
+    void maybeAutoStartDedicatedDbNode(st);
+  }
+}
+
 function isClusterConsoleOpen() {
   return Boolean(clusterConsoleModal && !clusterConsoleModal.classList.contains("hidden"));
 }
@@ -11410,7 +12005,11 @@ function getClusterSuite() {
             }),
           onStateChange: (st) => {
             clusterConsoleInstance?.updateState(st);
+            envPanelInstance?.updateState();
+            syncClusterPgWithCurrentState(st);
           },
+          onClusterPgChange: (pgInfo) => void handleClusterPgChange(pgInfo),
+          onSlotEnvChange: (slotEnv) => void handleClusterSlotEnvChange(slotEnv),
           onEnrollmentApprovalRequest: () => {
             clusterConsoleInstance?.open();
           },

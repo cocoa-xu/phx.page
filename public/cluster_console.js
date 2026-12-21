@@ -752,6 +752,13 @@ export function createClusterConsole({
 
   const nodesListEl = el(doc, "div", "cc-nodes-list");
   nodesSection.appendChild(nodesListEl);
+  const pgCohostNote = el(
+    doc,
+    "p",
+    "cc-note cc-pg-cohost-note hidden",
+    "PostgreSQL 17 is shared from this tab. Add a Database node anytime to separate Web and DB, then stage it in the Env panel."
+  );
+  nodesSection.appendChild(pgCohostNote);
   nodesTabPane.appendChild(nodesSection);
 
   // 1d. Add Node Card (Online Invite Link & QR + Collapsed Manual Offline Pairing)
@@ -1814,6 +1821,56 @@ export function createClusterConsole({
     nodesCountPill.textContent = `${live.length} online`;
 
     const mesh = currentState.mesh || null;
+    const slotEnvConfig = mesh?.slotEnvConfig || currentState.slotEnvConfig || null;
+    const providersList = Array.isArray(mesh?.pg?.providers) ? mesh.pg.providers : [];
+    const hasDedicatedDbOnline =
+      displayNodes.some((n) => !n.offlineLocal && n.role === "db") ||
+      providersList.some((p) => p && p.role === "db");
+    const showCohostNote = Boolean(
+      active.isController && mesh?.pg?.providing && !hasDedicatedDbOnline
+    );
+    pgCohostNote.classList.toggle("hidden", !showCohostNote);
+
+    const resolveNodeBadges = (n) => {
+      const isSelfNode = n.nodeId === active.nodeId;
+      const roleVal = n.role || "web";
+      const effSlot = getEffectiveNodeVariant(n, currentState.routingPolicy);
+      const peerMesh = !isSelfNode ? mesh?.peers?.[n.nodeId] || null : null;
+      const isPgHost = Boolean(
+        (isSelfNode && mesh?.pg?.providing) ||
+          (!isSelfNode && peerMesh?.pgRole) ||
+          Boolean(n.pgProviding) ||
+          providersList.some((p) => p && p.nodeId === n.nodeId)
+      );
+      const isPgRemote = Boolean(
+        (isSelfNode && mesh?.pg?.remote && mesh.pg.remote.active !== false) ||
+          (!isSelfNode && (Boolean(peerMesh?.pgRemote) || Boolean(n.pgRemote)))
+      );
+      const slotCfg = roleVal !== "db" ? slotEnvConfig?.slots?.[effSlot] || null : null;
+      const slotStagedEpoch = Number.isFinite(slotCfg?.stagedEpoch) ? slotCfg.stagedEpoch : 0;
+      const nodeAppliedEpoch = Number.isFinite(n.appliedEnvEpoch)
+        ? n.appliedEnvEpoch
+        : Number.isFinite(peerMesh?.appliedEnvEpoch)
+          ? peerMesh.appliedEnvEpoch
+          : isSelfNode && Number.isFinite(currentState.appliedEnvEpoch)
+            ? currentState.appliedEnvEpoch
+            : 0;
+      const isNodeStale = Boolean(
+        !n.offlineLocal &&
+          roleVal !== "db" &&
+          (Boolean(n.stale) ||
+            Boolean(peerMesh?.stale) ||
+            (slotStagedEpoch > 0 && nodeAppliedEpoch < slotStagedEpoch))
+      );
+      const hostDbName =
+        (isSelfNode ? mesh?.pg?.localDbName : peerMesh?.pgDbName) ||
+        providersList.find((p) => p && p.nodeId === n.nodeId)?.dbName ||
+        "";
+      const remoteDbName =
+        (isSelfNode ? mesh?.pg?.remote?.dbName : peerMesh?.pgRemoteDbName) || "";
+      return { isPgHost, isPgRemote, isNodeStale, hostDbName, remoteDbName };
+    };
+
     const fp = JSON.stringify({
       selfId: active.nodeId,
       isCtrl: active.isController,
@@ -1825,19 +1882,30 @@ export function createClusterConsole({
       pinnedNodeId: pol.pinnedNodeId || "",
       meshBeamReady: Boolean(mesh?.beamReady),
       meshErlNode: mesh?.erlNode || "",
-      nodes: displayNodes.map((n) => [
-        n.nodeId,
-        n.label,
-        n.role,
-        getEffectiveNodeVariant(n, currentState.routingPolicy),
-        n.viewerCount || 0,
-        n.expiresAt || n.certExpiresAt || 0,
-        Boolean(n.draining),
-        Boolean(n.offlineLocal),
-        mesh?.peers?.[n.nodeId]?.pqcState || "",
-        Boolean(mesh?.peers?.[n.nodeId]?.beamLinked),
-        inFlightActions.has(`revoke:${n.nodeId}`),
-      ]),
+      meshPgProviding: Boolean(mesh?.pg?.providing),
+      meshPgRemote: Boolean(mesh?.pg?.remote && mesh.pg.remote.active !== false),
+      slotEnvEpoch: slotEnvConfig?.epoch || 0,
+      nodes: displayNodes.map((n) => {
+        const badges = resolveNodeBadges(n);
+        return [
+          n.nodeId,
+          n.label,
+          n.role,
+          getEffectiveNodeVariant(n, currentState.routingPolicy),
+          n.viewerCount || 0,
+          n.expiresAt || n.certExpiresAt || 0,
+          Boolean(n.draining),
+          Boolean(n.offlineLocal),
+          mesh?.peers?.[n.nodeId]?.pqcState || "",
+          Boolean(mesh?.peers?.[n.nodeId]?.beamLinked),
+          badges.isPgHost,
+          badges.isPgRemote,
+          badges.isNodeStale,
+          badges.hostDbName,
+          badges.remoteDbName,
+          inFlightActions.has(`revoke:${n.nodeId}`),
+        ];
+      }),
     });
     if (fp === lastNodesListFp) return;
     lastNodesListFp = fp;
@@ -1853,6 +1921,7 @@ export function createClusterConsole({
       const isWebCapable = role === "web" || role === "control";
       const effectiveSlot = getEffectiveNodeVariant(node, currentState.routingPolicy);
       const trafficSt = isWebCapable ? getNodeTrafficStatus(node, currentState.routingPolicy) : null;
+      const nodeBadges = resolveNodeBadges(node);
       const card = el(
         doc,
         "div",
@@ -1880,6 +1949,25 @@ export function createClusterConsole({
         } else if (mp.pqcState === "connecting" || mp.pqcState === "handshaking") {
           titleRow.appendChild(el(doc, "span", "cc-mesh-pill", "Linking"));
         }
+      }
+      if (nodeBadges.isPgHost) {
+        const pgHostPill = el(doc, "span", "cc-pg-pill is-host", "PG 17 host");
+        if (nodeBadges.hostDbName) {
+          pgHostPill.title = `Sharing PostgreSQL 17 (${nodeBadges.hostDbName})`;
+        }
+        titleRow.appendChild(pgHostPill);
+      }
+      if (nodeBadges.isPgRemote) {
+        const pgRemotePill = el(doc, "span", "cc-pg-pill is-remote", "PG 17 via mesh");
+        if (nodeBadges.remoteDbName) {
+          pgRemotePill.title = `Connected to cluster PostgreSQL 17 (${nodeBadges.remoteDbName})`;
+        }
+        titleRow.appendChild(pgRemotePill);
+      }
+      if (nodeBadges.isNodeStale) {
+        const stalePill = el(doc, "span", "cc-stale-pill", "Stale");
+        stalePill.title = "Staged slot environment updates pending apply";
+        titleRow.appendChild(stalePill);
       }
       if (node.offlineLocal) {
         titleRow.appendChild(el(doc, "span", "cc-muted", "Offline"));
@@ -2461,15 +2549,34 @@ export function createClusterConsole({
     const showEmpty = !hasCluster && !showOnboardingKeys;
     const showKeys = hasCluster ? activeTab === "keys" : showOnboardingKeys;
     const liveDb = typeof getDbInfo === "function" ? getDbInfo() : dbInfo;
-    const showSqliteHint = Boolean(
-      liveDb &&
-        liveDb.engine !== "postgres" &&
+    const liveMesh = st.mesh || null;
+    const usingRemotePg = Boolean(
+      liveDb?.remoteClusterPg || (liveMesh?.pg?.remote && liveMesh.pg.remote.active !== false)
+    );
+    const hasClusterPgProvider = Boolean(
+      liveMesh?.pg?.providing ||
+        (Array.isArray(liveMesh?.pg?.providers) && liveMesh.pg.providers.length > 0)
+    );
+    const isSqliteLocal = Boolean(liveDb && liveDb.engine !== "postgres" && !usingRemotePg);
+    const showMemberSqliteHint = Boolean(
+      hasCluster && !isController && activeTab === "nodes" && isSqliteLocal && !hasClusterPgProvider
+    );
+    const showControllerSqliteHint = Boolean(
+      isSqliteLocal &&
         liveDb.canUsePostgres &&
         typeof onSwitchToPostgres === "function" &&
-        (showEmpty || (hasCluster && activeTab === "nodes"))
+        (showEmpty || (hasCluster && isController && activeTab === "nodes"))
     );
+    const showSqliteHint = showMemberSqliteHint || showControllerSqliteHint;
     dbHintBar.classList.toggle("hidden", !showSqliteHint);
-    if (showSqliteHint) {
+    if (showMemberSqliteHint) {
+      dbHintText.textContent =
+        "Cluster is using SQLite. Switch to PostgreSQL 17 on the control tab to upgrade all nodes.";
+      btnSwitchPg17.classList.add("hidden");
+    } else if (showControllerSqliteHint) {
+      dbHintText.textContent =
+        "Using local SQLite (demo tasks sync via primary). Switch to PostgreSQL 17 for full multi-node database sharing.";
+      btnSwitchPg17.classList.remove("hidden");
       const switching = Boolean(liveDb.busy);
       btnSwitchPg17.disabled = switching;
       btnSwitchPg17.textContent = switching ? "Switching..." : "Switch to PG 17";
