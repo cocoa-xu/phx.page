@@ -88,7 +88,7 @@ defmodule DemoWeb.HomeLive do
           value={@title}
           placeholder="Add a task..."
           autocomplete="off"
-          class="w-full sm:flex-1 h-10 rounded-lg border border-white/[0.09] bg-[#111115] px-3.5 text-sm text-zinc-100 placeholder-zinc-500 focus:border-white/[0.24] focus:bg-[#141419] focus:outline-none transition"
+          class="w-full sm:flex-1 h-10 rounded-lg border border-white/[0.09] bg-[#111115] px-3.5 text-base sm:text-sm pointer-coarse:text-base text-zinc-100 placeholder-zinc-500 focus:border-white/[0.24] focus:bg-[#141419] focus:outline-none transition"
         />
         <input type="hidden" name="priority" value={@priority} />
 

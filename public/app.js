@@ -2962,11 +2962,19 @@ function handleMobileViewportResize() {
   let kbdOpen = false;
   if (mobileActive) {
     if (vv && Number.isFinite(vv.height) && vv.height > 0) {
-      document.documentElement.style.setProperty("--mobile-vh", `${Math.round(vv.height)}px`);
+      const scale = Number.isFinite(vv.scale) && vv.scale > 0 ? vv.scale : 1;
+      const isPinchZoomed = scale > 1.05;
+      if (isPinchZoomed) {
+        // Keep full layout height while the user manually pinch-zooms so panning stays intact.
+        document.documentElement.style.removeProperty("--mobile-vh");
+      } else {
+        document.documentElement.style.setProperty("--mobile-vh", `${Math.round(vv.height)}px`);
+      }
       const coarseOrCompact =
         isCompactViewport() ||
         Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
-      kbdOpen = coarseOrCompact && (window.innerHeight || 0) - vv.height > 120;
+      const effectiveHeight = isPinchZoomed ? vv.height * scale : vv.height;
+      kbdOpen = coarseOrCompact && (window.innerHeight || 0) - effectiveHeight > 120;
     } else {
       document.documentElement.style.removeProperty("--mobile-vh");
     }

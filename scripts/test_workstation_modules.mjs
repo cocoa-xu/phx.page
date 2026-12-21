@@ -13039,5 +13039,139 @@ await test("24.7 preview initial boot spinner, live progress wiring, error recov
   );
 });
 
+await test("24.8 mobile preview prevents iOS input auto-zoom while preserving manual pinch zoom", async () => {
+  const homeLiveSrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo_web", "live", "home_live.ex"), "utf8");
+  const rootHeexSrc = fs.readFileSync(
+    path.join(ROOT, "app", "lib", "demo_web", "components", "layouts", "root.html.heex"),
+    "utf8"
+  );
+  const ideHtmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const shareHtmlSrc = fs.readFileSync(path.join(ROOT, "public", "share.html"), "utf8");
+  const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const shareViewerSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  const blankRootSrc = buildBlankRootHeex("Test App");
+
+  // 1. Demo Task Board input uses 16px on mobile and coarse pointers while keeping desktop 14px
+  assert.match(
+    homeLiveSrc,
+    /placeholder="Add a task\.\.\."[\s\S]{0,180}text-base sm:text-sm pointer-coarse:text-base/,
+    "home_live.ex Add a task input must use text-base sm:text-sm pointer-coarse:text-base"
+  );
+
+  // 2. Manual pinch-to-zoom remains 100% enabled across IDE, Share viewer, Demo, and Blank layouts
+  for (const [label, src] of [
+    ["ide.html", ideHtmlSrc],
+    ["share.html", shareHtmlSrc],
+    ["root.html.heex", rootHeexSrc],
+    ["buildBlankRootHeex", blankRootSrc],
+  ]) {
+    assert.match(src, /<meta\s+name="viewport"\s+content="width=device-width,\s*initial-scale=1(?:\.0)?(?:,\s*viewport-fit=cover)?"\s*\/>/i, `${label} must keep zoomable viewport meta`);
+    assert.equal(/maximum-scale\s*=\s*1\b/i.test(src), false, `${label} must NEVER disable pinch zoom with maximum-scale=1`);
+    assert.equal(/user-scalable\s*=\s*(?:no|0)\b/i.test(src), false, `${label} must NEVER disable pinch zoom with user-scalable=no`);
+  }
+
+  // 3. Live SW harness verifies preview HTML receives touch-scoped 16px anti-autozoom style without touching desktop or blocking zoom
+  const sw = createSwHarness();
+  const hostClient = {
+    id: "host-mobile-zoom-1",
+    type: "window",
+    frameType: "top-level",
+    url: "https://phx.page/ide.html",
+    postMessage(msg, transfer = []) {
+      if (msg.type === "phx-http-request") {
+        const replyPort = transfer[0];
+        const bodyHtml =
+          msg.path === "/no-head"
+            ? '<form><input type="text" placeholder="Add a task..."></form>'
+            : '<!DOCTYPE html><html><head><link rel="stylesheet" href="/assets/app.css"></head><body><input type="text" class="text-sm" placeholder="Add a task..."></body></html>';
+        const buf = new TextEncoder().encode(bodyHtml).buffer;
+        replyPort.postMessage(
+          { status: 200, statusText: "OK", headers: [["Content-Type", "text/html; charset=utf-8"]], body: buf },
+          [buf]
+        );
+      }
+    },
+  };
+  sw.clientMap.set(hostClient.id, hostClient);
+  await sw.dispatchMessage(
+    { type: "phx-bridge-register", hostToken: "host-zoom-tok1", debuggerToken: "dbg-zoom-tok1" },
+    { source: hostClient }
+  );
+
+  const previewRes = await sw.dispatchFetch(
+    new Request("https://phx.page/?__vm=4000&__host=host-zoom-tok1"),
+    { clientId: "host-mobile-zoom-1", resultingClientId: "preview-zoom-frame-1" }
+  );
+  const previewHtml = await previewRes.text();
+  assert.ok(previewHtml.includes('<style id="phx-mobile-input-guard">'), "sw.js must inject #phx-mobile-input-guard into port 4000 HTML");
+  assert.ok(
+    previewHtml.includes("@media (hover: none) and (pointer: coarse)"),
+    "Preview input guard must be strictly scoped to touch devices so desktop stays untouched"
+  );
+  assert.ok(
+    previewHtml.includes("font-size: max(16px, 1em);"),
+    "Preview input guard must enforce at least 16px while scaling up with larger parent font sizes"
+  );
+  assert.equal(previewHtml.includes("!important"), false, "Preview input guard must avoid !important so inline larger font sizes stay intact");
+  assert.ok(
+    previewHtml.indexOf('<link rel="stylesheet" href="/assets/app.css">') <
+      previewHtml.indexOf('<style id="phx-mobile-input-guard">'),
+    "Preview input guard must be placed after app stylesheets before </head>"
+  );
+  assert.ok(
+    previewHtml.indexOf('<style id="phx-mobile-input-guard">') < previewHtml.indexOf("</head>"),
+    "Preview input guard must stay inside <head>"
+  );
+  assert.equal(
+    /maximum-scale\s*=\s*1|user-scalable\s*=\s*(?:no|0)|touch-action\s*:\s*none/i.test(previewHtml),
+    false,
+    "Preview input guard must NEVER block manual pinch-to-zoom"
+  );
+
+  // Fragment HTML without </head> still receives guard cleanly
+  const fragRes = await sw.dispatchFetch(
+    new Request("https://phx.page/no-head?__vm=4000&__host=host-zoom-tok1"),
+    { clientId: "host-mobile-zoom-1", resultingClientId: "preview-zoom-frame-2" }
+  );
+  const fragHtml = await fragRes.text();
+  assert.ok(fragHtml.includes('<style id="phx-mobile-input-guard">'), "sw.js must inject input guard even when </head> is absent");
+
+  // 4. app.js visualViewport handler preserves layout height during manual pinch zoom (scale > 1.05)
+  assert.match(
+    appSrc,
+    /const scale = Number\.isFinite\(vv\.scale\) && vv\.scale > 0 \? vv\.scale : 1;\s*const isPinchZoomed = scale > 1\.05;/,
+    "handleMobileViewportResize must check visualViewport.scale so manual pinch zoom never collapses --mobile-vh"
+  );
+
+  // 5. app.css covers unattributed inputs, Cluster Console mobile heights, and foldable mobile-mode 16px inputs
+  assert.ok(cssSrc.includes("input:not([type]),"), "app.css must enforce 16px on inputs without an explicit type attribute");
+  assert.ok(cssSrc.includes("#cluster-console-modal .ai-field-input,"), "app.css must override fixed desktop height on Cluster Console inputs on mobile");
+  assert.ok(cssSrc.includes("body.mobile-mode .dbv-sql-input,"), "app.css must extend 16px input guard to foldable body.mobile-mode viewports");
+  for (const blockedSelector of [/^html,\s*body\s*\{([^}]*)\}/m, /^\.workbench\s*\{([^}]*)\}/m, /^\.preview-stage\s*\{([^}]*)\}/m]) {
+    const m = blockedSelector.exec(cssSrc);
+    if (m) {
+      assert.equal(/touch-action\s*:\s*none/i.test(m[1]), false, "Root layout containers must NEVER set touch-action none");
+    }
+  }
+
+  // 6. share_viewer.js clipboard fallback textarea uses 16px font-size
+  assert.ok(shareViewerSrc.includes('ta.style.fontSize = "16px";'), "share_viewer.js clipboard fallback textarea must set 16px font size");
+
+  // 7. Zero XSS sinks and zero banned punctuation in modified files
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
+  for (const [label, src] of [
+    ["sw.js", swSrc],
+    ["app.js", appSrc],
+    ["share_viewer.js", shareViewerSrc],
+    ["home_live.ex", homeLiveSrc],
+  ]) {
+    assert.equal(forbiddenSink.test(src), false, `${label} must contain zero XSS sinks`);
+  }
+  assert.equal(/[—–·：]/.test(homeLiveSrc), false, "home_live.ex must contain zero banned punctuation");
+  assert.equal(/[—–·：]/.test(rootHeexSrc), false, "root.html.heex must contain zero banned punctuation");
+});
+
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);
 if (failed > 0) process.exit(1);

@@ -1376,6 +1376,9 @@ function resolveTarget(url, event) {
   return null;
 }
 
+const PREVIEW_MOBILE_INPUT_GUARD_STYLE =
+  '<style id="phx-mobile-input-guard">@media (hover: none) and (pointer: coarse) { :is(input:not([type="checkbox" i], [type="radio" i], [type="range" i], [type="button" i], [type="submit" i], [type="reset" i], [type="file" i], [type="color" i], [type="hidden" i], [type="image" i]), textarea, select):not(.text-lg, .text-xl, .text-2xl, .text-3xl, .text-4xl, .text-5xl, .text-6xl) { font-size: max(16px, 1em); } }</style>';
+
 function injectWsShim(html, port, debuggerToken = null) {
   const dbgAttr =
     port === 4007 && typeof debuggerToken === "string" && SAFE_TOKEN_RE.test(debuggerToken)
@@ -1385,10 +1388,19 @@ function injectWsShim(html, port, debuggerToken = null) {
   if (port === 4007) {
     tag += `\n<script src="/ld_bridge.js"${dbgAttr}></script>`;
   }
+  const needsMobileInputGuard = !html.includes('id="phx-mobile-input-guard"');
   if (/<head(?:\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${tag}`);
+    let out = html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}\n${tag}`);
+    if (needsMobileInputGuard) {
+      if (/<\/head>/i.test(out)) {
+        out = out.replace(/<\/head>/i, (m) => `${PREVIEW_MOBILE_INPUT_GUARD_STYLE}\n${m}`);
+      } else {
+        out = out.replace(tag, () => `${tag}\n${PREVIEW_MOBILE_INPUT_GUARD_STYLE}`);
+      }
+    }
+    return out;
   }
-  return tag + "\n" + html;
+  return (needsMobileInputGuard ? `${tag}\n${PREVIEW_MOBILE_INPUT_GUARD_STYLE}\n` : `${tag}\n`) + html;
 }
 
 async function proxyToGuest(event, target) {

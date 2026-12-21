@@ -2058,6 +2058,7 @@ function bootShareViewerPage() {
         ta.setAttribute("readonly", "");
         ta.style.position = "fixed";
         ta.style.opacity = "0";
+        ta.style.fontSize = "16px";
         document.body.appendChild(ta);
         ta.select();
         copied = document.execCommand("copy");

@@ -879,3 +879,61 @@ test("CLAUDE-5/7 & MEDIUM-3 share_viewer.js supports host-offline backoff recove
   assert.equal(client.getState().state, "error");
   assert.equal(livePc.closed, true);
 });
+
+test("share.html keeps manual pinch zoom enabled and sw.js injects touch-only 16px input guard into shared preview HTML", async () => {
+  const shareHtmlPath = path.resolve(__dirname, "../../../public/share.html");
+  const swPath = path.resolve(__dirname, "../../../public/sw.js");
+  const shareHtml = fs.readFileSync(shareHtmlPath, "utf8");
+  const swSource = fs.readFileSync(swPath, "utf8");
+
+  assert.match(shareHtml, /<meta\s+name="viewport"\s+content="width=device-width,\s*initial-scale=1\.0"\s*\/>/i);
+  assert.equal(/maximum-scale\s*=\s*1|user-scalable\s*=\s*(?:no|0)/i.test(shareHtml), false);
+
+  const listeners = new Map();
+  const sandbox = {
+    self: {
+      location: { origin: "https://live-staging.phx.page" },
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      skipWaiting() {},
+      clients: {
+        claim: async () => {},
+        matchAll: async () => [],
+        get: async () => null,
+      },
+    },
+    URL,
+    URLSearchParams,
+    Headers,
+    Response,
+    Request,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    MessageChannel,
+    Map,
+    Set,
+    console,
+    setTimeout,
+    clearTimeout,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(swSource, sandbox, { filename: "sw.js" });
+
+  const patched = sandbox.injectWsShim(
+    '<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1" /><script src="/assets/tailwind.js"></script></head><body><input type="text" class="text-sm" placeholder="Add a task..."></body></html>',
+    4000
+  );
+  assert.ok(patched.includes('<script src="/ws_shim.js" data-target-port="4000"></script>'));
+  assert.ok(patched.includes('<style id="phx-mobile-input-guard">'));
+  assert.ok(patched.includes("@media (hover: none) and (pointer: coarse)"));
+  assert.ok(patched.includes("font-size: max(16px, 1em);"));
+  assert.ok(patched.indexOf('<style id="phx-mobile-input-guard">') < patched.indexOf("</head>"));
+  assert.equal(/maximum-scale\s*=\s*1|user-scalable\s*=\s*(?:no|0)/i.test(patched), false);
+
+  // Guard is idempotent and never duplicates style block
+  const patchedTwice = sandbox.injectWsShim(patched, 4000);
+  assert.equal((patchedTwice.match(/id="phx-mobile-input-guard"/g) || []).length, 1);
+});

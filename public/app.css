@@ -8690,17 +8690,23 @@ body.mobile-mode .p2p-knock-toast {
   .cc-canary-input,
   .cc-textarea,
   .tree-inline-input,
+  input:not([type]),
   input[type="text"],
   input[type="url"],
   input[type="search"],
   input[type="password"],
   input[type="number"],
+  input[type="email"],
+  input[type="tel"],
   textarea,
   select {
     font-size: 16px;
   }
 
   .ai-field-input,
+  #cluster-console-modal .ai-field-input,
+  #cluster-console-modal .p2p-url-input,
+  #cluster-console-modal .cc-canary-input,
   .modal-input,
   .cdd-custom-input,
   .env-input,
@@ -8719,4 +8725,51 @@ body.mobile-mode .p2p-knock-toast {
     padding: 8px 12px;
     line-height: 1.45;
   }
+}
+
+body.mobile-mode .dbv-sql-input,
+body.mobile-mode .dbv-sql-highlight {
+  font-size: 16px;
+  line-height: 1.45;
+}
+
+body.mobile-mode #agent-prompt,
+body.mobile-mode .ai-field-input,
+body.mobile-mode #cluster-console-modal .ai-field-input,
+body.mobile-mode #cluster-console-modal .p2p-url-input,
+body.mobile-mode #cluster-console-modal .cc-canary-input,
+body.mobile-mode .modal-input,
+body.mobile-mode .cdd-custom-input,
+body.mobile-mode .env-input,
+body.mobile-mode .hex-search-input,
+body.mobile-mode .cc-canary-input,
+body.mobile-mode .cc-textarea,
+body.mobile-mode .tree-inline-input,
+body.mobile-mode input:not([type]),
+body.mobile-mode input[type="text"],
+body.mobile-mode input[type="url"],
+body.mobile-mode input[type="search"],
+body.mobile-mode input[type="password"],
+body.mobile-mode input[type="number"],
+body.mobile-mode input[type="email"],
+body.mobile-mode input[type="tel"],
+body.mobile-mode textarea,
+body.mobile-mode select {
+  font-size: 16px;
+}
+
+body.mobile-mode .ai-field-input,
+body.mobile-mode #cluster-console-modal .ai-field-input,
+body.mobile-mode #cluster-console-modal .p2p-url-input,
+body.mobile-mode #cluster-console-modal .cc-canary-input,
+body.mobile-mode .modal-input,
+body.mobile-mode .cdd-custom-input,
+body.mobile-mode .env-input,
+body.mobile-mode .hex-search-input,
+body.mobile-mode .cc-canary-input,
+body.mobile-mode .tree-inline-input {
+  min-height: 40px;
+  height: auto;
+  padding: 8px 12px;
+  line-height: 1.4;
 }
