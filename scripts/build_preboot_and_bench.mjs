@@ -215,6 +215,7 @@ const PRESETS = [
   { key: "4c-1g", cpus: 4, memoryMiB: 1024, shm: true, label: "4 vCPU, 1 GiB (Default)" },
   { key: "8c-2g", cpus: 8, memoryMiB: 2048, shm: true, label: "8 vCPU, 2 GiB (Power)" },
 ];
+const SMP_CMDLINE = "console=hvc0 rdinit=/init kw_fork_local=0 kw.smp=boot";
 
 const results = {};
 const manifestPresets = {};
@@ -245,6 +246,7 @@ try {
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
       shm: preset.shm,
+      ...(preset.cpus > 1 ? { cmdline: SMP_CMDLINE } : {}),
     });
 
     // Dynamically inspect /dev/wd* to verify exact /dev/wdd, /dev/wde (CDP), /dev/wdf (Postgres) mapping
@@ -400,6 +402,7 @@ try {
         grep -q "http://127.0.0.1:4098/debian" /etc/apt/sources.list
         [ -f /etc/profile.d/phx_page.sh ]
         if ps -eo comm= | grep -q '^python'; then echo "ERROR: unexpected python process running!" >&2; exit 1; fi
+        ${preset.cpus > 1 ? 'grep -q "kw_fork_local=0" /proc/cmdline && grep -q "kw.smp=boot" /proc/cmdline && [ "$(cat /sys/module/kernel/parameters/kw_fork_local)" = "0" ]' : "true"}
         echo "PRE_SNAP_INVARIANTS_OK"
         `,
       ],
@@ -553,6 +556,15 @@ try {
     const memAfter = await vm2.exec("sh", ["-c", "free -m | awk 'NR==2{print $3\"/\"$2\" MiB (avail \"$7\" MiB)\"}'"], { user: "root" });
     const rssAfter = await vm2.exec("sh", ["-c", "ps -o rss=,vsz=,comm= -C beam.smp | head -n 1"], { user: "root" });
     const relayRssAfter = await vm2.exec("sh", ["-c", "ps -o rss=,vsz=,comm= -C llm-vsock-relay | head -n 1"], { user: "root" });
+    const cmdlineAfter = await vm2.exec(
+      "sh",
+      ["-c", 'printf "%s|kw_fork_local=%s" "$(cat /proc/cmdline)" "$(cat /sys/module/kernel/parameters/kw_fork_local 2>/dev/null || echo up)"'],
+      { user: "root" }
+    );
+    const restoredCmdline = (cmdlineAfter.stdout || "").trim();
+    if (preset.cpus > 1 && (!restoredCmdline.includes("kw_fork_local=0") || !restoredCmdline.includes("kw.smp=boot") || !restoredCmdline.endsWith("|kw_fork_local=0"))) {
+      throw new Error(`[${preset.key}] Restored SMP cmdline/kw_fork_local mismatch: ${restoredCmdline}`);
+    }
 
     vm2.stop();
 
@@ -589,6 +601,7 @@ try {
       memUsed: memAfter.stdout.trim(),
       beamRssKiB: rssAfter.stdout.trim(),
       relayRssKiB: relayRssAfter.stdout.trim(),
+      cmdline: restoredCmdline,
     };
 
     manifestPresets[preset.key] = {

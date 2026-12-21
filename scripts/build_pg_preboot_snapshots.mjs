@@ -255,6 +255,7 @@ const PRESETS = [
   { key: "4c-1g", cpus: 4, memoryMiB: 1024, shm: true, label: "4 vCPU, 1 GiB (PG 17)" },
   { key: "8c-2g", cpus: 8, memoryMiB: 2048, shm: true, label: "8 vCPU, 2 GiB (PG 17)" },
 ];
+const SMP_CMDLINE = "console=hvc0 rdinit=/init kw_fork_local=0 kw.smp=boot";
 
 const pgResults = {};
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-pg-snap-"));
@@ -281,6 +282,7 @@ try {
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
       shm: preset.shm,
+      ...(preset.cpus > 1 ? { cmdline: SMP_CMDLINE } : {}),
     });
 
     // Verify /dev/wdd (8 GiB data), /dev/wde (CDP), /dev/wdf (Postgres) mapping
@@ -508,6 +510,7 @@ try {
         [ "$(pgrep -xc llm-vsock-relay)" -eq 2 ]
         [ -s /tmp/phx_supervisor.pid ] && kill -0 "$(cat /tmp/phx_supervisor.pid)"
         [ -s /tmp/phx_server.pid ] && kill -0 "$(cat /tmp/phx_server.pid)"
+        ${preset.cpus > 1 ? 'grep -q "kw_fork_local=0" /proc/cmdline && grep -q "kw.smp=boot" /proc/cmdline && [ "$(cat /sys/module/kernel/parameters/kw_fork_local)" = "0" ]' : "true"}
         echo "PG_PRE_SNAP_INVARIANTS_OK"
         `,
       ],
@@ -671,6 +674,15 @@ titles = Enum.map(Demo.Tasks.list_tasks(), & &1.title)
       throw new Error(`[pg-${preset.key}] HTTP :4000 did not render PG task after hot resume`);
     }
     const restoredTracer = await waitForLiveDebuggerTracerReady(vm2, { callTimeoutMs: 3000, overallTimeoutMs: 5000 });
+    const cmdlineAfter = await vm2.exec(
+      "sh",
+      ["-c", 'printf "%s|kw_fork_local=%s" "$(cat /proc/cmdline)" "$(cat /sys/module/kernel/parameters/kw_fork_local 2>/dev/null || echo up)"'],
+      { user: "root" }
+    );
+    const restoredCmdline = (cmdlineAfter.stdout || "").trim();
+    if (preset.cpus > 1 && (!restoredCmdline.includes("kw_fork_local=0") || !restoredCmdline.includes("kw.smp=boot") || !restoredCmdline.endsWith("|kw_fork_local=0"))) {
+      throw new Error(`[pg-${preset.key}] Restored SMP cmdline/kw_fork_local mismatch: ${restoredCmdline}`);
+    }
     vm2.stop();
 
     console.log(
@@ -689,6 +701,7 @@ titles = Enum.map(Demo.Tasks.list_tasks(), & &1.title)
       http4000Ms: r4000.ms,
       http4007Ms: r4007.ms,
       tracerMs: restoredTracer.ms,
+      cmdline: restoredCmdline,
     };
 
     if (!manifest.presets[preset.key]) {

@@ -39,7 +39,7 @@ const DIST_DIR = path.join(POC_DIR, "dist");
 const UNKERNEL_NODE =
   process.env.UNKERNEL_NODE || path.join(process.env.UNKERNEL_DIR || path.resolve(POC_DIR, "../unkernel"), "dist/node.mjs");
 const GiB = 1024 * 1024 * 1024;
-const DATA_GIB = 4;
+const DATA_GIB = 8;
 
 const {
   createKernel,
@@ -67,6 +67,7 @@ const debPath = path.join(DISTRO_DIR, "debian.erofs");
 const rtPath = path.join(DISTRO_DIR, "livemd-runtime.erofs");
 const phxPath = path.join(DIST_DIR, "phx-poc.erofs");
 const cdpPath = path.join(DIST_DIR, "cdp-headless.erofs");
+const pgPath = path.join(DIST_DIR, "postgres.erofs");
 const cdpDevice = manifest.images?.cdpHeadless?.device || "/dev/wde";
 
 function sha256Buf(buf) {
@@ -89,8 +90,10 @@ function sha256File(filePath) {
 }
 
 function verifyManifestLeanAndKernels() {
-  if (manifestBytes >= 1843) {
-    throw new Error(`dist/manifest.json is ${manifestBytes} bytes (expected < 1843 bytes / 1.8 KiB)`);
+  const hasPgPresets = Object.values(manifest.presets || {}).some((p) => Boolean(p?.postgres));
+  const maxManifestBytes = hasPgPresets ? 3072 : 1843;
+  if (manifestBytes >= maxManifestBytes) {
+    throw new Error(`dist/manifest.json is ${manifestBytes} bytes (expected < ${maxManifestBytes} bytes)`);
   }
   if ("benchmark" in manifest) {
     throw new Error("dist/manifest.json must omit the bloated benchmark block (write to dist/bench-last.json)");
@@ -100,6 +103,7 @@ function verifyManifestLeanAndKernels() {
     livemdRuntime: rtPath,
     phxPoc: phxPath,
     cdpHeadless: cdpPath,
+    ...(manifest.images?.postgres ? { postgres: pgPath } : {}),
   };
   for (const [key, filePath] of Object.entries(imagePaths)) {
     const img = manifest.images?.[key];
@@ -133,7 +137,7 @@ function verifyManifestLeanAndKernels() {
     }
   }
   console.log(
-    `[manifest] Lean + N3 metadata check PASS: ${manifestBytes} bytes (< 1843), debian.identity="${debIdent}", kernels=${JSON.stringify(kernelCheck)}`
+    `[manifest] Lean + N3 metadata check PASS: ${manifestBytes} bytes (< ${maxManifestBytes}), debian.identity="${debIdent}", kernels=${JSON.stringify(kernelCheck)}`
   );
   return {
     manifestBytes,
@@ -162,6 +166,7 @@ async function startInstrumentedHttpServer() {
     ["/distros/livemd-runtime.erofs", rtPath],
     ["/dist/phx-poc.erofs", phxPath],
     ["/dist/cdp-headless.erofs", cdpPath],
+    ...(fs.existsSync(pgPath) ? [["/dist/postgres.erofs", pgPath]] : []),
   ]);
   const stats = new Map();
   const bump = (key, bytes, extra = {}) => {
@@ -284,6 +289,7 @@ async function startInstrumentedHttpServer() {
     livemdRuntime: { ...getStat("/distros/livemd-runtime.erofs") },
     phxPoc: { ...getStat("/dist/phx-poc.erofs") },
     cdpHeadless: { ...getStat("/dist/cdp-headless.erofs") },
+    postgres: { ...getStat("/dist/postgres.erofs") },
     snap4c1g: { ...getStat("/dist/phx-preboot-4c-1g.kwsnap") },
   });
   const resetStats = () => stats.clear();
@@ -1119,6 +1125,18 @@ async function restorePreset(
         sha256: imgs.cdpHeadless.sha256,
         lazyOpen: true,
       },
+      ...(imgs.postgres
+        ? [
+            {
+              kind: "http",
+              url: `${httpSrv.baseUrl}${imgs.postgres.url}`,
+              readOnly: true,
+              size: imgs.postgres.bytes,
+              sha256: imgs.postgres.sha256,
+              lazyOpen: true,
+            },
+          ]
+        : []),
     ];
     restoreSpec = {
       kind: "url",
@@ -1140,6 +1158,9 @@ async function restorePreset(
       { kind: "file", path: phxPath, readOnly: true, sha256: manifest.images.phxPoc.sha256 },
       { kind: "file", path: slot },
       { kind: "file", path: cdpPath, readOnly: true, sha256: manifest.images.cdpHeadless.sha256 },
+      ...(manifest.images?.postgres
+        ? [{ kind: "file", path: pgPath, readOnly: true, sha256: manifest.images.postgres.sha256 }]
+        : []),
     ];
     // Direct Wave 2 streaming restore from raw KWSNAP3 bytes (0 second full-RAM buffer!)
     restoreSpec = rawView;
