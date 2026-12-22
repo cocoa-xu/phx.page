@@ -38,14 +38,13 @@ import { getEffectiveNodeVariant, createRouteSelector } from "./route_selector.j
 export * from "./jcs_and_ids.js";
 export { getEffectiveNodeVariant };
 
-export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null, defaults = {} }) {
+export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null }) {
   const derivers = createCoreDerivers({ sha512 });
-  const verifiers = createPayloadVerifiers({ ml_dsa87, sha512, derivers, defaults });
+  const verifiers = createPayloadVerifiers({ ml_dsa87, sha512, derivers });
   const router = createRouteSelector({
     sha512,
     sha512Hex: derivers.sha512Hex,
     randomBytes,
-    defaults,
   });
 
   return {

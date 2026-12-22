@@ -95,9 +95,10 @@ test("verify_core golden parity across browser cluster_crypto.js and worker clus
   assert.equal(browserCrypto.verifyRoutingPolicy(nullSlotsPolicy, { expectedClusterId: root.clusterId }).ok, false);
   assert.equal(workerVerify.verifyRoutingPolicy(nullSlotsPolicy, { expectedClusterId: root.clusterId }).ok, false);
 
-  // 3c. selectRouteTarget default capacity (browser cap=10 vs worker uncapped default)
+  // 3c. selectRouteTarget enforces unified default capacity=10 and supports Infinity uncapped override
   const busyNodes = [{ nodeId: node.nodeId, role: "web", variant: "blue", healthy: true, viewerCount: 15 }];
   assert.equal(browserCrypto.selectRouteTarget(validPolicy, busyNodes), null);
-  assert.equal(workerVerify.selectRouteTarget(validPolicy, busyNodes)?.nodeId, node.nodeId);
-  assert.equal(workerVerify.selectRouteTarget(validPolicy, busyNodes, { maxViewersPerNode: 10 }), null);
+  assert.equal(workerVerify.selectRouteTarget(validPolicy, busyNodes), null);
+  assert.equal(browserCrypto.selectRouteTarget(validPolicy, busyNodes, { maxViewersPerNode: Infinity })?.nodeId, node.nodeId);
+  assert.equal(workerVerify.selectRouteTarget(validPolicy, busyNodes, { maxViewersPerNode: Infinity })?.nodeId, node.nodeId);
 });

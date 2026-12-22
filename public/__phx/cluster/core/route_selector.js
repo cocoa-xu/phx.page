@@ -1,6 +1,4 @@
 // Deterministic cluster traffic router shared by browser and Signal Worker.
-// Accepts explicit per-call-site defaults so mechanical extraction preserves
-// 100% existing behavior until Wave 2B reconciles drifts in separate commits.
 import {
   utf8Enc,
   isPlainObject,
@@ -8,6 +6,8 @@ import {
   isValidActiveVariantOrTag,
   bytesToHex,
 } from "./jcs_and_ids.js";
+
+export const DEFAULT_MAX_VIEWERS_PER_NODE = 10;
 
 export function getEffectiveNodeVariant(node, policy) {
   const p = isPlainObject(policy?.payload) ? policy.payload : policy;
@@ -22,12 +22,7 @@ export function getEffectiveNodeVariant(node, policy) {
     : "primary";
 }
 
-export function createRouteSelector({ sha512, sha512Hex, randomBytes = null, defaults = {} }) {
-  const defaultMaxViewersPerNode =
-    defaults.defaultMaxViewersPerNode !== undefined ? defaults.defaultMaxViewersPerNode : null;
-  const fallbackToDefaultCap = Boolean(defaults.fallbackToDefaultCap);
-  const nonStickyBucketMode = defaults.nonStickyBucketMode || "sha512-ephemeral";
-
+export function createRouteSelector({ sha512, sha512Hex, randomBytes = null }) {
   function generateEphemeralSeedHex() {
     if (typeof randomBytes === "function") {
       return bytesToHex(randomBytes(16));
@@ -93,7 +88,7 @@ export function createRouteSelector({ sha512, sha512Hex, randomBytes = null, def
     {
       viewerSeedHex = "",
       requestedVariant = null,
-      maxViewersPerNode = defaultMaxViewersPerNode,
+      maxViewersPerNode = DEFAULT_MAX_VIEWERS_PER_NODE,
       randomFn = null,
     } = {}
   ) {
@@ -101,18 +96,13 @@ export function createRouteSelector({ sha512, sha512Hex, randomBytes = null, def
       return null;
     }
 
-    let enforceCap = false;
-    let cap = null;
-    if (fallbackToDefaultCap) {
-      cap =
-        Number.isFinite(maxViewersPerNode) && maxViewersPerNode > 0
+    const cap =
+      maxViewersPerNode === Infinity
+        ? Infinity
+        : Number.isFinite(maxViewersPerNode) && maxViewersPerNode > 0
           ? maxViewersPerNode
-          : defaultMaxViewersPerNode;
-      enforceCap = Number.isFinite(cap) && cap > 0;
-    } else if (Number.isInteger(maxViewersPerNode) && maxViewersPerNode > 0) {
-      cap = maxViewersPerNode;
-      enforceCap = true;
-    }
+          : DEFAULT_MAX_VIEWERS_PER_NODE;
+    const enforceCap = Number.isFinite(cap) && cap > 0;
 
     const candidates = [];
     for (const n of healthyWebNodes) {
@@ -189,13 +179,13 @@ export function createRouteSelector({ sha512, sha512Hex, randomBytes = null, def
 
       if (totalHealthyWeight > 0) {
         let bucket;
-        if (isSticky || nonStickyBucketMode === "sha512-ephemeral") {
+        if (!isSticky && typeof randomFn === "function") {
+          bucket = pickRandomBucket100(randomFn);
+        } else {
           const clusterPart = typeof p.clusterId === "string" ? p.clusterId : "";
           const digest = sha512(utf8Enc.encode(`${clusterPart}${seedStr}`));
           const dv = new DataView(digest.buffer, digest.byteOffset, digest.byteLength);
           bucket = dv.getUint32(0, false) % 100;
-        } else {
-          bucket = pickRandomBucket100(randomFn);
         }
         const scaled = bucket * totalHealthyWeight;
         let cumulative = 0;

@@ -121,11 +121,6 @@ const browserVerifier = createClusterVerifier({
   ml_dsa87,
   sha512,
   randomBytes,
-  defaults: {
-    defaultMaxViewersPerNode: DEFAULT_MAX_VIEWERS_PER_NODE,
-    fallbackToDefaultCap: true,
-    nonStickyBucketMode: "random",
-  },
 });
 
 export const {

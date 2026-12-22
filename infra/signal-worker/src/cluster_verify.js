@@ -9,11 +9,6 @@ import { createClusterVerifier } from "../../../public/__phx/cluster/core/verify
 const workerVerifier = createClusterVerifier({
   ml_dsa87,
   sha512,
-  defaults: {
-    defaultMaxViewersPerNode: null,
-    fallbackToDefaultCap: false,
-    nonStickyBucketMode: "sha512-ephemeral",
-  },
 });
 
 export const {
