@@ -734,6 +734,7 @@ for tpl in blank-sqlite blank-postgres; do
   cp -a /workspace/app/lib/demo_web/router.ex "$TDIR/lib/demo_web/router.ex"
   cp -a /workspace/app/lib/demo_web/controllers/. "$TDIR/lib/demo_web/controllers/"
   cp -a /workspace/app/lib/demo_web/components/layouts.ex "$TDIR/lib/demo_web/components/layouts.ex"
+  cp -a /workspace/app/lib/demo_web/components/task_components.ex "$TDIR/lib/demo_web/components/task_components.ex"
   cp -a /workspace/app/lib/demo_web/components/layouts/app.html.heex "$TDIR/lib/demo_web/components/layouts/app.html.heex"
   cp -a /workspace/app/priv/static/assets "$TDIR/priv/static/assets"
   printf '%s' '${b64(TPL_APPLICATION_EX)}' | base64 -d > "$TDIR/lib/demo/application.ex"

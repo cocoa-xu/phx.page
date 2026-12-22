@@ -325,6 +325,7 @@ export function createProjectTemplateApplier(ctx) {
               lib/demo_web/controllers/error_html.ex \
               lib/demo_web/controllers/error_json.ex \
               lib/demo_web/components/layouts.ex \
+              lib/demo_web/components/task_components.ex \
               lib/demo_web/components/layouts/app.html.heex; do
               if [ -f "/opt/phx/app/$_core" ] && [ ! -L "/opt/phx/app/$_core" ]; then
                 mkdir -p "$_keep_tmp/$(dirname "$_core")"
