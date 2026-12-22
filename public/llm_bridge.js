@@ -19,6 +19,17 @@
 //     when the guest disconnects.
 // ============================================================================
 
+import { concatBytes, concatUint8Arrays as concatList } from "./__phx/shared/bytes.js";
+import { decodePathConvergent } from "./__phx/shared/path_decode.js";
+import {
+  CRLF,
+  CRLF2,
+  ZERO_CHUNK,
+  latin1Enc,
+  latin1Dec,
+  StreamBuffer,
+} from "./__phx/shared/http1_wire.js";
+
 const nativeFetch = globalThis.fetch.bind(globalThis);
 
 export const LLM_BRIDGE_PORT = 4099;
@@ -1193,71 +1204,7 @@ const MAX_TRAILER_LINES = 64;
 const MAX_TRAILER_BYTES = 16384;
 
 const utf8Enc = new TextEncoder();
-
-const latin1Enc = (s) => {
-  if (typeof s !== "string") {
-    throw new TypeError("latin1Enc expects a string");
-  }
-  const b = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c > 0xff) {
-      throw new Error(
-        `Invalid non-Latin1 code unit U+${c.toString(16).toUpperCase().padStart(4, "0")} in HTTP wire data`
-      );
-    }
-    b[i] = c;
-  }
-  return b;
-};
-
-const latin1Dec = (b) => {
-  let out = "";
-  for (let i = 0; i < b.length; i += 8192) {
-    out += String.fromCharCode(...b.subarray(i, i + 8192));
-  }
-  return out;
-};
-
-function concatBytes(a, b) {
-  if (!a.length) return b;
-  if (!b.length) return a;
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
-}
-
-function concatList(chunks) {
-  if (chunks.length === 0) return new Uint8Array(0);
-  if (chunks.length === 1) return chunks[0];
-  let total = 0;
-  for (const c of chunks) total += c.byteLength;
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
-}
-
-function indexOfBytes(haystack, needle, startOffset = 0, haystackLen = haystack.length) {
-  const start = Math.max(0, startOffset);
-  const limit = haystackLen - needle.length;
-  outer: for (let i = start; i <= limit; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[i + j] !== needle[j]) continue outer;
-    }
-    return i;
-  }
-  return -1;
-}
-
-const CRLF = new Uint8Array([13, 10]);
-const CRLF2 = new Uint8Array([13, 10, 13, 10]);
 const CONTINUE_100 = latin1Enc("HTTP/1.1 100 Continue\r\n\r\n");
-const ZERO_CHUNK = latin1Enc("0\r\n\r\n");
 
 const STATUS_TEXT = {
   100: "Continue",
@@ -1387,180 +1334,20 @@ const STRIP_RESPONSE_HEADERS = new Set([
   "upgrade",
 ]);
 
-class StreamBuffer {
-  constructor(reader) {
-    this.reader = reader;
-    this.buf = new Uint8Array(0);
-    this.eof = false;
-  }
-
-  _compactBuf() {
-    if (this.buf.byteLength === 0) {
-      this.buf = new Uint8Array(0);
-    } else if (
-      this.buf.buffer.byteLength > 65536 &&
-      this.buf.byteLength < this.buf.buffer.byteLength / 4
-    ) {
-      this.buf = this.buf.slice();
-    }
-  }
-
-  async readUntil(markerBytes, maxBytes = MAX_HEADER_BYTES) {
-    // Fast path: check already-buffered bytes first
-    if (this.buf.byteLength > 0) {
-      const idx = indexOfBytes(this.buf, markerBytes, 0, this.buf.byteLength);
-      if (idx !== -1) {
-        if (idx > maxBytes) {
-          const err = new Error("HTTP header too large");
-          err.code = "HEADER_TOO_LARGE";
-          throw err;
-        }
-        const chunk = this.buf.slice(0, idx);
-        this.buf = this.buf.subarray(idx + markerBytes.length);
-        this._compactBuf();
-        return chunk;
-      }
-      if (this.buf.byteLength > maxBytes) {
-        const err = new Error("HTTP header too large");
-        err.code = "HEADER_TOO_LARGE";
-        throw err;
-      }
-    }
-    if (this.eof) {
-      if (this.buf.byteLength === 0) return null;
-      const err = new Error("Unexpected EOF while reading HTTP header");
-      err.code = "UNEXPECTED_EOF";
-      throw err;
-    }
-
-    // Growable power-of-two accumulation + incremental scanOffset -> strictly O(N) on 1-byte trickles
-    let cap = Math.max(256, this.buf.byteLength * 2);
-    let arr = new Uint8Array(cap);
-    let len = this.buf.byteLength;
-    if (len > 0) arr.set(this.buf, 0);
-    this.buf = new Uint8Array(0);
-    let scanOffset = Math.max(0, len - (markerBytes.length - 1));
-
-    while (true) {
-      const { value, done } = await this.reader.read();
-      if (done) {
-        this.eof = true;
-        if (len === 0) return null;
-        const err = new Error("Unexpected EOF while reading HTTP header");
-        err.code = "UNEXPECTED_EOF";
-        throw err;
-      }
-      if (!value || !value.byteLength) continue;
-
-      const needed = len + value.byteLength;
-      if (needed > cap) {
-        while (cap < needed) cap *= 2;
-        const next = new Uint8Array(cap);
-        if (len > 0) next.set(arr.subarray(0, len), 0);
-        arr = next;
-      }
-      arr.set(value, len);
-      len = needed;
-
-      const searchLimit = Math.min(len, maxBytes + markerBytes.length);
-      const idx = indexOfBytes(arr, markerBytes, scanOffset, searchLimit);
-      if (idx !== -1) {
-        if (idx > maxBytes) {
-          const err = new Error("HTTP header too large");
-          err.code = "HEADER_TOO_LARGE";
-          throw err;
-        }
-        const chunk = arr.slice(0, idx);
-        const remStart = idx + markerBytes.length;
-        this.buf = remStart < len ? arr.slice(remStart, len) : new Uint8Array(0);
-        return chunk;
-      }
-      if (len > maxBytes) {
-        const err = new Error("HTTP header too large");
-        err.code = "HEADER_TOO_LARGE";
-        throw err;
-      }
-      scanOffset = Math.max(0, len - (markerBytes.length - 1));
-    }
-  }
-
-  async readExact(n) {
-    if (n === 0) return new Uint8Array(0);
-    if (this.buf.byteLength >= n) {
-      const out = this.buf.slice(0, n);
-      this.buf = this.buf.subarray(n);
-      this._compactBuf();
-      return out;
-    }
-
-    const chunks = [];
-    let collected = 0;
-    if (this.buf.byteLength > 0) {
-      chunks.push(this.buf);
-      collected += this.buf.byteLength;
-      this.buf = new Uint8Array(0);
-    }
-
-    while (collected < n && !this.eof) {
-      const { value, done } = await this.reader.read();
-      if (done) {
-        this.eof = true;
-        break;
-      }
-      if (value && value.byteLength > 0) {
-        const needed = n - collected;
-        if (value.byteLength <= needed) {
-          chunks.push(value);
-          collected += value.byteLength;
-        } else {
-          chunks.push(value.subarray(0, needed));
-          collected += needed;
-          this.buf = value.subarray(needed);
-          this._compactBuf();
-        }
-      }
-    }
-
-    if (collected < n) {
-      const err = new Error("Unexpected EOF while reading HTTP body");
-      err.code = "UNEXPECTED_EOF";
-      throw err;
-    }
-
-    return concatList(chunks);
-  }
-}
-
 function hasPathTraversal(rawPath) {
   if (!rawPath || !rawPath.startsWith("/")) return true;
-
   const hasBad = (s) =>
     s.includes("\\") ||
     s.includes("\0") ||
     s.includes("..") ||
     s.split("/").some((seg) => seg === "." || seg === "..");
-
-  if (hasBad(rawPath)) return true;
-
-  // Guard against multi-encoded traversal (up to 4 decode passes; fail-closed if non-converging)
-  let cur = rawPath;
-  let converged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(cur);
-    } catch {
-      return true;
-    }
-    if (hasBad(next)) return true;
-    if (next === cur) {
-      converged = true;
-      break;
-    }
-    cur = next;
-  }
-
-  return !converged;
+  return Boolean(
+    decodePathConvergent(rawPath, hasBad, {
+      onMalformed: true,
+      onUnconverged: true,
+      extraConvergenceProbe: false,
+    })
+  );
 }
 
 function stripKeyQueryParam(rawQuery) {
@@ -1935,7 +1722,7 @@ export function attachLlmProxy(vm, getConfigOrKey, port = LLM_BRIDGE_PORT) {
 
         let rawHead;
         try {
-          rawHead = await sb.readUntil(CRLF2, MAX_HEADER_BYTES);
+          rawHead = await sb.readUntil(CRLF2, MAX_HEADER_BYTES, 0, { eofErrorOnPartial: true });
         } catch (err) {
           if (err?.code === "HEADER_TOO_LARGE") {
             await writeJsonResponse(writer, 431, { error: "Request header fields too large" }).catch(() => {});

@@ -4,6 +4,25 @@
 // Pure ES module compatible with modern browsers and Node.js (>= 18).
 // Hardcodes port 4000 (port is intentionally NOT part of the wire protocol).
 
+import {
+  toUint8Array,
+  concatUint8Arrays,
+  bytesToBase64Url,
+  base64UrlToBytes as _base64UrlToBytes,
+  bytesToHex,
+  hexToBytesOrNull as hexToBytes,
+  constantTimeEqualBytes as constantTimeEqual,
+} from "./__phx/shared/bytes.js";
+
+export {
+  toUint8Array,
+  concatUint8Arrays,
+  bytesToBase64Url,
+  bytesToHex,
+  hexToBytes,
+  constantTimeEqual,
+};
+
 export const SHARE_TARGET_PORT = 4000;
 
 // Universal SCTP safe message ceiling across Chrome, Firefox, and Safari.
@@ -81,74 +100,11 @@ const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
 
 // ----------------------------------------------------------------------------
-// Encoding & Byte Utilities
+// Encoding & Byte Utilities (canonical implementations in __phx/shared/bytes.js)
 // ----------------------------------------------------------------------------
 
-export function toUint8Array(data) {
-  if (data instanceof Uint8Array) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  }
-  throw new TypeError("Expected Uint8Array, ArrayBuffer, or ArrayBufferView");
-}
-
-export function concatUint8Arrays(chunks, totalLength = null) {
-  if (!chunks.length) return new Uint8Array(0);
-  if (chunks.length === 1) return chunks[0];
-  let len = totalLength;
-  if (len == null) {
-    len = 0;
-    for (const c of chunks) len += c.byteLength;
-  }
-  const out = new Uint8Array(len);
-  let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.byteLength;
-  }
-  return out;
-}
-
-export function bytesToBase64Url(bytes) {
-  const arr = toUint8Array(bytes);
-  let bin = "";
-  for (let i = 0; i < arr.length; i += 8192) {
-    bin += String.fromCharCode(...arr.subarray(i, i + 8192));
-  }
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
 export function base64UrlToBytes(str) {
-  if (typeof str !== "string" || !/^[A-Za-z0-9_-]+$/.test(str)) {
-    throw new Error("Invalid base64url string");
-  }
-  let b64 = str.replace(/-/g, "+").replace(/_/g, "/");
-  while (b64.length % 4 !== 0) b64 += "=";
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-
-export function bytesToHex(bytes) {
-  const arr = toUint8Array(bytes);
-  let out = "";
-  for (let i = 0; i < arr.length; i++) {
-    out += arr[i].toString(16).padStart(2, "0");
-  }
-  return out;
-}
-
-export function hexToBytes(hex) {
-  if (typeof hex !== "string" || hex.length % 2 !== 0 || !/^[0-9a-fA-F]*$/.test(hex)) {
-    return null;
-  }
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
+  return _base64UrlToBytes(str, { strictCanonical: false, allowEmpty: false });
 }
 
 export function randomHex(byteLen = 32) {
@@ -170,18 +126,6 @@ export function generateRoomCredentials() {
     roomId: bytesToBase64Url(roomBytes),
     secret: bytesToBase64Url(secretBytes),
   };
-}
-
-export function constantTimeEqual(a, b) {
-  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
-  let diff = a.length ^ b.length;
-  const maxLen = Math.max(a.length, b.length);
-  for (let i = 0; i < maxLen; i++) {
-    const av = i < a.length ? a[i] : 0;
-    const bv = i < b.length ? b[i] : 0;
-    diff |= av ^ bv;
-  }
-  return diff === 0;
 }
 
 export function normalizeDtlsFingerprint(fp) {

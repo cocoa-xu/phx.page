@@ -5106,8 +5106,13 @@ await test("Round 9 MEDIUM-1/2/4 & LOW-2: SW Referer tags navigations, LSP/CDP u
 
   const llmSrc = fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8");
   const hptIdx = llmSrc.indexOf("function hasPathTraversal(");
-  const hptSlice = llmSrc.slice(hptIdx, hptIdx + 950);
-  assert.ok(hptSlice.includes("let converged = false;") && hptSlice.includes("return !converged;"), "llm_bridge hasPathTraversal must fail closed on 5+x non-converging percent-encoding");
+  const hptSlice = llmSrc.slice(hptIdx, hptIdx + 450);
+  assert.ok(
+    hptSlice.includes("decodePathConvergent(") &&
+      hptSlice.includes("onUnconverged: true") &&
+      hptSlice.includes("extraConvergenceProbe: false"),
+    "llm_bridge hasPathTraversal must fail closed on 5+x non-converging percent-encoding via decodePathConvergent"
+  );
 });
 
 await test("Round 9 MEDIUM-3: failed resetDatabase and applyTemplate on a deleted PostgreSQL DB drop the temporary DB during rollback", async () => {

@@ -34,6 +34,7 @@ import {
   generateNodeIdentity,
   signNodeCertificate,
   sha512Hex,
+  computeClusterViewerKnockHash,
   verifyNodeCertificate,
   verifyRoutingPolicy,
   verifyRevocationList,
@@ -398,9 +399,11 @@ function viewerKeyMatchesPolicy(clusterId, viewerKey, viewerKeyPolicy) {
   if (typeof clusterId !== "string" || typeof viewerKey !== "string" || !viewerKey) return false;
   const expectedHash = viewerKeyPolicy?.payload?.viewerKnockHash;
   if (typeof expectedHash !== "string" || !SHA512_HEX_RE.test(expectedHash)) return false;
-  const token = sha512Hex(`phx-cluster-knock-token-v1:${clusterId}:${viewerKey}`);
-  const computed = sha512Hex(`phx-cluster-knock-hash-v1:${token}`);
-  return computed === expectedHash;
+  try {
+    return computeClusterViewerKnockHash(clusterId, viewerKey) === expectedHash;
+  } catch {
+    return false;
+  }
 }
 
 function validateClusterRecord(record, { verifyCrypto = false } = {}) {

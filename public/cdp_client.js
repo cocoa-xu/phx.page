@@ -12,7 +12,8 @@
 //   - On disable: kills chromium processes & reclaims 100% (~185 MiB) RAM.
 // ============================================================================
 
-import { openGuestWebSocket } from "/bridge.js";
+import { openGuestWebSocket } from "./bridge.js";
+import { decodePathConvergent } from "./__phx/shared/path_decode.js";
 
 const ALLOWED_CDP_PORTS = new Set(["4000", "4007"]);
 const MIN_CDP_DIM = 240;
@@ -45,34 +46,22 @@ function assertSafeCdpPath(pathStr) {
     }
   };
 
-  check(pathStr);
-  let cur = pathStr;
-  let converged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(cur);
-    } catch {
-      throw new Error("Disallowed CDP screenshot URL (malformed percent-encoding in pathname)");
+  decodePathConvergent(
+    pathStr,
+    (s) => {
+      check(s);
+      return false;
+    },
+    {
+      onMalformed: () => {
+        throw new Error("Disallowed CDP screenshot URL (malformed percent-encoding in pathname)");
+      },
+      onUnconverged: () => {
+        throw new Error("Disallowed CDP screenshot URL (excessive percent-encoding in pathname)");
+      },
+      extraConvergenceProbe: true,
     }
-    check(next);
-    if (next === cur) {
-      converged = true;
-      break;
-    }
-    cur = next;
-  }
-  if (!converged) {
-    let probe;
-    try {
-      probe = decodeURIComponent(cur);
-    } catch {
-      throw new Error("Disallowed CDP screenshot URL (malformed percent-encoding in pathname)");
-    }
-    if (probe !== cur) {
-      throw new Error("Disallowed CDP screenshot URL (excessive percent-encoding in pathname)");
-    }
-  }
+  );
 }
 
 function validateCdpScreenshotUrl(rawUrl) {

@@ -17,11 +17,15 @@ import {
   CLUSTER_ID_RE,
   ENROLL_ID_RE,
   NODE_ID_RE,
+  ROOM_ID_RE,
   SHA512_HEX_RE,
   VALID_VARIANTS,
+  parseClusterSubdomainBaseHost,
   getEffectiveNodeVariant,
   selectRouteTarget,
   sha512Hex,
+  hashClusterViewerKnockToken,
+  hashEnrollKnockToken,
   verifyChallenge,
   verifyEnrollOpenProof,
   verifyNodeCertificate,
@@ -30,7 +34,7 @@ import {
   verifyViewerKeyPolicy,
 } from "./cluster_verify.js";
 
-export { CLUSTER_ID_RE, ENROLL_ID_RE, NODE_ID_RE, SHA512_HEX_RE };
+export { CLUSTER_ID_RE, ENROLL_ID_RE, NODE_ID_RE, ROOM_ID_RE, SHA512_HEX_RE, parseClusterSubdomainBaseHost };
 
 export const MAX_SIGNAL_BYTES = 64 * 1024;
 export const DEFAULT_MAX_VIEWERS_PER_ROOM = 10;
@@ -54,7 +58,6 @@ export const SIGNAL_RATE_MAX_FRAMES = 60;
 export const ROOM_JOIN_RATE_WINDOW_MS = 60_000;
 export const ROOM_JOIN_RATE_MAX = 25;
 export const TURN_CACHE_TTL_MS = 15 * 60 * 1000;
-export const ROOM_ID_RE = /^[A-Za-z0-9_-]{12,64}$/;
 export const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 export const ADMIN_REVOKE_MAX_BODY_BYTES = 1024;
 export const ADMIN_REVOKE_SECRET_MIN_LEN = 32;
@@ -234,18 +237,6 @@ async function readRequestBytesWithCap(request, maxBytes) {
     return { ok: false, tooLarge: true };
   }
   return { ok: true, bytes: new Uint8Array(buf) };
-}
-
-const CLUSTER_BASE_HOST_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-
-export function parseClusterSubdomainBaseHost(val) {
-  if (typeof val !== "string") return null;
-  const trimmed = val.trim().toLowerCase();
-  if (!trimmed || trimmed.length > 220 || !CLUSTER_BASE_HOST_RE.test(trimmed)) {
-    return null;
-  }
-  return trimmed;
 }
 
 export function hasClusterSubdomainBaseHostConfig(env) {
@@ -3089,7 +3080,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       markClosedAndClose(ctx, ws, 1008, "Invalid knock proof", { now });
       return;
     }
-    const computedKnockHash = sha512Hex(`phx-cluster-knock-hash-v1:${knockToken}`);
+    const computedKnockHash = hashClusterViewerKnockToken(knockToken);
     if (!constantTimeEqualHex(computedKnockHash, effectiveKnockHash)) {
       safeJsonSend(ws, {
         type: "error",
@@ -3557,7 +3548,7 @@ async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, che
       markClosedAndClose(ctx, ws, 1008, "Invalid enrollment knock proof", { now });
       return;
     }
-    const computedHash = sha512Hex(`phx-enroll-knock-hash-v1:${knockToken}`);
+    const computedHash = hashEnrollKnockToken(knockToken);
     if (!constantTimeEqualHex(computedHash, enrollState.enrollKnockHash)) {
       safeJsonSend(ws, {
         type: "error",

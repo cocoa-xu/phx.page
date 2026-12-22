@@ -173,9 +173,9 @@ function isRootPathNormalized(rawPathname) {
   return resolved.length === 0;
 }
 
-function isRootShellPath(rawPathname, { failClosed = true } = {}) {
+function decodePathConvergentLocal(rawPathname, predicate, { failClosed = true } = {}) {
   const raw = String(rawPathname || "").split("?")[0].split("#")[0];
-  if (isRootPathNormalized(raw)) return true;
+  if (predicate(raw)) return true;
   let current = raw;
   let converged = false;
   for (let pass = 0; pass < 4; pass++) {
@@ -185,7 +185,7 @@ function isRootShellPath(rawPathname, { failClosed = true } = {}) {
     } catch {
       return failClosed;
     }
-    if (isRootPathNormalized(next)) return true;
+    if (predicate(next)) return true;
     if (next === current) {
       converged = true;
       break;
@@ -200,6 +200,10 @@ function isRootShellPath(rawPathname, { failClosed = true } = {}) {
     }
   }
   return false;
+}
+
+function isRootShellPath(rawPathname, { failClosed = true } = {}) {
+  return decodePathConvergentLocal(rawPathname, isRootPathNormalized, { failClosed });
 }
 
 function nestedRootShellForbiddenResponse() {
@@ -226,32 +230,11 @@ function matchesShareShellNormalized(rawPathname, { caseInsensitive = false } = 
 }
 
 function isShareShellPath(rawPathname, { failClosed = false } = {}) {
-  const raw = String(rawPathname || "").split("?")[0].split("#")[0];
-  if (matchesShareShellNormalized(raw, { caseInsensitive: failClosed })) return true;
-  let current = raw;
-  let converged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return failClosed;
-    }
-    if (matchesShareShellNormalized(next, { caseInsensitive: failClosed })) return true;
-    if (next === current) {
-      converged = true;
-      break;
-    }
-    current = next;
-  }
-  if (!converged) {
-    try {
-      if (decodeURIComponent(current) !== current) return failClosed;
-    } catch {
-      return failClosed;
-    }
-  }
-  return false;
+  return decodePathConvergentLocal(
+    rawPathname,
+    (candidate) => matchesShareShellNormalized(candidate, { caseInsensitive: failClosed }),
+    { failClosed }
+  );
 }
 const OPFS_HANDOFF_RELAY_TYPES = new Set([
   "phx-opfs-handoff-ack",
@@ -1183,40 +1166,14 @@ function stripVmParam(url) {
 }
 
 function isInternalVmProxyPath(pathname) {
-  const rawPath = String(pathname || "").split("?")[0].split("#")[0];
   const hasVmPrefix = (s) => {
     const norm = s.replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
     return norm === "/__vm" || norm.startsWith("/__vm/");
   };
-  let current = rawPath;
-  if (hasVmPrefix(current)) return true;
-  let converged = false;
-  for (let pass = 1; pass <= 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (hasVmPrefix(next)) return true;
-    if (next === current) {
-      converged = true;
-      break;
-    }
-    current = next;
-  }
-  if (!converged) {
-    try {
-      if (decodeURIComponent(current) !== current) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
+  return decodePathConvergentLocal(pathname, hasVmPrefix, { failClosed: true });
 }
 
 function isTidewavePath(guestPath) {
-  const rawPath = String(guestPath || "").split("?")[0].split("#")[0];
   const hasSeg = (s) =>
     s
       .replace(/\\/g, "/")
@@ -1225,37 +1182,7 @@ function isTidewavePath(guestPath) {
       .split("/")
       .filter(Boolean)
       .some((seg) => seg.split(";")[0] === "tidewave");
-
-  let current = rawPath;
-  if (hasSeg(current)) return true;
-
-  let converged = false;
-  for (let pass = 1; pass <= 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (hasSeg(next)) return true;
-    if (next === current) {
-      converged = true;
-      break;
-    }
-    current = next;
-  }
-
-  if (!converged) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (next !== current) return true;
-  }
-
-  return false;
+  return decodePathConvergentLocal(guestPath, hasSeg, { failClosed: true });
 }
 
 function matchesStaticShellNormalized(rawPathname) {
@@ -1329,32 +1256,7 @@ function matchesStaticShellNormalized(rawPathname) {
 }
 
 function isStaticShellPath(rawPathname, { failClosed = false } = {}) {
-  const raw = String(rawPathname || "").split("?")[0].split("#")[0];
-  if (matchesStaticShellNormalized(raw)) return true;
-  let current = raw;
-  let converged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return failClosed;
-    }
-    if (matchesStaticShellNormalized(next)) return true;
-    if (next === current) {
-      converged = true;
-      break;
-    }
-    current = next;
-  }
-  if (!converged) {
-    try {
-      if (decodeURIComponent(current) !== current) return failClosed;
-    } catch {
-      return failClosed;
-    }
-  }
-  return false;
+  return decodePathConvergentLocal(rawPathname, matchesStaticShellNormalized, { failClosed });
 }
 
 function resolveTarget(url, event) {

@@ -42,7 +42,19 @@ import {
   buildEnrollmentUrl,
   parseEnrollmentLocation,
   createSlotEnvEpochAuth,
+  parseClusterSubdomainBaseHost,
+  computeClusterViewerKnockToken,
+  computeClusterViewerKnockHash,
+  computeEnrollKnockToken,
+  computeEnrollKnockHash,
 } from "./cluster_crypto.js";
+
+export {
+  computeClusterViewerKnockToken,
+  computeClusterViewerKnockHash,
+  computeEnrollKnockToken,
+  computeEnrollKnockHash,
+};
 import { CODE_SYNC_ROLES, createCodeSyncEngine } from "./cluster_code_sync.js";
 
 import {
@@ -78,16 +90,9 @@ const CLUSTER_PING_INTERVAL_MS = 25_000;
 const CLUSTER_CONNECT_TIMEOUT_MS = 15_000;
 const CLUSTER_RECONNECT_DELAYS_MS = Object.freeze([2000, 5000, 10000, 15000]);
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
-const CLUSTER_BASE_HOST_RE =
-  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
 function normalizeClusterShareBaseHost(raw) {
-  if (typeof raw !== "string") return "";
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed || trimmed.length > 220 || !CLUSTER_BASE_HOST_RE.test(trimmed)) {
-    return "";
-  }
-  return trimmed;
+  return parseClusterSubdomainBaseHost(raw) || "";
 }
 
 export const MANUAL_CSR_FORMAT = "phx.cluster.csr/1";
@@ -95,37 +100,6 @@ export const MANUAL_CERT_BUNDLE_FORMAT = "phx.cluster.cert-bundle/1";
 
 function canRoleServeWeb(role) {
   return role === "web" || role === "control";
-}
-
-// ----------------------------------------------------------------------------
-// Shared Wire Contract Knock Derivations (Exact Parity with Signal Worker)
-// ----------------------------------------------------------------------------
-
-export function computeClusterViewerKnockToken(clusterId, viewerKey) {
-  if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
-    throw new Error("Invalid clusterId for viewer knock token");
-  }
-  if (typeof viewerKey !== "string" || viewerKey.length < 16 || CONTROL_CHAR_RE.test(viewerKey)) {
-    throw new Error("Invalid viewerKey for viewer knock token");
-  }
-  return sha512Hex(`phx-cluster-knock-token-v1:${clusterId}:${viewerKey}`);
-}
-
-export function computeClusterViewerKnockHash(clusterId, viewerKey) {
-  const token = computeClusterViewerKnockToken(clusterId, viewerKey);
-  return sha512Hex(`phx-cluster-knock-hash-v1:${token}`);
-}
-
-export function computeEnrollKnockToken(enrollSecret) {
-  if (typeof enrollSecret !== "string" || enrollSecret.length < 16 || CONTROL_CHAR_RE.test(enrollSecret)) {
-    throw new Error("Invalid enrollSecret for enrollment knock token");
-  }
-  return sha512Hex(`phx-enroll-knock-token-v1:${enrollSecret}`);
-}
-
-export function computeEnrollKnockHash(enrollSecret) {
-  const token = computeEnrollKnockToken(enrollSecret);
-  return sha512Hex(`phx-enroll-knock-hash-v1:${token}`);
 }
 
 // ----------------------------------------------------------------------------

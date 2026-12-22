@@ -40,8 +40,12 @@ import {
   CLUSTER_ID_RE,
   VALID_VARIANTS,
   parseClusterShareLocation,
+  computeClusterViewerKnockToken,
   sha512Hex,
 } from "./cluster_crypto.js";
+
+export { computeClusterViewerKnockToken };
+import { defaultSignalUrl as _defaultSignalUrl } from "./__phx/shared/signal_url.js";
 
 const SW_CLAIM_TIMEOUT_MS = 1500;
 const SW_CLAIM_RELOAD_KEY = "phx_share_sw_claim_reload_ts";
@@ -154,15 +158,7 @@ const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder();
 
 function defaultSignalUrl() {
-  const cfg = (typeof window !== "undefined" && window.__PHX_CONFIG__) || {};
-  if (typeof cfg.signalUrl === "string" && cfg.signalUrl.trim()) {
-    return cfg.signalUrl.trim();
-  }
-  if (typeof window === "undefined" || !window.location) {
-    throw new Error("signalUrl is required outside a browser window");
-  }
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${proto}//${window.location.host}/__signal`;
+  return _defaultSignalUrl(typeof window !== "undefined" ? window : null, { requireBrowser: true });
 }
 
 export function buildClusterSignalWsUrl(baseUrl, { clusterId, role = "viewer" } = {}) {
@@ -188,16 +184,6 @@ export function buildClusterSignalWsUrl(baseUrl, { clusterId, role = "viewer" } 
     u.searchParams.set("role", role);
   }
   return u.toString();
-}
-
-export function computeClusterViewerKnockToken(clusterId, viewerKey) {
-  if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
-    throw new Error("Invalid cluster ID");
-  }
-  if (typeof viewerKey !== "string" || viewerKey.length < 16) {
-    throw new Error("Invalid viewer key");
-  }
-  return sha512Hex(`phx-cluster-knock-token-v1:${clusterId}:${viewerKey}`);
 }
 
 export function getOrCreateClusterViewerSeed(clusterId, storage = null) {

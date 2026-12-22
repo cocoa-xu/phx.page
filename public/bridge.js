@@ -2,54 +2,11 @@
 // Multi-port Host HTTP/1.1 + WebSocket Bridge for Phoenix (:4000) & LiveDebugger (:4007)
 // ============================================================================
 
-const latin1Enc = (s) => {
-  if (typeof s !== "string") {
-    throw new TypeError("latin1Enc expects a string");
-  }
-  const b = new Uint8Array(s.length);
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (c > 0xff) {
-      throw new Error(
-        `Invalid non-Latin1 code unit U+${c.toString(16).toUpperCase().padStart(4, "0")} in HTTP wire data`
-      );
-    }
-    b[i] = c;
-  }
-  return b;
-};
+import { concatBytes } from "./__phx/shared/bytes.js";
+import { decodePathConvergent, stripQueryAndHash } from "./__phx/shared/path_decode.js";
+import { CRLF, CRLF2, latin1Enc, latin1Dec, StreamBuffer } from "./__phx/shared/http1_wire.js";
+import { encodeClientWsFrame, readServerWsFrame } from "./__phx/shared/ws_wire.js";
 
-const latin1Dec = (b) => {
-  let out = "";
-  for (let i = 0; i < b.length; i += 8192) {
-    out += String.fromCharCode(...b.subarray(i, i + 8192));
-  }
-  return out;
-};
-
-function concatBytes(a, b) {
-  if (!a.length) return b;
-  if (!b.length) return a;
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a, 0);
-  out.set(b, a.length);
-  return out;
-}
-
-function indexOfBytes(haystack, needle, startOffset = 0, haystackLen = haystack.length) {
-  const start = Math.max(0, startOffset);
-  const limit = haystackLen - needle.length;
-  outer: for (let i = start; i <= limit; i++) {
-    for (let j = 0; j < needle.length; j++) {
-      if (haystack[i + j] !== needle[j]) continue outer;
-    }
-    return i;
-  }
-  return -1;
-}
-
-const CRLF2 = new Uint8Array([13, 10, 13, 10]);
-const CRLF = new Uint8Array([13, 10]);
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const WS_PROTO_RE = HTTP_TOKEN_RE;
 const MAX_GUEST_HTTP_BODY = 64 * 1024 * 1024;
@@ -84,7 +41,7 @@ function validateWsProtocols(protocols) {
 }
 
 function isTidewavePath(guestPath) {
-  const rawPath = String(guestPath || "").split("?")[0].split("#")[0];
+  const rawPath = stripQueryAndHash(guestPath);
   const hasSeg = (s) =>
     s
       .replace(/\\/g, "/")
@@ -93,37 +50,7 @@ function isTidewavePath(guestPath) {
       .split("/")
       .filter(Boolean)
       .some((seg) => seg.split(";")[0] === "tidewave");
-
-  let current = rawPath;
-  if (hasSeg(current)) return true;
-
-  let converged = false;
-  for (let pass = 1; pass <= 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (hasSeg(next)) return true;
-    if (next === current) {
-      converged = true;
-      break;
-    }
-    current = next;
-  }
-
-  if (!converged) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (next !== current) return true;
-  }
-
-  return false;
+  return Boolean(decodePathConvergent(rawPath, hasSeg, { onMalformed: true, onUnconverged: true }));
 }
 
 function rejectWsClientPort(clientPort, reason, code = 1008) {
@@ -132,219 +59,6 @@ function rejectWsClientPort(clientPort, reason, code = 1008) {
     clientPort.postMessage({ type: "close", code, reason, wasClean: false });
     clientPort.close();
   } catch {}
-}
-
-class StreamBuffer {
-  constructor(reader) {
-    this.reader = reader;
-    this.chunks = [];
-    this.headIdx = 0;
-    this.headOffset = 0;
-    this.totalLen = 0;
-    this.eof = false;
-  }
-
-  _push(chunk) {
-    if (!chunk || !chunk.byteLength) return;
-    const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-    this.chunks.push(bytes);
-    this.totalLen += bytes.byteLength;
-  }
-
-  _unshift(chunk) {
-    if (!chunk || !chunk.byteLength) return;
-    const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-    if (this.headIdx > 0) {
-      this.headIdx--;
-      this.chunks[this.headIdx] = bytes;
-    } else {
-      this.chunks.unshift(bytes);
-    }
-    this.headOffset = 0;
-    this.totalLen += bytes.byteLength;
-  }
-
-  _compactQueue() {
-    if (this.headIdx >= this.chunks.length) {
-      this.chunks.length = 0;
-      this.headIdx = 0;
-      this.headOffset = 0;
-    } else if (this.headIdx > 64 && this.headIdx * 2 >= this.chunks.length) {
-      this.chunks = this.chunks.slice(this.headIdx);
-      this.headIdx = 0;
-    }
-  }
-
-  async _pullNextChunk() {
-    if (this.headIdx < this.chunks.length) {
-      const first = this.chunks[this.headIdx];
-      const slice = this.headOffset === 0 ? first : first.subarray(this.headOffset);
-      this.headIdx++;
-      this.headOffset = 0;
-      this.totalLen -= slice.byteLength;
-      this._compactQueue();
-      return slice;
-    }
-    if (this.eof) return null;
-    while (true) {
-      const { value, done } = await this.reader.read();
-      if (done) {
-        this.eof = true;
-        return null;
-      }
-      if (value && value.byteLength) {
-        return value instanceof Uint8Array ? value : new Uint8Array(value);
-      }
-    }
-  }
-
-  _take(n) {
-    if (n === 0) return new Uint8Array(0);
-    const first = this.chunks[this.headIdx];
-    const firstAvail = first.byteLength - this.headOffset;
-    if (n <= firstAvail) {
-      const out =
-        this.headOffset === 0 && n === first.byteLength
-          ? first
-          : first.slice(this.headOffset, this.headOffset + n);
-      this.headOffset += n;
-      this.totalLen -= n;
-      if (this.headOffset >= first.byteLength) {
-        this.headIdx++;
-        this.headOffset = 0;
-        this._compactQueue();
-      }
-      return out;
-    }
-
-    const out = new Uint8Array(n);
-    let off = 0;
-    let remaining = n;
-    while (remaining > 0) {
-      const chunk = this.chunks[this.headIdx];
-      const avail = chunk.byteLength - this.headOffset;
-      if (avail <= remaining) {
-        out.set(this.headOffset === 0 ? chunk : chunk.subarray(this.headOffset), off);
-        off += avail;
-        remaining -= avail;
-        this.totalLen -= avail;
-        this.headIdx++;
-        this.headOffset = 0;
-      } else {
-        out.set(chunk.subarray(this.headOffset, this.headOffset + remaining), off);
-        this.headOffset += remaining;
-        this.totalLen -= remaining;
-        remaining = 0;
-      }
-    }
-    this._compactQueue();
-    return out;
-  }
-
-  async ensure(n) {
-    while (this.totalLen < n && !this.eof) {
-      const { value, done } = await this.reader.read();
-      if (done) {
-        this.eof = true;
-        break;
-      }
-      if (value && value.byteLength) this._push(value);
-    }
-    return this.totalLen >= n;
-  }
-
-  async readUntil(markerBytes, maxBytes = 65536) {
-    // Fast path: check head chunk in place without copying any trailing body
-    if (this.headIdx < this.chunks.length) {
-      const first = this.chunks[this.headIdx];
-      const avail = first.byteLength - this.headOffset;
-      const searchEnd = this.headOffset + Math.min(avail, maxBytes + markerBytes.length);
-      const idx = indexOfBytes(first, markerBytes, this.headOffset, searchEnd);
-      if (idx !== -1) {
-        const matchLen = idx - this.headOffset;
-        if (matchLen > maxBytes) throw new Error("HTTP header too large");
-        const chunk = first.slice(this.headOffset, idx);
-        this.headOffset = idx + markerBytes.length;
-        this.totalLen -= matchLen + markerBytes.length;
-        if (this.headOffset >= first.byteLength) {
-          this.headIdx++;
-          this.headOffset = 0;
-          this._compactQueue();
-        }
-        return chunk;
-      }
-      if (avail > maxBytes) throw new Error("HTTP header too large");
-    }
-
-    // Power-of-two growable accumulation + incremental scanOffset -> strictly O(N)
-    const capLimit = maxBytes + markerBytes.length;
-    let cap = 256;
-    let arr = new Uint8Array(cap);
-    let len = 0;
-    let scanOffset = 0;
-
-    while (true) {
-      const chunk = await this._pullNextChunk();
-      if (!chunk) return null;
-
-      const toCopy = Math.min(chunk.byteLength, capLimit - len);
-      const tail = toCopy < chunk.byteLength ? chunk.subarray(toCopy) : null;
-      const needed = len + toCopy;
-      if (needed > cap) {
-        while (cap < needed) cap *= 2;
-        const next = new Uint8Array(cap);
-        if (len > 0) next.set(arr.subarray(0, len), 0);
-        arr = next;
-      }
-      arr.set(toCopy === chunk.byteLength ? chunk : chunk.subarray(0, toCopy), len);
-      len = needed;
-
-      const idx = indexOfBytes(arr, markerBytes, scanOffset, len);
-      if (idx !== -1) {
-        if (idx > maxBytes) throw new Error("HTTP header too large");
-        const out = arr.slice(0, idx);
-        if (tail && tail.byteLength) this._unshift(tail);
-        const remStart = idx + markerBytes.length;
-        if (remStart < len) this._unshift(arr.slice(remStart, len));
-        return out;
-      }
-
-      if (len > maxBytes || tail !== null) {
-        throw new Error("HTTP header too large");
-      }
-      scanOffset = Math.max(0, len - (markerBytes.length - 1));
-    }
-  }
-
-  async readExact(n) {
-    if (!Number.isSafeInteger(n) || n < 0) {
-      throw new Error(`Invalid byte length: ${n}`);
-    }
-    if (n === 0) return new Uint8Array(0);
-    const ok = await this.ensure(n);
-    if (!ok) throw new Error("Unexpected EOF");
-    return this._take(n);
-  }
-
-  async readRest(maxBytes = MAX_GUEST_HTTP_BODY) {
-    if (this.totalLen > maxBytes) {
-      throw new Error(`Guest HTTP response body exceeds maximum size (${maxBytes} bytes)`);
-    }
-    while (!this.eof) {
-      const { value, done } = await this.reader.read();
-      if (done) {
-        this.eof = true;
-        break;
-      }
-      if (value && value.byteLength) {
-        if (this.totalLen + value.byteLength > maxBytes) {
-          throw new Error(`Guest HTTP response body exceeds maximum size (${maxBytes} bytes)`);
-        }
-        this._push(value);
-      }
-    }
-    return this._take(this.totalLen);
-  }
 }
 
 const MAX_COOKIES = 128;
@@ -689,80 +403,6 @@ export async function guestHttpRequest(vm, port, req, cookieJar) {
   throw lastErr;
 }
 
-function encodeClientWsFrame(opcode, payloadBytes) {
-  const len = payloadBytes.length;
-  const mask = new Uint8Array(4);
-  crypto.getRandomValues(mask);
-
-  let headerLen = 2 + 4;
-  if (len >= 126 && len <= 65535) headerLen += 2;
-  else if (len > 65535) headerLen += 8;
-
-  const frame = new Uint8Array(headerLen + len);
-  frame[0] = 0x80 | (opcode & 0x0f);
-  let off = 2;
-  if (len < 126) {
-    frame[1] = 0x80 | len;
-  } else if (len <= 65535) {
-    frame[1] = 0x80 | 126;
-    frame[2] = (len >>> 8) & 0xff;
-    frame[3] = len & 0xff;
-    off = 4;
-  } else {
-    frame[1] = 0x80 | 127;
-    const big = BigInt(len);
-    for (let i = 0; i < 8; i++) {
-      frame[2 + i] = Number((big >> BigInt(56 - i * 8)) & 0xffn);
-    }
-    off = 10;
-  }
-
-  frame.set(mask, off);
-  off += 4;
-  for (let i = 0; i < len; i++) {
-    frame[off + i] = payloadBytes[i] ^ mask[i & 3];
-  }
-  return frame;
-}
-
-async function readServerWsFrame(sb) {
-  const ok = await sb.ensure(2);
-  if (!ok) return null;
-  const h = await sb.readExact(2);
-  const fin = Boolean(h[0] & 0x80);
-  const opcode = h[0] & 0x0f;
-  const masked = Boolean(h[1] & 0x80);
-  let len = h[1] & 0x7f;
-
-  if (len === 126) {
-    const ext = await sb.readExact(2);
-    len = (ext[0] << 8) | ext[1];
-  } else if (len === 127) {
-    const ext = await sb.readExact(8);
-    let big = 0n;
-    for (let i = 0; i < 8; i++) big = (big << 8n) | BigInt(ext[i]);
-    if (big > BigInt(MAX_GUEST_WS_FRAME)) {
-      const err = new Error(`WebSocket frame exceeds maximum size (${MAX_GUEST_WS_FRAME} bytes)`);
-      err.wsCode = 1009;
-      throw err;
-    }
-    len = Number(big);
-  }
-
-  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_GUEST_WS_FRAME) {
-    const err = new Error(`WebSocket frame exceeds maximum size (${MAX_GUEST_WS_FRAME} bytes)`);
-    err.wsCode = 1009;
-    throw err;
-  }
-
-  const maskKey = masked ? await sb.readExact(4) : null;
-  const payload = len > 0 ? await sb.readExact(len) : new Uint8Array(0);
-  if (maskKey) {
-    for (let i = 0; i < payload.length; i++) payload[i] ^= maskKey[i & 3];
-  }
-  return { fin, opcode, payload };
-}
-
 export async function openGuestWebSocket(
   vm,
   port,
@@ -898,7 +538,7 @@ export async function openGuestWebSocket(
     let fragBytes = 0;
 
     while (!closed) {
-      const frame = await readServerWsFrame(sb);
+      const frame = await readServerWsFrame(sb, MAX_GUEST_WS_FRAME);
       if (!frame) {
         cleanup(1006, "EOF", false);
         break;

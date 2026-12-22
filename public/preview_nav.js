@@ -10,6 +10,7 @@ import {
   SHARE_ROOM_PATH_RE,
   SHARE_CLUSTER_PATH_RE,
 } from "./__phx/shared/static_shell_manifest.js";
+import { decodePathConvergent, stripQueryAndHash } from "./__phx/shared/path_decode.js";
 
 export { STATIC_SHELL_EXACT_PATHS };
 
@@ -47,33 +48,15 @@ function matchesBlockedNormalizedPath(rawPath) {
 }
 
 export function isBlockedPreviewPathname(pathname) {
-  const raw = String(pathname || "").split("?")[0].split("#")[0];
+  const raw = stripQueryAndHash(pathname);
   if (!raw.startsWith("/")) return true;
-  if (matchesBlockedNormalizedPath(raw)) return true;
-  let current = raw;
-  let converged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      return true;
-    }
-    if (matchesBlockedNormalizedPath(next)) return true;
-    if (next === current) {
-      converged = true;
-      break;
-    }
-    current = next;
-  }
-  if (!converged) {
-    try {
-      if (decodeURIComponent(current) !== current) return true;
-    } catch {
-      return true;
-    }
-  }
-  return false;
+  return Boolean(
+    decodePathConvergent(raw, matchesBlockedNormalizedPath, {
+      onMalformed: true,
+      onUnconverged: true,
+      extraConvergenceProbe: true,
+    })
+  );
 }
 
 export function normalizePreviewRouteInput(rawInput) {
