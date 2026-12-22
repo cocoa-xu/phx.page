@@ -109,6 +109,7 @@ import {
   createSimulatedCodeSyncCluster,
   waitUntil,
 } from "../helpers/cluster_fixtures.mjs";
+import { IDE_STYLE_FILES } from "../helpers/ide_styles.mjs";
 
 test("16.1 Static audit confirms zero DOM XSS sinks, zero VM key leaks, zero banned punctuation, and sw.js cluster paths", () => {
   const newClusterFiles = [
@@ -118,7 +119,7 @@ test("16.1 Static audit confirms zero DOM XSS sinks, zero VM key leaks, zero ban
   ];
   const editedUiFiles = [
     "public/ide.html",
-    "public/app.css",
+    ...IDE_STYLE_FILES.map((name) => `public/__phx/styles/${name}`),
     "public/p2p_host.js",
     "public/sw.js",
   ];

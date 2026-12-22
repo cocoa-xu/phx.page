@@ -9,7 +9,6 @@ export const STATIC_SHELL_EXACT_PATHS = Object.freeze([
   "/favicon.svg",
   "/og-image.png",
   "/app.js",
-  "/app.css",
   "/bridge.js",
   "/browser_fs.js",
   "/annotator.js",

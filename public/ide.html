@@ -24,7 +24,14 @@
   <link rel="preload" href="/dist/manifest.json" as="fetch" crossorigin />
   <link rel="modulepreload" href="/dock_layout.js" />
   <link rel="modulepreload" href="/app.js" />
-  <link rel="stylesheet" href="/app.css" />
+  <link rel="stylesheet" href="/__phx/styles/00a-editor-base.css" />
+  <link rel="stylesheet" href="/__phx/styles/00b-dock-base.css" />
+  <link rel="stylesheet" href="/__phx/styles/01-base-and-chrome.css" />
+  <link rel="stylesheet" href="/__phx/styles/02-workbench-dock-editor.css" />
+  <link rel="stylesheet" href="/__phx/styles/03-agent-preview-logs.css" />
+  <link rel="stylesheet" href="/__phx/styles/04-modals-and-share.css" />
+  <link rel="stylesheet" href="/__phx/styles/05-terminal-db-hex-shortcuts.css" />
+  <link rel="stylesheet" href="/__phx/styles/06-cluster-and-responsive.css" />
 </head>
 <body>
   <header class="topbar">
@@ -1210,56 +1217,7 @@
       <label for="inp-import-url" class="trust-field-label">Repository or raw file URL</label>
       <input id="inp-import-url" type="text" class="modal-input trust-url-input" placeholder="owner/repo, https://github.com/owner/repo, or https://gist.githubusercontent.com/..." autocomplete="off" spellcheck="false" />
       <div id="import-modal-error" class="ai-form-error trust-modal-error hidden" role="alert"></div>
-      <div class="trust-mode-group" role="radiogroup" aria-label="Workspace trust mode">
-        <label class="trust-mode-card is-selected" data-trust-card="sandbox">
-          <input id="import-trust-sandbox" class="trust-mode-radio" type="radio" name="import-trust-mode" value="sandbox" checked />
-          <span class="trust-mode-body">
-            <span class="trust-mode-head">
-              <span class="trust-mode-title">Isolated sandbox</span>
-              <span class="trust-rec-pill">Recommended</span>
-            </span>
-            <span id="import-trust-sandbox-desc" class="trust-mode-desc">Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.</span>
-          </span>
-        </label>
-        <label class="trust-mode-card" data-trust-card="trust">
-          <input id="import-trust-project" class="trust-mode-radio" type="radio" name="import-trust-mode" value="trust" aria-expanded="false" aria-controls="import-trust-perms-panel" />
-          <span class="trust-mode-body">
-            <span class="trust-mode-head">
-              <span class="trust-mode-title">Trust this project</span>
-            </span>
-            <span id="import-trust-project-desc" class="trust-mode-desc">Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.</span>
-          </span>
-        </label>
-      </div>
-      <div id="import-trust-perms-panel" class="trust-perms-panel is-collapsed" aria-hidden="true" inert>
-        <div class="trust-perms-inner">
-          <div class="trust-perms-heading">Permissions</div>
-          <div class="trust-perms-list">
-            <div class="trust-perm-item" id="import-perm-row-storage">
-              <input id="import-perm-storage" class="trust-perm-checkbox" type="checkbox" checked />
-              <label for="import-perm-storage" class="trust-perm-copy">
-                <span class="trust-perm-title">Workspace storage and databases</span>
-                <span id="import-perm-storage-help" class="trust-perm-help">Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).</span>
-              </label>
-            </div>
-            <div class="trust-perm-item" id="import-perm-row-apikeys">
-              <input id="import-perm-apikeys" class="trust-perm-checkbox" type="checkbox" />
-              <label for="import-perm-apikeys" class="trust-perm-copy">
-                <span class="trust-perm-title">Keep AI API keys</span>
-                <span id="import-perm-apikeys-help" class="trust-perm-help">Keep your in-memory AI provider keys active in this tab.</span>
-              </label>
-            </div>
-            <div class="trust-perm-item" id="import-perm-row-vault">
-              <input id="import-perm-vault" class="trust-perm-checkbox" type="checkbox" />
-              <label for="import-perm-vault" class="trust-perm-copy">
-                <span class="trust-perm-title">Allow saved permanent links (Vault)</span>
-                <span id="import-perm-vault-help" class="trust-perm-help">Allow unlocking your encrypted browser vault in this tab.</span>
-              </label>
-            </div>
-          </div>
-          <p class="trust-perms-footnote">Trusted imports run directly on this origin. Only trust repositories you wrote or audited.</p>
-        </div>
-      </div>
+      <div id="import-trust-controls-slot" data-trust-controls="import"></div>
       <div class="modal-actions trust-modal-actions">
         <button id="btn-import-cancel" class="btn" type="button">Cancel</button>
         <button id="btn-import-confirm" class="btn primary" type="button">Run in sandbox</button>
@@ -1274,56 +1232,7 @@
       <p id="untrusted-import-desc" class="modal-desc"></p>
       <pre id="untrusted-import-list" class="untrusted-import-list"></pre>
       <p id="untrusted-import-key-note" class="modal-desc ai-form-error hidden" role="note"></p>
-      <div class="trust-mode-group" role="radiogroup" aria-label="Workspace trust mode">
-        <label class="trust-mode-card is-selected" data-trust-card="sandbox">
-          <input id="untrusted-trust-sandbox" class="trust-mode-radio" type="radio" name="untrusted-trust-mode" value="sandbox" checked />
-          <span class="trust-mode-body">
-            <span class="trust-mode-head">
-              <span class="trust-mode-title">Isolated sandbox</span>
-              <span class="trust-rec-pill">Recommended</span>
-            </span>
-            <span id="untrusted-trust-sandbox-desc" class="trust-mode-desc">Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.</span>
-          </span>
-        </label>
-        <label class="trust-mode-card" data-trust-card="trust">
-          <input id="untrusted-trust-project" class="trust-mode-radio" type="radio" name="untrusted-trust-mode" value="trust" aria-expanded="false" aria-controls="untrusted-trust-perms-panel" />
-          <span class="trust-mode-body">
-            <span class="trust-mode-head">
-              <span class="trust-mode-title">Trust this project</span>
-            </span>
-            <span id="untrusted-trust-project-desc" class="trust-mode-desc">Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.</span>
-          </span>
-        </label>
-      </div>
-      <div id="untrusted-trust-perms-panel" class="trust-perms-panel is-collapsed" aria-hidden="true" inert>
-        <div class="trust-perms-inner">
-          <div class="trust-perms-heading">Permissions</div>
-          <div class="trust-perms-list">
-            <div class="trust-perm-item" id="untrusted-perm-row-storage">
-              <input id="untrusted-perm-storage" class="trust-perm-checkbox" type="checkbox" checked />
-              <label for="untrusted-perm-storage" class="trust-perm-copy">
-                <span class="trust-perm-title">Workspace storage and databases</span>
-                <span id="untrusted-perm-storage-help" class="trust-perm-help">Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).</span>
-              </label>
-            </div>
-            <div class="trust-perm-item" id="untrusted-perm-row-apikeys">
-              <input id="untrusted-perm-apikeys" class="trust-perm-checkbox" type="checkbox" />
-              <label for="untrusted-perm-apikeys" class="trust-perm-copy">
-                <span class="trust-perm-title">Keep AI API keys</span>
-                <span id="untrusted-perm-apikeys-help" class="trust-perm-help">Keep your in-memory AI provider keys active in this tab.</span>
-              </label>
-            </div>
-            <div class="trust-perm-item" id="untrusted-perm-row-vault">
-              <input id="untrusted-perm-vault" class="trust-perm-checkbox" type="checkbox" />
-              <label for="untrusted-perm-vault" class="trust-perm-copy">
-                <span class="trust-perm-title">Allow saved permanent links (Vault)</span>
-                <span id="untrusted-perm-vault-help" class="trust-perm-help">Allow unlocking your encrypted browser vault in this tab.</span>
-              </label>
-            </div>
-          </div>
-          <p class="trust-perms-footnote">Trusted imports run directly on this origin. Only trust repositories you wrote or audited.</p>
-        </div>
-      </div>
+      <div id="untrusted-trust-controls-slot" data-trust-controls="untrusted"></div>
       <div class="modal-actions trust-modal-actions">
         <button id="btn-untrusted-import-cancel" class="btn" type="button">Cancel</button>
         <button id="btn-untrusted-import-confirm" class="btn primary" type="button">Run in sandbox</button>

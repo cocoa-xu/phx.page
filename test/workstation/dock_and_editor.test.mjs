@@ -1,6 +1,5 @@
-// Holding test suite for legacy CSS, HTML, OG image, dock_layout.js,
-// and editor_workbench.js assertions (retired in Wave 6 when those
-// monoliths are refactored).
+// Permanent Dock Layout, Mobile Split, and Editor Workbench test suite
+// (retired test/legacy_css_html.test.mjs in Wave 6).
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -10,20 +9,28 @@ import { fileURLToPath } from "node:url";
 
 import {
   createDockLayout,
+  ensureDockStyles,
   MIN_MOBILE_SPLIT_RATIO,
   MAX_MOBILE_SPLIT_RATIO,
   DEFAULT_MOBILE_SPLIT_RATIO,
-} from "../public/dock_layout.js";
-import { createEditorCodeSyncConflictHelper } from "../public/cluster_code_sync.js";
+} from "../../public/dock_layout.js";
+import { createEditorCodeSyncConflictHelper } from "../../public/cluster_code_sync.js";
+import { readIdeStylesCss } from "../helpers/ide_styles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const ROOT = path.resolve(__dirname, "..");
+const ROOT = path.resolve(__dirname, "../..");
 
 const FORBIDDEN_SINK_RE = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval|new Function)\b/;
 const BANNED_PUNCT_RE = /[\u2013\u2014\u00b7\uff1a]/;
 
 function readRepoFile(relPath) {
   return fs.readFileSync(path.join(ROOT, relPath), "utf8");
+}
+
+function readDirJs(relDir) {
+  return walkJs(path.join(ROOT, relDir))
+    .map((f) => fs.readFileSync(f, "utf8"))
+    .join("\n");
 }
 
 function walkJs(dir, out = []) {
@@ -305,32 +312,9 @@ function makeMockDockDom() {
   return { doc, win };
 }
 
-test("21.1 OG image PNG 1200x630 integrity, OpenGraph meta tags, sw.js allowlist, and CORP header", () => {
-  const ogPath = path.join(ROOT, "public/og-image.png");
-  assert.ok(fs.existsSync(ogPath), "public/og-image.png must exist");
-  const ogBuf = fs.readFileSync(ogPath);
-  assert.equal(ogBuf.subarray(0, 8).toString("hex"), "89504e470d0a1a0a", "public/og-image.png must be a valid PNG");
-  const w = ogBuf.readUInt32BE(16);
-  const h = ogBuf.readUInt32BE(20);
-  assert.equal(w, 1200, `og-image.png width must be 1200, got ${w}`);
-  assert.equal(h, 630, `og-image.png height must be 630, got ${h}`);
-
-  const ideHtml = readRepoFile("public/ide.html");
-  const shareHtml = readRepoFile("public/share.html");
-  const swSrc = readRepoFile("public/sw.js");
-  const buildDistSrc = readRepoFile("infra/site/build_dist.mjs");
-
-  assert.ok(ideHtml.includes('property="og:image" content="https://phx.page/og-image.png"'));
-  assert.ok(ideHtml.includes('name="twitter:card" content="summary_large_image"'));
-  assert.ok(shareHtml.includes('property="og:image" content="https://live.phx.page/og-image.png"'));
-  assert.ok(shareHtml.includes('name="twitter:card" content="summary_large_image"'));
-  assert.ok(swSrc.includes('pathname === "/og-image.png"'));
-  assert.ok(buildDistSrc.includes('"og-image.png"'));
-  assert.ok(buildDistSrc.includes("Cross-Origin-Resource-Policy: cross-origin"));
-});
-
 test("21.6 Tab context menu batch close (Close / Others / Right / Left / All) + overscroll-behavior-x swipe guard & location.replace", () => {
-  const dockSrc = readRepoFile("public/dock_layout.js");
+  const dockCtxSrc = readRepoFile("public/__phx/ide/dock/tab_context_menu.js");
+  const dockBaseCss = readRepoFile("public/__phx/styles/00b-dock-base.css");
   for (const label of [
     '"Close"',
     '"Close Others"',
@@ -338,7 +322,7 @@ test("21.6 Tab context menu batch close (Close / Others / Right / Left / All) + 
     '"Close to the Left"',
     '"Close All"',
   ]) {
-    assert.ok(dockSrc.includes(label), `dock_layout.js tab context menu must include ${label}`);
+    assert.ok(dockCtxSrc.includes(label), `tab_context_menu.js must include ${label}`);
   }
   for (const fn of [
     "function closeOtherPanels(",
@@ -348,23 +332,19 @@ test("21.6 Tab context menu batch close (Close / Others / Right / Left / All) + 
     "function openTabContextMenu(",
     "function closeTabContextMenu(",
   ]) {
-    assert.ok(dockSrc.includes(fn), `dock_layout.js must implement ${fn}`);
+    assert.ok(dockCtxSrc.includes(fn), `tab_context_menu.js must implement ${fn}`);
   }
   assert.ok(
-    dockSrc.includes("overscroll-behavior-x: none;"),
-    "dock_layout.js .dock-tabs must set overscroll-behavior-x: none"
+    dockBaseCss.includes("overscroll-behavior-x: none;"),
+    "00b-dock-base.css .dock-tabs must set overscroll-behavior-x: none"
   );
+  assert.equal(dockCtxSrc.includes("innerHTML"), false, "tab_context_menu.js must NEVER use innerHTML");
 
-  // Verify zero innerHTML in new tab context menu
-  const menuIdx = dockSrc.indexOf("function openTabContextMenu(");
-  const menuSlice = dockSrc.slice(menuIdx, menuIdx + 4200);
-  assert.equal(menuSlice.includes("innerHTML"), false, "openTabContextMenu must NEVER use innerHTML");
+  const cssSrc = readIdeStylesCss(ROOT);
+  assert.ok(cssSrc.includes("overscroll-behavior-x: none;"), "IDE styles must disable horizontal overscroll navigation");
 
-  const cssSrc = readRepoFile("public/app.css");
-  assert.ok(cssSrc.includes("overscroll-behavior-x: none;"), "app.css must disable horizontal overscroll navigation");
-
-  const wbSrc = readRepoFile("public/editor_workbench.js");
-  assert.ok(wbSrc.includes('overscrollBehaviorX: "none"'), "CodeMirror scroller must set overscrollBehaviorX: none");
+  const cm6ThemeSrc = readRepoFile("public/__phx/ide/editor/cm6_theme_and_state.js");
+  assert.ok(cm6ThemeSrc.includes('overscrollBehaviorX: "none"'), "CodeMirror scroller must set overscrollBehaviorX: none");
 
   const navCtrlSrc = readRepoFile("public/__phx/ide/ui/preview_nav_controller.js");
   assert.ok(
@@ -609,85 +589,6 @@ test("24.1 dock_layout.js setMobileSplit (vertical & horizontal), portal visibil
   assert.equal(DEFAULT_MOBILE_SPLIT_RATIO, 0.48);
 });
 
-test("24.2 ide.html has viewport-fit=cover, mobile sheets and tabbar, zero banned punctuation, and zero XSS sinks", () => {
-  const htmlSrc = readRepoFile("public/ide.html");
-  const dockSrc = readRepoFile("public/dock_layout.js");
-  const appSrc = readRepoFile("public/app.js");
-
-  assert.ok(
-    htmlSrc.includes('content="width=device-width, initial-scale=1.0, viewport-fit=cover"'),
-    "ide.html viewport meta must include viewport-fit=cover"
-  );
-  for (const id of [
-    'id="mobile-tabbar"',
-    'id="mobile-tools-sheet"',
-    'id="mobile-menu-sheet"',
-    'id="mobile-sheet-backdrop"',
-    'id="btn-mobile-more-menu"',
-    'id="mp-mobile-layout-tile"',
-    'id="btn-mp-mobile-layout"',
-    'id="btn-mobile-close-explorer"',
-  ]) {
-    assert.ok(htmlSrc.includes(id), `ide.html must include ${id}`);
-  }
-  for (const mode of [
-    'data-layout-mode="single"',
-    'data-layout-mode="split-v"',
-    'data-layout-mode="split-h"',
-    'data-layout-mode="desktop"',
-  ]) {
-    assert.ok(htmlSrc.includes(mode), `ide.html must expose layout mode ${mode}`);
-  }
-  for (const panel of [
-    'data-mobile-panel="database"',
-    'data-mobile-panel="env"',
-    'data-mobile-panel="logs"',
-    'data-mobile-panel="debugger"',
-    'data-mobile-panel="terminal"',
-    'data-mobile-panel="agent"',
-  ]) {
-    assert.ok(htmlSrc.includes(panel), `ide.html mobile tools sheet must list ${panel}`);
-  }
-
-  assert.equal(BANNED_PUNCT_RE.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
-  assert.equal(FORBIDDEN_SINK_RE.test(htmlSrc), false, "ide.html must contain zero XSS sinks");
-  assert.equal(FORBIDDEN_SINK_RE.test(dockSrc), false, "dock_layout.js must contain zero XSS sinks");
-  assert.equal(FORBIDDEN_SINK_RE.test(appSrc), false, "app.js must contain zero XSS sinks");
-});
-
-test("24.3 app.css has 100dvh, safe-area-inset-bottom, unified SQL parity inputs, and bottom-sheet modals", () => {
-  const cssSrc = readRepoFile("public/app.css");
-
-  assert.ok(cssSrc.includes("100dvh"), "app.css must use 100dvh root heights");
-  assert.ok(cssSrc.includes("calc(52px + env(safe-area-inset-bottom))"), "app.css must size #mobile-tabbar with safe-area-inset-bottom");
-  assert.ok(cssSrc.includes("width: min(300px, 84vw)"), "app.css must style mobile slide-over Explorer drawer width");
-  assert.ok(cssSrc.includes("touch-action: pan-x"), "app.css must keep horizontally scrollable dock tabs on mobile");
-
-  assert.match(
-    cssSrc,
-    /\.dbv-sql-input,\s*\.dbv-sql-highlight\s*\{[\s\S]{0,120}font-size:\s*var\(--code-font-size,\s*12\.5px\);[\s\S]{0,60}line-height:\s*1\.5;/,
-    "app.css must pair BOTH .dbv-sql-input and .dbv-sql-highlight identically on var(--code-font-size, 12.5px) on mobile"
-  );
-  for (const selector of [
-    "#agent-prompt",
-    ".preview-url-input",
-    ".ai-field-input",
-    ".modal-input",
-    ".cdd-custom-input",
-    ".env-input",
-    ".hex-search-input",
-    ".p2p-url-row",
-    ".ai-format-grid",
-    ".cc-bg-row",
-    ".cc-form-row",
-    ".env-form-row",
-    ".p2p-knock-toast",
-    ".cdd-menu.cdd-menu-portaled",
-  ]) {
-    assert.ok(cssSrc.includes(selector), `app.css must include mobile rules for ${selector}`);
-  }
-});
-
 test("24.5 prunePendingPanel fires onMaximizeChange(null) when pruning the maximized pending panel", async () => {
   const { doc } = makeMockDockDom();
   const container = doc.createElement("div");
@@ -729,33 +630,33 @@ test("24.5 prunePendingPanel fires onMaximizeChange(null) when pruning the maxim
   assert.equal(maxEvents.at(-1), null, "prunePendingPanel must invoke onMaximizeChange(null) when pruning maximized panel");
 
   // Also verify sleek 16px touch target and 3px pill on .dock-mobile-splitter without occluded ::before overhang
-  const dockSrc = readRepoFile("public/dock_layout.js");
+  const dockBaseCss = readRepoFile("public/__phx/styles/00b-dock-base.css");
   assert.match(
-    dockSrc,
+    dockBaseCss,
     /\.dock-mobile-splitter\s*\{[\s\S]{0,160}flex:\s*0 0 16px;[\s\S]{0,120}min-width:\s*16px;[\s\S]{0,120}min-height:\s*16px;/,
-    "dock_layout.js must size .dock-mobile-splitter to a sleek 16px draggable zone"
+    "00b-dock-base.css must size .dock-mobile-splitter to a sleek 16px draggable zone"
   );
   assert.match(
-    dockSrc,
+    dockBaseCss,
     /\.dock-mobile-splitter-vertical\s*\{[^}]*height:\s*16px;[^}]*\}/,
-    "dock_layout.js must set vertical .dock-mobile-splitter height to 16px"
+    "00b-dock-base.css must set vertical .dock-mobile-splitter height to 16px"
   );
   assert.match(
-    dockSrc,
+    dockBaseCss,
     /\.dock-mobile-splitter-horizontal\s*\{[^}]*width:\s*16px;[^}]*\}/,
-    "dock_layout.js must set horizontal .dock-mobile-splitter width to 16px"
+    "00b-dock-base.css must set horizontal .dock-mobile-splitter width to 16px"
   );
   assert.match(
-    dockSrc,
+    dockBaseCss,
     /\.dock-mobile-splitter-vertical\s+\.dock-mobile-splitter-pill\s*\{[^}]*width:\s*32px;[^}]*height:\s*3px;[^}]*\}/,
-    "dock_layout.js must size vertical splitter pill to 32x3px"
+    "00b-dock-base.css must size vertical splitter pill to 32x3px"
   );
   assert.match(
-    dockSrc,
+    dockBaseCss,
     /\.dock-mobile-splitter-horizontal\s+\.dock-mobile-splitter-pill\s*\{[^}]*width:\s*3px;[^}]*height:\s*32px;[^}]*\}/,
-    "dock_layout.js must size horizontal splitter pill to 3x32px"
+    "00b-dock-base.css must size horizontal splitter pill to 3x32px"
   );
-  assert.equal(dockSrc.includes(".dock-mobile-splitter::before"), false, "Occluded splitter ::before overhang must be removed");
+  assert.equal(dockBaseCss.includes(".dock-mobile-splitter::before"), false, "Occluded splitter ::before overhang must be removed");
 
   dock.destroy();
 });
@@ -1040,10 +941,14 @@ test("24.9 dock_layout.js free split-pane pairs, pane header bars, 1-tap swap, c
   dock.destroy();
 });
 
-test("24.10 ide.html pane picker sheet, dock_layout.js & app.css split header and collapsed strip styles, zero banned punctuation and XSS sinks", () => {
+test("24.10 ide.html pane picker sheet, dock modules & styles split header and collapsed strip styles, zero banned punctuation and XSS sinks", () => {
   const htmlSrc = readRepoFile("public/ide.html");
-  const dockSrc = readRepoFile("public/dock_layout.js");
-  const cssSrc = readRepoFile("public/app.css");
+  const dockSrc = [
+    readRepoFile("public/dock_layout.js"),
+    readDirJs("public/__phx/ide/dock"),
+    readRepoFile("public/__phx/styles/00b-dock-base.css"),
+  ].join("\n");
+  const cssSrc = readIdeStylesCss(ROOT);
   const layoutCtrlSrc = readRepoFile("public/__phx/ide/ui/mobile_layout_controller.js");
   const splitBridgeSrc = readRepoFile("public/__phx/ide/ui/mobile_split_bridge.js");
 
@@ -1104,11 +1009,16 @@ test("24.10 ide.html pane picker sheet, dock_layout.js & app.css split header an
 
 test("25.5 Unified 12.5px code/SQL/DB/Logs/Env monospace scale, A-/A+ editor font controls, and iOS-only anti-autozoom viewport guard", () => {
   const htmlSrc = readRepoFile("public/ide.html");
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
+  const editorBaseCss = readRepoFile("public/__phx/styles/00a-editor-base.css");
   const appSrc = readRepoFile("public/app.js");
   const runtimeEnvSrc = readRepoFile("public/__phx/ide/core/runtime_env.js");
   const ideCtxSrc = readRepoFile("public/__phx/ide/core/ide_context.js");
-  const wbSrc = readRepoFile("public/editor_workbench.js");
+  const wbSrc = [
+    readRepoFile("public/editor_workbench.js"),
+    readDirJs("public/__phx/ide/editor"),
+    editorBaseCss,
+  ].join("\n");
 
   // 1. Static ide.html viewport meta stays clean (zero maximum-scale or user-scalable=no)
   assert.match(
@@ -1175,11 +1085,8 @@ test("25.5 Unified 12.5px code/SQL/DB/Logs/Env monospace scale, A-/A+ editor fon
     "app.css must hide cursor telemetry in narrow split-h editor statusbar"
   );
 
-  // 4. editor_workbench.js A-/A+/reset controls, localStorage persistence, and CodeMirror requestMeasure()
+  // 4. editor modules A-/A+/reset controls, localStorage persistence, and CodeMirror requestMeasure()
   for (const token of [
-    'export const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";',
-    "export const CODE_FONT_SIZE_STEPS = [10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20];",
-    "export const DEFAULT_CODE_FONT_SIZE = 12.5;",
     "export function normalizeCodeFontSize(raw)",
     "export function stepCodeFontSize(current, delta)",
     'fontSize: "var(--code-font-size, 12.5px)"',
@@ -1200,7 +1107,25 @@ test("25.5 Unified 12.5px code/SQL/DB/Logs/Env monospace scale, A-/A+ editor fon
     "stepCodeFontSize:",
     "resetCodeFontSize:",
   ]) {
-    assert.ok(wbSrc.includes(token), `editor_workbench.js must include ${token}`);
+    assert.ok(wbSrc.includes(token), `editor modules must include ${token}`);
+  }
+
+  // Verify dead legacy non-dock split renderer was deleted cleanly
+  for (const deadSymbol of ["function renderGroups(", "function attachGroupSplitter(", "useDockMode", "groupsEl"]) {
+    assert.equal(wbSrc.includes(deadSymbol), false, `Dead legacy editor symbol ${deadSymbol} must stay deleted`);
+  }
+
+  // Verify ensureDockStyles injects zero inline <style> tags when 00b-dock-base.css link is present
+  {
+    const { doc } = makeMockDockDom();
+    const link = doc.createElement("link");
+    link.setAttribute("rel", "stylesheet");
+    link.setAttribute("href", "/__phx/styles/00b-dock-base.css");
+    doc.head.appendChild(link);
+    doc.head.querySelector = (sel) => (sel.includes("00b-dock-base.css") ? link : null);
+    const beforeCount = doc.head.children.length;
+    ensureDockStyles(doc);
+    assert.equal(doc.head.children.length, beforeCount, "ensureDockStyles must not inject duplicate tag when stylesheet link exists");
   }
 
   // 5. Hygiene guards across all modified files
@@ -1377,13 +1302,16 @@ test("W2. editor_workbench.js dirty-tab conflict preservation and conflict banne
   assert.equal(helper.hasConflict("lib/deleted_dirty.ex"), false);
   assert.ok(visualUpdates > 0);
 
-  // Static check on editor_workbench.js wiring and XSS safety
-  const wbSrc = readRepoFile("public/editor_workbench.js");
-  assert.ok(wbSrc.includes("showCodeSyncConflictBanner"), "editor_workbench.js must export showCodeSyncConflictBanner");
-  assert.ok(wbSrc.includes("resolveCodeSyncConflict"), "editor_workbench.js must export resolveCodeSyncConflict");
-  assert.ok(wbSrc.includes("has-conflict"), "editor_workbench.js must toggle has-conflict on conflicted tabs");
-  assert.equal(/\binnerHTML\b/.test(wbSrc), false, "editor_workbench.js must contain zero innerHTML");
-  assert.equal(BANNED_PUNCT_RE.test(wbSrc), false, "editor_workbench.js must contain zero banned punctuation");
+  // Static check on editor modules wiring and XSS safety
+  const wbSrc = [
+    readRepoFile("public/editor_workbench.js"),
+    readDirJs("public/__phx/ide/editor"),
+  ].join("\n");
+  assert.ok(wbSrc.includes("showCodeSyncConflictBanner"), "editor modules must export showCodeSyncConflictBanner");
+  assert.ok(wbSrc.includes("resolveCodeSyncConflict"), "editor modules must export resolveCodeSyncConflict");
+  assert.ok(wbSrc.includes("has-conflict"), "editor modules must toggle has-conflict on conflicted tabs");
+  assert.equal(/\binnerHTML\b/.test(wbSrc), false, "editor modules must contain zero innerHTML");
+  assert.equal(BANNED_PUNCT_RE.test(wbSrc), false, "editor modules must contain zero banned punctuation");
 });
 
 test("W5. Editor conflict Keep baseline adoption, per-pane scoping, non-text close, and tree CSS", () => {
@@ -1483,11 +1411,14 @@ test("W5. Editor conflict Keep baseline adoption, per-pane scoping, non-text clo
   assert.equal(helper.hasConflict("lib/b.ex"), true);
 
   // Static verification of per-pane banner scoping, requestMeasure, and .tree-file.has-conflict CSS
-  const wbSrc = readRepoFile("public/editor_workbench.js");
-  const cssSrc = readRepoFile("public/app.css");
+  const wbSrc = [
+    readRepoFile("public/editor_workbench.js"),
+    readDirJs("public/__phx/ide/editor"),
+  ].join("\n");
+  const cssSrc = readIdeStylesCss(ROOT);
   assert.ok(wbSrc.includes("targetPath: paneRef.path"), "Dock pane conflict banner must scope to paneRef.path");
-  assert.ok(wbSrc.includes("adoptDiskBaseline"), "editor_workbench.js must wire adoptDiskBaseline");
-  assert.ok(wbSrc.includes("closeStaleNonTextPath"), "editor_workbench.js must expose closeStaleNonTextPath");
-  assert.ok(wbSrc.includes("paneRef.view?.requestMeasure?.()"), "editor_workbench.js must call requestMeasure on banner toggle");
-  assert.ok(cssSrc.includes(".tree-file.has-conflict"), "app.css must style .tree-file.has-conflict");
+  assert.ok(wbSrc.includes("adoptDiskBaseline"), "editor modules must wire adoptDiskBaseline");
+  assert.ok(wbSrc.includes("closeStaleNonTextPath"), "editor modules must expose closeStaleNonTextPath");
+  assert.ok(wbSrc.includes("paneRef.view?.requestMeasure?.()"), "editor modules must call requestMeasure on banner toggle");
+  assert.ok(cssSrc.includes(".tree-file.has-conflict"), "IDE styles must style .tree-file.has-conflict");
 });

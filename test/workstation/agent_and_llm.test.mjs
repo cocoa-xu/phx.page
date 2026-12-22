@@ -31,6 +31,7 @@ import { createIdeContext } from "../../public/__phx/ide/core/ide_context.js";
 import { createDbStore } from "../../public/__phx/ide/core/db_store.js";
 import { createAiSettingsModalView } from "../../public/__phx/ide/ai/ai_settings_modal_view.js";
 import { createTerminalAndLogsController } from "../../public/__phx/ide/ui/terminal_and_logs.js";
+import { readIdeStylesCss } from "../helpers/ide_styles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -80,7 +81,7 @@ function makeFakeClassList(initial = []) {
 
 test("R3 API key saved checkmark badge wired in ide.html, app.css, and ai_settings_modal modules", () => {
   const htmlSrc = readPublicFile("ide.html");
-  const cssSrc = readPublicFile("app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const modalViewSrc = readPublicFile("__phx/ide/ai/ai_settings_modal_view.js");
   const modalSrc = readPublicFile("__phx/ide/ai/ai_settings_modal.js");
 
@@ -230,7 +231,7 @@ test("Task 1 Tidewave browser_eval and tidewave__browser_eval filtered from MCP 
 
 test("Task 2 AI Panel Clear button, minimalist collapsed tool disclosures, and single in-place live status", () => {
   const htmlSrc = readPublicFile("ide.html");
-  const cssSrc = readPublicFile("app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const chatViewSrc = readPublicFile("__phx/ide/ai/agent_chat_view.js");
   const ctrlSrc = readPublicFile("__phx/ide/ai/agent_controller.js");
   const combinedAiSrc = `${chatViewSrc}\n${ctrlSrc}`;
@@ -279,7 +280,7 @@ test("Task 2 AI Panel Clear button, minimalist collapsed tool disclosures, and s
 
 test("Task 3 AI Provider Settings 4-card order/rename and #ai-advanced-protocol smart collapse", () => {
   const htmlSrc = readPublicFile("ide.html");
-  const cssSrc = readPublicFile("app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const modalViewSrc = readPublicFile("__phx/ide/ai/ai_settings_modal_view.js");
   const modalSrc = readPublicFile("__phx/ide/ai/ai_settings_modal.js");
 

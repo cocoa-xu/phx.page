@@ -1201,7 +1201,6 @@ function matchesStaticShellNormalized(rawPathname) {
     pathname === "/favicon.svg" ||
     pathname === "/og-image.png" ||
     pathname === "/app.js" ||
-    pathname === "/app.css" ||
     pathname === "/bridge.js" ||
     pathname === "/browser_fs.js" ||
     pathname === "/annotator.js" ||

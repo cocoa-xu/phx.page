@@ -16,6 +16,7 @@ import {
   KEY_PLACEHOLDER_STAGED,
   createAiSettingsModalView,
 } from "../../public/__phx/ide/ai/ai_settings_modal_view.js";
+import { readIdeStylesCss } from "../helpers/ide_styles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
@@ -360,7 +361,7 @@ test("18.9 Zero banned UI punctuation and zero forbidden DOM sinks in hardened w
 
 test("Annotator UX Polish: zero crooked Unicode glyphs, two-line desktop hoverTip, Source/Caller tags, and touch auto-expand chip", () => {
   const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
-  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const cssSrc = readIdeStylesCss(ROOT);
 
   // Zero crooked Unicode glyphs anywhere in annotator.js
   assert.equal(/[\u2197\u2191\u2318\u2726]/.test(annotSrc), false, "annotator.js must contain zero crooked arrow/command/sparkle glyphs");
@@ -612,7 +613,7 @@ test("Annotator UX Polish: zero crooked Unicode glyphs, two-line desktop hoverTi
 
 test("R5 Context M-1 + Cold M-4: picked-chip clamping (375px/500px), top-edge below placement, and touch/desktop close-open lifecycle", () => {
   const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
-  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const cssSrc = readIdeStylesCss(ROOT);
 
   // CSS rules for Context M-1
   assert.match(cssSrc, /\.picked-chip\s*\{[\s\S]{0,400}max-width:\s*calc\(100% - 8px\);[\s\S]{0,120}box-sizing:\s*border-box;/);
@@ -879,7 +880,7 @@ test("R5 Context M-1 + Cold M-4: picked-chip clamping (375px/500px), top-edge be
 
 test("R6 MEDIUM-1 + MEDIUM-2: hoverTip IMCB & CSS clamping, outside-click/iframe/Escape/action/blur dismissal, iframe pointerleave grace close, and mobile draw touch-action", async () => {
   const annotSrc = fs.readFileSync(path.join(ROOT, "public", "annotator.js"), "utf8");
-  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const cssSrc = readIdeStylesCss(ROOT);
 
   // CSS rules for R6 MEDIUM-1 (.hover-tip clamping and truncation)
   assert.match(

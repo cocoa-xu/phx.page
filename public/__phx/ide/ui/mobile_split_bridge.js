@@ -7,8 +7,8 @@ import {
   panelIdToLogicalKey,
   isSecondaryMobilePanel,
   getDefaultMobileSplitKeys,
-  createMobileSplitStorage,
-} from "./mobile_split_storage.js";
+} from "../dock/mobile_split.js";
+import { createMobileSplitStorage } from "./mobile_split_storage.js";
 
 export { panelIdToLogicalKey, isSecondaryMobilePanel, getDefaultMobileSplitKeys };
 

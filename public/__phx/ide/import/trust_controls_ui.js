@@ -3,6 +3,12 @@
 
 import { getOriginHostLabel } from "../core/runtime_env.js";
 
+export const TRUST_SANDBOX_DEFAULT_DESC =
+  "Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.";
+export const TRUST_PROJECT_DEFAULT_DESC =
+  "Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.";
+export const TRUST_PERMS_FOOTNOTE =
+  "Trusted imports run directly on this origin. Only trust repositories you wrote or audited.";
 export const TRUST_STORAGE_DEFAULT_HELP =
   "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).";
 export const TRUST_STORAGE_LOCKED_HELP = "Reload this tab to leave isolated sandbox mode.";
@@ -30,9 +36,182 @@ export function buildRepoImportSummaryLines(spec) {
   return lines;
 }
 
+export function buildTrustControlsNodes(doc, prefix) {
+  function makeEl(tag, className, text) {
+    const node = doc.createElement(tag);
+    if (className) {
+      node.className = className;
+      if (typeof node.setAttribute === "function") node.setAttribute("class", className);
+    }
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function makeModeCard({
+    cardKind,
+    selected,
+    inputId,
+    value,
+    checked,
+    expandedPanelId,
+    title,
+    pillText,
+    descId,
+    descText,
+  }) {
+    const card = makeEl("label", selected ? "trust-mode-card is-selected" : "trust-mode-card");
+    card.setAttribute("data-trust-card", cardKind);
+
+    const radio = makeEl("input", "trust-mode-radio");
+    radio.id = inputId;
+    radio.type = "radio";
+    radio.name = `${prefix}-trust-mode`;
+    radio.value = value;
+    radio.setAttribute("id", inputId);
+    radio.setAttribute("type", "radio");
+    radio.setAttribute("name", `${prefix}-trust-mode`);
+    radio.setAttribute("value", value);
+    if (checked) {
+      radio.checked = true;
+      radio.setAttribute("checked", "");
+    }
+    if (expandedPanelId) {
+      radio.setAttribute("aria-expanded", "false");
+      radio.setAttribute("aria-controls", expandedPanelId);
+    }
+
+    const body = makeEl("span", "trust-mode-body");
+    const head = makeEl("span", "trust-mode-head");
+    head.appendChild(makeEl("span", "trust-mode-title", title));
+    if (pillText) {
+      head.appendChild(makeEl("span", "trust-rec-pill", pillText));
+    }
+    const desc = makeEl("span", "trust-mode-desc", descText);
+    desc.id = descId;
+    desc.setAttribute("id", descId);
+
+    body.appendChild(head);
+    body.appendChild(desc);
+    card.appendChild(radio);
+    card.appendChild(body);
+    return card;
+  }
+
+  function makePermRow({ rowId, inputId, checked, title, helpId, helpText }) {
+    const row = makeEl("div", "trust-perm-item");
+    row.id = rowId;
+    row.setAttribute("id", rowId);
+
+    const checkbox = makeEl("input", "trust-perm-checkbox");
+    checkbox.id = inputId;
+    checkbox.type = "checkbox";
+    checkbox.setAttribute("id", inputId);
+    checkbox.setAttribute("type", "checkbox");
+    if (checked) {
+      checkbox.checked = true;
+      checkbox.setAttribute("checked", "");
+    }
+
+    const label = makeEl("label", "trust-perm-copy");
+    label.htmlFor = inputId;
+    label.setAttribute("for", inputId);
+    label.appendChild(makeEl("span", "trust-perm-title", title));
+    const help = makeEl("span", "trust-perm-help", helpText);
+    help.id = helpId;
+    help.setAttribute("id", helpId);
+    label.appendChild(help);
+
+    row.appendChild(checkbox);
+    row.appendChild(label);
+    return row;
+  }
+
+  const permsPanelId = `${prefix}-trust-perms-panel`;
+  const modeGroup = makeEl("div", "trust-mode-group");
+  modeGroup.setAttribute("role", "radiogroup");
+  modeGroup.setAttribute("aria-label", "Workspace trust mode");
+  modeGroup.appendChild(
+    makeModeCard({
+      cardKind: "sandbox",
+      selected: true,
+      inputId: `${prefix}-trust-sandbox`,
+      value: "sandbox",
+      checked: true,
+      expandedPanelId: null,
+      title: "Isolated sandbox",
+      pillText: "Recommended",
+      descId: `${prefix}-trust-sandbox-desc`,
+      descText: TRUST_SANDBOX_DEFAULT_DESC,
+    })
+  );
+  modeGroup.appendChild(
+    makeModeCard({
+      cardKind: "trust",
+      selected: false,
+      inputId: `${prefix}-trust-project`,
+      value: "trust",
+      checked: false,
+      expandedPanelId: permsPanelId,
+      title: "Trust this project",
+      pillText: null,
+      descId: `${prefix}-trust-project-desc`,
+      descText: TRUST_PROJECT_DEFAULT_DESC,
+    })
+  );
+
+  const permsPanel = makeEl("div", "trust-perms-panel is-collapsed");
+  permsPanel.id = permsPanelId;
+  permsPanel.setAttribute("id", permsPanelId);
+  permsPanel.setAttribute("aria-hidden", "true");
+  permsPanel.setAttribute("inert", "");
+  permsPanel.inert = true;
+
+  const permsInner = makeEl("div", "trust-perms-inner");
+  permsInner.appendChild(makeEl("div", "trust-perms-heading", "Permissions"));
+
+  const permsList = makeEl("div", "trust-perms-list");
+  permsList.appendChild(
+    makePermRow({
+      rowId: `${prefix}-perm-row-storage`,
+      inputId: `${prefix}-perm-storage`,
+      checked: true,
+      title: "Workspace storage and databases",
+      helpId: `${prefix}-perm-storage-help`,
+      helpText: TRUST_STORAGE_DEFAULT_HELP,
+    })
+  );
+  permsList.appendChild(
+    makePermRow({
+      rowId: `${prefix}-perm-row-apikeys`,
+      inputId: `${prefix}-perm-apikeys`,
+      checked: false,
+      title: "Keep AI API keys",
+      helpId: `${prefix}-perm-apikeys-help`,
+      helpText: TRUST_APIKEYS_DEFAULT_HELP,
+    })
+  );
+  permsList.appendChild(
+    makePermRow({
+      rowId: `${prefix}-perm-row-vault`,
+      inputId: `${prefix}-perm-vault`,
+      checked: false,
+      title: "Allow saved permanent links (Vault)",
+      helpId: `${prefix}-perm-vault-help`,
+      helpText: TRUST_VAULT_DEFAULT_HELP,
+    })
+  );
+
+  permsInner.appendChild(permsList);
+  permsInner.appendChild(makeEl("p", "trust-perms-footnote", TRUST_PERMS_FOOTNOTE));
+  permsPanel.appendChild(permsInner);
+
+  return { modeGroup, permsPanel };
+}
+
 export function createTrustControlsUi(ctx) {
   const runtimeEnv = ctx.stores?.runtimeEnv;
   const trustStore = ctx.stores?.trustStore;
+  const boundPrefixes = new Set();
 
   const importModal = ctx.$("import-modal");
   const btnImportConfirm = ctx.$("btn-import-confirm");
@@ -102,8 +281,28 @@ export function createTrustControlsUi(ctx) {
     return false;
   }
 
+  function mountTrustControls(prefix) {
+    if (ctx.$(`${prefix}-trust-sandbox`)) return true;
+    const slot = ctx.$(`${prefix}-trust-controls-slot`);
+    const doc = ctx.doc || slot?.ownerDocument || null;
+    if (!slot || !doc || typeof doc.createElement !== "function") return false;
+    if (typeof slot.replaceChildren === "function") {
+      slot.replaceChildren();
+    } else if (Array.isArray(slot.children)) {
+      slot.children.length = 0;
+    }
+    const { modeGroup, permsPanel } = buildTrustControlsNodes(doc, prefix);
+    slot.appendChild(modeGroup);
+    slot.appendChild(permsPanel);
+    return true;
+  }
+
   function getTrustControlRefs(prefix) {
+    if (!ctx.$(`${prefix}-trust-sandbox`)) {
+      mountTrustControls(prefix);
+    }
     const modalRoot = prefix === "import" ? importModal : untrustedImportModal;
+    const slotRoot = ctx.$(`${prefix}-trust-controls-slot`);
     return {
       sandboxRadio: ctx.$(`${prefix}-trust-sandbox`),
       trustRadio: ctx.$(`${prefix}-trust-project`),
@@ -120,8 +319,14 @@ export function createTrustControlsUi(ctx) {
       vaultCheckbox: ctx.$(`${prefix}-perm-vault`),
       vaultHelp: ctx.$(`${prefix}-perm-vault-help`),
       confirmBtn: prefix === "import" ? btnImportConfirm : btnUntrustedImportConfirm,
-      sandboxCard: modalRoot?.querySelector('[data-trust-card="sandbox"]') || null,
-      trustCard: modalRoot?.querySelector('[data-trust-card="trust"]') || null,
+      sandboxCard:
+        modalRoot?.querySelector?.('[data-trust-card="sandbox"]') ||
+        slotRoot?.querySelector?.('[data-trust-card="sandbox"]') ||
+        null,
+      trustCard:
+        modalRoot?.querySelector?.('[data-trust-card="trust"]') ||
+        slotRoot?.querySelector?.('[data-trust-card="trust"]') ||
+        null,
     };
   }
 
@@ -267,12 +472,16 @@ export function createTrustControlsUi(ctx) {
   }
 
   function bindTrustControls(prefix) {
+    mountTrustControls(prefix);
     const refs = getTrustControlRefs(prefix);
-    refs.sandboxRadio?.addEventListener("change", () => syncTrustControlsUi(prefix));
-    refs.trustRadio?.addEventListener("change", () => syncTrustControlsUi(prefix));
-    refs.storageCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
-    refs.apiKeysCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
-    refs.vaultCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
+    if (!boundPrefixes.has(prefix)) {
+      boundPrefixes.add(prefix);
+      refs.sandboxRadio?.addEventListener("change", () => syncTrustControlsUi(prefix));
+      refs.trustRadio?.addEventListener("change", () => syncTrustControlsUi(prefix));
+      refs.storageCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
+      refs.apiKeysCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
+      refs.vaultCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
+    }
     resetTrustControls(prefix);
   }
 
@@ -280,6 +489,7 @@ export function createTrustControlsUi(ctx) {
     buildDedicatedSandboxUrlFromModalInput,
     buildDedicatedSandboxUrlFromCurrentLocation,
     openDedicatedSandboxTab,
+    mountTrustControls,
     getTrustControlRefs,
     syncTrustControlsUi,
     resetTrustControls,

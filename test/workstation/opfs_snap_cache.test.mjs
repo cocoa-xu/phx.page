@@ -31,6 +31,7 @@ import {
 import { resolveBootPresetConfig } from "../../public/__phx/ide/vm/disk_specs.js";
 import { verifySnapshotSha256 } from "../../public/__phx/ide/vm/snapshot_loader.js";
 import { createRuntimeEnv } from "../../public/__phx/ide/core/runtime_env.js";
+import { readIdeStylesCss } from "../helpers/ide_styles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -689,7 +690,7 @@ test("24.3 Storage Resilience Pack (3-tier OPFS GC, persist() gating, Safari 7-d
   // H. HTML UI wiring, Tier 2 VM GC safety, launch OG copy, and zero banned punctuation
   const ideHtml = readPublicFile("ide.html");
   const storageUiSrc = readPublicFile("__phx/ide/vm/storage_resilience_ui.js");
-  const appCss = readPublicFile("app.css");
+  const appCss = readIdeStylesCss(ROOT);
   const snapCacheSrc = readPublicBundle("opfs_snap_cache.js");
 
   assert.ok(

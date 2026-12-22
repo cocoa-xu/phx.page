@@ -1,0 +1,597 @@
+// Unified Dock-Mode CodeMirror 6 Host managing document buffers, dock panel
+// lifecycle, dirty fast-path updates, save/reload, LSP compartment updates,
+// custom status slots, A-/A+ font controls, and conflict resolution.
+
+import {
+  normalizeRelPath,
+  filePanelId,
+  panelIdToRelPath,
+  basenameOf,
+} from "./editor_helpers.js";
+import { createEditorCodeSyncConflictHelper } from "./sync_conflict.js";
+import {
+  getCmPrimitives,
+  scrollViewToLocation,
+  createCodeFontController,
+} from "./cm6_theme_and_state.js";
+import {
+  populateExtraStatusSlot,
+  buildDockFilePane,
+  makeDockPanelSpec,
+  syncDockDirtyVisuals,
+  syncDockConflictUi,
+  syncViewToContent,
+  applyRenamedPathToHost,
+  applyDeletedPathToHost,
+} from "./cm6_dock_pane.js";
+
+export function createCm6DockHost({
+  docObj,
+  winObj,
+  dock = null,
+  cm = null,
+  tm = null,
+  readFile,
+  writeFile,
+  callbacks,
+  treeSync,
+}) {
+  const primitives = getCmPrimitives(cm);
+
+  // Shared document buffer map keyed by normalized relative path
+  const docs = new Map();
+  let cacheGen = 0;
+  const loadPromises = new Map();
+
+  // Unified Dock Mode panels keyed by file panel ID
+  const dockPanes = new Map();
+  let activeFilePath = null;
+  const customStatusSlots = new Map();
+  let lspExtensionFactory = null;
+  let hadAnyConflictVisuals = false;
+  let destroyed = false;
+
+  const fontCtrlApi = createCodeFontController({
+    docObj,
+    winObj,
+    getFontCtrls: () => Array.from(dockPanes.values(), (p) => p.fontCtrl),
+    onMeasure: () => {
+      for (const ref of dockPanes.values()) {
+        ref.view?.requestMeasure();
+      }
+    },
+  });
+
+  function getActiveFile() {
+    if (activeFilePath && dockPanes.has(filePanelId(activeFilePath))) {
+      return activeFilePath;
+    }
+    const first = dockPanes.values().next().value;
+    return first ? first.path : null;
+  }
+
+  function isPathOpenInTabs(relPath) {
+    const path = normalizeRelPath(relPath);
+    if (!path) return false;
+    return dockPanes.has(filePanelId(path));
+  }
+
+  function countViewsForPath(relPath) {
+    let count = 0;
+    for (const pane of dockPanes.values()) {
+      if (pane.path === relPath && pane.view) count += 1;
+    }
+    return count;
+  }
+
+  function forEachPane(fn) {
+    for (const pane of dockPanes.values()) {
+      fn(pane);
+    }
+  }
+
+  function getDocText(path, doc = docs.get(path)) {
+    if (!doc) return "";
+    if (doc.contentStale) {
+      const liveView = dockPanes.get(filePanelId(path))?.view || null;
+      if (liveView) {
+        doc.content = liveView.state.doc.toString();
+        doc.contentStale = false;
+      }
+    }
+    return doc.content ?? "";
+  }
+
+  function updateDirtyVisuals(specificPath = null) {
+    syncDockDirtyVisuals({ specificPath, docs, dockPanes, dock, treeSync });
+  }
+
+  function applyExternalContentToDoc(path, content) {
+    const existing = docs.get(path);
+    if (existing && !existing.loading) {
+      existing.content = content;
+      existing.savedContent = content;
+      existing.dirty = false;
+      existing.contentStale = false;
+    } else {
+      docs.set(path, {
+        content,
+        savedContent: content,
+        dirty: false,
+        loading: false,
+        contentStale: false,
+      });
+    }
+    forEachPane((ref) => {
+      if (ref.path === path && ref.view) {
+        syncViewToContent(ref.view, content, primitives);
+      }
+    });
+    updateDirtyVisuals(path);
+  }
+
+  function disposeDockPane(panelId) {
+    const paneRef = dockPanes.get(panelId);
+    if (!paneRef) return false;
+    const curPath = paneRef.path;
+    if (paneRef.view) {
+      const curDoc = docs.get(curPath);
+      if (curDoc && curDoc.contentStale) {
+        curDoc.content = paneRef.view.state.doc.toString();
+        curDoc.contentStale = false;
+      }
+    }
+    dockPanes.delete(panelId);
+    if (paneRef.view) {
+      paneRef.view.destroy();
+      paneRef.view = null;
+    }
+    if (countViewsForPath(curPath) === 0) {
+      codeSyncConflicts.clearPathConflict(curPath);
+      callbacks.onDocClosed(curPath);
+    }
+    if (activeFilePath === curPath) {
+      const nextPane = dockPanes.values().next().value;
+      activeFilePath = nextPane ? nextPane.path : null;
+      treeSync.updateActiveTreeHighlight();
+      callbacks.onActiveFileChange(activeFilePath);
+    }
+    return true;
+  }
+
+  function forceCloseDockPanel(panelId) {
+    if (typeof dock?.closeDynamicPanel === "function") {
+      dock.closeDynamicPanel(panelId, { destroy: true, force: true });
+    }
+    if (dockPanes.has(panelId)) {
+      disposeDockPane(panelId);
+    }
+  }
+
+  function closeStaleNonTextPath(rawRelPath) {
+    const relPath = normalizeRelPath(rawRelPath);
+    if (!relPath) return false;
+    loadPromises.delete(relPath);
+    docs.delete(relPath);
+    codeSyncConflicts.clearPathConflict(relPath);
+    let closedAny = false;
+    for (const [pid, paneRef] of Array.from(dockPanes.entries())) {
+      if (paneRef.path !== relPath) continue;
+      forceCloseDockPanel(pid);
+      closedAny = true;
+    }
+    if (activeFilePath === relPath) {
+      const nextPane = dockPanes.values().next().value;
+      activeFilePath = nextPane ? nextPane.path : null;
+      callbacks.onActiveFileChange(activeFilePath);
+    }
+    if (closedAny) {
+      treeSync.renderTree();
+      syncCodeSyncConflictUi();
+    }
+    return closedAny;
+  }
+
+  function syncCodeSyncConflictUi() {
+    if (!docObj || destroyed) return;
+    const hasAnyConflicts = codeSyncConflicts.getConflictPaths().length > 0;
+    if (!hasAnyConflicts && !hadAnyConflictVisuals) return;
+    syncDockConflictUi({ docObj, dockPanes, codeSyncConflicts, treeSync });
+    hadAnyConflictVisuals = hasAnyConflicts;
+  }
+
+  const codeSyncConflicts = createEditorCodeSyncConflictHelper({
+    isPathOpen: (path) => isPathOpenInTabs(path),
+    getDoc: (path) => docs.get(path) || null,
+    evictClosedDoc: (path) => {
+      const existing = docs.get(path);
+      if (existing && !existing.dirty) {
+        docs.delete(path);
+      }
+    },
+    applyExternalContent: (path, content) => applyExternalContentToDoc(path, content),
+    adoptDiskBaseline: (path, remoteContent, kind) => {
+      const existing = docs.get(path);
+      if (!existing) return;
+      existing.savedContent =
+        kind === "deleted" ? null : typeof remoteContent === "string" ? remoteContent : null;
+      const curText = getDocText(path, existing);
+      existing.dirty = existing.savedContent === null ? true : curText !== existing.savedContent;
+      updateDirtyVisuals(path);
+    },
+    closeNonTextPath: (path) => closeStaleNonTextPath(path),
+    deleteOpenPath: (path) => callbacks.onDeletedPath(path, false),
+    onConflictVisualsChange: () => syncCodeSyncConflictUi(),
+  });
+
+  async function ensureDocLoaded(relPath) {
+    const path = normalizeRelPath(relPath);
+    if (!path) return null;
+    const existing = docs.get(path);
+    if (existing && !existing.loading) return existing;
+
+    const inFlight = loadPromises.get(path);
+    if (inFlight) return inFlight;
+
+    const myGen = cacheGen;
+    const doc = { content: "", savedContent: "", dirty: false, loading: true, contentStale: false };
+    docs.set(path, doc);
+
+    let promise = null;
+    promise = (async () => {
+      try {
+        const content = await readFile(path);
+        if (myGen !== cacheGen) return null;
+        const cur = docs.get(path);
+        if (cur !== doc) return cur && !cur.loading ? cur : null;
+        doc.content = content;
+        doc.savedContent = content;
+        doc.dirty = false;
+        doc.loading = false;
+        doc.contentStale = false;
+        return doc;
+      } catch (err) {
+        if (myGen === cacheGen && docs.get(path) === doc) {
+          doc.loading = false;
+          docs.delete(path);
+        }
+        throw err;
+      } finally {
+        if (promise && loadPromises.get(path) === promise) {
+          loadPromises.delete(path);
+        }
+      }
+    })();
+
+    loadPromises.set(path, promise);
+    return promise;
+  }
+
+  function populateSlot(paneRef) {
+    populateExtraStatusSlot(paneRef, {
+      customStatusSlots,
+      renderStatusSlot: callbacks.renderStatusSlot,
+      savePath,
+      getDocText,
+    });
+  }
+
+  function createPaneAndSpec(path, doc) {
+    const paneRef = buildDockFilePane(path, doc, {
+      docObj,
+      cm,
+      tm,
+      primitives,
+      fontCtrlApi,
+      docs,
+      dockPanes,
+      getLspFactory: () => lspExtensionFactory,
+      getDocText,
+      savePath,
+      updateDirtyVisuals,
+      forEachPane,
+      onSaveMetric: callbacks.onSaveMetric,
+      onPaneFocused: (ref) => {
+        if (activeFilePath !== ref.path) {
+          activeFilePath = ref.path;
+          treeSync.updateActiveTreeHighlight();
+          callbacks.onActiveFileChange(ref.path);
+        }
+      },
+      populateSlot,
+    });
+    const spec = makeDockPanelSpec(paneRef, doc, {
+      onActivate: (ref) => {
+        const curPath = ref.path;
+        activeFilePath = curPath;
+        treeSync.updateActiveTreeHighlight();
+        if (!codeSyncConflicts.reopenBannerForPath(curPath)) {
+          syncCodeSyncConflictUi();
+        }
+        callbacks.onActiveFileChange(curPath);
+        ref.view?.requestMeasure();
+      },
+      onClose: (ref) => {
+        disposeDockPane(ref.panelId);
+      },
+    });
+    return { paneRef, spec };
+  }
+
+  async function openFile(
+    rawPath,
+    {
+      splitRight = false,
+      splitDir = null,
+      targetLeafId = null,
+      focus = true,
+      line = null,
+      col = null,
+    } = {}
+  ) {
+    const path = normalizeRelPath(rawPath);
+    if (!path) return null;
+    const myGen = cacheGen;
+    const loadedDoc = await ensureDocLoaded(path);
+    if (myGen !== cacheGen || !loadedDoc) return null;
+
+    const resolvedSplitDir = splitDir || (splitRight ? "right" : null);
+    const panelId = filePanelId(path);
+    let paneRef = dockPanes.get(panelId);
+
+    if (!paneRef) {
+      const built = createPaneAndSpec(path, loadedDoc);
+      paneRef = built.paneRef;
+      dock?.openDynamicPanel?.(built.spec, {
+        targetLeafId,
+        preferredGroupKind: "file",
+        splitDir: resolvedSplitDir,
+        focus,
+      });
+    } else {
+      if (paneRef.view && !loadedDoc.contentStale) {
+        syncViewToContent(paneRef.view, loadedDoc.content, primitives);
+      }
+      dock?.openDynamicPanel?.(panelId, {
+        targetLeafId,
+        preferredGroupKind: "file",
+        splitDir: resolvedSplitDir,
+        focus,
+      });
+    }
+
+    if (focus) {
+      activeFilePath = path;
+    }
+    treeSync.updateActiveTreeHighlight();
+    syncCodeSyncConflictUi();
+    const currentDoc = docs.get(path);
+    if (currentDoc && !currentDoc.loading) {
+      callbacks.onDocOpened(path, getDocText(path, currentDoc));
+    }
+
+    if (typeof line === "number" && line > 0) {
+      scrollViewToLocation(paneRef.view, line, col, cm, primitives);
+    } else if (focus && paneRef.view) {
+      paneRef.view.focus();
+    }
+    return panelId;
+  }
+
+  async function restoreFilePanel(panelId) {
+    if (!dock || typeof dock.registerDynamicPanel !== "function") return null;
+    const relPath = panelIdToRelPath(panelId);
+    if (!relPath) return null;
+    const path = normalizeRelPath(relPath);
+    if (!path) return null;
+
+    const targetPanelId = filePanelId(path);
+    if (dockPanes.has(targetPanelId)) {
+      return true;
+    }
+
+    const myCacheGen = cacheGen;
+    let loadedDoc = null;
+    try {
+      loadedDoc = await ensureDocLoaded(path);
+    } catch {
+      return null;
+    }
+    if (!loadedDoc || destroyed || myCacheGen !== cacheGen || !dock.isPanelOpen(panelId)) {
+      return null;
+    }
+    if (dockPanes.has(targetPanelId)) {
+      return true;
+    }
+
+    const { spec } = createPaneAndSpec(path, loadedDoc);
+    dock.registerDynamicPanel(spec);
+    if (!activeFilePath) {
+      activeFilePath = path;
+      treeSync.updateActiveTreeHighlight();
+    }
+    callbacks.onDocOpened(path, getDocText(path, loadedDoc));
+    return true;
+  }
+
+  function closeFile(rawPath, { force = false } = {}) {
+    const path = normalizeRelPath(rawPath);
+    if (!path) return false;
+    const panelId = filePanelId(path);
+    if (!dockPanes.has(panelId)) return false;
+    if (typeof dock?.closeDynamicPanel === "function") {
+      return dock.closeDynamicPanel(panelId, { destroy: true, force });
+    }
+    return disposeDockPane(panelId);
+  }
+
+  async function savePath(rawPath) {
+    const path = normalizeRelPath(rawPath || getActiveFile());
+    if (!path) return;
+    const doc = docs.get(path);
+    if (!doc) return;
+    const myGen = cacheGen;
+    const mySeq = (doc.saveSeq || 0) + 1;
+    doc.saveSeq = mySeq;
+    const savedText = getDocText(path, doc);
+    callbacks.onSaveMetric(`Saving ${basenameOf(path)}...`, "pending");
+    const res = await writeFile(path, savedText);
+    if (myGen !== cacheGen || docs.get(path) !== doc) return;
+    if (doc.saveSeq === mySeq) {
+      doc.savedContent = savedText;
+    }
+    const latestText = getDocText(path, doc);
+    doc.dirty = latestText !== doc.savedContent;
+    if (!doc.dirty) {
+      codeSyncConflicts.clearPathConflict(path);
+    }
+    updateDirtyVisuals(path);
+    callbacks.onDocSaved(path, latestText);
+    const timing =
+      res && typeof res.totalMs === "number"
+        ? ` (${res.totalMs} ms${typeof res.reloaderMs === "number" ? `, reloader ${res.reloaderMs} ms` : ""})`
+        : "";
+    callbacks.onSaveMetric(`Saved ${basenameOf(path)}${timing}`, "ok");
+  }
+
+  function applyRenamedPath(oldPath, newPath, isDir) {
+    const res = applyRenamedPathToHost({
+      oldPath,
+      newPath,
+      isDir,
+      docs,
+      customStatusSlots,
+      dockPanes,
+      dock,
+      cm,
+      tm,
+      getLspFactory: () => lspExtensionFactory,
+      getDocText,
+      populateSlot,
+      callbacks,
+      activeFilePath,
+    });
+    activeFilePath = res.nextActiveFilePath;
+    return res.activeChanged;
+  }
+
+  function applyDeletedPath(relPath, isDir) {
+    const res = applyDeletedPathToHost({
+      relPath,
+      isDir,
+      loadPromises,
+      docs,
+      customStatusSlots,
+      codeSyncConflicts,
+      dockPanes,
+      forceCloseDockPanel,
+      activeFilePath,
+    });
+    if (res.activeChanged) {
+      activeFilePath = res.nextActiveFilePath;
+      callbacks.onActiveFileChange(activeFilePath);
+    }
+  }
+
+  function setLspExtensionFactory(factory) {
+    lspExtensionFactory = factory || null;
+    forEachPane((ref) => {
+      if (ref.view && ref.lspCompartment) {
+        const exts = lspExtensionFactory ? lspExtensionFactory(ref.path) : [];
+        ref.view.dispatch({ effects: ref.lspCompartment.reconfigure(exts) });
+      }
+    });
+  }
+
+  function setFileStatusSlot(rawPath, nodeOrFactory) {
+    const path = normalizeRelPath(rawPath);
+    if (!path) return;
+    if (nodeOrFactory == null) {
+      customStatusSlots.delete(path);
+    } else {
+      customStatusSlots.set(path, nodeOrFactory);
+    }
+    const paneRef = dockPanes.get(filePanelId(path));
+    if (paneRef) populateSlot(paneRef);
+  }
+
+  function getStatusSlotEl(rawPath) {
+    const path = normalizeRelPath(rawPath);
+    return dockPanes.get(filePanelId(path))?.extraSlotEl || null;
+  }
+
+  function refreshStatusSlot(rawPath) {
+    const path = normalizeRelPath(rawPath);
+    const paneRef = dockPanes.get(filePanelId(path));
+    if (paneRef) populateSlot(paneRef);
+  }
+
+  function clearCache() {
+    cacheGen += 1;
+    loadPromises.clear();
+    for (const pid of Array.from(dockPanes.keys())) {
+      forceCloseDockPanel(pid);
+    }
+    dockPanes.clear();
+    activeFilePath = null;
+    docs.clear();
+    codeSyncConflicts.clearAllConflicts();
+  }
+
+  function destroy() {
+    if (destroyed) return;
+    destroyed = true;
+    for (const paneRef of dockPanes.values()) {
+      if (paneRef.view) paneRef.view.destroy();
+    }
+    dockPanes.clear();
+    docs.clear();
+    codeSyncConflicts.clearAllConflicts();
+  }
+
+  return {
+    openFile,
+    closeFile,
+    restoreFilePanel,
+    savePath,
+    syncExternalFile: (rawPath, content, opts = {}) =>
+      codeSyncConflicts.syncExternalFile(rawPath, content, opts),
+    closeStaleNonTextPath,
+    showCodeSyncConflictBanner: (conflicts = []) =>
+      codeSyncConflicts.showCodeSyncConflictBanner(conflicts),
+    resolveCodeSyncConflict: (path, action) =>
+      codeSyncConflicts.resolveCodeSyncConflict(path, action),
+    syncCodeSyncConflictUi,
+    getActiveFile,
+    isPathDirty: (path) => Boolean(docs.get(path)?.dirty),
+    hasConflict: (path) => codeSyncConflicts.hasConflict(path),
+    getDirtyFiles: () =>
+      Array.from(docs.entries())
+        .filter(([, d]) => !d.loading && Boolean(d.dirty))
+        .map(([path]) => path),
+    getOpenDocs: () =>
+      Array.from(docs.entries())
+        .filter(([, d]) => !d.loading)
+        .map(([path, d]) => ({ path, content: getDocText(path, d), dirty: Boolean(d.dirty) })),
+    getViewsForPath: (relPath) => {
+      const clean = normalizeRelPath(relPath);
+      const out = [];
+      forEachPane((ref) => {
+        if (ref.path === clean && ref.view) out.push(ref.view);
+      });
+      return out;
+    },
+    setLspExtensionFactory,
+    setFileStatusSlot,
+    getStatusSlotEl,
+    refreshStatusSlot,
+    getCodeFontSize: fontCtrlApi.getCodeFontSize,
+    setCodeFontSize: fontCtrlApi.setCodeFontSize,
+    stepCodeFontSize: fontCtrlApi.stepCodeFontSize,
+    resetCodeFontSize: fontCtrlApi.resetCodeFontSize,
+    applyRenamedPath,
+    applyDeletedPath,
+    clearCache,
+    destroy,
+  };
+}

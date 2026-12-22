@@ -15,6 +15,7 @@ import { createDockLayout } from "../../public/dock_layout.js";
 import { applyIosNoAutozoomViewport } from "../../public/__phx/ide/core/ide_context.js";
 import { getDefaultMobileSplitKeys } from "../../public/__phx/ide/ui/mobile_split_storage.js";
 import { copyTextWithFallback } from "../../public/__phx/shared/clipboard_download.js";
+import { readIdeStylesCss } from "../helpers/ide_styles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
@@ -446,7 +447,7 @@ test("21.2 Multi-step preview busy checklist markup, safe DOM rendering in previ
 });
 
 test("24.4 Mobile layout modules wire 4 layout modes, visualViewport listener, breakpoints, and zero desktop sidebar mutation", () => {
-  const splitStorageSrc = readRepoFile("public/__phx/ide/ui/mobile_split_storage.js");
+  const splitStorageSrc = readRepoFile("public/__phx/ide/dock/mobile_split_state.js");
   const splitBridgeSrc = readRepoFile("public/__phx/ide/ui/mobile_split_bridge.js");
   const viewportKbdSrc = readRepoFile("public/__phx/ide/ui/mobile_viewport_kbd.js");
   const layoutCtrlSrc = readRepoFile("public/__phx/ide/ui/mobile_layout_controller.js");
@@ -489,7 +490,7 @@ test("24.4 Mobile layout modules wire 4 layout modes, visualViewport listener, b
 });
 
 test("24.6 Adversarial mobile audit fixes (stacking, Full IDE escape hatch, fullscreen split guard, blur, kbd, and landscape SQL parity)", () => {
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const ddSrc = readRepoFile("public/ui_dropdown.js");
   const layoutCtrlSrc = readRepoFile("public/__phx/ide/ui/mobile_layout_controller.js");
   const viewportKbdSrc = readRepoFile("public/__phx/ide/ui/mobile_viewport_kbd.js");
@@ -616,7 +617,7 @@ test("24.6 Adversarial mobile audit fixes (stacking, Full IDE escape hatch, full
 
 test("24.7 Preview initial boot spinner, live progress wiring, error recovery, reduced motion, and mobile ergonomics", () => {
   const htmlSrc = readRepoFile("public/ide.html");
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const dockSrc = readRepoFile("public/dock_layout.js");
   const bootOverlaySrc = readRepoFile("public/__phx/ide/ui/preview_boot_overlay.js");
   const overlaysSrc = readRepoFile("public/__phx/ide/ui/preview_overlays.js");
@@ -716,7 +717,8 @@ test("24.7 Preview initial boot spinner, live progress wiring, error recovery, r
   );
 
   // 4. Mobile Code header inset Files pill without full-height border-right stair-step
-  const dockFilesBtnBlock = /\.dock-leaf-files-btn\s*\{([^}]*)\}/.exec(dockSrc);
+  const dockBaseCss = readRepoFile("public/__phx/styles/00b-dock-base.css");
+  const dockFilesBtnBlock = /\.dock-leaf-files-btn\s*\{([^}]*)\}/.exec(dockBaseCss);
   assert.ok(dockFilesBtnBlock, "dock_layout.js must style .dock-leaf-files-btn");
   assert.equal(
     /border-right\s*:/.test(dockFilesBtnBlock[1]),
@@ -791,7 +793,7 @@ test("24.8 Mobile preview prevents iOS input auto-zoom while preserving manual p
   const shareHtmlSrc = readRepoFile("public/share.html");
   const swSrc = readRepoFile("public/sw.js");
   const viewportKbdSrc = readRepoFile("public/__phx/ide/ui/mobile_viewport_kbd.js");
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const viewerShellSrc = readRepoFile("public/__phx/share/viewer_shell.js");
   const blankRootSrc = buildBlankRootHeex("Test App");
 
@@ -927,7 +929,10 @@ test("24.8 Mobile preview prevents iOS input auto-zoom while preserving manual p
 });
 
 test("24.11 Mobile split modules wire free split pair persistence, auto-swap, focused-pane bottom tab routing, iframe blur tracking, and collapse/restore/close", () => {
-  const splitStorageSrc = readRepoFile("public/__phx/ide/ui/mobile_split_storage.js");
+  const splitStorageSrc = [
+    readRepoFile("public/__phx/ide/dock/mobile_split_state.js"),
+    readRepoFile("public/__phx/ide/ui/mobile_split_storage.js"),
+  ].join("\n");
   const splitBridgeSrc = readRepoFile("public/__phx/ide/ui/mobile_split_bridge.js");
   const layoutCtrlSrc = readRepoFile("public/__phx/ide/ui/mobile_layout_controller.js");
   const dockCtrlSrc = readRepoFile("public/__phx/ide/ui/workstation_dock.js");
@@ -1003,10 +1008,13 @@ test("24.11 Mobile split modules wire free split pair persistence, auto-swap, fo
 });
 
 test("24.12 Free split and collapse audit regression fixes B1 B2 H1 H2 M1 M2 M3 M4 L1", () => {
-  const dockSrc = readRepoFile("public/dock_layout.js");
-  const cssSrc = readRepoFile("public/app.css");
+  const dockSrc = readRepoFile("public/__phx/styles/00b-dock-base.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const splitBridgeSrc = readRepoFile("public/__phx/ide/ui/mobile_split_bridge.js");
-  const splitStorageSrc = readRepoFile("public/__phx/ide/ui/mobile_split_storage.js");
+  const splitStorageSrc = [
+    readRepoFile("public/__phx/ide/dock/mobile_split_state.js"),
+    readRepoFile("public/__phx/ide/ui/mobile_split_storage.js"),
+  ].join("\n");
   const layoutCtrlSrc = readRepoFile("public/__phx/ide/ui/mobile_layout_controller.js");
   const dockCtrlSrc = readRepoFile("public/__phx/ide/ui/workstation_dock.js");
   const termLogsSrc = readRepoFile("public/__phx/ide/ui/terminal_and_logs.js");
@@ -1175,8 +1183,8 @@ test("24.12 Free split and collapse audit regression fixes B1 B2 H1 H2 M1 M2 M3 
   );
   assert.match(
     splitStorageSrc,
-    /function blurUnfocusedMobileSplitIframes\(focusedPanelId\)\s*\{\s*try\s*\{[\s\S]{0,260}previewFrame\?\.blur\?\.\(\);[\s\S]{0,180}debuggerFrame\?\.blur\?\.\(\);[\s\S]{0,40}\}\s*catch\s*\{\s*\}\s*\}/,
-    "mobile_split_storage.js must safely blur unfocused previewFrame and debuggerFrame"
+    /function blurUnfocusedMobileSplitIframes\([^)]*focusedPanelId\)\s*\{\s*try\s*\{[\s\S]{0,260}previewFrame\?\.blur\?\.\(\);[\s\S]{0,180}debuggerFrame\?\.blur\?\.\(\);[\s\S]{0,40}\}\s*catch\s*\{[\s\S]{0,80}\}\s*\}/,
+    "mobile_split_state.js must safely blur unfocused previewFrame and debuggerFrame"
   );
   assert.match(
     splitBridgeSrc,
@@ -1403,7 +1411,7 @@ test("24.12 Free split and collapse audit regression fixes B1 B2 H1 H2 M1 M2 M3 
 });
 
 test("24.13 Mobile 8-panel toolbar polish, icon-only DB actions, zero-clip Env and Split-H controls", () => {
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const viewerDomSrc = readRepoFile("public/__phx/ide/db/viewer_dom.js");
   const htmlSrc = readRepoFile("public/ide.html");
   const phxLifecycleSrc = readRepoFile("public/__phx/ide/vm/phoenix_lifecycle.js");
@@ -1519,7 +1527,7 @@ test("24.13 Mobile 8-panel toolbar polish, icon-only DB actions, zero-clip Env a
 });
 
 test("24.14 SQL mobile editor sync, iOS kbd detection, CM6/xterm touch 16px, Share backdrop, and desktop Live QR hover", async () => {
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const viewerDomSrc = readRepoFile("public/__phx/ide/db/viewer_dom.js");
   const viewerPollingSrc = readRepoFile("public/__phx/ide/db/viewer_polling.js");
   const ddSrc = readRepoFile("public/ui_dropdown.js");
@@ -2044,7 +2052,7 @@ test("24.15 Env panel 1-tap Copy icons on every row, 16px fallback copy, masked-
   const envUiSrc = readRepoFile("public/__phx/ide/ui/env_panel_ui.js");
   const envParseSrc = readRepoFile("public/__phx/ide/ui/env_panel_parse.js");
   const clipSrc = readRepoFile("public/__phx/shared/clipboard_download.js");
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
 
   // Hygiene & 16px fallback check
   for (const [label, src] of [
@@ -2308,7 +2316,7 @@ test("24.15 Env panel 1-tap Copy icons on every row, 16px fallback copy, masked-
 });
 
 test("24.16 UX and security audit fixes for mobile kbd lifecycle, QR popover scrubbing and layering, Env zeroing, and SQL scrollbar sync", async () => {
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const viewportKbdSrc = readRepoFile("public/__phx/ide/ui/mobile_viewport_kbd.js");
   const splitBridgeSrc = readRepoFile("public/__phx/ide/ui/mobile_split_bridge.js");
   const layoutCtrlSrc = readRepoFile("public/__phx/ide/ui/mobile_layout_controller.js");
@@ -2928,7 +2936,7 @@ test("25.3 db_controls.js, preview_nav_controller.js, post_boot_hydrate.js, and 
 
 test("25.4 Mobile Design System control height tokens, single-row AI composer + options sheet, mobile placeholder, and flush DB underline tabs", () => {
   const htmlSrc = readRepoFile("public/ide.html");
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const dropdownSrc = readRepoFile("public/ui_dropdown.js");
   const aiDropdownsSrc = readRepoFile("public/__phx/ide/ai/ai_dropdowns.js");
   const aiModalSrc = readRepoFile("public/__phx/ide/ai/ai_settings_modal.js");
@@ -3131,7 +3139,7 @@ test("25.6 iOS Safari SQL tab no-autofocus on mobile, visualViewport offsetTop p
   const appSrc = readRepoFile("public/app.js");
   const ideCtxSrc = readRepoFile("public/__phx/ide/core/ide_context.js");
   const viewportKbdSrc = readRepoFile("public/__phx/ide/ui/mobile_viewport_kbd.js");
-  const cssSrc = readRepoFile("public/app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const dockSrc = readRepoFile("public/dock_layout.js");
 
   // 0. Live behavioral verification of applyIosNoAutozoomViewport

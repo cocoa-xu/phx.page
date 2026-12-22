@@ -61,6 +61,8 @@ import { createExternalImportController } from "../../public/__phx/ide/import/ex
 import { createIdeContext } from "../../public/__phx/ide/core/ide_context.js";
 import { createStorageStore } from "../../public/__phx/ide/core/storage_store.js";
 import { createTrustStore } from "../../public/__phx/ide/core/trust_store.js";
+import { createTrustControlsUi } from "../../public/__phx/ide/import/trust_controls_ui.js";
+import { readIdeStylesCss } from "../helpers/ide_styles.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..", "..");
@@ -465,8 +467,9 @@ test("R3 Cold BLOCKER-3 + MEDIUM-3/4 serialized VM teardown, terminal rebind ord
     openTermBodyBeforeCreate.includes("myGen !== ctx.state.bootGen"),
     "openNewTerminalPanel must check bootGen before creating terminal session"
   );
+  const cm6DockHostSrc = readPublicFile("__phx/ide/editor/cm6_dock_host.js");
   assert.match(
-    wbSrc,
+    cm6DockHostSrc,
     /async function restoreFilePanel\(panelId\)\s*\{[\s\S]{0,400}const myCacheGen = cacheGen;[\s\S]{0,300}myCacheGen !== cacheGen \|\| !dock\.isPanelOpen\(panelId\)/,
     "restoreFilePanel must guard against cacheGen change and closed panel before building CM6 view"
   );
@@ -937,14 +940,14 @@ test("Subagent C IDE __host iframes, untrusted import auto-unmount, per-path ato
     "db_viewer.js must fingerprint-diff rows and bound MCP RPC with 30s timeout"
   );
 
-  const wbSrc = readPublicFile("editor_workbench.js");
+  const wbSrc = readPublicBundle("editor_workbench.js");
   assert.ok(
     wbSrc.includes("getDirtyFiles") && wbSrc.includes("nextDirty !== prevDirty"),
     "editor_workbench.js must export getDirtyFiles and short-circuit dirty UI updates"
   );
 
-  const dockSrc = readPublicFile("dock_layout.js");
-  assert.ok(dockSrc.includes("toShow") && dockSrc.includes("toHide"), "dock_layout.js syncPortals must batch layout reads before DOM writes");
+  const dockSrc = readPublicFile("__phx/ide/dock/portal_sync.js");
+  assert.ok(dockSrc.includes("toShow") && dockSrc.includes("toHide"), "dock portal_sync.js syncPortals must batch layout reads before DOM writes");
 });
 
 test("16.3 Helium MEDIUM-3 validateExternalHttpsUrl blocks RFC1918, CGNAT, ULA, IPv6-mapped hex/dotted IPs, and .local/.internal while keeping llm_bridge LAN HTTPS intact", () => {
@@ -2260,7 +2263,7 @@ test("W6 atomic guest swap script preflight, rollback, chmod +x, GNU stat, and P
 test("25.2 Stage 3 Unified Live Share toolbar/modal wiring, zero dual-host conflict, ClipboardItem pre-WS resolve, and taint guard", () => {
   const appSrc = readPublicBundle("app.js");
   const htmlSrc = readPublicFile("ide.html");
-  const cssSrc = readPublicFile("app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const shareToolbarSrc = readPublicFile("__phx/ide/share/live_share_toolbar.js");
   const shareModalSrc = readPublicFile("__phx/ide/share/live_share_modal.js");
   const shareVaultSrc = readPublicFile("__phx/ide/share/live_share_vault_views.js");
@@ -2461,7 +2464,7 @@ test("25.2 Stage 3 Unified Live Share toolbar/modal wiring, zero dual-host confl
 
 test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediation Verification", async () => {
   const htmlSrc = readPublicFile("ide.html");
-  const cssSrc = readPublicFile("app.css");
+  const cssSrc = readIdeStylesCss(ROOT);
   const appEntrySrc = readPublicFile("app.js");
   const appSrc = readPublicBundle("app.js");
   const wdbSrc = readPublicBundle("workspace_db.js");
@@ -2496,7 +2499,7 @@ test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediation Veri
     .map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"))
     .join("\n");
 
-  // 1. #import-modal and #untrusted-import-modal Trust UI structure, honest disclosures, static inert, ARIA, zero banned punctuation, zero PQC jargon, zero XSS sinks
+  // 1. #import-modal and #untrusted-import-modal deduplicated Trust UI slots, mounted DOM structure, honest disclosures, static inert, ARIA, zero banned punctuation, zero PQC jargon, zero XSS sinks
   const importStart = htmlSrc.indexOf('<div id="import-modal"');
   const untrustedStart = htmlSrc.indexOf('<div id="untrusted-import-modal"');
   const shareStart = htmlSrc.indexOf('<div id="p2p-share-modal"');
@@ -2504,52 +2507,138 @@ test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediation Veri
   const importModalHtml = htmlSrc.slice(importStart, untrustedStart);
   const untrustedModalHtml = htmlSrc.slice(untrustedStart, shareStart);
 
+  function createTrustMountHarness(prefix) {
+    const byId = new Map();
+    function makeEl(tag) {
+      const attrs = new Map();
+      const classes = new Set();
+      const listeners = new Map();
+      const children = [];
+      let idVal = "";
+      let classNameVal = "";
+      const node = {
+        tagName: String(tag).toUpperCase(),
+        children,
+        textContent: "",
+        checked: false,
+        disabled: false,
+        inert: false,
+        type: "",
+        name: "",
+        value: "",
+        htmlFor: "",
+        get id() {
+          return idVal;
+        },
+        set id(v) {
+          idVal = String(v || "");
+          if (idVal) byId.set(idVal, node);
+        },
+        get className() {
+          return classNameVal;
+        },
+        set className(v) {
+          classNameVal = String(v || "");
+          classes.clear();
+          for (const tok of classNameVal.split(/\s+/).filter(Boolean)) classes.add(tok);
+        },
+        classList: {
+          add: (...cs) => cs.forEach((c) => classes.add(c)),
+          remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+          contains: (c) => classes.has(c),
+          toggle: (c, force) => {
+            const on = force === undefined ? !classes.has(c) : Boolean(force);
+            if (on) classes.add(c);
+            else classes.delete(c);
+            return on;
+          },
+        },
+        setAttribute(k, v) {
+          const val = String(v);
+          attrs.set(k, val);
+          if (k === "id") node.id = val;
+          if (k === "class") node.className = val;
+        },
+        getAttribute: (k) => (attrs.has(k) ? attrs.get(k) : null),
+        hasAttribute: (k) => attrs.has(k),
+        addEventListener(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, []);
+          listeners.get(ev).push(fn);
+        },
+        appendChild(child) {
+          children.push(child);
+          return child;
+        },
+        replaceChildren(...items) {
+          children.length = 0;
+          children.push(...items);
+        },
+        querySelector(sel) {
+          const m = sel.match(/^\[data-trust-card="([^"]+)"\]$/);
+          if (!m) return null;
+          const stack = [...children];
+          while (stack.length) {
+            const cur = stack.shift();
+            if (cur.getAttribute?.("data-trust-card") === m[1]) return cur;
+            if (Array.isArray(cur.children)) stack.push(...cur.children);
+          }
+          return null;
+        },
+      };
+      return node;
+    }
+    const doc = { createElement: makeEl, getElementById: (id) => byId.get(id) || null };
+    const modal = makeEl("div");
+    modal.id = prefix === "import" ? "import-modal" : "untrusted-import-modal";
+    const slot = makeEl("div");
+    slot.id = `${prefix}-trust-controls-slot`;
+    slot.setAttribute("data-trust-controls", prefix);
+    const confirmBtn = makeEl("button");
+    confirmBtn.id = prefix === "import" ? "btn-import-confirm" : "btn-untrusted-import-confirm";
+    modal.appendChild(slot);
+    modal.appendChild(confirmBtn);
+    const trustStore = createTrustStore({ isDedicatedSandboxOrigin: false, configuredPrimaryOrigin: "https://phx.page" });
+    const ctx = {
+      doc,
+      win: null,
+      $: (id) => byId.get(id) || null,
+      stores: {
+        runtimeEnv: {
+          IS_DEDICATED_SANDBOX_ORIGIN: false,
+          CONFIGURED_PRIMARY_ORIGIN: "https://phx.page",
+          CURRENT_HOST: "phx.page",
+          getCrossOriginSandboxBase: () => "https://sandbox.phx.page",
+        },
+        trustStore,
+      },
+      actions: {},
+    };
+    const controls = createTrustControlsUi(ctx);
+    controls.bindTrustControls(prefix);
+    return { slot, refs: controls.getTrustControlRefs(prefix), byId };
+  }
+
+  function collectText(node, out = []) {
+    if (node.textContent) out.push(node.textContent);
+    for (const c of node.children || []) collectText(c, out);
+    return out;
+  }
+
   for (const [label, prefix, slice] of [
     ["#import-modal", "import", importModalHtml],
     ["#untrusted-import-modal", "untrusted", untrustedModalHtml],
   ]) {
-    for (const token of [
-      "trust-modal-card",
-      `id="${prefix}-trust-sandbox"`,
-      `name="${prefix}-trust-mode" value="sandbox" checked`,
-      "Isolated sandbox",
-      "Recommended",
-      `id="${prefix}-trust-sandbox-desc"`,
-      "Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.",
-      `id="${prefix}-trust-project"`,
-      `name="${prefix}-trust-mode" value="trust" aria-expanded="false" aria-controls="${prefix}-trust-perms-panel"`,
-      "Trust this project",
-      `id="${prefix}-trust-project-desc"`,
-      "Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.",
-      `id="${prefix}-trust-perms-panel" class="trust-perms-panel is-collapsed" aria-hidden="true" inert`,
-      "Permissions",
-      `id="${prefix}-perm-storage" class="trust-perm-checkbox" type="checkbox" checked`,
-      `for="${prefix}-perm-storage"`,
-      "Workspace storage and databases",
-      "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).",
-      `id="${prefix}-perm-apikeys" class="trust-perm-checkbox" type="checkbox"`,
-      `for="${prefix}-perm-apikeys"`,
-      "Keep AI API keys",
-      "Keep your in-memory AI provider keys active in this tab.",
-      `id="${prefix}-perm-vault" class="trust-perm-checkbox" type="checkbox"`,
-      `for="${prefix}-perm-vault"`,
-      "Allow saved permanent links (Vault)",
-      "Allow unlocking your encrypted browser vault in this tab.",
-      "Trusted imports run directly on this origin. Only trust repositories you wrote or audited.",
-      "Run in sandbox",
-    ]) {
-      assert.ok(slice.includes(token), `${label} must include ${token}`);
-    }
-    assert.equal(
-      slice.includes(`id="${prefix}-perm-apikeys" class="trust-perm-checkbox" type="checkbox" checked`),
-      false,
-      `${label} apiKeys checkbox must default unchecked`
+    assert.ok(slice.includes("trust-modal-card"), `${label} must include trust-modal-card`);
+    assert.ok(
+      slice.includes(`id="${prefix}-trust-controls-slot" data-trust-controls="${prefix}"`),
+      `${label} must include deduplicated trust controls mount slot`
     );
     assert.equal(
-      slice.includes(`id="${prefix}-perm-vault" class="trust-perm-checkbox" type="checkbox" checked`),
+      slice.includes("trust-mode-group"),
       false,
-      `${label} vault checkbox must default unchecked`
+      `${label} must not duplicate static trust-mode-group markup in ide.html`
     );
+    assert.ok(slice.includes("Run in sandbox"), `${label} must include Run in sandbox CTA`);
     assert.equal(BANNED_UI_PUNCT_RE.test(slice), false, `${label} must contain zero banned punctuation`);
     const sliceNoUrls = slice.replace(/https?:\/\/[^\s<"']*/g, "");
     assert.equal(sliceNoUrls.includes(":"), false, `${label} must contain zero prose colons`);
@@ -2557,6 +2646,65 @@ test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediation Veri
       /\b(?:ML-DSA|MLKEM|ML-KEM|CNSA|X25519|PQC|Post-Quantum|AES-256-GCM)\b/i.test(slice),
       false,
       `${label} must contain zero PQC jargon`
+    );
+
+    const { slot, refs, byId } = createTrustMountHarness(prefix);
+    assert.ok(refs.sandboxRadio && refs.trustRadio && refs.permsPanel, `${label} mounted refs must resolve`);
+    assert.equal(refs.sandboxRadio.getAttribute("name"), `${prefix}-trust-mode`);
+    assert.equal(refs.sandboxRadio.getAttribute("value"), "sandbox");
+    assert.equal(refs.sandboxRadio.checked, true);
+    assert.equal(refs.trustRadio.getAttribute("name"), `${prefix}-trust-mode`);
+    assert.equal(refs.trustRadio.getAttribute("value"), "trust");
+    assert.equal(refs.trustRadio.getAttribute("aria-expanded"), "false");
+    assert.equal(refs.trustRadio.getAttribute("aria-controls"), `${prefix}-trust-perms-panel`);
+    assert.equal(refs.permsPanel.classList.contains("is-collapsed"), true);
+    assert.equal(refs.permsPanel.getAttribute("aria-hidden"), "true");
+    assert.equal(refs.permsPanel.inert, true);
+    assert.equal(refs.storageCheckbox.checked, true);
+    assert.equal(refs.apiKeysCheckbox.checked, false, `${label} apiKeys checkbox must default unchecked`);
+    assert.equal(refs.vaultCheckbox.checked, false, `${label} vault checkbox must default unchecked`);
+    for (const reqId of [
+      `${prefix}-trust-sandbox`,
+      `${prefix}-trust-sandbox-desc`,
+      `${prefix}-trust-project`,
+      `${prefix}-trust-project-desc`,
+      `${prefix}-trust-perms-panel`,
+      `${prefix}-perm-row-storage`,
+      `${prefix}-perm-storage`,
+      `${prefix}-perm-storage-help`,
+      `${prefix}-perm-row-apikeys`,
+      `${prefix}-perm-apikeys`,
+      `${prefix}-perm-apikeys-help`,
+      `${prefix}-perm-row-vault`,
+      `${prefix}-perm-vault`,
+      `${prefix}-perm-vault-help`,
+    ]) {
+      assert.ok(byId.has(reqId), `${label} mounted DOM must include #${reqId}`);
+    }
+    const mountedCopy = collectText(slot).join(" ");
+    for (const copyToken of [
+      "Isolated sandbox",
+      "Recommended",
+      "Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.",
+      "Trust this project",
+      "Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.",
+      "Permissions",
+      "Workspace storage and databases",
+      "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).",
+      "Keep AI API keys",
+      "Keep your in-memory AI provider keys active in this tab.",
+      "Allow saved permanent links (Vault)",
+      "Allow unlocking your encrypted browser vault in this tab.",
+      "Trusted imports run directly on this origin. Only trust repositories you wrote or audited.",
+    ]) {
+      assert.ok(mountedCopy.includes(copyToken), `${label} mounted copy must include ${copyToken}`);
+    }
+    assert.equal(BANNED_UI_PUNCT_RE.test(mountedCopy), false, `${label} mounted copy must contain zero banned punctuation`);
+    assert.equal(mountedCopy.includes(":"), false, `${label} mounted copy must contain zero prose colons`);
+    assert.equal(
+      /\b(?:ML-DSA|MLKEM|ML-KEM|CNSA|X25519|PQC|Post-Quantum|AES-256-GCM)\b/i.test(mountedCopy),
+      false,
+      `${label} mounted copy must contain zero PQC jargon`
     );
   }
 
