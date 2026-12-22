@@ -21,6 +21,30 @@
 //   - /__git/gitlab/<projectPath>/archive.tar.gz[?sha=<ref>|/<ref>] -> https://gitlab.com/api/v4/projects/<encoded>/repository/archive.tar.gz
 // ============================================================================
 
+import {
+  PKG_MAX_RESPONSE_BYTES,
+  PKG_MAX_REDIRECTS,
+  PKG_EXPOSE_HEADERS,
+  PKG_SAFE_REQUEST_HEADERS,
+  PKG_SAFE_RESPONSE_HEADERS,
+  validatePkgRelPath,
+  resolvePkgMirrorTarget,
+  isImmutablePkgPath,
+  isAllowedPkgRedirect,
+} from "../../shared/pkg_mirror.js";
+import {
+  GIT_MAX_RESPONSE_BYTES,
+  GIT_MAX_REDIRECTS,
+  GIT_EXPOSE_HEADERS,
+  GIT_SAFE_REQUEST_HEADERS,
+  GIT_SAFE_RESPONSE_HEADERS,
+  resolveGitMirrorTarget,
+  isAllowedGitRedirect,
+} from "../../shared/git_mirror.js";
+import { proxySanitizedUpstream } from "../../shared/upstream_proxy.js";
+
+export { validatePkgRelPath, resolvePkgMirrorTarget, resolveGitMirrorTarget };
+
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://staging.phx.page",
   "https://sandbox-staging.phx.page",
@@ -45,65 +69,6 @@ const EROFS_FILE_RE = /^[a-z0-9][a-z0-9._-]{0,80}\.erofs$/;
 const WASM_FILE_RE = /^([a-z0-9][a-z0-9._-]{0,80})\.wasm$/i;
 const KWSNAP_VIRTUAL_FILE_RE = /^([a-z0-9][a-z0-9._-]{0,80})\.kwsnap$/i;
 const KWSNAP_RAW_FILE_RE = /^([a-z0-9][a-z0-9._-]{0,80})\.kwsnap\.(zst|br)$/i;
-
-// Strictly-allowlisted read-only package mirror routes (zero SSRF, zero credential forwarding)
-const PKG_MAX_PATH_LEN = 512;
-const PKG_MAX_RESPONSE_BYTES = 64 * 1024 * 1024; // 64 MiB
-const PKG_MAX_REDIRECTS = 3;
-const PKG_REL_PATH_RE = /^[A-Za-z0-9._~/+%-]+$/;
-const PKG_EXPOSE_HEADERS =
-  "Content-Range, Content-Length, Accept-Ranges, ETag, Last-Modified, X-Hex-Freshness, Content-Encoding";
-
-const PKG_MIRROR_ROUTES = Object.freeze([
-  Object.freeze({
-    id: "hex",
-    prefix: "/__pkg/hex/",
-    origin: "https://repo.hex.pm",
-    upstreamBase: "https://repo.hex.pm/",
-    upstreamPathPrefix: "/",
-    allowedRedirectHosts: new Set(["repo.hex.pm"]),
-  }),
-  Object.freeze({
-    id: "debian",
-    prefix: "/__pkg/debian/",
-    origin: "https://deb.debian.org",
-    upstreamBase: "https://deb.debian.org/debian/",
-    upstreamPathPrefix: "/debian/",
-    allowedRedirectHosts: new Set([
-      "deb.debian.org",
-      "cdn-fastly.deb.debian.org",
-      "debian.map.fastlydns.net",
-    ]),
-  }),
-  Object.freeze({
-    id: "debian-security",
-    prefix: "/__pkg/debian-security/",
-    origin: "https://security.debian.org",
-    upstreamBase: "https://security.debian.org/debian-security/",
-    upstreamPathPrefix: "/debian-security/",
-    allowedRedirectHosts: new Set([
-      "security.debian.org",
-      "deb.debian.org",
-      "cdn-fastly.deb.debian.org",
-      "debian.map.fastlydns.net",
-    ]),
-  }),
-]);
-
-const PKG_SAFE_REQUEST_HEADERS = Object.freeze([
-  "If-None-Match",
-  "If-Modified-Since",
-  "Range",
-]);
-
-const PKG_SAFE_RESPONSE_HEADERS = Object.freeze([
-  ["content-type", "Content-Type"],
-  ["etag", "ETag"],
-  ["last-modified", "Last-Modified"],
-  ["content-range", "Content-Range"],
-  ["accept-ranges", "Accept-Ranges"],
-  ["x-hex-freshness", "X-Hex-Freshness"],
-]);
 
 function parseAllowedOrigins(env) {
   const raw = typeof env?.ALLOWED_ORIGINS === "string" ? env.ALLOWED_ORIGINS : "";
@@ -207,195 +172,12 @@ function extractRawRequestTarget(rawUrl) {
   return rawUrl.slice(pathStart);
 }
 
-function hasUnsafeDecodedPkgPath(decoded) {
-  if (
-    /[\u0000-\u001f\u007f]/.test(decoded) ||
-    /\s/.test(decoded) ||
-    decoded.includes("\\") ||
-    decoded.includes("..") ||
-    decoded.includes("//") ||
-    decoded.includes("?") ||
-    decoded.includes("#") ||
-    decoded.includes("@")
-  ) {
-    return true;
-  }
-  const segs = decoded.split("/");
-  return segs.some((s) => s === "" || s === "." || s === "..");
-}
-
-export function validatePkgRelPath(relPath) {
-  if (typeof relPath !== "string" || !relPath || relPath.startsWith("/") || relPath.endsWith("/")) {
-    return { ok: false, error: "Invalid package path" };
-  }
-  if (relPath.length > PKG_MAX_PATH_LEN) {
-    return { ok: false, error: "Path exceeds maximum length" };
-  }
-  if (
-    /[\u0000-\u001f\u007f]/.test(relPath) ||
-    /\s/.test(relPath) ||
-    relPath.includes("?") ||
-    relPath.includes("#") ||
-    relPath.includes("\\") ||
-    relPath.includes("//") ||
-    relPath.includes("..") ||
-    relPath.includes("@") ||
-    relPath.includes(":")
-  ) {
-    return { ok: false, error: "Invalid package mirror path" };
-  }
-  if (!PKG_REL_PATH_RE.test(relPath)) {
-    return { ok: false, error: "Disallowed characters in package path" };
-  }
-  if (/%(?![0-9A-Fa-f]{2})/.test(relPath)) {
-    return { ok: false, error: "Malformed percent-encoding" };
-  }
-  if (relPath.split("/").some((s) => s === "" || s === "." || s === "..")) {
-    return { ok: false, error: "Forbidden path segment" };
-  }
-
-  let cur = relPath;
-  let converged = false;
-  for (let pass = 0; pass < 4; pass++) {
-    let next;
-    try {
-      next = decodeURIComponent(cur);
-    } catch {
-      return { ok: false, error: "Malformed percent-encoding" };
-    }
-    if (hasUnsafeDecodedPkgPath(next)) {
-      return { ok: false, error: "Forbidden encoded path sequence" };
-    }
-    if (next === cur) {
-      converged = true;
-      break;
-    }
-    cur = next;
-  }
-  if (!converged) {
-    return { ok: false, error: "Non-converging percent-encoding" };
-  }
-
-  return { ok: true, relPath };
-}
-
-export function resolvePkgMirrorTarget(rawTarget) {
-  if (typeof rawTarget !== "string" || !rawTarget.startsWith("/__pkg/")) {
-    return { ok: false, status: 404, error: "Not Found" };
-  }
-  if (rawTarget.length > PKG_MAX_PATH_LEN) {
-    return { ok: false, status: 400, error: "Path exceeds maximum length" };
-  }
-  if (
-    /[\u0000-\u001f\u007f]/.test(rawTarget) ||
-    /\s/.test(rawTarget) ||
-    rawTarget.includes("?") ||
-    rawTarget.includes("#") ||
-    rawTarget.includes("\\") ||
-    rawTarget.includes("//") ||
-    rawTarget.includes("..") ||
-    rawTarget.includes("@")
-  ) {
-    return { ok: false, status: 400, error: "Invalid package mirror path" };
-  }
-
-  let route = null;
-  for (const cand of PKG_MIRROR_ROUTES) {
-    if (rawTarget.startsWith(cand.prefix)) {
-      route = cand;
-      break;
-    }
-  }
-  if (!route) {
-    return { ok: false, status: 404, error: "Unknown package mirror prefix" };
-  }
-
-  const relPath = rawTarget.slice(route.prefix.length);
-  const relCheck = validatePkgRelPath(relPath);
-  if (!relCheck.ok) {
-    return { ok: false, status: 400, error: relCheck.error };
-  }
-
-  let targetUrl;
-  try {
-    targetUrl = new URL(route.upstreamBase + relPath);
-  } catch {
-    return { ok: false, status: 400, error: "Invalid upstream URL" };
-  }
-
-  if (
-    targetUrl.protocol !== "https:" ||
-    targetUrl.origin !== route.origin ||
-    !targetUrl.pathname.startsWith(route.upstreamPathPrefix) ||
-    targetUrl.search !== "" ||
-    targetUrl.hash !== "" ||
-    targetUrl.username !== "" ||
-    targetUrl.password !== ""
-  ) {
-    return { ok: false, status: 403, error: "Upstream origin containment check failed" };
-  }
-
-  return { ok: true, route, relPath, targetUrl };
-}
-
-function isImmutablePkgPath(routeId, relPath) {
-  if (routeId === "hex") {
-    return relPath.startsWith("tarballs/") && relPath.endsWith(".tar");
-  }
-  return (
-    (relPath.startsWith("pool/") && relPath.endsWith(".deb")) ||
-    relPath.includes("/by-hash/")
-  );
-}
-
-function isAllowedPkgRedirect(location, currentUrl, route) {
-  if (!location || /[\u0000-\u001f\u007f]/.test(location) || location.includes("\\")) return null;
-  let nextUrl;
-  try {
-    nextUrl = new URL(location, currentUrl);
-  } catch {
-    return null;
-  }
-  if (
-    nextUrl.protocol !== "https:" ||
-    nextUrl.port !== "" ||
-    !route.allowedRedirectHosts.has(nextUrl.hostname.toLowerCase()) ||
-    nextUrl.username !== "" ||
-    nextUrl.password !== "" ||
-    nextUrl.search !== "" ||
-    nextUrl.hash !== "" ||
-    !nextUrl.pathname.startsWith(route.upstreamPathPrefix)
-  ) {
-    return null;
-  }
-  const rel = nextUrl.pathname.slice(route.upstreamPathPrefix.length);
-  if (!validatePkgRelPath(rel).ok) return null;
-  return nextUrl;
-}
-
-function createCappedByteStream(sourceStream, maxBytes) {
-  let total = 0;
-  const limiter = new TransformStream({
-    transform(chunk, controller) {
-      total += chunk?.byteLength || 0;
-      if (total > maxBytes) {
-        controller.error(new Error("Upstream response exceeds maximum size limit"));
-        return;
-      }
-      controller.enqueue(chunk);
-    },
-  });
-  sourceStream.pipeTo(limiter.writable).catch(() => {});
-  return limiter.readable;
-}
-
 async function handlePkgMirror(request, env, rawTarget, cors) {
   const pkgCors = {
     ...cors,
     "Access-Control-Expose-Headers": PKG_EXPOSE_HEADERS,
     "X-Content-Type-Options": "nosniff",
   };
-
   const resolved = resolvePkgMirrorTarget(rawTarget);
   if (!resolved.ok) {
     return new Response(resolved.error, {
@@ -407,486 +189,24 @@ async function handlePkgMirror(request, env, rawTarget, cors) {
       },
     });
   }
-
   const { route, relPath } = resolved;
   const immutable = isImmutablePkgPath(route.id, relPath);
-  const ttl200 = immutable
-    ? 86400
-    : route.id === "hex"
-      ? 3600
-      : 300;
-
-  // Build strictly sanitized upstream headers (NEVER forward Cookie, Authorization, Origin, Referer, X-Forwarded-*)
-  const upstreamHeaders = new Headers();
-  upstreamHeaders.set("Accept-Encoding", "identity");
-  upstreamHeaders.set("User-Agent", "phx-page-pkg-mirror/1.0");
-  for (const name of PKG_SAFE_REQUEST_HEADERS) {
-    const val = request.headers.get(name);
-    if (val && !/[\r\n\0]/.test(val)) {
-      upstreamHeaders.set(name, val);
-    }
-  }
-
-  let currentUrl = resolved.targetUrl;
-  let upstream = null;
-  for (let hop = 0; hop <= PKG_MAX_REDIRECTS; hop++) {
-    try {
-      upstream = await fetch(currentUrl.href, {
-        method: request.method,
-        headers: upstreamHeaders,
-        redirect: "manual",
-        cf: {
-          cacheEverything: true,
-          cacheTtlByStatus: {
-            "200-299": ttl200,
-            "404": 60,
-          },
-        },
-      });
-    } catch {
-      return new Response("Bad Gateway", {
-        status: 502,
-        headers: {
-          ...pkgCors,
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      });
-    }
-
-    if (
-      upstream.status === 301 ||
-      upstream.status === 302 ||
-      upstream.status === 303 ||
-      upstream.status === 307 ||
-      upstream.status === 308
-    ) {
-      const loc = upstream.headers.get("Location");
-      try {
-        await upstream.body?.cancel?.();
-      } catch {}
-      if (hop >= PKG_MAX_REDIRECTS) {
-        return new Response("Bad Gateway: Too many upstream redirects", {
-          status: 502,
-          headers: {
-            ...pkgCors,
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-          },
-        });
-      }
-      const nextUrl = isAllowedPkgRedirect(loc, currentUrl, route);
-      if (!nextUrl) {
-        return new Response("Bad Gateway: Disallowed upstream redirect", {
-          status: 502,
-          headers: {
-            ...pkgCors,
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-          },
-        });
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-
-    break;
-  }
-
-  const upstreamEncoding = upstream.headers.get("content-encoding");
-  const rawCl = upstream.headers.get("content-length");
-  let knownLen = null;
-  if (!upstreamEncoding && rawCl !== null && /^\d+$/.test(rawCl.trim())) {
-    const parsedLen = Number(rawCl.trim());
-    if (Number.isSafeInteger(parsedLen) && parsedLen >= 0) {
-      knownLen = parsedLen;
-    }
-  }
-
-  if (knownLen !== null && knownLen > PKG_MAX_RESPONSE_BYTES) {
-    try {
-      await upstream.body?.cancel?.();
-    } catch {}
-    return new Response("Bad Gateway: Upstream response exceeds size limit", {
-      status: 502,
-      headers: {
-        ...pkgCors,
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store",
-      },
-    });
-  }
-
-  // Construct clean response headers via explicit allowlist (strips Set-Cookie and internal upstream headers)
-  const outHeaders = new Headers(pkgCors);
-  for (const [srcName, dstName] of PKG_SAFE_RESPONSE_HEADERS) {
-    const val = upstream.headers.get(srcName);
-    if (val !== null) {
-      outHeaders.set(dstName, val);
-    }
-  }
-  if (knownLen !== null) {
-    outHeaders.set("Content-Length", String(knownLen));
-  }
-
-  if (upstream.status >= 200 && upstream.status < 300) {
-    outHeaders.set(
-      "Cache-Control",
-      immutable
-        ? "public, max-age=86400, immutable, no-transform"
-        : `public, max-age=${ttl200}, no-transform`
-    );
-  } else if (upstream.status === 304) {
-    outHeaders.set("Cache-Control", `public, max-age=${ttl200}, no-transform`);
-  } else if (upstream.status === 404) {
-    outHeaders.set("Cache-Control", "public, max-age=60, no-transform");
-  } else {
-    outHeaders.set("Cache-Control", "no-store");
-  }
-
-  const noBody =
-    request.method === "HEAD" ||
-    upstream.status === 204 ||
-    upstream.status === 205 ||
-    upstream.status === 304 ||
-    (upstream.status >= 100 && upstream.status < 200);
-
-  if (noBody) {
-    try {
-      await upstream.body?.cancel?.();
-    } catch {}
-    return new Response(null, { status: upstream.status, headers: outHeaders });
-  }
-
-  const body = upstream.body
-    ? createCappedByteStream(upstream.body, PKG_MAX_RESPONSE_BYTES)
-    : null;
-  return new Response(body, { status: upstream.status, headers: outHeaders });
-}
-
-// ============================================================================
-// Strictly-allowlisted read-only /__git/ archive mirror routes (zero SSRF)
-// ============================================================================
-
-const GIT_MAX_PATH_LEN = 512;
-const GIT_MAX_RESPONSE_BYTES = 32 * 1024 * 1024; // 32 MiB
-const GIT_MAX_REDIRECTS = 2;
-const GIT_COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
-const GIT_OWNER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/;
-const GIT_REPO_SEG_RE = /^[A-Za-z0-9._-]{1,100}$/;
-const GIT_REF_SEG_RE = /^[A-Za-z0-9._-]{1,128}$/;
-const GIT_EXPOSE_HEADERS = "Content-Length, Content-Type, ETag, X-Phx-Git-Host";
-
-const GIT_SAFE_REQUEST_HEADERS = Object.freeze([
-  "If-None-Match",
-  "If-Modified-Since",
-]);
-
-const GIT_SAFE_RESPONSE_HEADERS = Object.freeze([
-  ["content-type", "Content-Type"],
-  ["etag", "ETag"],
-  ["last-modified", "Last-Modified"],
-]);
-
-function validateGitRef(ref) {
-  if (typeof ref !== "string" || !ref || ref.length > 200) {
-    return { ok: false, error: "Invalid git ref" };
-  }
-  if (
-    /[\u0000-\u001f\u007f]/.test(ref) ||
-    /\s/.test(ref) ||
-    ref.startsWith("/") ||
-    ref.endsWith("/") ||
-    ref.startsWith("-") ||
-    ref.includes("//") ||
-    ref.includes("..") ||
-    ref.includes("\\") ||
-    ref.includes("?") ||
-    ref.includes("#") ||
-    ref.includes("@") ||
-    ref.includes("%") ||
-    ref.includes(":")
-  ) {
-    return { ok: false, error: "Invalid git ref" };
-  }
-  const segs = ref.split("/");
-  if (segs.length === 0 || segs.length > 10) {
-    return { ok: false, error: "Invalid git ref" };
-  }
-  for (const seg of segs) {
-    if (!seg || seg === "." || seg === ".." || !GIT_REF_SEG_RE.test(seg) || seg.includes("..")) {
-      return { ok: false, error: "Invalid git ref segment" };
-    }
-  }
-  return { ok: true, ref, segments: segs };
-}
-
-function decodeGitQuerySha(rawQuery) {
-  const m = /^sha=([A-Za-z0-9._/%-]{1,256})$/.exec(rawQuery);
-  if (!m) {
-    return { ok: false, error: "Invalid git query parameter" };
-  }
-  const rawVal = m[1];
-  if (/%(?![0-9A-Fa-f]{2})/.test(rawVal)) {
-    return { ok: false, error: "Malformed percent-encoding in sha parameter" };
-  }
-  let decoded;
-  try {
-    decoded = decodeURIComponent(rawVal);
-  } catch {
-    return { ok: false, error: "Malformed percent-encoding in sha parameter" };
-  }
-  if (decoded.includes("%")) {
-    return { ok: false, error: "Double-encoded sha parameter is not allowed" };
-  }
-  return validateGitRef(decoded);
-}
-
-export function resolveGitMirrorTarget(rawTarget) {
-  if (typeof rawTarget !== "string" || !rawTarget.startsWith("/__git/")) {
-    return { ok: false, status: 404, error: "Not Found" };
-  }
-  if (rawTarget.length > GIT_MAX_PATH_LEN) {
-    return { ok: false, status: 400, error: "Path exceeds maximum length" };
-  }
-  if (
-    /[\u0000-\u001f\u007f]/.test(rawTarget) ||
-    /\s/.test(rawTarget) ||
-    rawTarget.includes("\\") ||
-    rawTarget.includes("#") ||
-    rawTarget.includes("@") ||
-    rawTarget.includes("..") ||
-    rawTarget.includes("//")
-  ) {
-    return { ok: false, status: 400, error: "Invalid git archive path" };
-  }
-
-  const qIdx = rawTarget.indexOf("?");
-  const rawPath = qIdx === -1 ? rawTarget : rawTarget.slice(0, qIdx);
-  const rawQuery = qIdx === -1 ? "" : rawTarget.slice(qIdx + 1);
-  if (rawQuery.includes("?")) {
-    return { ok: false, status: 400, error: "Invalid git query string" };
-  }
-  if (rawPath.includes("%") || rawPath.includes(":")) {
-    return { ok: false, status: 400, error: "Disallowed characters in git archive path" };
-  }
-
-  if (rawPath.startsWith("/__git/github/")) {
-    if (rawQuery !== "") {
-      return { ok: false, status: 400, error: "Query parameters are not allowed on GitHub routes" };
-    }
-    const rest = rawPath.slice("/__git/github/".length);
-    if (!rest || rest.startsWith("/") || rest.endsWith("/")) {
-      return { ok: false, status: 400, error: "Invalid GitHub archive path" };
-    }
-    const parts = rest.split("/");
-    if (parts.length < 3 || parts[2] !== "tar.gz") {
-      return { ok: false, status: 404, error: "Unknown GitHub archive route" };
-    }
-    const owner = parts[0];
-    const repo = parts[1];
-    if (!GIT_OWNER_RE.test(owner)) {
-      return { ok: false, status: 400, error: "Invalid GitHub owner" };
-    }
-    if (
-      !GIT_REPO_SEG_RE.test(repo) ||
-      repo === "." ||
-      repo === ".." ||
-      repo.includes("..") ||
-      repo.startsWith("-")
-    ) {
-      return { ok: false, status: 400, error: "Invalid GitHub repository name" };
-    }
-    let ref = null;
-    if (parts.length > 3) {
-      const refCheck = validateGitRef(parts.slice(3).join("/"));
-      if (!refCheck.ok) {
-        return { ok: false, status: 400, error: refCheck.error };
-      }
-      ref = refCheck.ref;
-    }
-    const upstreamRef = ref || "HEAD";
-    let targetUrl;
-    try {
-      targetUrl = new URL(`https://codeload.github.com/${owner}/${repo}/tar.gz/${upstreamRef}`);
-    } catch {
-      return { ok: false, status: 400, error: "Invalid GitHub upstream URL" };
-    }
-    if (
-      targetUrl.protocol !== "https:" ||
-      targetUrl.origin !== "https://codeload.github.com" ||
-      targetUrl.pathname !== `/${owner}/${repo}/tar.gz/${upstreamRef}` ||
-      targetUrl.search !== "" ||
-      targetUrl.hash !== "" ||
-      targetUrl.username !== "" ||
-      targetUrl.password !== ""
-    ) {
-      return { ok: false, status: 403, error: "Upstream origin containment check failed" };
-    }
-    return {
-      ok: true,
-      provider: "github",
-      gitHost: "codeload.github.com",
-      owner,
-      repo,
-      projectPath: `${owner}/${repo}`,
-      ref,
-      isCommitSha: Boolean(ref && GIT_COMMIT_SHA_RE.test(ref)),
-      targetUrl,
-      allowedRedirectHosts: new Set(["codeload.github.com"]),
-    };
-  }
-
-  if (rawPath.startsWith("/__git/gitlab/")) {
-    const rest = rawPath.slice("/__git/gitlab/".length);
-    if (!rest || rest.startsWith("/") || rest.endsWith("/")) {
-      return { ok: false, status: 400, error: "Invalid GitLab archive path" };
-    }
-    const parts = rest.split("/");
-    const archIdx = parts.indexOf("archive.tar.gz");
-    if (archIdx < 2) {
-      return { ok: false, status: 404, error: "Unknown GitLab archive route" };
-    }
-    const projectSegments = parts.slice(0, archIdx);
-    if (projectSegments.length < 2 || projectSegments.length > 10) {
-      return { ok: false, status: 400, error: "Invalid GitLab project path" };
-    }
-    for (const seg of projectSegments) {
-      if (
-        !GIT_REPO_SEG_RE.test(seg) ||
-        seg === "." ||
-        seg === ".." ||
-        seg.includes("..") ||
-        seg.startsWith(".") ||
-        seg.startsWith("-")
-      ) {
-        return { ok: false, status: 400, error: "Invalid GitLab project path segment" };
-      }
-    }
-    const pathRefRaw = archIdx < parts.length - 1 ? parts.slice(archIdx + 1).join("/") : null;
-    let queryRef = null;
-    if (rawQuery !== "") {
-      const shaCheck = decodeGitQuerySha(rawQuery);
-      if (!shaCheck.ok) {
-        return { ok: false, status: 400, error: shaCheck.error };
-      }
-      queryRef = shaCheck.ref;
-    }
-    if (pathRefRaw && queryRef) {
-      return { ok: false, status: 400, error: "Ambiguous GitLab ref specification" };
-    }
-    let ref = null;
-    if (pathRefRaw !== null) {
-      const refCheck = validateGitRef(pathRefRaw);
-      if (!refCheck.ok) {
-        return { ok: false, status: 400, error: refCheck.error };
-      }
-      ref = refCheck.ref;
-    } else if (queryRef !== null) {
-      ref = queryRef;
-    }
-
-    const encodedProject = projectSegments.map((s) => encodeURIComponent(s)).join("%2F");
-    const expectedPath = `/api/v4/projects/${encodedProject}/repository/archive.tar.gz`;
-    const expectedSearch = ref ? `?sha=${encodeURIComponent(ref)}` : "";
-    let targetUrl;
-    try {
-      targetUrl = new URL(`https://gitlab.com${expectedPath}${expectedSearch}`);
-    } catch {
-      return { ok: false, status: 400, error: "Invalid GitLab upstream URL" };
-    }
-    if (
-      targetUrl.protocol !== "https:" ||
-      targetUrl.origin !== "https://gitlab.com" ||
-      targetUrl.pathname !== expectedPath ||
-      targetUrl.search !== expectedSearch ||
-      targetUrl.hash !== "" ||
-      targetUrl.username !== "" ||
-      targetUrl.password !== ""
-    ) {
-      return { ok: false, status: 403, error: "Upstream origin containment check failed" };
-    }
-    return {
-      ok: true,
-      provider: "gitlab",
-      gitHost: "gitlab.com",
-      owner: projectSegments[0],
-      repo: projectSegments[projectSegments.length - 1],
-      projectPath: projectSegments.join("/"),
-      ref,
-      isCommitSha: Boolean(ref && GIT_COMMIT_SHA_RE.test(ref)),
-      targetUrl,
-      allowedRedirectHosts: new Set(["gitlab.com"]),
-    };
-  }
-
-  return { ok: false, status: 404, error: "Unknown git archive mirror prefix" };
-}
-
-function isAllowedGitRedirect(location, currentUrl, resolved) {
-  if (!location || /[\u0000-\u001f\u007f]/.test(location) || location.includes("\\")) return null;
-  let nextUrl;
-  try {
-    nextUrl = new URL(location, currentUrl);
-  } catch {
-    return null;
-  }
-  if (
-    nextUrl.protocol !== "https:" ||
-    nextUrl.port !== "" ||
-    !resolved.allowedRedirectHosts.has(nextUrl.hostname.toLowerCase()) ||
-    nextUrl.username !== "" ||
-    nextUrl.password !== "" ||
-    nextUrl.hash !== ""
-  ) {
-    return null;
-  }
-  const path = nextUrl.pathname;
-  if (
-    /[\u0000-\u001f\u007f]/.test(path) ||
-    /\s/.test(path) ||
-    path.includes("..") ||
-    path.includes("//") ||
-    path.includes("\\") ||
-    path.includes("@")
-  ) {
-    return null;
-  }
-  if (resolved.provider === "github") {
-    if (nextUrl.search !== "" || path.includes("%")) return null;
-    if (!/^\/[A-Za-z0-9][A-Za-z0-9_-]{0,99}\/[A-Za-z0-9._-]{1,100}\/tar\.gz\/[A-Za-z0-9._/-]+$/.test(path)) {
-      return null;
-    }
-    const segs = path.slice(1).split("/");
-    if (segs.length < 4 || !validateGitRef(segs.slice(3).join("/")).ok) return null;
-    return nextUrl;
-  }
-  if (resolved.provider === "gitlab") {
-    const m = /^\/api\/v4\/projects\/([A-Za-z0-9._%-]+)\/repository\/archive\.tar\.gz$/.exec(path);
-    if (!m) return null;
-    if (/%(?![0-9A-Fa-f]{2})/.test(m[1])) return null;
-    let decodedProj;
-    try {
-      decodedProj = decodeURIComponent(m[1]);
-    } catch {
-      return null;
-    }
-    if (decodedProj.includes("%") || decodedProj.includes("..") || decodedProj.includes("\\")) {
-      return null;
-    }
-    const segs = decodedProj.split("/");
-    if (segs.length < 2 || segs.length > 10) return null;
-    for (const seg of segs) {
-      if (!GIT_REPO_SEG_RE.test(seg) || seg === "." || seg === ".." || seg.startsWith(".") || seg.startsWith("-")) {
-        return null;
-      }
-    }
-    if (nextUrl.search !== "") {
-      if (!decodeGitQuerySha(nextUrl.search.slice(1)).ok) return null;
-    }
-    return nextUrl;
-  }
-  return null;
+  const ttl200 = immutable ? 86400 : route.id === "hex" ? 3600 : 300;
+  return proxySanitizedUpstream({
+    method: request.method,
+    requestHeaders: request.headers,
+    targetUrl: resolved.targetUrl,
+    userAgent: "phx-page-pkg-mirror/1.0",
+    safeRequestHeaders: PKG_SAFE_REQUEST_HEADERS,
+    safeResponseHeaders: PKG_SAFE_RESPONSE_HEADERS,
+    baseResponseHeaders: pkgCors,
+    maxRedirects: PKG_MAX_REDIRECTS,
+    maxBytes: PKG_MAX_RESPONSE_BYTES,
+    ttl200,
+    immutable,
+    cfCache: true,
+    isAllowedRedirect: (loc, curUrl) => isAllowedPkgRedirect(loc, curUrl, route),
+  });
 }
 
 async function handleGitMirror(request, env, rawTarget, cors) {
@@ -895,7 +215,6 @@ async function handleGitMirror(request, env, rawTarget, cors) {
     "Access-Control-Expose-Headers": GIT_EXPOSE_HEADERS,
     "X-Content-Type-Options": "nosniff",
   };
-
   const resolved = resolveGitMirrorTarget(rawTarget);
   if (!resolved.ok) {
     return new Response(resolved.error, {
@@ -907,157 +226,25 @@ async function handleGitMirror(request, env, rawTarget, cors) {
       },
     });
   }
-
   const ttl200 = resolved.isCommitSha ? 86400 : 120;
-
-  // Strictly sanitized upstream headers (NEVER forward Cookie, Authorization, Origin, Referer, X-Forwarded-*)
-  const upstreamHeaders = new Headers();
-  upstreamHeaders.set("Accept", "*/*");
-  upstreamHeaders.set("Accept-Language", "en");
-  upstreamHeaders.set("Accept-Encoding", "identity");
-  upstreamHeaders.set("User-Agent", "phx-page-git-mirror/1.0");
-  for (const name of GIT_SAFE_REQUEST_HEADERS) {
-    const val = request.headers.get(name);
-    if (val && !/[\r\n\0]/.test(val)) {
-      upstreamHeaders.set(name, val);
-    }
-  }
-
-  let currentUrl = resolved.targetUrl;
-  let upstream = null;
-  for (let hop = 0; hop <= GIT_MAX_REDIRECTS; hop++) {
-    try {
-      upstream = await fetch(currentUrl.href, {
-        method: request.method,
-        headers: upstreamHeaders,
-        redirect: "manual",
-        cf: {
-          cacheEverything: true,
-          cacheTtlByStatus: {
-            "200-299": ttl200,
-            "404": 60,
-          },
-        },
-      });
-    } catch {
-      return new Response("Bad Gateway", {
-        status: 502,
-        headers: {
-          ...gitCors,
-          "Content-Type": "text/plain; charset=utf-8",
-          "Cache-Control": "no-store",
-        },
-      });
-    }
-
-    if (
-      upstream.status === 301 ||
-      upstream.status === 302 ||
-      upstream.status === 303 ||
-      upstream.status === 307 ||
-      upstream.status === 308
-    ) {
-      const loc = upstream.headers.get("Location");
-      try {
-        await upstream.body?.cancel?.();
-      } catch {}
-      if (hop >= GIT_MAX_REDIRECTS) {
-        return new Response("Bad Gateway (too many upstream redirects)", {
-          status: 502,
-          headers: {
-            ...gitCors,
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-          },
-        });
-      }
-      const nextUrl = isAllowedGitRedirect(loc, currentUrl, resolved);
-      if (!nextUrl) {
-        return new Response("Bad Gateway (disallowed upstream redirect)", {
-          status: 502,
-          headers: {
-            ...gitCors,
-            "Content-Type": "text/plain; charset=utf-8",
-            "Cache-Control": "no-store",
-          },
-        });
-      }
-      currentUrl = nextUrl;
-      continue;
-    }
-
-    break;
-  }
-
-  const upstreamEncoding = upstream.headers.get("content-encoding");
-  const rawCl = upstream.headers.get("content-length");
-  let knownLen = null;
-  if (!upstreamEncoding && rawCl !== null && /^\d+$/.test(rawCl.trim())) {
-    const parsedLen = Number(rawCl.trim());
-    if (Number.isSafeInteger(parsedLen) && parsedLen >= 0) {
-      knownLen = parsedLen;
-    }
-  }
-
-  if (knownLen !== null && knownLen > GIT_MAX_RESPONSE_BYTES) {
-    try {
-      await upstream.body?.cancel?.();
-    } catch {}
-    return new Response("Bad Gateway (upstream archive exceeds 32 MiB limit)", {
-      status: 502,
-      headers: {
-        ...gitCors,
-        "Content-Type": "text/plain; charset=utf-8",
-        "Cache-Control": "no-store",
-      },
-    });
-  }
-
-  const outHeaders = new Headers(gitCors);
-  outHeaders.set("X-Phx-Git-Host", resolved.gitHost);
-  for (const [srcName, dstName] of GIT_SAFE_RESPONSE_HEADERS) {
-    const val = upstream.headers.get(srcName);
-    if (val !== null) {
-      outHeaders.set(dstName, val);
-    }
-  }
-  if (knownLen !== null) {
-    outHeaders.set("Content-Length", String(knownLen));
-  }
-
-  if (upstream.status >= 200 && upstream.status < 300) {
-    outHeaders.set(
-      "Cache-Control",
-      resolved.isCommitSha
-        ? "public, max-age=86400, immutable, no-transform"
-        : "public, max-age=120, no-transform"
-    );
-  } else if (upstream.status === 304) {
-    outHeaders.set("Cache-Control", `public, max-age=${ttl200}, no-transform`);
-  } else if (upstream.status === 404) {
-    outHeaders.set("Cache-Control", "public, max-age=60, no-transform");
-  } else {
-    outHeaders.set("Cache-Control", "no-store");
-  }
-
-  const noBody =
-    request.method === "HEAD" ||
-    upstream.status === 204 ||
-    upstream.status === 205 ||
-    upstream.status === 304 ||
-    (upstream.status >= 100 && upstream.status < 200);
-
-  if (noBody) {
-    try {
-      await upstream.body?.cancel?.();
-    } catch {}
-    return new Response(null, { status: upstream.status, headers: outHeaders });
-  }
-
-  const body = upstream.body
-    ? createCappedByteStream(upstream.body, GIT_MAX_RESPONSE_BYTES)
-    : null;
-  return new Response(body, { status: upstream.status, headers: outHeaders });
+  return proxySanitizedUpstream({
+    method: request.method,
+    requestHeaders: request.headers,
+    targetUrl: resolved.targetUrl,
+    userAgent: "phx-page-git-mirror/1.0",
+    extraUpstreamHeaders: { Accept: "*/*", "Accept-Language": "en" },
+    safeRequestHeaders: GIT_SAFE_REQUEST_HEADERS,
+    safeResponseHeaders: GIT_SAFE_RESPONSE_HEADERS,
+    extraResponseHeaders: { "X-Phx-Git-Host": resolved.gitHost },
+    baseResponseHeaders: gitCors,
+    maxRedirects: GIT_MAX_REDIRECTS,
+    maxBytes: GIT_MAX_RESPONSE_BYTES,
+    ttl200,
+    immutable: resolved.isCommitSha,
+    cfCache: true,
+    tooLargeMsg: "Bad Gateway (upstream archive exceeds 32 MiB limit)",
+    isAllowedRedirect: (loc, curUrl) => isAllowedGitRedirect(loc, curUrl, resolved),
+  });
 }
 
 function normalizeAssetKey(pathname, prefix) {

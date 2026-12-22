@@ -2,7 +2,7 @@
   // phx.page production IDE static site (phx.page and sandbox.phx.page)
   // Built into ./.dist-prod via `node build_dist.mjs --env prod`
   "name": "phx-page",
-  "main": "staging-worker.js",
+  "main": "site-worker.js",
   "compatibility_date": "2026-12-01",
   "routes": [
     { "pattern": "phx.page", "custom_domain": true },

@@ -5,7 +5,7 @@ import path from "node:path";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 import shareWorker, { isAbuseBlocked, isClusterSubdomainHost } from "../share-worker.js";
-import stagingWorker from "../staging-worker.js";
+import stagingWorker from "../site-worker.js";
 import {
   computeClusterViewerKnockToken,
   createP2pViewerClient,

@@ -2,7 +2,7 @@
   // phx.page staging IDE static site (staging.phx.page and sandbox-staging.phx.page)
   // Built into ./.dist-staging via `node build_dist.mjs --env staging`
   "name": "phx-page-staging",
-  "main": "staging-worker.js",
+  "main": "site-worker.js",
   "compatibility_date": "2026-12-01",
   "routes": [
     { "pattern": "staging.phx.page", "custom_domain": true },
