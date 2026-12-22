@@ -8916,7 +8916,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         }
       }
       if (myGen === bootGen && vm === nextVm) {
-        void clusterManagerInstance?.flushLocalCodeSync?.({ rescan: true })?.catch?.(() => {});
+        void clusterManagerInstance?.notifyCodeSyncVmReady?.();
       }
       } finally {
         // Safety net: never leave the preview parked on about:blank if a post-init step throws

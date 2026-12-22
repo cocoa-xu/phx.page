@@ -1941,6 +1941,13 @@ export function createCodeSyncEngine({
       suppressedLocalChangeDuringApply = true;
       return null;
     }
+    if (waitingLiveUnknown) {
+      return null;
+    }
+    if (vmReadyDeferred && tagCodeState.has(localTag)) {
+      void notifyVmReady();
+      return null;
+    }
     if (started && !joinSettled && getConnectedCodeSyncPeers().length > 0) {
       pendingLocalFlushAfterSettle = true;
       return null;
@@ -1948,6 +1955,7 @@ export function createCodeSyncEngine({
 
     const startTag = localTag;
     const prevManifest = localManifest;
+    const prevLocalCodeHash = localCodeHash;
     let scan;
     try {
       scan = await scanLocalManifest({ rescan });
@@ -2002,8 +2010,26 @@ export function createCodeSyncEngine({
 
     localManifest = scan.entries;
     localCodeHash = scan.codeHash;
+    vmReadyDeferred = false;
 
     const cur = tagCodeState.get(localTag) || null;
+    if (cur && prevLocalCodeHash !== cur.codeHash) {
+      // Unconverged node (cold boot or pending pull) must never overwrite tag state with stale template disk
+      if (scan.codeHash === cur.codeHash) {
+        cancelActivePull({ sendCancelFrames: true });
+        lastAppliedCodeHash.set(localTag, cur.codeHash);
+        persistedLocalTagStates.set(localTag, { ...cur });
+        persistSyncMetadata();
+        localSyncState = "idle";
+        localSyncProgress = null;
+        lastError = null;
+        emitState();
+        void broadcastAnnounce();
+      } else if (!activePull && !isApplyPendingOrInFlightFor(cur.codeHash)) {
+        startPull(cur, { sourceTagHint: cur.lastRebaseFromTag || localTag });
+      }
+      return null;
+    }
     if (cur && (scan.codeHash === cur.codeHash || scan.codeHash === lastAppliedCodeHash.get(localTag))) {
       return null;
     }
@@ -4054,7 +4080,14 @@ export function createCodeSyncEngine({
     joinSettleExpectedPeers.clear();
     joinSettleReceivedPeers.clear();
     evaluateJoinDecision();
-    if (pendingLocalFlushAfterSettle && !activePull && localSyncState === "idle" && !destroyed) {
+    if (
+      pendingLocalFlushAfterSettle &&
+      !waitingLiveUnknown &&
+      !vmReadyDeferred &&
+      !activePull &&
+      localSyncState === "idle" &&
+      !destroyed
+    ) {
       pendingLocalFlushAfterSettle = false;
       void flushLocal({ rescan: true }).catch((err) => {
         log(`[code-sync] Post-settle local flush failed (${err?.message || err})`);
@@ -4384,6 +4417,14 @@ export function createCodeSyncEngine({
       }
     }
     pruneUnknownTags();
+    // Drop ephemeral ghost state for non-local tags that now have zero online members
+    // so a future fresh joiner lazily forks the latest live tag cleanly without stale-epoch stall
+    const activeNonLocalTags = new Set(getConnectedCodeSyncPeers().map((p) => p.effectiveTag));
+    for (const tag of Array.from(tagCodeState.keys())) {
+      if (tag !== localTag && !activeNonLocalTags.has(tag)) {
+        tagCodeState.delete(tag);
+      }
+    }
     emitState();
   }
 

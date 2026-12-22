@@ -10601,5 +10601,151 @@ await runTest("20.R4 Regression: joiner connecting before VM finishes booting de
   }
 });
 
+await runTest("20.R5 Regression: new green node joining after two blue nodes edited forks blue latest even if flushLocal fires on boot", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol });
+  try {
+    const b1 = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/a.ex": "initial_template_v0" },
+    });
+    const b2 = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "blue",
+      files: { "lib/a.ex": "initial_template_v0" },
+    });
+    await b1.engine.start();
+    await b2.engine.start();
+    sim.connectAll();
+    assert.equal(
+      await waitUntil(() => b1.engine.getLocalCodeHash() === b2.engine.getLocalCodeHash()),
+      true
+    );
+
+    // Edit on blue-1 and wait for blue-2 to apply and serve the edited code
+    b1.vm.writeFile("lib/a.ex", "edited_on_blue_after_2_nodes");
+    await b1.engine.flushLocal({ rescan: true });
+    assert.equal(
+      await waitUntil(
+        () =>
+          b2.vm.readText("lib/a.ex") === "edited_on_blue_after_2_nodes" &&
+          b2.engine.getLocalCodeHash() === b1.engine.getLocalCodeHash()
+      ),
+      true,
+      "blue-2 must apply blue-1 edit before green-1 joins"
+    );
+
+    // Now add a brand-new green-1 node whose VM boots later with initial_template_v0
+    const g1 = sim.addNode({
+      nodeId: "cccccccccccccccc",
+      role: "web",
+      variant: "green",
+      files: { "lib/a.ex": "initial_template_v0" },
+    });
+    let g1VmReady = false;
+    const origScan = g1.vm.adapter.scanManifest;
+    const origApply = g1.vm.adapter.applyRemoteCodeBatch;
+    g1.vm.adapter.scanManifest = async (opts) => {
+      if (!g1VmReady) {
+        const err = new Error("VM_NOT_READY");
+        err.code = "VM_NOT_READY";
+        throw err;
+      }
+      return origScan(opts);
+    };
+    g1.vm.adapter.applyRemoteCodeBatch = async (batch) => {
+      if (!g1VmReady) {
+        const err = new Error("VM_NOT_READY");
+        err.code = "VM_NOT_READY";
+        throw err;
+      }
+      return origApply(batch);
+    };
+
+    await g1.engine.start();
+    sim.connectAll();
+    await new Promise((r) => setTimeout(r, 120));
+
+    // Simulate VM boot completing and calling BOTH flushLocal (the old buggy trigger) and notifyVmReady
+    g1VmReady = true;
+    await g1.engine.flushLocal({ rescan: true });
+    await g1.engine.notifyVmReady();
+
+    assert.equal(
+      await waitUntil(
+        () =>
+          b1.engine.getTagReleaseStatus().green?.status === "Synced" &&
+          g1.engine.getLocalCodeHash() === b1.engine.getLocalCodeHash() &&
+          g1.vm.readText("lib/a.ex") === "edited_on_blue_after_2_nodes"
+      ),
+      true,
+      "green-1 must fork blue latest edited code and NEVER overwrite green with initial_template_v0"
+    );
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+await runTest("20.R6 Regression: emptying a standby pool clears ghost tagCodeState so a later fresh joiner forks live cleanly", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol });
+  try {
+    const b1 = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/a.ex": "blue_v1" },
+    });
+    const g1 = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "green",
+      files: { "lib/a.ex": "blue_v1" },
+    });
+    await b1.engine.start();
+    await g1.engine.start();
+    sim.connectAll();
+    assert.equal(await waitUntil(() => b1.engine.getTagReleaseStatus().green?.status === "Synced"), true);
+
+    // Edit green-1 to codeEpoch 2, then close green-1 completely
+    g1.vm.writeFile("lib/a.ex", "abandoned_green_experiment");
+    await g1.engine.flushLocal({ rescan: true });
+    assert.equal(await waitUntil(() => b1.engine.getTagReleaseStatus().green?.status === "Staged"), true);
+
+    sim.partition([b1.nodeId], [g1.nodeId]);
+    g1.engine.destroy();
+    sim.nodes.delete(g1.nodeId);
+    assert.equal(b1.engine.getTagCodeState().green, undefined, "Ghost green state must clear when all green members leave");
+
+    // Blue advances to v2, then a brand-new green-2 joins fresh
+    b1.vm.writeFile("lib/a.ex", "blue_v2_latest");
+    await b1.engine.flushLocal({ rescan: true });
+
+    const g2 = sim.addNode({
+      nodeId: "cccccccccccccccc",
+      role: "web",
+      variant: "green",
+      files: { "lib/a.ex": "blue_v1" },
+    });
+    await g2.engine.start();
+    sim.connectAll();
+
+    assert.equal(
+      await waitUntil(
+        () =>
+          b1.engine.getTagReleaseStatus().green?.status === "Synced" &&
+          g2.vm.readText("lib/a.ex") === "blue_v2_latest"
+      ),
+      true,
+      "Fresh green-2 after pool emptied must fork blue_v2_latest cleanly without ghost epoch stall"
+    );
+  } finally {
+    sim.destroyAll();
+  }
+});
+
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);
 if (failed > 0) process.exit(1);
