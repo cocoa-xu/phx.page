@@ -16,37 +16,42 @@ export function closeAllDropdowns(except = null) {
   }
 }
 
-if (typeof window !== "undefined") {
-  window.addEventListener("blur", () => closeAllDropdowns());
-}
+let globalDropdownListenersBound = false;
 
-if (typeof document !== "undefined") {
-  document.addEventListener("pointerdown", (ev) => {
-    for (const dd of Array.from(openDropdowns)) {
-      const target = ev.target;
-      const inTrigger = dd.el.contains(target);
-      const inMenu = dd.menu ? dd.menu.contains(target) : false;
-      if (!inTrigger && !inMenu) dd.close();
-    }
-  });
-
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && openDropdowns.size > 0) {
-      if (typeof ev.preventDefault === "function") ev.preventDefault();
-      if (typeof ev.stopPropagation === "function") ev.stopPropagation();
-      let focusTrigger = null;
-      const active = document.activeElement;
+function ensureGlobalDropdownListeners() {
+  if (globalDropdownListenersBound) return;
+  globalDropdownListenersBound = true;
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("blur", () => closeAllDropdowns());
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("pointerdown", (ev) => {
       for (const dd of Array.from(openDropdowns)) {
-        if (active && (dd.el.contains(active) || dd.menu?.contains(active))) {
-          focusTrigger = dd.trigger || null;
+        const target = ev.target;
+        const inTrigger = dd.el.contains(target);
+        const inMenu = dd.menu ? dd.menu.contains(target) : false;
+        if (!inTrigger && !inMenu) dd.close();
+      }
+    });
+
+    document.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape" && openDropdowns.size > 0) {
+        if (typeof ev.preventDefault === "function") ev.preventDefault();
+        if (typeof ev.stopPropagation === "function") ev.stopPropagation();
+        let focusTrigger = null;
+        const active = document.activeElement;
+        for (const dd of Array.from(openDropdowns)) {
+          if (active && (dd.el.contains(active) || dd.menu?.contains(active))) {
+            focusTrigger = dd.trigger || null;
+          }
+          dd.close();
         }
-        dd.close();
+        if (focusTrigger && focusTrigger.isConnected) {
+          focusTrigger.focus();
+        }
       }
-      if (focusTrigger && focusTrigger.isConnected) {
-        focusTrigger.focus();
-      }
-    }
-  });
+    });
+  }
 }
 
 function svgEl(tag, attrs = {}) {
@@ -132,6 +137,7 @@ export function createDropdown(container, {
   onOpenChange = null,
   onChange = () => {},
 } = {}) {
+  ensureGlobalDropdownListeners();
   container.classList.add("cdd");
   if (align === "right") container.classList.add("cdd-right");
   if (direction === "up") container.classList.add("cdd-up");

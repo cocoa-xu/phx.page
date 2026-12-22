@@ -450,10 +450,18 @@ test("17.6 Console skips hidden renders, preserves DOM across unchanged fingerpr
   assert.equal(clusterMenuBefore.children[0], firstOptBefore, "Unchanged cluster dropdown option node must NOT be recreated");
   assert.equal(nodesListEl.children[0], firstNodeCardBefore, "Unchanged node card DOM element must NOT be recreated");
 
-  // Static verification that app.js clears/locks cluster vault on untrusted external imports
-  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
-  assert.ok(appSrc.includes("hasUnlockedClusterVault()"), "app.js must warn when cluster vault is unlocked before untrusted import");
-  assert.ok(appSrc.includes("await lockAndClearClusterVault()"), "app.js must lock and clear cluster vault before untrusted import");
+  // Static verification that trust_policy_controller clears/locks cluster vault on untrusted external imports
+  const trustSrc = fs.readFileSync(
+    path.join(ROOT, "public/__phx/ide/import/trust_policy_controller.js"),
+    "utf8"
+  );
+  const clusterBridgeSrc = fs.readFileSync(
+    path.join(ROOT, "public/__phx/ide/share/cluster_console_bridge.js"),
+    "utf8"
+  );
+  assert.ok(trustSrc.includes("hasUnlockedClusterVault()"), "trust_policy_controller must check unlocked cluster vault before untrusted import");
+  assert.ok(trustSrc.includes("await lockAndClearClusterVault()"), "trust_policy_controller must lock and clear cluster vault before untrusted import");
+  assert.ok(clusterBridgeSrc.includes(".lockEncryptedVault()"), "cluster_console_bridge must lock encrypted vault on untrusted import");
 
   ui.destroy();
   mgr.destroy();

@@ -1216,14 +1216,17 @@ test("19.5 Phase 3 Shared PostgreSQL 17 ACLs, slot env sanitization, spoof resis
 
   for (const m of meshes.values()) m.stop();
 
-  // Verify app.js Phase 3 wiring & punctuation hygiene
-  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
-  assert.ok(appSrc.includes("onClusterPgChange: (pgInfo) => void handleClusterPgChange(pgInfo)"));
-  assert.ok(appSrc.includes("onSlotEnvChange: (slotEnv) => void handleClusterSlotEnvChange(slotEnv)"));
-  assert.ok(appSrc.includes("wdb.attachRemoteClusterPostgres(desired"));
-  assert.ok(appSrc.includes("wdb.detachRemoteClusterPostgres({"));
-  assert.ok(appSrc.includes("wdb.setClusterCustomEnv(desired?.env || {}"));
-  assert.ok(appSrc.includes("setLocalPgProvider"));
+  // Verify cluster_console_bridge & cluster_pg_env_sync Phase 3 wiring & punctuation hygiene
+  const clusterAppSrc = [
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/share/cluster_console_bridge.js"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/share/cluster_pg_env_sync.js"), "utf8"),
+  ].join("\n");
+  assert.ok(clusterAppSrc.includes("onClusterPgChange: (pgInfo) => void handleClusterPgChange(pgInfo)"));
+  assert.ok(clusterAppSrc.includes("onSlotEnvChange: (slotEnv) => void handleClusterSlotEnvChange(slotEnv)"));
+  assert.ok(clusterAppSrc.includes("wdb.attachRemoteClusterPostgres(desired"));
+  assert.ok(clusterAppSrc.includes("wdb.detachRemoteClusterPostgres({"));
+  assert.ok(clusterAppSrc.includes("wdb.setClusterCustomEnv(desired?.env || {}"));
+  assert.ok(clusterAppSrc.includes("setLocalPgProvider"));
 });
 
 test("19.6 Phase 3 Staged/Stale/Apply protocol (MESH_MSG_NODE_ENV_STATE), auto-apply on join, manager delegation, and env_panel.js security & masking", async () => {
@@ -1742,13 +1745,17 @@ test("19.6 Phase 3 Staged/Stale/Apply protocol (MESH_MSG_NODE_ENV_STATE), auto-a
   assert.equal(stagedCalls[0].payload.env.PATH, undefined);
   envPanel.destroy();
 
-  // 6. Verify app.js dock registration and non-restart guard on stale-only slotEnv events
-  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
-  assert.ok(appSrc.includes('const panelEnvEl = $("panel-env");'));
-  assert.ok(appSrc.includes('tabs: ["preview", "debugger", "database", "env", "logs"]'));
-  assert.ok(appSrc.includes("if (!slotEnv || slotEnv.apply !== true) return;"));
-  assert.ok(appSrc.includes("suite.manager.stageSlotEnv(slot, payload)"));
-  assert.ok(appSrc.includes("suite.manager.applySlotEnv(slot)"));
+  // 6. Verify dock registration and non-restart guard on stale-only slotEnv events
+  const dockEnvSrc = [
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/ui/workstation_dock.js"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/ui/workstation_env_state.js"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/share/cluster_pg_env_sync.js"), "utf8"),
+  ].join("\n");
+  assert.ok(dockEnvSrc.includes('panelEnvEl = ctx.$("panel-env")') || dockEnvSrc.includes('panelEnvEl = $("panel-env")'));
+  assert.ok(dockEnvSrc.includes('tabs: ["preview", "debugger", "database", "env", "logs"]'));
+  assert.ok(dockEnvSrc.includes("if (!slotEnv || slotEnv.apply !== true) return;"));
+  assert.ok(dockEnvSrc.includes("suite.manager.stageSlotEnv(slot, payload)"));
+  assert.ok(dockEnvSrc.includes("suite.manager.applySlotEnv(slot)"));
 });
 
 test("19.7 Phase 3 Cold Red Team Remediation (HIGH-1..4 & MEDIUM-1..7)", async () => {
@@ -2500,13 +2507,20 @@ test("19.7 Phase 3 Cold Red Team Remediation (HIGH-1..4 & MEDIUM-1..7)", async (
     mDb.stop();
   }
 
-  // ---- Verify app.js queue serialization (HIGH-4), local DB guards (HIGH-6), & teardownActiveVm PG reset (MEDIUM-4) ----
-  const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
-  assert.ok(appSrc.includes("clusterSlotEnvPending = true;\n  if (clusterPgSyncInFlight || clusterPgSyncPending) return;"));
-  assert.ok(appSrc.includes("else if (!clusterPgSyncPending && clusterSlotEnvPending && vm && bootGen > 0)"));
-  assert.ok(appSrc.includes("clusterManagerInstance?.setLocalPgProvider?.({ active: false });"));
-  assert.ok(appSrc.includes("Connected to cluster PostgreSQL 17 (managed by control node)"));
-  assert.ok(appSrc.includes("clusterId: activeCluster?.clusterId || \"\""));
+  // ---- Verify queue serialization (HIGH-4), local DB guards (HIGH-6), & teardownActiveVm PG reset (MEDIUM-4) ----
+  const syncAndTeardownSrc = [
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/share/cluster_pg_env_sync.js"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/vm/vm_teardown.js"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/ui/db_controls.js"), "utf8"),
+    fs.readFileSync(path.join(ROOT, "public/__phx/ide/ui/workstation_env_state.js"), "utf8"),
+  ].join("\n");
+  assert.ok(syncAndTeardownSrc.includes("clusterSlotEnvPending = true;\n    if (clusterPgSyncInFlight || clusterPgSyncPending) return;"));
+  assert.ok(
+    /else if\s*\(\s*!clusterPgSyncPending &&\s*clusterSlotEnvPending &&\s*ctx\.state\.vm &&\s*ctx\.state\.bootGen > 0/.test(syncAndTeardownSrc)
+  );
+  assert.ok(syncAndTeardownSrc.includes("clusterManagerInstance?.setLocalPgProvider?.({ active: false });"));
+  assert.ok(syncAndTeardownSrc.includes("Connected to cluster PostgreSQL 17 (managed by control node)"));
+  assert.ok(syncAndTeardownSrc.includes('clusterId: activeCluster?.clusterId || ""'));
 });
 
 test("19.8 Delta Security & Correctness Regressions (NEW-H1, NEW-M1..M5, NEW-L1..L3)", async () => {
@@ -2879,12 +2893,13 @@ test("19.8 Delta Security & Correctness Regressions (NEW-H1, NEW-M1..M5, NEW-L1.
 
   // ---- NEW-M2 & NEW-L3 static checks ----
   {
-    const appSrc = fs.readFileSync(path.join(ROOT, "public/app.js"), "utf8");
-    assert.ok(appSrc.includes("const clusterEnvSyncBusy ="), "app.js must define clusterEnvSyncBusy guard");
+    const syncSrc = fs.readFileSync(
+      path.join(ROOT, "public/__phx/ide/share/cluster_pg_env_sync.js"),
+      "utf8"
+    );
+    assert.ok(syncSrc.includes("const clusterEnvSyncBusy ="), "cluster_pg_env_sync.js must define clusterEnvSyncBusy guard");
     assert.ok(
-      appSrc.includes(
-        "clusterPgSyncInFlight ||\n    clusterPgSyncPending ||\n    clusterSlotEnvInFlight ||\n    clusterSlotEnvPending"
-      )
+      /clusterPgSyncInFlight \|\|\s*clusterPgSyncPending \|\|\s*clusterSlotEnvInFlight \|\|\s*clusterSlotEnvPending/.test(syncSrc)
     );
     const shareHtml = fs.readFileSync(path.join(ROOT, "public/share.html"), "utf8");
     assert.ok(

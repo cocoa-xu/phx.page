@@ -1,0 +1,318 @@
+// Cluster Console lazy loader, vault lock bridge, modal lifecycle,
+// startup enrollment URL handling, and topbar console button wiring.
+
+import { createClusterCodeSyncAdapter } from "./cluster_code_sync_adapter.js";
+import { createClusterPgEnvSync } from "./cluster_pg_env_sync.js";
+
+export function createClusterConsoleBridge(ctx) {
+  let clusterSuitePromise = null;
+  const pgEnvSync = createClusterPgEnvSync(ctx);
+  const {
+    handleClusterPgChange,
+    drainClusterPgChangeQueue,
+    handleClusterSlotEnvChange,
+    drainClusterSlotEnvQueue,
+    maybeAutoStartDedicatedDbNode,
+    syncClusterPgWithCurrentState,
+    resetClusterPgAutoKeys,
+    resetClusterCtrlPgAutoShareKey,
+  } = pgEnvSync;
+
+  function isClusterConsoleOpen() {
+    const modal = ctx.$("cluster-console-modal");
+    return Boolean(modal && !modal.classList.contains("hidden"));
+  }
+
+  function isClusterJoinDialogOpen() {
+    const modal = ctx.$("cluster-join-modal");
+    return Boolean(modal && !modal.classList.contains("hidden"));
+  }
+
+  function closeClusterConsoleModal() {
+    ctx.state.clusterConsoleInstance?.close();
+    ctx.$("cluster-console-modal")?.classList.add("hidden");
+    ctx.stores.modalManager?.noteClosed?.("clusterConsole", { restoreFocus: true });
+  }
+
+  function hasUnlockedClusterVault() {
+    const mgr = ctx.state.clusterManagerInstance;
+    if (!mgr) return false;
+    try {
+      const st = mgr.getState();
+      const vs = st?.vaultStatus;
+      return Boolean(
+        (st?.clusters && st.clusters.length > 0) ||
+          (vs && vs.mode === "encrypted_idb" && !vs.locked)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async function lockAndClearClusterVault() {
+    const mgr = ctx.state.clusterManagerInstance;
+    if (!mgr) return false;
+    const hadVault = hasUnlockedClusterVault();
+    try {
+      closeClusterConsoleModal();
+      ctx.state.clusterJoinDialogInstance?.hide();
+      await mgr.lockEncryptedVault();
+    } catch {}
+    return hadVault;
+  }
+
+  function getClusterSuite() {
+    if (!clusterSuitePromise) {
+      clusterSuitePromise = Promise.all([
+        import("../../../cluster_manager.js"),
+        import("../../../cluster_mesh.js"),
+        import("../../../cluster_console.js"),
+        import("../../../p2p_host.js"),
+        import("../../../cluster_crypto.js"),
+      ])
+        .then(async ([mgrMod, meshMod, consoleMod, hostMod, cryptoMod]) => {
+          const env = ctx.stores.runtimeEnv;
+          const manager = mgrMod.createClusterManager({
+            signalUrl: env.P2P_SIGNAL_URL,
+            shareOrigin: env.P2P_SHARE_ORIGIN,
+            clusterShareBaseHost: env.CLUSTER_SHARE_BASE_HOST,
+            ideOrigin: ctx.win?.location?.origin || "",
+            approvalMode: ctx.actions.getP2pApprovalMode?.() || "approval",
+            deferBeamBootstrap: true,
+            createP2pHost: (opts = {}) =>
+              hostMod.createP2pHost({
+                ...opts,
+                vm: ctx.state.vm,
+                getVm: () => ctx.state.vm,
+                signalUrl: env.P2P_SIGNAL_URL,
+                shareOrigin: env.P2P_SHARE_ORIGIN,
+              }),
+            createClusterMesh: (opts = {}) =>
+              meshMod.createClusterMesh({
+                ...opts,
+                getVm: () => ctx.state.vm,
+              }),
+            onStateChange: (st) => {
+              ctx.state.clusterConsoleInstance?.updateState(st);
+              ctx.actions.renderP2pShareUi?.(st);
+              ctx.state.envPanelInstance?.updateState();
+              syncClusterPgWithCurrentState(st);
+              const permCount = Array.isArray(st?.clusters)
+                ? st.clusters.filter((c) => c && !c.isEphemeral).length
+                : 0;
+              const isEncryptedIdb = Boolean(
+                st?.vaultStatus?.mode === "encrypted_idb" && !st?.vaultStatus?.locked
+              );
+              if (
+                ctx.state.knownPermanentClusterCount >= 0 &&
+                isEncryptedIdb &&
+                (permCount > ctx.state.knownPermanentClusterCount ||
+                  !ctx.state.knownVaultWasEncryptedIdb)
+              ) {
+                void ctx.actions.onRealUserPersistAction?.();
+              }
+              if (ctx.state.knownPermanentClusterCount >= 0) {
+                ctx.state.knownPermanentClusterCount = permCount;
+                ctx.state.knownVaultWasEncryptedIdb = isEncryptedIdb;
+              }
+            },
+            onClusterPgChange: (pgInfo) => void handleClusterPgChange(pgInfo),
+            onSlotEnvChange: (slotEnv) => void handleClusterSlotEnvChange(slotEnv),
+            onEnrollmentApprovalRequest: () => {
+              ctx.actions.hideLiveQrHoverPopover?.();
+              ctx.state.clusterConsoleInstance?.open();
+            },
+            onStatusLog: (line) => ctx.actions.logVm?.(line),
+          });
+          ctx.state.clusterManagerInstance = manager;
+          manager.setVm(ctx.state.vm);
+          const adapter =
+            typeof ctx.actions.createCodeSyncVmAdapter === "function"
+              ? ctx.actions.createCodeSyncVmAdapter()
+              : createClusterCodeSyncAdapter(ctx);
+          manager.setCodeSyncVmAdapter(adapter);
+          await manager.init();
+
+          const initState = manager.getState();
+          ctx.state.knownPermanentClusterCount = Array.isArray(initState?.clusters)
+            ? initState.clusters.filter((c) => c && !c.isEphemeral).length
+            : 0;
+          ctx.state.knownVaultWasEncryptedIdb = Boolean(
+            initState?.vaultStatus?.mode === "encrypted_idb" && !initState?.vaultStatus?.locked
+          );
+
+          const clusterConsoleModal = ctx.$("cluster-console-modal");
+          const clusterConsoleRoot = ctx.$("cluster-console-root");
+          if (clusterConsoleModal && clusterConsoleRoot) {
+            ctx.state.clusterConsoleInstance = consoleMod.createClusterConsole({
+              modalEl: clusterConsoleModal,
+              rootEl: clusterConsoleRoot,
+              manager,
+              topbarBtnEl: ctx.$("btn-cluster-console"),
+              topbarDotEl: ctx.$("cluster-btn-dot"),
+              topbarLabelEl: ctx.$("cluster-btn-label"),
+              getDbInfo: () => ctx.actions.buildClusterDbInfo?.(),
+              isSessionTainted: () =>
+                Boolean(ctx.stores.trustStore.getState().sessionTaintedByUntrustedImport),
+              onVaultPersisted: () => void ctx.actions.onRealUserPersistAction?.(),
+              onSwitchToPostgres: async () => {
+                closeClusterConsoleModal();
+                await ctx.actions.handleSwitchDatabaseEngine?.("postgres");
+              },
+              doc: ctx.doc,
+            });
+            ctx.state.clusterConsoleInstance.updateState(initState);
+          }
+          ctx.actions.renderP2pShareUi?.(initState);
+          return {
+            manager,
+            console: ctx.state.clusterConsoleInstance,
+            consoleMod,
+            cryptoMod,
+          };
+        })
+        .catch((err) => {
+          clusterSuitePromise = null;
+          throw err;
+        });
+    }
+    return clusterSuitePromise;
+  }
+
+  async function openClusterConsoleModal() {
+    ctx.actions.closeAllDropdowns?.();
+    ctx.actions.closeMobileSheetsAndDrawer?.();
+    ctx.actions.setMachinePopoverOpen?.(false);
+    ctx.actions.hideLiveQrHoverPopover?.();
+    try {
+      const suite = await getClusterSuite();
+      ctx.actions.hideLiveQrHoverPopover?.();
+      suite.console?.open();
+      ctx.stores.modalManager?.noteOpened?.("clusterConsole");
+    } catch (err) {
+      const msg = err?.message || String(err);
+      ctx.actions.logVm?.(`[cluster] Failed to open Cluster Console (${msg})`);
+    }
+  }
+
+  async function handleStartupClusterEnrollment() {
+    let hasJoin = false;
+    try {
+      hasJoin = new URLSearchParams(ctx.win?.location?.search || "").has("join");
+    } catch {
+      return;
+    }
+    if (!hasJoin) return;
+
+    const enrollmentHref = ctx.win?.location?.href || "";
+    // Strip #ek= and join query params immediately so secrets never remain in URL or history
+    try {
+      const clean = new URL(enrollmentHref);
+      clean.searchParams.delete("join");
+      clean.searchParams.delete("role");
+      clean.searchParams.delete("variant");
+      clean.searchParams.delete("label");
+      clean.hash = "";
+      ctx.win?.history?.replaceState?.(null, "", clean.pathname + clean.search);
+    } catch {}
+
+    const trust = ctx.stores.trustStore.getState();
+    if (
+      ctx.stores.runtimeEnv.IS_DEDICATED_SANDBOX_ORIGIN ||
+      trust.sandboxStorageLocked ||
+      trust.sessionTaintedByUntrustedImport
+    ) {
+      return;
+    }
+
+    try {
+      const { manager, consoleMod, cryptoMod } = await getClusterSuite();
+      const parsed = cryptoMod.parseEnrollmentLocation(enrollmentHref);
+      if (!parsed) return;
+
+      const clusterJoinModal = ctx.$("cluster-join-modal");
+      if (!ctx.state.clusterJoinDialogInstance && clusterJoinModal) {
+        ctx.state.clusterJoinDialogInstance = consoleMod.createClusterJoinDialog({
+          modalEl: clusterJoinModal,
+          onOpenConsole: () => void openClusterConsoleModal(),
+          doc: ctx.doc,
+        });
+      }
+
+      if (!parsed.ok) {
+        ctx.actions.hideLiveQrHoverPopover?.();
+        ctx.state.clusterJoinDialogInstance?.show({});
+        ctx.state.clusterJoinDialogInstance?.setError(
+          parsed.error || "Invalid enrollment link"
+        );
+        return;
+      }
+
+      ctx.actions.hideLiveQrHoverPopover?.();
+      ctx.state.clusterJoinDialogInstance?.show({
+        clusterId: parsed.clusterId,
+        role: parsed.role,
+        variant: parsed.variant,
+        label: parsed.label,
+      });
+
+      await manager.joinViaEnrollmentUrl(enrollmentHref, {
+        autoConnect: true,
+        onStatus: ({ detail }) => {
+          if (detail) ctx.state.clusterJoinDialogInstance?.setStatus(detail);
+        },
+        onSasReady: (sasCode) => {
+          ctx.state.clusterJoinDialogInstance?.setSasCode(sasCode);
+        },
+      });
+      ctx.state.clusterJoinDialogInstance?.setSuccess(
+        "Approved and connected as a live cluster node"
+      );
+    } catch (err) {
+      const msg = err?.message || String(err);
+      ctx.state.clusterJoinDialogInstance?.setError(msg);
+      ctx.actions.logVm?.(`[cluster] Enrollment failed (${msg})`);
+    }
+  }
+
+  ctx.$("btn-cluster-console")?.addEventListener("click", () => {
+    void openClusterConsoleModal();
+  });
+
+  ctx.stores.modalManager?.registerModal?.("clusterJoin", {
+    el: ctx.$("cluster-join-modal"),
+    isOpen: isClusterJoinDialogOpen,
+    close: () => ctx.state.clusterJoinDialogInstance?.hide(),
+    closeOnVmTeardown: false,
+  });
+
+  ctx.stores.modalManager?.registerModal?.("clusterConsole", {
+    el: ctx.$("cluster-console-modal"),
+    isOpen: isClusterConsoleOpen,
+    close: closeClusterConsoleModal,
+    closeOnVmTeardown: false,
+  });
+
+  const api = {
+    hasUnlockedClusterVault,
+    lockAndClearClusterVault,
+    handleClusterPgChange,
+    drainClusterPgChangeQueue,
+    handleClusterSlotEnvChange,
+    drainClusterSlotEnvQueue,
+    maybeAutoStartDedicatedDbNode,
+    syncClusterPgWithCurrentState,
+    resetClusterPgAutoKeys,
+    resetClusterCtrlPgAutoShareKey,
+    isClusterConsoleOpen,
+    isClusterJoinDialogOpen,
+    closeClusterConsoleModal,
+    getClusterSuite,
+    openClusterConsoleModal,
+    handleStartupClusterEnrollment,
+  };
+
+  ctx.register(api);
+
+  return api;
+}
