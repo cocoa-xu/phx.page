@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import vm from "node:vm";
 import zlib from "node:zlib";
+import { computeImportClosure } from "../infra/site/module_graph.mjs";
 
 import {
   buildPlaygroundExs,
@@ -125,6 +126,19 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
+
+const _bundleCache = new Map();
+function readPublicBundle(entryRel) {
+  if (_bundleCache.has(entryRel)) return _bundleCache.get(entryRel);
+  const pubDir = path.join(ROOT, "public");
+  const { files } = computeImportClosure(pubDir, entryRel, { allowRootAbsolute: true });
+  const joined = files
+    .filter((rel) => !rel.startsWith("vendor/"))
+    .map((rel) => fs.readFileSync(path.join(pubDir, rel), "utf8"))
+    .join("\n");
+  _bundleCache.set(entryRel, joined);
+  return joined;
+}
 
 let passed = 0;
 let failed = 0;
@@ -1799,7 +1813,7 @@ await test("MEDIUM-4: applyTemplate and resetDatabase roll back cleanly and rest
 });
 
 await test("MEDIUM-5: ensure_dir_replacing_files handles file-to-dir and dir-to-file replacement under real POSIX sh -e", () => {
-  const wsDbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const wsDbSrc = readPublicBundle("workspace_db.js");
   assert.ok(wsDbSrc.includes("ensure_dir_replacing_files \"$WORKSPACE_APP\" \"$_rel\""));
   assert.ok(wsDbSrc.includes("ensure_dir_replacing_files \"$PROJ_DIR\" \"$_rel\""));
 
@@ -2670,9 +2684,9 @@ await test("R3 LOW CLEANUPS (L-1..L-4, LOW-1, LOW-5, LOW-6): SQLite sidecar segm
     assert.equal(/[—–·：:]/.test(opt.sub), false, `Forbidden punctuation in Gemini effort sub: ${opt.sub}`);
   }
 
-  const hexSrc = fs.readFileSync(path.join(ROOT, "public", "hex_picker.js"), "utf8");
-  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
-  const wsSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const hexSrc = readPublicBundle("hex_picker.js");
+  const dbvSrc = readPublicBundle("db_viewer.js");
+  const wsSrc = readPublicBundle("workspace_db.js");
   const erofsSrc = fs.readFileSync(path.join(ROOT, "scripts", "build_expert_and_phx_erofs.mjs"), "utf8");
   const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
 
@@ -2762,7 +2776,7 @@ await test("Task 1: Tidewave browser_eval / tidewave__browser_eval filtered from
   assert.equal(formatToolSummaryHint("hexdocs_llms_txt", { package: "phoenix_live_view", page: "assigns" }), "phoenix_live_view/assigns");
   assert.equal(formatToolSummaryHint("vm_list_files", {}), "");
 
-  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  const agentSrc = readPublicBundle("agent.js");
   assert.ok(agentSrc.includes("twTools = filterTidewaveTools(rawTwTools)"), "runAgentTurn must filter rawTwTools");
   assert.ok(agentSrc.includes("if (isBlockedTidewaveTool(name) || isBlockedTidewaveTool(raw))"), "executeTool must block browser_eval");
   assert.equal(agentSrc.includes("Calling ${displayProvider}"), false, "Old stacked Calling status format should be replaced");
@@ -3217,7 +3231,7 @@ await test("Cold M-5 & Cold L-2: deleted SQLite rollback stays deleted + emits r
   ctrlTpl.dispose();
 
   // 3. Cold L-2: Real sh execution proving deleteDatabase Postgres branch exits 1 when /opt/postgres is absent
-  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const wdbSrc = readPublicBundle("workspace_db.js");
   assert.ok(
     wdbSrc.includes('echo "PostgreSQL client unavailable" >&2') && wdbSrc.includes("exit 1"),
     "Postgres deleteDatabase branch must exit 1 when PostgreSQL client binaries are missing"
@@ -3254,10 +3268,10 @@ await test("Cold M-5 & Cold L-2: deleted SQLite rollback stays deleted + emits r
 
 await test("Cold M-1, M-2, M-3, M-4 + Context L-1..3 + Cold L-1, L-4, L-5: app.js, agent.js, ide.html, llm_bridge.js, db_viewer.js", () => {
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
-  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  const agentSrc = readPublicBundle("agent.js");
   const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
-  const llmSrc = fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8");
-  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const llmSrc = readPublicBundle("llm_bridge.js");
+  const dbvSrc = readPublicBundle("db_viewer.js");
 
   // Cold M-1: normalizeWorkspaceRel + safeWorkspacePath in all 4 vmFileOps methods + agent.js pendingLspWrites
   assert.match(
@@ -4006,7 +4020,7 @@ await test("R5 Cold M-2: trackVmStopPromise chains aborted createKernelWithResto
 });
 
 await test("R5 Cold M-3 + Context L-2, L-3 + Cold L-1: rollback wipes _build/dev/lib/demo & touches sources, stopPhoenixProcess kills phx-server-loop, preflight error keeps ready, switchProject persists extra deps", async () => {
-  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const wdbSrc = readPublicBundle("workspace_db.js");
 
   // 1. Cold L-1: stopPhoenixProcess polls & SIGKILLs BOTH [p]hx-server-loop AND [p]hx\.server
   const stopFnMatch = wdbSrc.match(/async function stopPhoenixProcess\(\) \{[\s\S]*?\n  \}/);
@@ -4152,10 +4166,10 @@ await test("R5 Cold L-2: zero residual em dashes, prose colons, or ⌘↵ in p2p
   ];
   const files = {
     p2p: p2pFiles.map((f) => fs.readFileSync(path.join(ROOT, f), "utf8")).join("\n"),
-    lsp: fs.readFileSync(path.join(ROOT, "public", "expert_lsp.js"), "utf8"),
-    dbv: fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8"),
-    agent: fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8"),
-    llm: fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8"),
+    lsp: readPublicBundle("expert_lsp.js"),
+    dbv: readPublicBundle("db_viewer.js"),
+    agent: readPublicBundle("agent.js"),
+    llm: readPublicBundle("llm_bridge.js"),
     app: fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8"),
   };
 
@@ -5068,7 +5082,7 @@ await test("Round 8 LOW-1/2/3: annotator multi-touch pointerId guard, staged vs 
   const cdpSrc = fs.readFileSync(path.join(ROOT, "public", "cdp_client.js"), "utf8");
   assert.ok(!cdpSrc.includes("[cdp] Start failed:"), "cdp_client.js must not have prose colon in start failure log");
 
-  const opfsCacheSrc = fs.readFileSync(path.join(ROOT, "public", "opfs_snap_cache.js"), "utf8");
+  const opfsCacheSrc = readPublicBundle("opfs_snap_cache.js");
   assert.ok(!opfsCacheSrc.includes("write skipped:"), "opfs_snap_cache.js must not have prose colon in cache write logs");
   assert.ok(!opfsCacheSrc.includes("skipping cache write:"), "opfs_snap_cache.js must not have prose colon in lock error logs");
 });
@@ -5103,7 +5117,7 @@ await test("Round 9 MEDIUM-1/2/4 & LOW-2: SW Referer tags navigations, LSP/CDP u
     "preset teardown must fall back to direct pg-stop / pg_ctl on /data/databases/postgres/17/main + pkill when opQueue-queued stopPostgres times out"
   );
 
-  const llmSrc = fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8");
+  const llmSrc = readPublicBundle("llm_bridge.js");
   const hptIdx = llmSrc.indexOf("function hasPathTraversal(");
   const hptSlice = llmSrc.slice(hptIdx, hptIdx + 450);
   assert.ok(
@@ -5270,7 +5284,7 @@ await test("Subagent A: SW multi-host fail-closed, port 4007 isolation, /tidewav
   assert.ok(bridgeSrc.includes("getHostToken: () => hostToken"), "bridge.js must expose getHostToken()");
   assert.ok(bridgeSrc.includes("MAX_COOKIES") && bridgeSrc.includes("expires"), "bridge.js CookieJar must cap size and parse Expires");
 
-  const llmSrc = fs.readFileSync(path.join(ROOT, "public", "llm_bridge.js"), "utf8");
+  const llmSrc = readPublicBundle("llm_bridge.js");
   assert.ok(llmSrc.includes("HTTP_HEADER_NAME_RE") && llmSrc.includes("sanitizeUpstreamErrorMessage"), "llm_bridge.js must enforce strict RFC 9110 header parsing & redact 502 errors");
 
   const bfsSrc = fs.readFileSync(path.join(ROOT, "public", "browser_fs.js"), "utf8");
@@ -5290,9 +5304,9 @@ await test("Subagent A: SW multi-host fail-closed, port 4007 isolation, /tidewav
 });
 
 await test("Subagent B: atomic first-visit seed, workspaceInitOk guard, failed sync requeue, .mix_sha cache, fast sync, bounded pollPhoenixReady, Postgres same-slug backup guard", async () => {
-  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const wdbSrc = readPublicBundle("workspace_db.js");
   assert.ok(wdbSrc.includes("_SEED_TMP=") && wdbSrc.includes(".seed_complete"), "workspace_db.js must seed atomically into .seed.$$ with .seed_complete");
-  assert.ok(wdbSrc.includes("let workspaceInitOk = false;") && wdbSrc.includes("hasPendingSync"), "workspace_db.js must track workspaceInitOk and expose hasPendingSync()");
+  assert.ok(wdbSrc.includes("workspaceInitOk: false") && wdbSrc.includes("hasPendingSync"), "workspace_db.js must track workspaceInitOk and expose hasPendingSync()");
   assert.ok(wdbSrc.includes(".mix_sha") && wdbSrc.includes("compute_mix_sha"), "workspace_db.js must cache .mix_sha to skip redundant mix deps.get");
   assert.ok(wdbSrc.includes("resolve_root_realpath"), "workspace_db.js must cache root realpath to eliminate per-file realpath forks");
   assert.ok(wdbSrc.includes("ON_ERROR_STOP=1") && wdbSrc.includes("willOverwritePrevPgDb"), "workspace_db.js must guard PG backup/restore strictly to same-slug overwrites with ON_ERROR_STOP=1");
@@ -5339,11 +5353,11 @@ await test("Subagent C: IDE __host iframes, untrusted import auto-unmount, per-p
   assert.ok(appSrc.includes("phoenixRestartInFlightGen") && appSrc.includes("templateSwitchInFlightGen"), "app.js must use generation-tagged in-flight flags");
   assert.ok(appSrc.includes("agentAbortController"), "app.js must support cancelling in-flight AI agent turns");
 
-  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  const agentSrc = readPublicBundle("agent.js");
   assert.ok(agentSrc.includes("fetchJsonWithTimeout") && agentSrc.includes("truncateToolResultForLlm"), "agent.js must enforce request timeout/AbortSignal and truncate oversized tool results");
   assert.ok(agentSrc.includes("Stopped after reaching the maximum tool step limit"), "agent.js must emit visible max-steps event");
 
-  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const dbvSrc = readPublicBundle("db_viewer.js");
   assert.ok(dbvSrc.includes("autoWatch: false") && dbvSrc.includes("AUTO_WATCH_INTERVAL_MS = 4000"), "db_viewer.js must default autoWatch to false with 4s interval");
   assert.ok(dbvSrc.includes("computeDataGridFingerprint") && dbvSrc.includes("MCP_RPC_TIMEOUT_MS = 30000"), "db_viewer.js must fingerprint-diff rows and bound MCP RPC with 30s timeout");
 
@@ -5989,7 +6003,7 @@ await test("16.5 Fable MEDIUM-1 + Fable LOW: workspaceInitOk blocks incremental 
   ctrl.dispose();
 
   // Static check: incremental sync & persistExtraDepsToOpfs assert [ ! -d "$PROJ_DIR" ] instead of mkdir -p "$PROJ_DIR"
-  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const wdbSrc = readPublicBundle("workspace_db.js");
   const incIdx = wdbSrc.indexOf("if (isIncremental) {");
   const incSlice = wdbSrc.slice(incIdx, incIdx + 900);
   assert.ok(incSlice.includes('[ ! -d "$PROJ_DIR" ]'), "Incremental sync must assert $PROJ_DIR exists");
@@ -5997,7 +6011,7 @@ await test("16.5 Fable MEDIUM-1 + Fable LOW: workspaceInitOk blocks incremental 
 
   const persistIdx = wdbSrc.indexOf("async function persistExtraDepsToOpfs(");
   const persistSlice = wdbSrc.slice(persistIdx, persistIdx + 8000);
-  assert.ok(persistSlice.includes("if (!workspaceInitOk && !force)"), "persistExtraDepsToOpfs must gate on workspaceInitOk");
+  assert.ok(persistSlice.includes("if (!ctx.state.workspaceInitOk && !force)"), "persistExtraDepsToOpfs must gate on workspaceInitOk");
   assert.ok(persistSlice.includes('[ ! -d "$PROJ_DIR" ]'), "persistExtraDepsToOpfs must assert $PROJ_DIR exists");
   assert.ok(!persistSlice.includes('mkdir -p "$PROJ_DIR" '), "persistExtraDepsToOpfs must not mkdir -p $PROJ_DIR");
 
@@ -6246,7 +6260,7 @@ await test("16.8 Final Security R2: sw.js resolves Location against event.reques
   assert.ok(swSrc.includes('lu.searchParams.getAll("__vm")') && swSrc.includes('lu.searchParams.getAll("__host")'), "sw.js must check getAll for duplicate __vm/__host params");
   assert.ok(swSrc.includes("Forbidden (invalid redirect location)"), "sw.js must fail closed with 403 on unparseable Location");
 
-  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const dbvSrc = readPublicBundle("db_viewer.js");
   assert.ok(dbvSrc.includes('redirect: "error",'), "db_viewer.js MCP RPC fetch must enforce redirect: error");
 
   const cdpSrc = fs.readFileSync(path.join(ROOT, "public", "cdp_client.js"), "utf8");
@@ -8163,7 +8177,7 @@ await test("18.6 NUL-safe REPO_FILE_B64 scan & symlink containment in real POSIX
 
 await test("18.7 resetDatabase({ mode: 'migrate' }) backs up & restores SQLite/Postgres on failure, and pg-drop-db failure is never swallowed", async () => {
   // Static check: zero `pg-drop-db "$TARGET_DB" || true` anywhere in workspace_db.js
-  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const wdbSrc = readPublicBundle("workspace_db.js");
   assert.equal(wdbSrc.includes('pg-drop-db "$TARGET_DB" || true'), false, "workspace_db.js must NEVER swallow pg-drop-db errors with || true");
 
   // Case A: SQLite resetDatabase({ mode: "migrate" }) backs up before delete, restores on migrate failure, unlinks on success
@@ -9856,7 +9870,7 @@ await test("21.4 Plan A compute_app_src_sha invalidation (real POSIX sh) + Plan 
 
 await test("21.5 Helium & Neon security/correctness hardening regressions (snap cache prefix, activeSnapCfg, KEEP_LIVE_BEAM, empty-OPFS PG heal, CORP detach, R2 upload)", async () => {
   // 1. opfs_snap_cache.js exact 64-hex prefix eviction regex
-  const snapCacheSrc = fs.readFileSync(path.join(ROOT, "public/opfs_snap_cache.js"), "utf8");
+  const snapCacheSrc = readPublicBundle("opfs_snap_cache.js");
   assert.ok(
     snapCacheSrc.includes("[a-f0-9]{64}\\\\.kwsnap"),
     "opfs_snap_cache.js must match exact 64-hex SHA suffix so 4c-1g never evicts 4c-1g-pg"
@@ -9881,7 +9895,7 @@ await test("21.5 Helium & Neon security/correctness hardening regressions (snap 
   );
 
   // 3. workspace_db.js hardening: KEEP_LIVE_BEAM, empty-OPFS PG self-heal, umask 077, buildBlankDevExs, runExclusive, compute_app_src_sha symlink guard
-  const wsSrc = fs.readFileSync(path.join(ROOT, "public/workspace_db.js"), "utf8");
+  const wsSrc = readPublicBundle("workspace_db.js");
   assert.ok(wsSrc.includes("KEEP_LIVE_BEAM=1"), "KEEP_LIVE_BEAM guard must prevent clobbering live BEAM _build");
   assert.ok(
     wsSrc.includes('if [ "$BOOTED_ENGINE" = "postgres" ] && [ "$ENGINE" = "sqlite" ] && [ -d /opt/phx/app ]'),
@@ -14043,7 +14057,7 @@ await test("24.12 free split and collapse audit regression fixes B1 B2 H1 H2 M1 
 
 await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip Env and Split-H controls", () => {
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
-  const dbSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const dbSrc = readPublicBundle("db_viewer.js");
   const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
 
@@ -14156,7 +14170,7 @@ await test("24.13 mobile 8-panel toolbar polish, icon-only DB actions, zero-clip
 
 await test("24.14 SQL mobile editor sync, iOS kbd detection, CM6/xterm touch 16px, Share backdrop, and desktop Live QR hover", async () => {
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
-  const dbSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const dbSrc = readPublicBundle("db_viewer.js");
   const ddSrc = fs.readFileSync(path.join(ROOT, "public", "ui_dropdown.js"), "utf8");
   const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
@@ -14578,7 +14592,7 @@ await test("24.14 SQL mobile editor sync, iOS kbd detection, CM6/xterm touch 16p
 });
 
 await test("24.15 Env panel 1-tap Copy icons on every row, 16px fallback copy, masked-copy safety, and mobile card layout", async () => {
-  const envSrc = fs.readFileSync(path.join(ROOT, "public", "env_panel.js"), "utf8");
+  const envSrc = readPublicBundle("env_panel.js");
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
 
   // Hygiene & 16px fallback check
@@ -14793,8 +14807,8 @@ await test("24.15 Env panel 1-tap Copy icons on every row, 16px fallback copy, m
 await test("24.16 UX and security audit fixes for mobile kbd lifecycle, QR popover scrubbing and layering, Env zeroing, and SQL scrollbar sync", async () => {
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
-  const envSrc = fs.readFileSync(path.join(ROOT, "public", "env_panel.js"), "utf8");
-  const dbSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const envSrc = readPublicBundle("env_panel.js");
+  const dbSrc = readPublicBundle("db_viewer.js");
 
   // 1. HIGH-1 + MEDIUM-3 mobile-kbd-open lifecycle and pointer media query
   const coarseFn = appSrc.match(/function isCoarseTouchDevice\(\)\s*\{[\s\S]{0,420}\n\}/);
@@ -14911,7 +14925,7 @@ await test("24.16 UX and security audit fixes for mobile kbd lifecycle, QR popov
   );
   assert.match(
     dbSrc,
-    /setVisible\(bool\)\s*\{[\s\S]{0,260}if \(next && state\.mode === "sql"\)\s*\{\s*scheduleSqlScrollSync\(\);\s*\}/,
+    /setVisible\(bool\)\s*\{[\s\S]{0,260}if \(next && state\.mode === "sql"\)\s*sqlScroll\.scheduleSqlScrollSync\(\);/,
     "setVisible(true) must call scheduleSqlScrollSync when in sql mode"
   );
 
@@ -16363,7 +16377,7 @@ await test("25.5 Unified 12.5px code/SQL/DB/Logs/Env monospace scale, A-/A+ edit
 
 await test("25.6 iOS Safari SQL tab no-autofocus on mobile, visualViewport offsetTop pinning, keyboard-open SQL compaction, and hygiene", async () => {
   const { createDatabaseViewer } = await import(pathToFileURL(path.join(ROOT, "public/db_viewer.js")).href);
-  const dbvSrc = fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8");
+  const dbvSrc = readPublicBundle("db_viewer.js");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
   const dockSrc = fs.readFileSync(path.join(ROOT, "public", "dock_layout.js"), "utf8");
@@ -16600,15 +16614,15 @@ await test("25.6 iOS Safari SQL tab no-autofocus on mobile, visualViewport offse
   }
 
   // 2. db_viewer.js source assertions for ResizeObserver body observation and sqlFocusRaf cleanup
-  assert.ok(dbvSrc.includes("sqlStageResizeObserver.observe(body);"), "db_viewer.js must observe body in sqlStageResizeObserver");
+  assert.ok(dbvSrc.includes("sqlStageResizeObserver.observe(dom.body);"), "db_viewer.js must observe body in sqlStageResizeObserver");
   assert.match(
     dbvSrc,
-    /sqlStageResizeObserver = new globalThis\.ResizeObserver\(\(\) => \{[\s\S]{0,360}document\.activeElement === sqlInput[\s\S]{0,120}ensureSqlEditorVisibleInBody\(\);/,
-    "sqlStageResizeObserver callback must call ensureSqlEditorVisibleInBody when sqlInput is active on mobile"
+    /sqlStageResizeObserver = new globalThis\.ResizeObserver\(\(\) => \{[\s\S]{0,360}document\.activeElement === dom\.sqlInput[\s\S]{0,120}ensureSqlEditorVisible\(\);/,
+    "sqlStageResizeObserver callback must call ensureSqlEditorVisible when sqlInput is active on mobile"
   );
   assert.ok(dbvSrc.includes("let sqlFocusRaf = 0;"), "db_viewer.js must track sqlFocusRaf for cleanup");
   assert.ok(
-    dbvSrc.includes('sqlInput.removeEventListener?.("focus", handleSqlMobileFocus);'),
+    dbvSrc.includes('dom.sqlInput.removeEventListener?.("focus", handleSqlMobileFocus);'),
     "db_viewer.js destroy() must remove handleSqlMobileFocus with optional chaining"
   );
 
@@ -16823,7 +16837,7 @@ await test("buildPlaygroundExs multi-file warning header, Share menu ordering, a
     "utf8"
   );
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
-  const exportImportSrc = fs.readFileSync(path.join(ROOT, "public", "export_import.js"), "utf8");
+  const exportImportSrc = readPublicBundle("export_import.js");
 
   // 1. buildPlaygroundExs prepends honest multi-file warning when project-local modules are referenced
   const demoExs = buildPlaygroundExs(homeLiveSrc);
@@ -17329,7 +17343,7 @@ await test("24.3 Storage Resilience Pack (3-tier OPFS GC, persist() gating, Safa
   const ideHtml = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   const appCss = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
-  const snapCacheSrc = fs.readFileSync(path.join(ROOT, "public", "opfs_snap_cache.js"), "utf8");
+  const snapCacheSrc = readPublicBundle("opfs_snap_cache.js");
 
   assert.ok(
     ideHtml.includes('id="storage-resilience-row"') &&
@@ -17375,7 +17389,7 @@ await test("24.3 Storage Resilience Pack (3-tier OPFS GC, persist() gating, Safa
 await test("24.4 Final Cold Red Team Sign-Off Regressions (BLOCKER 1, MEDIUM 3, LOW A..D)", async () => {
   const erofsSrc = fs.readFileSync(path.join(ROOT, "scripts", "build_expert_and_phx_erofs.mjs"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
-  const snapCacheSrc = fs.readFileSync(path.join(ROOT, "public", "opfs_snap_cache.js"), "utf8");
+  const snapCacheSrc = readPublicBundle("opfs_snap_cache.js");
   const homeLivePath = path.join(ROOT, "app", "lib", "demo_web", "live", "home_live.ex");
   const homeLiveSrc = fs.readFileSync(homeLivePath, "utf8");
   const tasksSrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "tasks.ex"), "utf8");
@@ -17840,7 +17854,7 @@ test("W3. OPFS persistence guard syncs only on persistent primary tab with match
 
   // Static check on app.js & agent.js integration hooks
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
-  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  const agentSrc = readPublicBundle("agent.js");
   assert.ok(appSrc.includes("runWorkspaceExclusive"), "app.js must define runWorkspaceExclusive");
   assert.ok(appSrc.includes("restartPhoenixServerUnlocked"), "app.js must define restartPhoenixServerUnlocked");
   assert.ok(appSrc.includes("setCodeSyncVmAdapter"), "app.js must wire setCodeSyncVmAdapter");
@@ -18005,8 +18019,8 @@ test("W5. Editor conflict Keep baseline adoption, per-pane scoping, non-text clo
 
 test("W6. Atomic guest swap script preflight, rollback, chmod +x, GNU stat, and Pass 2 app/wdb/agent wiring", () => {
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
-  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
-  const agentSrc = fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8");
+  const wdbSrc = readPublicBundle("workspace_db.js");
+  const agentSrc = readPublicBundle("agent.js");
 
   // B-C1 VM_NOT_READY & BOOT_GEN_STALE & stage cleanup
   assert.ok(appSrc.includes('err.code = "VM_NOT_READY"'), "app.js scanManifest must throw VM_NOT_READY");
@@ -18441,7 +18455,7 @@ await test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediatio
   const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
-  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const wdbSrc = readPublicBundle("workspace_db.js");
   const cmSrc = [
     "public/cluster_manager.js",
     ...fs.readdirSync(path.join(ROOT, "public/__phx/cluster"))

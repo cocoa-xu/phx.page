@@ -28,22 +28,39 @@ export async function copyTextWithFallback(
   }
 
   if (!doc || !doc.body || typeof doc.createElement !== "function") return false;
-  const ta = doc.createElement("textarea");
-  ta.value = str;
-  ta.setAttribute("readonly", "");
-  ta.style.position = "fixed";
-  ta.style.opacity = "0";
-  ta.style.pointerEvents = "none";
-  doc.body.appendChild(ta);
+  let ta = null;
   try {
-    ta.select();
+    ta = doc.createElement("textarea");
+    ta.value = str;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    ta.style.fontSize = "16px";
+    doc.body.appendChild(ta);
+    ta.focus?.();
+    ta.select?.();
+    ta.setSelectionRange?.(0, str.length);
     return typeof doc.execCommand === "function" ? Boolean(doc.execCommand("copy")) : false;
   } catch {
     return false;
   } finally {
-    try {
-      ta.remove();
-    } catch {}
+    if (ta) {
+      try {
+        ta.value = "";
+      } catch {}
+      if (ta.parentNode) {
+        try {
+          ta.parentNode.removeChild(ta);
+        } catch {}
+      } else {
+        try {
+          ta.remove?.();
+        } catch {}
+      }
+    }
   }
 }
 
