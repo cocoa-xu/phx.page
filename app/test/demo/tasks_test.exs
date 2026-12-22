@@ -4,8 +4,14 @@ defmodule Demo.TasksTest do
   alias Demo.Tasks
   alias Demo.Tasks.Task
 
-  test "cluster_aware?/0 and reactions/0 return expected metadata" do
+  test "cluster_aware?/0, reactions/0, and Task enum accessors return expected metadata" do
     assert Tasks.cluster_aware?() == true
+    assert Task.statuses() == ~w(todo doing done)
+    assert Task.priorities() == ~w(low normal high)
+    assert Task.next_status("todo") == "doing"
+    assert Task.next_status("doing") == "done"
+    assert Task.next_status("done") == "todo"
+
     reactions = Tasks.reactions()
     assert length(reactions) == 8
     assert Enum.all?(reactions, fn {emoji, label} -> is_binary(emoji) and is_binary(label) end)
@@ -14,7 +20,8 @@ defmodule Demo.TasksTest do
   test "CRUD lifecycle for tasks preserves order, status cycling, and deletion" do
     assert Tasks.list_tasks() == []
 
-    assert {:ok, t1} = Tasks.create_task(%{title: "First task", priority: "low"})
+    assert {:ok, t1} = Tasks.create_task(%{title: "  First task  ", priority: "low"})
+    assert t1.title == "First task"
     assert t1.status == "todo"
     assert t1.priority == "low"
 
@@ -39,9 +46,34 @@ defmodule Demo.TasksTest do
     assert Tasks.get_task(t1.id) == nil
   end
 
-  test "create_task/1 validates required title, status, and priority" do
-    assert {:error, changeset} = Tasks.create_task(%{title: ""})
-    assert "can't be blank" in errors_on(changeset).title
+  test "atomic cycle_status_by_id/1 and delete_task_by_id/1 handle updates, cascades, and missing IDs" do
+    assert {:ok, task} = Tasks.create_task(%{title: "Atomic task"})
+    [{emoji, _} | _] = Tasks.reactions()
+    assert {:ok, :added} = Tasks.toggle_reaction(task.id, "actor-atomic", emoji)
+
+    assert {:ok, doing} = Tasks.cycle_status_by_id(task.id)
+    assert doing.status == "doing"
+    assert {:ok, done} = Tasks.cycle_status_by_id(task.id)
+    assert done.status == "done"
+    assert {:error, :not_found} = Tasks.cycle_status_by_id(-9999)
+
+    assert :ok = Tasks.delete_task_by_id(task.id)
+    assert {:error, :not_found} = Tasks.delete_task_by_id(task.id)
+    assert Tasks.reaction_counts("actor-atomic") == %{}
+  end
+
+  test "create_task/1 trims titles safely and validates blank, nil, length, status, and priority" do
+    assert {:error, nil_cs} = Tasks.create_task(%{title: nil})
+    assert "can't be blank" in errors_on(nil_cs).title
+
+    assert {:error, ws_cs} = Tasks.create_task(%{title: "    "})
+    assert "can't be blank" in errors_on(ws_cs).title
+
+    assert {:error, long_cs} = Tasks.create_task(%{title: String.duplicate("a", 201)})
+    assert "should be at most 200 character(s)" in errors_on(long_cs).title
+
+    assert {:ok, max_task} = Tasks.create_task(%{title: String.duplicate("b", 200)})
+    assert String.length(max_task.title) == 200
 
     assert {:error, bad_status} = Tasks.create_task(%{title: "Valid", status: "archived"})
     assert "is invalid" in errors_on(bad_status).status
@@ -72,17 +104,16 @@ defmodule Demo.TasksTest do
     counts_a_after = Tasks.reaction_counts("actor-a")
     assert counts_a_after[task.id][emoji] == %{count: 1, mine?: false}
 
-    # Deleting a task cascades its reactions
     assert {:ok, _} = Tasks.delete_task(task)
     assert Tasks.reaction_counts("actor-b") == %{}
   end
 
-  test "get_counter/0, adjust_counter/1, and fetch_board_snapshot/1 stay consistent" do
+  test "single-statement adjust_counter/1 handles negative initial delta and fetch_board_snapshot/1 stays consistent" do
     assert Tasks.get_counter() == 0
-    assert {:ok, 1} = Tasks.adjust_counter(1)
-    assert {:ok, 6} = Tasks.adjust_counter(5)
-    assert {:ok, 4} = Tasks.adjust_counter(-2)
-    assert Tasks.get_counter() == 4
+    assert {:ok, -3} = Tasks.adjust_counter(-3)
+    assert {:ok, 2} = Tasks.adjust_counter(5)
+    assert {:ok, 2} = Tasks.adjust_counter(0)
+    assert Tasks.get_counter() == 2
 
     assert {:ok, task} = Tasks.create_task(%{title: "Snapshot task"})
     [{emoji, _} | _] = Tasks.reactions()
@@ -90,7 +121,7 @@ defmodule Demo.TasksTest do
 
     assert {:ok, snapshot} = Tasks.fetch_board_snapshot("actor-snap")
     assert Enum.map(snapshot.tasks, & &1.id) == [task.id]
-    assert snapshot.counter == 4
+    assert snapshot.counter == 2
     assert snapshot.reaction_counts[task.id][emoji] == %{count: 1, mine?: true}
   end
 
@@ -104,7 +135,9 @@ defmodule Demo.TasksTest do
       assert {:error, :primary_unreachable} = Tasks.list_tasks()
       assert {:error, :primary_unreachable} = Tasks.create_task(%{title: "Blocked"})
       assert {:error, :primary_unreachable} = Tasks.cycle_status(task)
+      assert {:error, :primary_unreachable} = Tasks.cycle_status_by_id(task.id)
       assert {:error, :primary_unreachable} = Tasks.delete_task(task)
+      assert {:error, :primary_unreachable} = Tasks.delete_task_by_id(task.id)
       assert {:error, :primary_unreachable} = Tasks.get_task(task.id)
       assert {:error, :primary_unreachable} = Tasks.toggle_reaction(task.id, "actor-p", emoji)
       assert {:error, :primary_unreachable} = Tasks.reaction_counts("actor-p")
@@ -127,6 +160,21 @@ defmodule Demo.TasksTest do
 
     assert_raise Ecto.StaleEntryError, fn ->
       Tasks.delete_task(task)
+    end
+  end
+
+  test "seeds.exs is idempotent and raises cleanly on partition error" do
+    seeds_path = Path.expand("../../priv/repo/seeds.exs", __DIR__)
+    Code.eval_file(seeds_path)
+    assert length(Tasks.list_tasks()) == 3
+
+    Code.eval_file(seeds_path)
+    assert length(Tasks.list_tasks()) == 3
+
+    :persistent_term.put(:phx_cluster_primary, :pending)
+
+    assert_raise RuntimeError, ~r/Failed to seed Demo\.Tasks/, fn ->
+      Code.eval_file(seeds_path)
     end
   end
 end

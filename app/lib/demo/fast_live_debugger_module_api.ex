@@ -47,7 +47,9 @@ if Code.ensure_loaded?(LiveDebugger.API.System.Module) do
     defp normalize_path(_), do: ~c""
 
     defp app_ebin_dirs() do
-      case :code.lib_dir(:demo) do
+      otp_app = Application.get_application(__MODULE__) || :demo
+
+      case :code.lib_dir(otp_app) do
         dir when is_list(dir) ->
           ebin = Path.join(List.to_string(dir), "ebin")
           if File.dir?(ebin), do: [ebin], else: []

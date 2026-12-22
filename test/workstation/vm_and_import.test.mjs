@@ -1963,11 +1963,18 @@ test("buildPlaygroundExs multi-file warning header, Share menu ordering, and spl
   assert.ok(boardStateSrc.includes("broadcast_local(:board_reconciled)"));
   assert.equal(boardStateSrc.includes("peer_pn_state"), false, "BoardState must not keep divergent RAM PN-Counter state");
 
-  // 7. HomeLive and TaskCardComponent integrate reactions and read-only partition state cleanly
-  assert.ok(homeLiveSrc.includes("Primary database unreachable. Showing last synced view (read-only until reconnected)."));
+  const taskComponentsSrc = fs.readFileSync(
+    path.join(ROOT, "app", "lib", "demo_web", "components", "task_components.ex"),
+    "utf8"
+  );
+  const primaryProxySrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "primary_proxy.ex"), "utf8");
+
+  // 7. HomeLive, TaskComponents, and TaskCardComponent integrate reactions and read-only partition state cleanly
+  assert.ok(taskComponentsSrc.includes("Primary database unreachable. Showing last synced view (read-only until reconnected)."));
+  assert.ok(homeLiveSrc.includes("<.partition_banner show={@db_partitioned} />"));
   assert.ok(homeLiveSrc.includes("def handle_info(:board_reconciled, socket)"));
   assert.ok(homeLiveSrc.includes("def handle_info({:toggle_reaction, id, emoji}, socket)"));
-  assert.ok(homeLiveSrc.includes("Phoenix.PubSub.broadcast(Demo.PubSub, @topic, :reactions_updated)"));
+  assert.ok(homeLiveSrc.includes("BoardState.broadcast_from(self(), :reactions_updated)"));
   assert.ok(taskCardSrc.includes("Tasks.reactions()"));
   assert.ok(taskCardSrc.includes('aria-label="Choose a reaction"'));
   assert.ok(taskCardSrc.includes("read_only"));
@@ -1976,7 +1983,9 @@ test("buildPlaygroundExs multi-file warning header, Share menu ordering, and spl
   for (const [label, src] of [
     ["home_live.ex", homeLiveSrc],
     ["task_card_component.ex", taskCardSrc],
+    ["task_components.ex", taskComponentsSrc],
     ["tasks.ex", tasksSrc],
+    ["primary_proxy.ex", primaryProxySrc],
     ["board_state.ex", boardStateSrc],
     ["router.ex", routerSrc],
     ["20261220000001_create_task_reactions.exs", reactionsMigSrc],

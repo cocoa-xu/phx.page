@@ -303,8 +303,13 @@ test("24.2 Cold Red Team Audit regressions (BLOCKER-2, HIGH-3, HIGH-4, MEDIUM-5,
   const erofsSrc = fs.readFileSync(path.join(ROOT, "scripts", "build_expert_and_phx_erofs.mjs"), "utf8");
   const verifySrc = fs.readFileSync(path.join(ROOT, "scripts", "verify_full_stack.mjs"), "utf8");
   const tasksSrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "tasks.ex"), "utf8");
+  const proxySrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "primary_proxy.ex"), "utf8");
   const boardStateSrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "board_state.ex"), "utf8");
   const homeLiveSrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo_web", "live", "home_live.ex"), "utf8");
+  const taskComponentsSrc = fs.readFileSync(
+    path.join(ROOT, "app", "lib", "demo_web", "components", "task_components.ex"),
+    "utf8"
+  );
   const taskCardSrc = fs.readFileSync(
     path.join(ROOT, "app", "lib", "demo_web", "live", "task_card_component.ex"),
     "utf8"
@@ -351,27 +356,27 @@ test("24.2 Cold Red Team Audit regressions (BLOCKER-2, HIGH-3, HIGH-4, MEDIUM-5,
     homeLiveSrc.includes("def handle_info({:reconcile_retry, token}, socket)") &&
       homeLiveSrc.includes("{_ref, ^token} ->") &&
       homeLiveSrc.includes('def handle_event("retry_connection", _params, socket)') &&
-      homeLiveSrc.includes('phx-click="retry_connection"'),
-    "HomeLive must handle token-tagged {:reconcile_retry, token} and expose Retry button inside partition banner"
+      taskComponentsSrc.includes('phx-click="retry_connection"'),
+    "HomeLive must handle token-tagged {:reconcile_retry, token} and TaskComponents must expose Retry button"
   );
 
-  // HIGH-4 and LOW-6 Demo.Tasks narrows db_unavailable_error?/1, handles FK race and missing tables, raises in get_task!/1
-  assert.equal(tasksSrc.includes("Ecto.QueryError"), false, "db_unavailable_error?/1 must NOT match Ecto.QueryError");
-  assert.ok(tasksSrc.includes(":pending ->\n          :unreachable"), "primary_route/0 must treat :pending as :unreachable");
+  // HIGH-4 and LOW-6 Demo.PrimaryProxy narrows db_unavailable_error?/1, handles FK race and missing tables, Tasks raises in get_task!/1
+  assert.equal(proxySrc.includes("Ecto.QueryError"), false, "db_unavailable_error?/1 must NOT match Ecto.QueryError");
+  assert.ok(proxySrc.includes(":pending ->\n          :unreachable"), "PrimaryProxy.route/0 must treat :pending as :unreachable");
   assert.ok(
-    tasksSrc.includes("@pg_unavailable_codes") &&
-      tasksSrc.includes(":cannot_connect_now") &&
-      tasksSrc.includes(":connection_failure") &&
-      tasksSrc.includes(":read_only_sql_transaction") &&
-      tasksSrc.includes("DBConnection.ConnectionError") &&
-      tasksSrc.includes("postgres: nil") &&
-      tasksSrc.includes("database is locked|database is busy"),
+    proxySrc.includes("@pg_unavailable_codes") &&
+      proxySrc.includes(":cannot_connect_now") &&
+      proxySrc.includes(":connection_failure") &&
+      proxySrc.includes(":read_only_sql_transaction") &&
+      proxySrc.includes("DBConnection.ConnectionError") &&
+      proxySrc.includes("postgres: nil") &&
+      proxySrc.includes("database is locked|database is busy"),
     "db_unavailable_error?/1 must narrow Postgrex and Exqlite errors to availability classes only"
   );
   assert.ok(
-    tasksSrc.includes("fk_violation_error?(e) -> {:error, :task_not_found}") &&
-      tasksSrc.includes("code: :foreign_key_violation") &&
-      tasksSrc.includes("FOREIGN KEY constraint failed"),
+    tasksSrc.includes("PrimaryProxy.fk_violation_error?(e) -> {:error, :task_not_found}") &&
+      proxySrc.includes("code: :foreign_key_violation") &&
+      proxySrc.includes("FOREIGN KEY constraint failed"),
     "toggle_reaction/3 must rescue PG and SQLite FK races as {:error, :task_not_found}"
   );
   assert.ok(
@@ -379,10 +384,10 @@ test("24.2 Cold Red Team Audit regressions (BLOCKER-2, HIGH-3, HIGH-4, MEDIUM-5,
     "HomeLive must refresh_tasks(socket) when toggle_reaction returns {:error, :task_not_found}"
   );
   assert.ok(
-    tasksSrc.includes("missing_table_error?(e), do: %{}") &&
-      tasksSrc.includes("missing_table_error?(e), do: 0") &&
-      tasksSrc.includes("code: :undefined_table") &&
-      tasksSrc.includes("no such table"),
+    tasksSrc.includes("PrimaryProxy.missing_table_error?(e), do: %{}") &&
+      tasksSrc.includes("PrimaryProxy.missing_table_error?(e), do: 0") &&
+      proxySrc.includes("code: :undefined_table") &&
+      proxySrc.includes("no such table"),
     "query_reaction_counts/1 and query_counter/0 must fall back cleanly on older unmigrated OPFS DBs"
   );
   assert.ok(
@@ -403,11 +408,16 @@ test("24.2 Cold Red Team Audit regressions (BLOCKER-2, HIGH-3, HIGH-4, MEDIUM-5,
     "verify_full_stack.mjs must compute expected def list_tasks line dynamically from tasks.ex"
   );
 
-  // LOW-7 HomeLive disables title input and priority button when partitioned, reconciles on inc/dec recovery, catch-all handle_info
-  const titleInputMatch = homeLiveSrc.match(/<input[\s\S]*?name="title"[\s\S]*?\/>/);
+  // LOW-7 HomeLive disables title input and priority picker when partitioned, reconciles on inc/dec recovery, catch-all handle_info
+  const titleInputMatch = homeLiveSrc.match(/<input[\s\S]*?placeholder="Add a task\.\.\."[\s\S]*?\/>/);
   assert.ok(titleInputMatch && titleInputMatch[0].includes("disabled={@db_partitioned}"), "Title input must be disabled when partitioned");
-  const prioBtnMatch = homeLiveSrc.match(/<button[\s\S]*?phx-click="toggle_priority"[\s\S]*?>/);
-  assert.ok(prioBtnMatch && prioBtnMatch[0].includes("disabled={@db_partitioned}"), "Priority dropdown button must be disabled when partitioned");
+  assert.ok(
+    homeLiveSrc.includes("<.priority_picker") &&
+      homeLiveSrc.includes("disabled={@db_partitioned}") &&
+      taskComponentsSrc.includes('phx-click="toggle_priority"') &&
+      taskComponentsSrc.includes("disabled={@disabled}"),
+    "Priority dropdown button must be disabled when partitioned"
+  );
   assert.ok(
     homeLiveSrc.includes("if socket.assigns.db_partitioned do\n            refresh_snapshot(socket)"),
     "inc/dec recovery while partitioned must trigger refresh_snapshot"
@@ -434,6 +444,11 @@ test("24.2 Cold Red Team Audit regressions (BLOCKER-2, HIGH-3, HIGH-4, MEDIUM-5,
     taskCardSrc.includes("socket = assign(socket, assigns)") &&
       taskCardSrc.includes("case Map.get(socket.assigns, :reactions) do"),
     "TaskCardComponent.update/2 must preserve existing socket assigns and coerce nil reactions to %{}"
+  );
+  assert.equal(
+    taskCardSrc.includes("phx-value-id"),
+    false,
+    "TaskCardComponent must NEVER rely on client-tamperable phx-value-id"
   );
   assert.ok(
     buildPlaygroundExs("defmodule DemoWeb.HomeLive do\n  alias Demo.{Tasks, BoardState}\nend").startsWith("# Notice"),
@@ -941,25 +956,38 @@ test("24.4 Final Cold Red Team Sign-Off regressions (BLOCKER 1, MEDIUM 3, LOW A.
   const adjustMatch = tasksSrc.match(/def adjust_counter\(delta\)[\s\S]*?def list_tasks do/);
   assert.ok(adjustMatch, "Demo.Tasks.adjust_counter/1 must exist");
   assert.ok(
-    adjustMatch[0].includes("missing_table_error?(e), do: {:error, :table_missing}"),
+    adjustMatch[0].includes("PrimaryProxy.missing_table_error?(e)") &&
+      adjustMatch[0].includes("{:error, :table_missing}"),
     "Demo.Tasks.adjust_counter/1 must rescue missing_table_error?/1 as {:error, :table_missing}"
   );
   assert.ok(
     boardStateSrc.includes("{:error, _reason} = err ->"),
     "Demo.BoardState.adjust_counter/1 must forward {:error, :table_missing}"
   );
-  const incDecMatch = homeLiveSrc.match(/def handle_event\("inc"[\s\S]*?def handle_event\("filter"/);
-  assert.ok(incDecMatch, "HomeLive inc and dec handlers must exist");
-  const errorFallbacks = incDecMatch[0].match(/\{:error,\s*_\}\s*->\s*\{:noreply,\s*socket\}/g) || [];
-  assert.equal(errorFallbacks.length, 2, "Both inc and dec handlers must ignore {:error, :table_missing} without setting partition banner");
+  assert.ok(
+    homeLiveSrc.includes('def handle_event("inc", _params, socket), do: adjust_counter(socket, 1)') &&
+      homeLiveSrc.includes('def handle_event("dec", _params, socket), do: adjust_counter(socket, -1)') &&
+      homeLiveSrc.includes("defp adjust_counter(socket, delta)") &&
+      homeLiveSrc.includes("{:error, _} ->\n        {:noreply, socket}"),
+    "HomeLive inc and dec handlers must delegate to adjust_counter/2 and ignore {:error, :table_missing}"
+  );
 
   // 7. Zero banned punctuation across all updated files
+  const proxySrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "primary_proxy.ex"), "utf8");
+  const webSupSrc = fs.readFileSync(path.join(ROOT, "app", "lib", "demo", "web_supervisor.ex"), "utf8");
+  const taskComponentsSrc = fs.readFileSync(
+    path.join(ROOT, "app", "lib", "demo_web", "components", "task_components.ex"),
+    "utf8"
+  );
   for (const [label, src] of [
     ["opfs_snap_cache.js", snapCacheSrc],
     ["storage_resilience_ui.js", storageUiSrc],
     ["home_live.ex", homeLiveSrc],
     ["tasks.ex", tasksSrc],
+    ["primary_proxy.ex", proxySrc],
+    ["web_supervisor.ex", webSupSrc],
     ["board_state.ex", boardStateSrc],
+    ["task_components.ex", taskComponentsSrc],
   ]) {
     assert.equal(BANNED_UI_PUNCT_RE.test(src), false, `${label} must contain zero banned punctuation`);
   }

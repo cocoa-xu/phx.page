@@ -23,10 +23,16 @@ defmodule DemoWeb.TaskCardComponent do
         _ -> %{}
       end
 
+    active_reactions =
+      for {emoji, name} <- Tasks.reactions(),
+          reaction = Map.get(reactions, emoji),
+          do: {emoji, name, reaction}
+
     socket =
       socket
       |> assign(:read_only, read_only)
       |> assign(:reactions, reactions)
+      |> assign(:active_reactions, active_reactions)
 
     socket =
       if read_only do
@@ -51,15 +57,14 @@ defmodule DemoWeb.TaskCardComponent do
             type="button"
             disabled={@read_only}
             phx-click="cycle"
-            phx-value-id={@task.id}
             phx-target={@myself}
             title="Cycle status"
             class={[
               "inline-flex items-center gap-1.5 shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium capitalize cursor-pointer transition disabled:opacity-50 disabled:cursor-not-allowed",
-              status_class(@task.status)
+              status_badge_class(@task.status)
             ]}
           >
-            <span class={["h-1.5 w-1.5 rounded-full shrink-0", status_dot(@task.status)]}></span>
+            <span class={["h-1.5 w-1.5 rounded-full shrink-0", status_dot_class(@task.status)]}></span>
             <span>{@task.status}</span>
           </button>
           <span class={[
@@ -76,7 +81,7 @@ defmodule DemoWeb.TaskCardComponent do
             class="inline-flex items-center gap-1.5 sm:mr-2 text-[11px] text-zinc-500 capitalize"
             title={"Priority #{@task.priority}"}
           >
-            <span class={["h-1.5 w-1.5 rounded-full shrink-0", priority_dot(@task.priority)]}></span>
+            <span class={["h-1.5 w-1.5 rounded-full shrink-0", priority_dot_class(@task.priority)]}></span>
             <span class="max-sm:sr-only">{@task.priority}</span>
           </span>
           <div phx-click-away={@picker_open && "close_picker"} phx-target={@myself}>
@@ -133,7 +138,6 @@ defmodule DemoWeb.TaskCardComponent do
             type="button"
             disabled={@read_only}
             phx-click="delete"
-            phx-value-id={@task.id}
             phx-target={@myself}
             aria-label="Delete task"
             title="Delete task"
@@ -154,23 +158,22 @@ defmodule DemoWeb.TaskCardComponent do
         </div>
       </div>
 
-      <div :if={map_size(@reactions) > 0} class="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Reactions">
-        <%= for {emoji, name} <- Tasks.reactions(), reaction = @reactions[emoji] do %>
-          <button
-            type="button"
-            disabled={@read_only}
-            phx-click="react"
-            phx-target={@myself}
-            phx-value-emoji={emoji}
-            aria-pressed={to_string(reaction.mine?)}
-            aria-label={"#{name}, #{reaction.count}"}
-            title={if reaction.mine?, do: "Remove your #{name} reaction", else: "React with #{name}"}
-            class="inline-flex h-7 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-2.5 text-xs font-medium tabular-nums text-zinc-300 cursor-pointer transition hover:bg-white/[0.08] aria-pressed:border-sky-400/40 aria-pressed:bg-sky-400/10 aria-pressed:text-sky-300 aria-pressed:hover:bg-sky-400/20 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            <span class="text-sm">{emoji}</span>
-            <span>{reaction.count}</span>
-          </button>
-        <% end %>
+      <div :if={@active_reactions != []} class="mt-2 flex flex-wrap gap-1.5" role="group" aria-label="Reactions">
+        <button
+          :for={{emoji, name, reaction} <- @active_reactions}
+          type="button"
+          disabled={@read_only}
+          phx-click="react"
+          phx-target={@myself}
+          phx-value-emoji={emoji}
+          aria-pressed={to_string(reaction.mine?)}
+          aria-label={"#{name}, #{reaction.count}"}
+          title={if reaction.mine?, do: "Remove your #{name} reaction", else: "React with #{name}"}
+          class="inline-flex h-7 items-center gap-1.5 rounded-full border border-white/10 bg-white/[0.03] px-2.5 text-xs font-medium tabular-nums text-zinc-300 cursor-pointer transition hover:bg-white/[0.08] aria-pressed:border-sky-400/40 aria-pressed:bg-sky-400/10 aria-pressed:text-sky-300 aria-pressed:hover:bg-sky-400/20 disabled:opacity-50 disabled:cursor-not-allowed"
+        >
+          <span class="text-sm">{emoji}</span>
+          <span>{reaction.count}</span>
+        </button>
       </div>
     </div>
     """
@@ -198,40 +201,19 @@ defmodule DemoWeb.TaskCardComponent do
     end
   end
 
-  def handle_event("cycle", %{"id" => id}, socket) do
+  def handle_event("cycle", _params, socket) do
     if not socket.assigns.read_only do
-      send(self(), {:cycle_task, String.to_integer(id)})
+      send(self(), {:cycle_task, socket.assigns.task.id})
     end
 
     {:noreply, socket}
   end
 
-  def handle_event("delete", %{"id" => id}, socket) do
+  def handle_event("delete", _params, socket) do
     if not socket.assigns.read_only do
-      send(self(), {:delete_task, String.to_integer(id)})
+      send(self(), {:delete_task, socket.assigns.task.id})
     end
 
     {:noreply, socket}
   end
-
-  defp status_class("todo"),
-    do: "border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08]"
-
-  defp status_class("doing"),
-    do: "border-amber-400/20 bg-amber-400/10 text-amber-300 hover:bg-amber-400/15"
-
-  defp status_class("done"),
-    do: "border-emerald-400/20 bg-emerald-400/10 text-emerald-300 hover:bg-emerald-400/15"
-
-  defp status_class(_),
-    do: "border-white/[0.08] bg-white/[0.04] text-zinc-300 hover:bg-white/[0.08]"
-
-  defp status_dot("todo"), do: "bg-zinc-400"
-  defp status_dot("doing"), do: "bg-amber-400"
-  defp status_dot("done"), do: "bg-emerald-400"
-  defp status_dot(_), do: "bg-zinc-400"
-
-  defp priority_dot("high"), do: "bg-[#ff6166]"
-  defp priority_dot("normal"), do: "bg-[#52a8ff]"
-  defp priority_dot(_), do: "bg-[#71717a]"
 end

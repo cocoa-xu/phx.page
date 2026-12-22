@@ -35,6 +35,7 @@ defmodule DemoWeb do
   defp html_helpers do
     quote do
       import Phoenix.HTML
+      import DemoWeb.TaskComponents
       alias Phoenix.LiveView.JS
       alias DemoWeb.Layouts
     end

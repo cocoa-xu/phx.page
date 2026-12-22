@@ -5,7 +5,7 @@ defmodule DemoWeb.TaskCardComponentTest do
   alias Demo.Tasks.Task
   alias DemoWeb.TaskCardComponent
 
-  test "renders task status, title, priority, and reaction badges" do
+  test "renders task status, title, priority, and reaction badges without client phx-value-id" do
     task = %Task{id: 42, title: "Write tests", status: "done", priority: "high"}
     [{emoji, label} | _] = Tasks.reactions()
 
@@ -23,6 +23,7 @@ defmodule DemoWeb.TaskCardComponentTest do
     assert html =~ "high"
     assert html =~ ~s(aria-label="#{label}, 3")
     assert html =~ ~s(aria-pressed="true")
+    refute html =~ "phx-value-id"
   end
 
   test "coerces nil reactions and disables interactive controls when read_only is true" do
@@ -58,5 +59,28 @@ defmodule DemoWeb.TaskCardComponentTest do
     assert updated.assigns.task.id == 9
     assert updated.assigns.reactions == %{"🚀" => %{count: 1, mine?: true}}
     assert updated.assigns.picker_open == false
+  end
+
+  test "P1 regression: cycle and delete ignore tampered or non-integer client id payloads" do
+    task = %Task{id: 99, title: "Protected task", status: "todo", priority: "normal"}
+    {:ok, socket} = TaskCardComponent.mount(%Phoenix.LiveView.Socket{})
+
+    {:ok, socket} =
+      TaskCardComponent.update(
+        %{id: "card-99", task: task, reactions: %{}, read_only: false},
+        socket
+      )
+
+    assert {:noreply, _} = TaskCardComponent.handle_event("cycle", %{"id" => "not-an-integer"}, socket)
+    assert_received {:cycle_task, 99}
+
+    assert {:noreply, _} = TaskCardComponent.handle_event("cycle", %{"id" => "1"}, socket)
+    assert_received {:cycle_task, 99}
+
+    assert {:noreply, _} = TaskCardComponent.handle_event("delete", %{"id" => "evil-payload"}, socket)
+    assert_received {:delete_task, 99}
+
+    assert {:noreply, _} = TaskCardComponent.handle_event("delete", %{}, socket)
+    assert_received {:delete_task, 99}
   end
 end

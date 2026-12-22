@@ -5,9 +5,7 @@ defmodule Demo.Application do
   def start(_type, _args) do
     children = [
       Demo.Repo,
-      {Phoenix.PubSub, name: Demo.PubSub},
-      Demo.BoardState,
-      DemoWeb.Endpoint
+      Demo.WebSupervisor
     ]
 
     opts = [strategy: :one_for_one, name: Demo.Supervisor]

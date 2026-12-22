@@ -2,6 +2,10 @@ defmodule Demo.BoardState do
   @moduledoc """
   Supervised live viewer presence and cluster reconciliation for the Task Board.
 
+  Uses a lightweight GenServer instead of `Phoenix.Presence` because browser
+  multi-tab clusters start Erlang distribution dynamically at runtime rather
+  than booting in a static distributed cluster.
+
   Monitors each connected `DemoWeb.HomeLive` process locally, syncs cluster-wide
   viewer presence across distributed Erlang nodes over `Demo.PubSub`, and routes
   shared counter mutations through `Demo.Tasks` so the database stays the single
@@ -17,22 +21,48 @@ defmodule Demo.BoardState do
 
   def cluster_aware?, do: true
 
+  def topic, do: @topic
+
+  @spec subscribe() :: :ok | {:error, term()}
+  def subscribe do
+    Phoenix.PubSub.subscribe(Demo.PubSub, @topic)
+  end
+
+  @spec broadcast_from(pid(), term()) :: :ok | {:error, term()}
+  def broadcast_from(from_pid, msg) when is_pid(from_pid) do
+    if Process.whereis(Demo.PubSub) != nil do
+      Phoenix.PubSub.broadcast_from(Demo.PubSub, from_pid, @topic, msg)
+    else
+      :ok
+    end
+  end
+
   def start_link(_opts \\ []) do
     GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
   end
 
-  @spec get_state() :: %{counter: integer(), online: non_neg_integer()}
-  def get_state do
+  @spec fetch_state() ::
+          {:ok, %{counter: integer(), online: non_neg_integer()}}
+          | {:error, :primary_unreachable}
+  def fetch_state do
     online = online_count()
-    counter = read_counter_safe()
-    %{counter: counter, online: online}
+
+    case Tasks.get_counter() do
+      val when is_integer(val) -> {:ok, %{counter: val, online: online}}
+      {:error, :primary_unreachable} = err -> err
+    end
   end
 
-  @spec join(pid()) :: %{counter: integer(), online: non_neg_integer()}
+  @spec get_state() ::
+          %{counter: integer() | nil, online: non_neg_integer(), db_partitioned: boolean()}
+  def get_state do
+    build_state(online_count())
+  end
+
+  @spec join(pid()) ::
+          %{counter: integer() | nil, online: non_neg_integer(), db_partitioned: boolean()}
   def join(pid) when is_pid(pid) do
-    online = join_presence(pid)
-    counter = read_counter_safe()
-    %{counter: counter, online: online}
+    build_state(join_presence(pid))
   end
 
   @spec online_count() :: non_neg_integer()
@@ -50,10 +80,7 @@ defmodule Demo.BoardState do
   def adjust_counter(delta) when is_integer(delta) do
     case Tasks.adjust_counter(delta) do
       {:ok, new_val} ->
-        if Process.whereis(Demo.PubSub) != nil do
-          Phoenix.PubSub.broadcast(Demo.PubSub, @topic, {:counter_updated, new_val})
-        end
-
+        broadcast_from(self(), {:counter_updated, new_val})
         {:ok, new_val}
 
       {:error, _reason} = err ->
@@ -174,8 +201,8 @@ defmodule Demo.BoardState do
     handle_peer_sync_hello(peer_node, peer_count, raw)
   end
 
-  def handle_info({:peer_sync_hello, peer_node, peer_count, _peer_pos, _peer_neg}, raw)
-      when is_integer(peer_count) and peer_count >= 0 do
+  def handle_info({:peer_sync_hello, peer_node, peer_count, peer_pos, peer_neg}, raw)
+      when is_integer(peer_count) and peer_count >= 0 and is_map(peer_pos) and is_map(peer_neg) do
     handle_peer_sync_hello(peer_node, peer_count, raw)
   end
 
@@ -184,8 +211,8 @@ defmodule Demo.BoardState do
     handle_peer_sync_ack(peer_node, peer_count, raw)
   end
 
-  def handle_info({:peer_sync_ack, peer_node, peer_count, _peer_pos, _peer_neg}, raw)
-      when is_integer(peer_count) and peer_count >= 0 do
+  def handle_info({:peer_sync_ack, peer_node, peer_count, peer_pos, peer_neg}, raw)
+      when is_integer(peer_count) and peer_count >= 0 and is_map(peer_pos) and is_map(peer_neg) do
     handle_peer_sync_ack(peer_node, peer_count, raw)
   end
 
@@ -213,10 +240,13 @@ defmodule Demo.BoardState do
     end
   end
 
-  defp read_counter_safe do
+  defp build_state(online) do
     case Tasks.get_counter() do
-      val when is_integer(val) -> val
-      _ -> 0
+      val when is_integer(val) ->
+        %{counter: val, online: online, db_partitioned: false}
+
+      {:error, :primary_unreachable} ->
+        %{counter: nil, online: online, db_partitioned: true}
     end
   end
 
