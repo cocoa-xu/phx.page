@@ -129,6 +129,13 @@ function walkJsFiles(rootDir, baseDir = rootDir, out = []) {
   return out.sort();
 }
 
+const SHARED_LEAF_TOP_LEVEL = new Set([
+  "p2p_protocol.js",
+  "qr_svg.js",
+  "ui_dropdown.js",
+  "preview_nav.js",
+]);
+
 function classifyPublicLayer(relPath) {
   if (relPath.startsWith("__phx/shared/")) return "shared";
   if (relPath.startsWith("__phx/cluster/core/")) return "cluster-core";
@@ -137,12 +144,16 @@ function classifyPublicLayer(relPath) {
   if (relPath.startsWith("__phx/share/")) return "share";
   if (relPath.startsWith("__phx/ide/")) return "ide";
   if (relPath.startsWith("vendor/")) return "vendor";
+  if (SHARED_LEAF_TOP_LEVEL.has(relPath)) return "shared-leaf";
   return "top-level";
 }
 
 function isLayerImportAllowed(fromLayer, toLayer) {
   if (fromLayer === "top-level" || fromLayer === "vendor") return true;
   if (fromLayer === "shared") return toLayer === "shared";
+  if (fromLayer === "shared-leaf") {
+    return toLayer === "shared-leaf" || toLayer === "shared" || toLayer === "vendor";
+  }
   if (fromLayer === "cluster-core") {
     return toLayer === "cluster-core" || toLayer === "shared" || toLayer === "vendor";
   }
@@ -150,12 +161,14 @@ function isLayerImportAllowed(fromLayer, toLayer) {
     return (
       toLayer === "cluster" ||
       toLayer === "cluster-core" ||
+      toLayer === "p2p" ||
       toLayer === "shared" ||
+      toLayer === "shared-leaf" ||
       toLayer === "vendor"
     );
   }
   if (fromLayer === "p2p") {
-    return toLayer === "p2p" || toLayer === "shared";
+    return toLayer === "p2p" || toLayer === "shared" || toLayer === "shared-leaf";
   }
   if (fromLayer === "share") {
     return toLayer !== "ide";

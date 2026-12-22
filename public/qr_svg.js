@@ -1,17 +1,17 @@
 // ============================================================================
 // Pure-JS Zero-Dependency QR Code Model 2 SVG Generator (ISO/IEC 18004)
 // ============================================================================
-// Byte mode, Error Correction Levels M (default) & L, Versions 1..10 (up to
-// 213 UTF-8 bytes at EC-M, or 271 UTF-8 bytes at EC-L).
+// Byte mode, Error Correction Levels M (default) & L, Versions 1..15 (up to
+// 412 UTF-8 bytes at EC-M, or 520 UTF-8 bytes at EC-L).
 // Builds crisp <svg> strictly via document.createElementNS (no HTML string sinks).
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const utf8Enc = new TextEncoder();
 
-// ISO/IEC 18004 Table 1 & Table 9 (Versions 1..10)
-// totalCodewords: total data + EC codewords in the symbol
-// ec: { M: [numBlocks, ecPerBlock], L: [numBlocks, ecPerBlock] }
-// align: alignment pattern center coordinates (Annex E)
+// ISO/IEC 18004 Table 1 & Table 9 (Versions 1..15)
+// totalCodewords holds total data + EC codewords in the symbol
+// ec maps level to [numBlocks, ecPerBlock]
+// align holds alignment pattern center coordinates (Annex E)
 const VERSION_SPECS = Object.freeze([
   null, // 1-indexed
   { v: 1, totalCodewords: 26, align: [], ec: { M: [1, 10], L: [1, 7] } },
@@ -24,7 +24,14 @@ const VERSION_SPECS = Object.freeze([
   { v: 8, totalCodewords: 242, align: [6, 24, 42], ec: { M: [4, 22], L: [2, 24] } },
   { v: 9, totalCodewords: 292, align: [6, 26, 46], ec: { M: [5, 22], L: [2, 30] } },
   { v: 10, totalCodewords: 346, align: [6, 28, 50], ec: { M: [5, 26], L: [4, 18] } },
+  { v: 11, totalCodewords: 404, align: [6, 30, 54], ec: { M: [5, 30], L: [4, 20] } },
+  { v: 12, totalCodewords: 466, align: [6, 32, 58], ec: { M: [8, 22], L: [4, 24] } },
+  { v: 13, totalCodewords: 532, align: [6, 34, 62], ec: { M: [9, 22], L: [4, 26] } },
+  { v: 14, totalCodewords: 581, align: [6, 26, 46, 66], ec: { M: [9, 24], L: [4, 30] } },
+  { v: 15, totalCodewords: 655, align: [6, 26, 48, 70], ec: { M: [10, 24], L: [6, 22] } },
 ]);
+
+const MAX_QR_VERSION = VERSION_SPECS.length - 1;
 
 // ISO/IEC 18004 Format Information EC level indicators (2 bits)
 const EC_FORMAT_BITS = Object.freeze({
@@ -114,13 +121,14 @@ function selectVersionAndEc(byteLen, requestedEc = null) {
         : ["M", "L"];
 
   for (const level of levels) {
-    for (let v = 1; v <= 10; v++) {
+    for (let v = 1; v <= MAX_QR_VERSION; v++) {
       if (byteLen <= getVersionCapacityBytes(v, level)) {
         return { version: v, ecLevel: level };
       }
     }
   }
-  throw new RangeError(`QR payload too long (${byteLen} UTF-8 bytes; max 271 bytes)`);
+  const maxBytes = getVersionCapacityBytes(MAX_QR_VERSION, levels[levels.length - 1]);
+  throw new RangeError(`QR payload too long (${byteLen} UTF-8 bytes; max ${maxBytes} bytes)`);
 }
 
 function buildDataCodewords(payloadBytes, version, ecLevel) {
@@ -315,14 +323,14 @@ function drawFormatBits(modules, size, ecLevel, maskPattern) {
     modules[r * size + c] = (bits >>> bitIdx) & 1;
   };
 
-  // Copy 1: around top-left finder
+  // Copy 1 around top-left finder
   for (let i = 0; i <= 5; i++) setBit(i, 8, i);
   setBit(7, 8, 6);
   setBit(8, 8, 7);
   setBit(8, 7, 8);
   for (let i = 9; i < 15; i++) setBit(8, 14 - i, i);
 
-  // Copy 2: top-right horizontal & bottom-left vertical
+  // Copy 2 top-right horizontal & bottom-left vertical
   for (let i = 0; i < 8; i++) setBit(8, size - 1 - i, i);
   for (let i = 8; i < 15; i++) setBit(size - 15 + i, 8, i);
   modules[(size - 8) * size + 8] = 1; // Dark module
@@ -384,7 +392,7 @@ function applyMask(baseModules, isFunction, size, maskPattern) {
 function evaluatePenalty(modules, size) {
   let penalty = 0;
 
-  // Rule 1: Adjacent modules in row/column of same color (run >= 5 -> 3 + run - 5)
+  // Rule 1 adjacent modules in row/column of same color (run >= 5 -> 3 + run - 5)
   for (let r = 0; r < size; r++) {
     const rowOff = r * size;
     let runColor = modules[rowOff];
@@ -417,7 +425,7 @@ function evaluatePenalty(modules, size) {
     if (runLen >= 5) penalty += 3 + (runLen - 5);
   }
 
-  // Rule 2: 2x2 blocks of same color (+3 each)
+  // Rule 2 2x2 blocks of same color (+3 each)
   for (let r = 0; r < size - 1; r++) {
     const r0 = r * size;
     const r1 = r0 + size;
@@ -429,7 +437,7 @@ function evaluatePenalty(modules, size) {
     }
   }
 
-  // Rule 3: Finder-like 1:1:3:1:1 with 4 light modules on either side (+40 each)
+  // Rule 3 finder-like 1-1-3-1-1 with 4 light modules on either side (+40 each)
   const isFinderLike = (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) =>
     (a0 === 1 && a1 === 0 && a2 === 1 && a3 === 1 && a4 === 1 && a5 === 0 && a6 === 1 &&
       a7 === 0 && a8 === 0 && a9 === 0 && a10 === 0) ||
@@ -482,7 +490,7 @@ function evaluatePenalty(modules, size) {
     }
   }
 
-  // Rule 4: Dark/light balance (+10 * floor(|%dark - 50| / 5))
+  // Rule 4 dark/light balance (+10 * floor(|%dark - 50| / 5))
   let darkCount = 0;
   const total = size * size;
   for (let i = 0; i < total; i++) {
@@ -495,7 +503,7 @@ function evaluatePenalty(modules, size) {
 }
 
 // ----------------------------------------------------------------------------
-// Public API: encodeQrMatrix & renderQrSvg
+// Public API encodeQrMatrix & renderQrSvg
 // ----------------------------------------------------------------------------
 
 export function encodeQrMatrix(text, { ecLevel = null } = {}) {

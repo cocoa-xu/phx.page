@@ -4146,8 +4146,12 @@ await test("R5 Cold M-3 + Context L-2, L-3 + Cold L-1: rollback wipes _build/dev
 });
 
 await test("R5 Cold L-2: zero residual em dashes, prose colons, or ⌘↵ in p2p_host.js, expert_lsp.js, db_viewer.js, agent.js, llm_bridge.js, app.js", () => {
+  const p2pFiles = [
+    "public/p2p_host.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/p2p")).filter((n) => n.endsWith(".js")).map((n) => `public/__phx/p2p/${n}`),
+  ];
   const files = {
-    p2p: fs.readFileSync(path.join(ROOT, "public", "p2p_host.js"), "utf8"),
+    p2p: p2pFiles.map((f) => fs.readFileSync(path.join(ROOT, f), "utf8")).join("\n"),
     lsp: fs.readFileSync(path.join(ROOT, "public", "expert_lsp.js"), "utf8"),
     dbv: fs.readFileSync(path.join(ROOT, "public", "db_viewer.js"), "utf8"),
     agent: fs.readFileSync(path.join(ROOT, "public", "agent.js"), "utf8"),
@@ -4883,7 +4887,12 @@ await test("Round 7 MEDIUM-1 & LOW-1/2: preset teardown checkpoints SQLite, runs
     "teardown must fall back to guest sync when prevVm.sync is unavailable"
   );
 
-  const shareViewerSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  const shareViewerSrc = [
+    "public/share_viewer.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/share")).filter((n) => n.endsWith(".js")).map((n) => `public/__phx/share/${n}`),
+  ]
+    .map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"))
+    .join("\n");
   assert.ok(!shareViewerSrc.includes("Authentication failed:"), "share_viewer.js must not have prose colon in auth error");
   assert.ok(!shareViewerSrc.includes("Control protocol error:"), "share_viewer.js must not have prose colon in control error");
   assert.ok(!shareViewerSrc.includes("WebRTC negotiation failed:"), "share_viewer.js must not have prose colon in WebRTC error");
@@ -8363,7 +8372,7 @@ await test("19.1 BLOCKER-1: All 4 navigator.serviceWorker message listeners enfo
   // Static check across all 4 listeners
   const bridgeSrc = fs.readFileSync(path.join(ROOT, "public", "bridge.js"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
-  const shareSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  const shareSrc = fs.readFileSync(path.join(ROOT, "public", "__phx", "share", "sw_bridge.js"), "utf8");
   const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
 
   for (const [name, src, varName] of [
@@ -8660,7 +8669,7 @@ await test("19.2 BLOCKER-2: All 4 window message listeners enforce isTrusted, ma
     "app.js LiveDebugger message listener must require debuggerToken and strictly validate file, line, kind, pid, key, and ldContexts cap"
   );
 
-  const shareSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  const shareSrc = fs.readFileSync(path.join(ROOT, "public", "__phx", "share", "sw_bridge.js"), "utf8");
   assert.ok(
     shareSrc.includes("const onWindowMessage = (event) => {\n    if (event?.isTrusted !== true) return;") &&
       shareSrc.includes("viewerFrame?.contentWindow && event.source === viewerFrame.contentWindow") &&
@@ -13098,7 +13107,12 @@ await test("24.8 mobile preview prevents iOS input auto-zoom while preserving ma
   const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
-  const shareViewerSrc = fs.readFileSync(path.join(ROOT, "public", "share_viewer.js"), "utf8");
+  const shareViewerSrc = [
+    "public/share_viewer.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/share")).filter((n) => n.endsWith(".js")).map((n) => `public/__phx/share/${n}`),
+  ]
+    .map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"))
+    .join("\n");
   const blankRootSrc = buildBlankRootHeex("Test App");
 
   // 1. Demo Task Board input uses 16px on mobile and coarse pointers while keeping desktop 14px
