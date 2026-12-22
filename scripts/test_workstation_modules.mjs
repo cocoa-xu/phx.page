@@ -3320,7 +3320,7 @@ await test("Cold M-1, M-2, M-3, M-4 + Context L-1..3 + Cold L-1, L-4, L-5: app.j
   // Context L-2: bootPreset resets lastDbInfo & re-renders machine DB status
   assert.match(
     appSrc,
-    /(?:lastDbInfo\.postgresRunning = false;\s*lastDbInfo\.exists = false;\s*lastDbInfo\.sizeBytes = 0;|lastDbInfo = \{[\s\S]{0,240}postgresRunning: false,[\s\S]{0,120}exists: false,[\s\S]{0,120}sizeBytes: 0,[\s\S]{0,80}\};)\s*renderMachineDbStatus\(\);/
+    /(?:lastDbInfo\.postgresRunning = false;\s*lastDbInfo\.exists = false;\s*lastDbInfo\.sizeBytes = 0;|lastDbInfo = \{[\s\S]{0,240}postgresRunning: false,[\s\S]{0,120}exists: false,[\s\S]{0,120}sizeBytes: 0,[\s\S]{0,80}\};)\s*(?:clearCachedDbConfigSnippet\(\);\s*)?renderMachineDbStatus\(\);/
   );
 
   // Context L-3: applyProjectTemplate flushes streaming log in finally
@@ -9873,9 +9873,10 @@ await test("21.5 Helium & Neon security/correctness hardening regressions (snap 
     appSrc.includes("rawUrl: preset.postgres.rawUrl || undefined"),
     "activeSnapCfg must explicitly bind preset.postgres.rawUrl"
   );
+  const runtimeEnvSrc = fs.readFileSync(path.join(ROOT, "public/__phx/ide/core/runtime_env.js"), "utf8");
   assert.ok(
-    appSrc.includes('resolved.protocol !== "https:" && resolved.protocol !== "http:"') &&
-      appSrc.includes("resolved.origin !== MANIFEST_BASE_URL.origin"),
+    runtimeEnvSrc.includes('resolved.protocol !== "https:" && resolved.protocol !== "http:"') &&
+      runtimeEnvSrc.includes("resolved.origin !== manifestBaseUrl.origin"),
     "resolveManifestAssetUrl must enforce http/https protocol and same/manifest origin"
   );
 
@@ -16259,12 +16260,17 @@ await test("25.5 Unified 12.5px code/SQL/DB/Logs/Env monospace scale, A-/A+ edit
   );
   assert.equal(/maximum-scale|user-scalable/i.test(htmlSrc), false, "ide.html must never embed maximum-scale or user-scalable");
 
-  // 2. iOS-only applyIosNoAutozoomViewport() and startup code font hydration in app.js
+  // 2. iOS-only applyIosNoAutozoomViewport() and startup code font hydration in runtime_env.js + app.js
+  const runtimeEnvSrc = fs.readFileSync(path.join(ROOT, "public/__phx/ide/core/runtime_env.js"), "utf8");
   for (const token of [
-    'const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";',
-    "const CODE_FONT_SIZE_STEPS = [10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20];",
-    "const DEFAULT_CODE_FONT_SIZE = 12.5;",
+    'export const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";',
+    "export const CODE_FONT_SIZE_STEPS = Object.freeze([10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20]);",
+    "export const DEFAULT_CODE_FONT_SIZE = 12.5;",
     "function applySavedCodeFontSize(",
+  ]) {
+    assert.ok(runtimeEnvSrc.includes(token), `runtime_env.js must include ${token}`);
+  }
+  for (const token of [
     "function applyIosNoAutozoomViewport(",
     "/iPad|iPhone|iPod/.test(ua)",
     'nav.platform === "MacIntel" && (nav.maxTouchPoints || 0) > 1',
@@ -17839,7 +17845,11 @@ test("W3. OPFS persistence guard syncs only on persistent primary tab with match
   assert.ok(appSrc.includes("restartPhoenixServerUnlocked"), "app.js must define restartPhoenixServerUnlocked");
   assert.ok(appSrc.includes("setCodeSyncVmAdapter"), "app.js must wire setCodeSyncVmAdapter");
   assert.ok(appSrc.includes("applyOpfsGuardAfterCodeSync"), "app.js must invoke applyOpfsGuardAfterCodeSync");
-  assert.ok(appSrc.includes("applyingRemoteCodeSync"), "app.js must guard local notifications with applyingRemoteCodeSync");
+  const fileBusSrc = fs.readFileSync(path.join(ROOT, "public/__phx/ide/core/file_bus.js"), "utf8");
+  assert.ok(
+    fileBusSrc.includes("applyingRemoteCodeSync") && appSrc.includes("fileBus.beginRemoteCodeSync()"),
+    "file_bus.js and app.js must guard local notifications with applyingRemoteCodeSync"
+  );
   assert.ok(appSrc.includes("flushLocalCodeSync"), "app.js must flush code sync on AI agent turn end");
   assert.ok(agentSrc.includes("onTurnEnd"), "agent.js must invoke onTurnEnd in finally");
 });
@@ -18531,17 +18541,18 @@ await test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediatio
   );
 
   // 2. Dedicated sandbox origin detection, millisecond-0 lockdown & storage scrubbing, and cross-origin handoff (BLOCKER-1)
+  const runtimeEnvSrc = fs.readFileSync(path.join(ROOT, "public/__phx/ide/core/runtime_env.js"), "utf8");
   assert.ok(
-    appSrc.includes('const IS_DEDICATED_SANDBOX_ORIGIN = Boolean(\n  RUNTIME_CFG.isSandboxOrigin === true || /^sandbox(?:-staging)?\\.phx\\.page$/i.test(CURRENT_HOST)\n);'),
-    "app.js must detect IS_DEDICATED_SANDBOX_ORIGIN from runtime config or hostname"
+    runtimeEnvSrc.includes('const isDedicatedSandboxOrigin = Boolean(\n    runtimeCfg.isSandboxOrigin === true || /^sandbox(?:-staging)?\\.phx\\.page$/i.test(currentHost)\n  );'),
+    "runtime_env.js must detect isDedicatedSandboxOrigin from runtime config or hostname"
   );
-  assert.ok(appSrc.includes("const CONFIGURED_SANDBOX_ORIGIN = IS_LOCAL_DEV_HOST"), "app.js must compute CONFIGURED_SANDBOX_ORIGIN with null on local dev");
-  assert.ok(appSrc.includes("const CONFIGURED_PRIMARY_ORIGIN ="), "app.js must compute CONFIGURED_PRIMARY_ORIGIN");
+  assert.ok(runtimeEnvSrc.includes("const configuredSandboxOrigin = isLocalDevHost"), "runtime_env.js must compute configuredSandboxOrigin with null on local dev");
+  assert.ok(runtimeEnvSrc.includes("const configuredPrimaryOrigin ="), "runtime_env.js must compute configuredPrimaryOrigin");
   assert.ok(
-    appSrc.includes('const swReloadGuard = window.sessionStorage.getItem("phx_sw_claim_reload_ts");') &&
-      appSrc.includes("window.localStorage.clear();") &&
-      appSrc.includes("window.sessionStorage.clear();"),
-    "app.js must scrub localStorage and sessionStorage at millisecond 0 while preserving SW reload-loop guard"
+    runtimeEnvSrc.includes("win.localStorage?.clear?.();") &&
+      runtimeEnvSrc.includes("win.sessionStorage?.getItem?.(SW_CLAIM_RELOAD_KEY)") &&
+      runtimeEnvSrc.includes("win.sessionStorage?.clear?.();"),
+    "runtime_env.js must scrub localStorage and sessionStorage at millisecond 0 while preserving SW reload-loop guard"
   );
   assert.ok(appSrc.includes("let sandboxStorageLocked = IS_DEDICATED_SANDBOX_ORIGIN;"), "sandboxStorageLocked must lock at millisecond 0 on dedicated sandbox origin");
   assert.ok(appSrc.includes("let sessionTaintedByUntrustedImport = IS_DEDICATED_SANDBOX_ORIGIN;"), "sessionTaintedByUntrustedImport must lock at millisecond 0 on dedicated sandbox origin");

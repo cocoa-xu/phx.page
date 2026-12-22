@@ -1,6 +1,21 @@
+import {
+  createRuntimeEnv,
+  assetFetchInit,
+  normalizeHttpsOrigin,
+  getOriginHostLabel,
+  CODE_FONT_SIZE_STORAGE_KEY,
+  CODE_FONT_SIZE_STEPS,
+  DEFAULT_CODE_FONT_SIZE,
+  normalizeCodeFontSizePref,
+} from "./__phx/ide/core/runtime_env.js";
+import { createStorageStore } from "./__phx/ide/core/storage_store.js";
+import { createTrustStore } from "./__phx/ide/core/trust_store.js";
+import { createDbStore } from "./__phx/ide/core/db_store.js";
+import { createFileBus } from "./__phx/ide/core/file_bus.js";
+import { createModalManager, trapModalTabKey } from "./__phx/ide/ui/modal_manager.js";
 import { createKernel } from "/unkernel/dist/web.mjs";
-import { createMultiPortBridge } from "/bridge.js";
-import { createDropdown, closeAllDropdowns } from "/ui_dropdown.js";
+import { createMultiPortBridge } from "./bridge.js";
+import { createDropdown, closeAllDropdowns } from "./ui_dropdown.js";
 import {
   createDockLayout,
   DEFAULT_DOCK_STORAGE_KEY,
@@ -9,8 +24,8 @@ import {
   MIN_MOBILE_SPLIT_RATIO,
   MAX_MOBILE_SPLIT_RATIO,
   DEFAULT_MOBILE_SPLIT_RATIO,
-} from "/dock_layout.js";
-import { attachPkgProxy } from "/pkg_proxy.js";
+} from "./dock_layout.js";
+import { attachPkgProxy } from "./pkg_proxy.js";
 import {
   attachLlmProxy,
   DEFAULT_ENDPOINTS,
@@ -71,212 +86,31 @@ import {
   pruneOpfsSnapshotCache,
   isTier1APressure,
   isTier3Pressure,
-} from "/opfs_snap_cache.js";
+} from "./opfs_snap_cache.js";
 
-const RUNTIME_CFG = (typeof window !== "undefined" && window.__PHX_CONFIG__) || {};
-const MANIFEST_URL =
-  typeof RUNTIME_CFG.manifestUrl === "string" && RUNTIME_CFG.manifestUrl.trim()
-    ? RUNTIME_CFG.manifestUrl.trim()
-    : "/dist/manifest.json";
-const MANIFEST_BASE_URL = new URL(MANIFEST_URL, window.location.href);
-const P2P_SIGNAL_URL =
-  typeof RUNTIME_CFG.signalUrl === "string" && RUNTIME_CFG.signalUrl.trim()
-    ? RUNTIME_CFG.signalUrl.trim()
-    : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/__signal`;
-const P2P_SHARE_ORIGIN =
-  typeof RUNTIME_CFG.shareOrigin === "string" && RUNTIME_CFG.shareOrigin.trim()
-    ? RUNTIME_CFG.shareOrigin.trim().replace(/\/+$/, "")
-    : window.location.origin;
-const CLUSTER_SHARE_BASE_HOST =
-  typeof RUNTIME_CFG.clusterShareBaseHost === "string" && RUNTIME_CFG.clusterShareBaseHost.trim()
-    ? RUNTIME_CFG.clusterShareBaseHost.trim().toLowerCase()
-    : "";
-const PKG_MIRROR_BASE =
-  typeof RUNTIME_CFG.pkgMirrorBase === "string" && RUNTIME_CFG.pkgMirrorBase.trim()
-    ? RUNTIME_CFG.pkgMirrorBase.trim().replace(/\/+$/, "")
-    : "/__pkg";
-const GIT_MIRROR_BASE =
-  typeof RUNTIME_CFG.gitMirrorBase === "string" && RUNTIME_CFG.gitMirrorBase.trim()
-    ? RUNTIME_CFG.gitMirrorBase.trim().replace(/\/+$/, "")
-    : /\/__pkg$/.test(PKG_MIRROR_BASE)
-      ? PKG_MIRROR_BASE.replace(/\/__pkg$/, "/__git")
-      : "/__git";
-
-function normalizeHttpsOrigin(raw) {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  try {
-    const parsed = new URL(raw.trim());
-    if (parsed.protocol !== "https:") return null;
-    return parsed.origin;
-  } catch {
-    return null;
-  }
-}
-
-const CURRENT_HOST = String(window.location?.hostname || "").trim().toLowerCase();
-const IS_LOCAL_DEV_HOST =
-  CURRENT_HOST === "localhost" || CURRENT_HOST === "127.0.0.1" || CURRENT_HOST === "[::1]";
-const IS_DEDICATED_SANDBOX_ORIGIN = Boolean(
-  RUNTIME_CFG.isSandboxOrigin === true || /^sandbox(?:-staging)?\.phx\.page$/i.test(CURRENT_HOST)
-);
-const CONFIGURED_SANDBOX_ORIGIN = IS_LOCAL_DEV_HOST
-  ? null
-  : normalizeHttpsOrigin(RUNTIME_CFG.sandboxOrigin) ||
-    (CURRENT_HOST === "staging.phx.page"
-      ? "https://sandbox-staging.phx.page"
-      : CURRENT_HOST === "phx.page"
-        ? "https://sandbox.phx.page"
-        : null);
-const CONFIGURED_PRIMARY_ORIGIN =
-  normalizeHttpsOrigin(RUNTIME_CFG.primaryOrigin) ||
-  (CURRENT_HOST === "sandbox-staging.phx.page" || CURRENT_HOST === "staging.phx.page"
-    ? "https://staging.phx.page"
-    : "https://phx.page");
-
-function getCrossOriginSandboxBase() {
-  if (IS_DEDICATED_SANDBOX_ORIGIN) return null;
-  if (!CONFIGURED_SANDBOX_ORIGIN) return null;
-  if (CONFIGURED_SANDBOX_ORIGIN === window.location.origin) return null;
-  return CONFIGURED_SANDBOX_ORIGIN;
-}
-
-function getOriginHostLabel(origin, fallback = "phx.page") {
-  try {
-    return new URL(origin).hostname || fallback;
-  } catch {
-    return fallback;
-  }
-}
-
-// Scrub residual browser storage on dedicated sandbox origin boot so sequential tabs share zero state
-if (IS_DEDICATED_SANDBOX_ORIGIN) {
-  try {
-    window.localStorage.clear();
-  } catch {}
-  try {
-    const swReloadGuard = window.sessionStorage.getItem("phx_sw_claim_reload_ts");
-    window.sessionStorage.clear();
-    if (swReloadGuard !== null) {
-      window.sessionStorage.setItem("phx_sw_claim_reload_ts", swReloadGuard);
-    }
-  } catch {}
-}
-
-function resolveManifestAssetUrl(rawUrl) {
-  if (!rawUrl || typeof rawUrl !== "string") return rawUrl;
-  try {
-    const resolved = new URL(rawUrl, MANIFEST_BASE_URL);
-    if (resolved.protocol !== "https:" && resolved.protocol !== "http:") {
-      return null;
-    }
-    if (
-      resolved.origin !== window.location.origin &&
-      resolved.origin !== MANIFEST_BASE_URL.origin
-    ) {
-      return null;
-    }
-    if (resolved.origin === window.location.origin) {
-      return resolved.pathname + resolved.search + resolved.hash;
-    }
-    return resolved.href;
-  } catch {
-    return null;
-  }
-}
-
-function assetFetchInit(url, extra = {}) {
-  return {
-    credentials: "same-origin",
-    ...extra,
-  };
-}
-
-function normalizeManifestUrls(raw) {
-  if (!raw || typeof raw !== "object") return raw;
-  if (raw.kernels && typeof raw.kernels === "object") {
-    for (const k of Object.values(raw.kernels)) {
-      if (k && typeof k.url === "string") k.url = resolveManifestAssetUrl(k.url);
-    }
-  }
-  if (raw.images && typeof raw.images === "object") {
-    for (const img of Object.values(raw.images)) {
-      if (img && typeof img.url === "string") img.url = resolveManifestAssetUrl(img.url);
-    }
-  }
-  if (raw.presets && typeof raw.presets === "object") {
-    for (const p of Object.values(raw.presets)) {
-      if (!p || typeof p !== "object") continue;
-      if (typeof p.url === "string") p.url = resolveManifestAssetUrl(p.url);
-      if (typeof p.rawUrl === "string") p.rawUrl = resolveManifestAssetUrl(p.rawUrl);
-      if (p.postgres && typeof p.postgres === "object") {
-        if (typeof p.postgres.url === "string") {
-          p.postgres.url = resolveManifestAssetUrl(p.postgres.url);
-        }
-        if (typeof p.postgres.rawUrl === "string") {
-          p.postgres.rawUrl = resolveManifestAssetUrl(p.postgres.rawUrl);
-        }
-      }
-    }
-  }
-  if (raw.cdpHeadless && typeof raw.cdpHeadless.url === "string") {
-    raw.cdpHeadless.url = resolveManifestAssetUrl(raw.cdpHeadless.url);
-  }
-  if (raw.postgres && typeof raw.postgres.url === "string") {
-    raw.postgres.url = resolveManifestAssetUrl(raw.postgres.url);
-  }
-  return raw;
-}
-
-function readPref(key) {
-  if (IS_DEDICATED_SANDBOX_ORIGIN) return null;
-  try {
-    return window.localStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writePref(key, val) {
-  if (IS_DEDICATED_SANDBOX_ORIGIN) return false;
-  try {
-    window.localStorage.setItem(key, String(val));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function removePref(key) {
-  if (IS_DEDICATED_SANDBOX_ORIGIN) return false;
-  try {
-    window.localStorage.removeItem(key);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-const CODE_FONT_SIZE_STORAGE_KEY = "phx_code_font_size";
-const CODE_FONT_SIZE_STEPS = [10, 11, 12, 12.5, 13, 14, 15, 16, 18, 20];
-const DEFAULT_CODE_FONT_SIZE = 12.5;
-
-function normalizeCodeFontSizePref(raw) {
-  const parsed = raw !== null && raw !== undefined && raw !== "" ? Number(raw) : NaN;
-  if (!Number.isFinite(parsed)) return DEFAULT_CODE_FONT_SIZE;
-  const minStep = CODE_FONT_SIZE_STEPS[0];
-  const maxStep = CODE_FONT_SIZE_STEPS[CODE_FONT_SIZE_STEPS.length - 1];
-  const clamped = Math.max(minStep, Math.min(maxStep, parsed));
-  return CODE_FONT_SIZE_STEPS.reduce(
-    (best, step) => (Math.abs(step - clamped) < Math.abs(best - clamped) ? step : best),
-    minStep
-  );
-}
-
-function applySavedCodeFontSize(doc = typeof document !== "undefined" ? document : null) {
-  const size = normalizeCodeFontSizePref(readPref(CODE_FONT_SIZE_STORAGE_KEY));
-  doc?.documentElement?.style?.setProperty("--code-font-size", `${size}px`);
-  return size;
-}
+const runtimeEnv = createRuntimeEnv(typeof window !== "undefined" ? window : null);
+const {
+  RUNTIME_CFG,
+  MANIFEST_URL,
+  MANIFEST_BASE_URL,
+  P2P_SIGNAL_URL,
+  P2P_SHARE_ORIGIN,
+  CLUSTER_SHARE_BASE_HOST,
+  PKG_MIRROR_BASE,
+  GIT_MIRROR_BASE,
+  CURRENT_HOST,
+  IS_LOCAL_DEV_HOST,
+  IS_DEDICATED_SANDBOX_ORIGIN,
+  CONFIGURED_SANDBOX_ORIGIN,
+  CONFIGURED_PRIMARY_ORIGIN,
+  getCrossOriginSandboxBase,
+  resolveManifestAssetUrl,
+  normalizeManifestUrls,
+  readPref,
+  writePref,
+  removePref,
+  applySavedCodeFontSize,
+} = runtimeEnv;
 
 function applyIosNoAutozoomViewport(
   doc = typeof document !== "undefined" ? document : null,
@@ -697,51 +531,23 @@ let manifest = null;
 let activeMount = null;
 let activeMountInfo = null; // { name, readOnly }
 let bootGen = 0;
-let workspaceMutationChain = Promise.resolve();
-const codeSyncHashCache = new Map();
-let applyingRemoteCodeSync = 0;
-const suppressedLocalWritePaths = new Set();
-
-function runWorkspaceExclusive(kind, fn) {
-  const run = workspaceMutationChain.then(
-    () => fn(kind),
-    () => fn(kind)
-  );
-  workspaceMutationChain = run.catch(() => {});
-  return run;
-}
-
-function evictCodeSyncCacheAndNotify(paths, { isDir = false } = {}) {
-  const list = Array.isArray(paths) ? paths : [paths];
-  const syncableChanged = [];
-  for (const raw of list) {
-    const clean = normalizeWorkspaceRel(raw);
-    if (!clean || clean === "mnt" || clean.startsWith("mnt/")) continue;
-    if (isDir) {
-      const prefix = `${clean}/`;
-      for (const k of Array.from(codeSyncHashCache.keys())) {
-        if (k === clean || k.startsWith(prefix)) {
-          codeSyncHashCache.delete(k);
-        }
-      }
-      syncableChanged.push(clean);
-    } else {
-      codeSyncHashCache.delete(clean);
-      if (isSyncablePath(clean)) {
-        syncableChanged.push(clean);
-      }
-    }
-  }
-  if (syncableChanged.length > 0) {
-    if (applyingRemoteCodeSync > 0) {
-      for (const p of syncableChanged) {
-        suppressedLocalWritePaths.add(p);
-      }
-      return;
-    }
-    clusterManagerInstance?.notifyLocalCodeChange?.(syncableChanged);
-  }
-}
+const fileBus = createFileBus({
+  normalizeRelPath: (raw) => normalizeWorkspaceRel(raw),
+  isSyncablePath,
+  onLocalCodeChange: (paths) => clusterManagerInstance?.notifyLocalCodeChange?.(paths),
+});
+const { codeSyncHashCache, suppressedLocalWritePaths, runWorkspaceExclusive, evictCodeSyncCacheAndNotify } =
+  fileBus;
+const storageStore = createStorageStore({
+  opfsLockSupported:
+    typeof navigator !== "undefined" && Boolean(navigator.locks && typeof navigator.locks.request === "function"),
+});
+const trustStore = createTrustStore({
+  isDedicatedSandboxOrigin: IS_DEDICATED_SANDBOX_ORIGIN,
+  configuredPrimaryOrigin: CONFIGURED_PRIMARY_ORIGIN,
+});
+const dbStore = createDbStore({ writePref });
+const modalManager = createModalManager();
 let currentOpfsWorkspaceTask = Promise.resolve();
 let currentOpfsWorkspaceGen = 0;
 let currentOpfsInitOnlyPromise = Promise.resolve();
@@ -847,10 +653,8 @@ function isPersistentOpfsActive() {
 }
 
 function closeTransientWorkstationModals() {
-  cdpModal?.classList.add("hidden");
-  mountModal?.classList.add("hidden");
   pendingExternalImport = null;
-  untrustedImportModal?.classList.add("hidden");
+  modalManager.closeTransientModalsOnVmTeardown();
   if (untrustedImportKeyNote) {
     untrustedImportKeyNote.textContent = "";
     untrustedImportKeyNote.classList.add("hidden");
@@ -1009,7 +813,7 @@ function tryAcquireOpfsLock() {
 
 function showTempStorageBanner(mode = "other-tab") {
   tempBannerMode = mode;
-  opfsUnavailableInSession = mode === "unavailable";
+  storageStore.setTempBannerMode(mode);
   if (!tempStorageBannerEl) return;
   tempStorageBannerEl.classList.toggle("is-sandbox", mode === "sandbox");
   if (mode === "sandbox") {
@@ -8229,15 +8033,6 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   clearCachedDbConfigSnippet();
   clusterDbAutoStartAttemptedKey = "";
   clusterCtrlPgAutoShareKey = "";
-  lastDbInfo = {
-    ...lastDbInfo,
-    engine: "sqlite",
-    manualPostgresMode: false,
-    postgresRunning: false,
-    exists: false,
-    sizeBytes: 0,
-    remoteClusterPg: null,
-  };
   renderMachineDbStatus();
 
   if (!window.crossOriginIsolated && presetKey !== "1c-1g") {
@@ -10472,28 +10267,6 @@ function restoreModalReturnFocus(modalEl, { restore = true, keep = false } = {})
   }
 }
 
-function trapModalTabKey(ev, modalEl) {
-  if (ev.key !== "Tab" || !modalEl || modalEl.classList.contains("hidden")) return false;
-  const focusables = getVisibleFocusableElements(modalEl);
-  if (focusables.length === 0) {
-    ev.preventDefault();
-    return true;
-  }
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  const active = document.activeElement;
-  if (ev.shiftKey) {
-    if (!modalEl.contains(active) || active === first) {
-      ev.preventDefault();
-      last.focus();
-    }
-  } else if (!modalEl.contains(active) || active === last) {
-    ev.preventDefault();
-    first.focus();
-  }
-  return true;
-}
-
 function getDbConfigCacheKey() {
   return `${bootGen}:${lastDbInfo.dbName || ""}:${lastDbInfo.engine || ""}:${lastDbInfo.manualPostgresMode ? 1 : 0}`;
 }
@@ -12566,21 +12339,92 @@ function isAnyMobileSheetOpen() {
 }
 
 function isAnyOtherModalOpen() {
-  return Boolean(
-    isDbConfirmModalOpen() ||
-      isDbResetModalOpen() ||
-      isHexPickerModalOpen() ||
-      isFlyGraduateModalOpen() ||
-      isClusterConsoleOpen() ||
-      isClusterJoinDialogOpen() ||
-      isP2pShareModalOpen() ||
-      isAiSettingsModalOpen() ||
-      (mountModal && !mountModal.classList.contains("hidden")) ||
-      (cdpModal && !cdpModal.classList.contains("hidden")) ||
-      (untrustedImportModal && !untrustedImportModal.classList.contains("hidden")) ||
-      (importModal && !importModal.classList.contains("hidden"))
-  );
+  return modalManager.isAnyModalOpen("shortcuts");
 }
+
+modalManager.registerModal("dbConfirm", {
+  el: dbConfirmModal,
+  isOpen: () => isDbConfirmModalOpen(),
+  close: (opts) => closeDbConfirmModal(opts),
+  closeOnVmTeardown: true,
+});
+modalManager.registerModal("dbReset", {
+  el: dbResetModal,
+  isOpen: () => isDbResetModalOpen(),
+  close: (opts) => closeDbResetModal(opts),
+  closeOnVmTeardown: true,
+});
+modalManager.registerModal("shortcuts", {
+  el: shortcutsModal,
+  isOpen: () => isShortcutsModalOpen(),
+  close: (opts) => closeShortcutsModal(opts),
+  closeOnVmTeardown: false,
+});
+modalManager.registerModal("hexPicker", {
+  el: hexPickerModal,
+  isOpen: () => isHexPickerModalOpen(),
+  close: (opts) => closeHexPickerModal(opts),
+  closeOnVmTeardown: true,
+});
+modalManager.registerModal("clusterJoin", {
+  el: clusterJoinModal,
+  isOpen: () => isClusterJoinDialogOpen(),
+  close: () => clusterJoinDialogInstance?.hide(),
+  closeOnVmTeardown: false,
+});
+modalManager.registerModal("clusterConsole", {
+  el: clusterConsoleModal,
+  isOpen: () => isClusterConsoleOpen(),
+  close: () => closeClusterConsoleModal(),
+  closeOnVmTeardown: false,
+});
+modalManager.registerModal("flyGraduate", {
+  el: flyGraduateModal,
+  isOpen: () => isFlyGraduateModalOpen(),
+  close: (opts) => closeFlyGraduateModal(opts),
+  closeOnVmTeardown: true,
+});
+modalManager.registerModal("p2pShare", {
+  el: p2pShareModal,
+  isOpen: () => isP2pShareModalOpen(),
+  close: () => handleP2pModalEscape(),
+  closeOnVmTeardown: false,
+});
+modalManager.registerModal("aiSettings", {
+  el: aiSettingsModal,
+  isOpen: () => isAiSettingsModalOpen(),
+  close: () => closeAiSettingsModal(),
+  closeOnVmTeardown: false,
+});
+modalManager.registerModal("mount", {
+  el: mountModal,
+  close: () => mountModal?.classList.add("hidden"),
+  closeOnVmTeardown: true,
+});
+modalManager.registerModal("cdp", {
+  el: cdpModal,
+  close: () => cdpModal?.classList.add("hidden"),
+  closeOnVmTeardown: true,
+});
+modalManager.registerModal("untrustedImport", {
+  el: untrustedImportModal,
+  close: ({ restoreFocus = true } = {}) => {
+    if (restoreFocus) cancelUntrustedImport();
+    else {
+      pendingExternalImport = null;
+      untrustedImportModal?.classList.add("hidden");
+    }
+  },
+  closeOnVmTeardown: true,
+});
+modalManager.registerModal("import", {
+  el: importModal,
+  close: () => {
+    setImportModalError("");
+    importModal?.classList.add("hidden");
+  },
+  closeOnVmTeardown: true,
+});
 
 btnShortcuts?.addEventListener("click", () => {
   if (isShortcutsModalOpen()) closeShortcutsModal();
@@ -12592,11 +12436,7 @@ shortcutsModal?.addEventListener("click", (ev) => {
 });
 
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Tab") {
-    if (isDbConfirmModalOpen() && trapModalTabKey(ev, dbConfirmModal)) return;
-    if (isDbResetModalOpen() && trapModalTabKey(ev, dbResetModal)) return;
-    if (isShortcutsModalOpen() && trapModalTabKey(ev, shortcutsModal)) return;
-  }
+  if (ev.key === "Tab" && modalManager.handleKeydown(ev)) return;
 
   const anyModalOpen = isAnyOtherModalOpen() || isShortcutsModalOpen();
   const anyMobileSheetOpen = isAnyMobileSheetOpen();
@@ -17712,7 +17552,7 @@ function createCodeSyncVmAdapter() {
       const txid = randomHexBytes(16);
       const stageDir = `/workspace/.phx_sync_stage/${txid}`;
 
-      applyingRemoteCodeSync += 1;
+      fileBus.beginRemoteCodeSync();
       try {
         try {
           await waitForOpfsWorkspaceReady(myGen);
@@ -18077,8 +17917,8 @@ function createCodeSyncVmAdapter() {
           postApply,
         };
       } finally {
-        applyingRemoteCodeSync = Math.max(0, applyingRemoteCodeSync - 1);
-        if (applyingRemoteCodeSync === 0 && suppressedLocalWritePaths.size > 0 && myGen === bootGen) {
+        fileBus.endRemoteCodeSync();
+        if (!fileBus.isApplyingRemoteCodeSync() && suppressedLocalWritePaths.size > 0 && myGen === bootGen) {
           const drained = Array.from(suppressedLocalWritePaths);
           suppressedLocalWritePaths.clear();
           clusterManagerInstance?.notifyLocalCodeChange?.(drained);
