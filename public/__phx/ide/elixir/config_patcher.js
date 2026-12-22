@@ -17,7 +17,7 @@ import {
   validateRelativeUploadPath,
 } from "../workspace/validators.js";
 
-export const POSTGREX_DEP_REQ = ">= 0.0.0";
+export const POSTGREX_DEP_REQ = "~> 0.23.0";
 export const ECTO_SQLITE3_DEP_REQ = "~> 0.27.0";
 export const REPO_MODULE_RE = /^[A-Z][A-Za-z0-9_]*(\.[A-Z][A-Za-z0-9_]*)*$/;
 export const SQLITE_DB_FILE_RE = /^[A-Za-z0-9._-]{1,120}$/;

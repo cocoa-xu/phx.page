@@ -144,7 +144,9 @@ config :demo, DemoWeb.Endpoint,
   check_origin: false,
   code_reloader: true,
   debug_errors: true,
-  secret_key_base: "phx_browser_poc_dev_secret_key_base_0123456789abcdef0123456789abcdef",
+  secret_key_base:
+    System.get_env("PHX_SECRET_KEY_BASE") ||
+      "phx_browser_poc_dev_secret_key_base_0123456789abcdef0123456789abcdef",
   watchers: [],
   live_reload: [
     dirs: ["lib", "priv/static"],
@@ -550,6 +552,28 @@ for lib in /usr/lib/aarch64-linux-gnu/libinotifytools.so*; do
   [ -e "$lib" ] && cp -a "$lib" /opt/phx/lib/
 done
 
+# Strict allowlist staging helper so host _build, deps, test, or *.db files NEVER leak into guest EROFS
+stage_app_allowlist() {
+  rm -rf /workspace/app/config /workspace/app/lib /workspace/app/priv /workspace/app/test
+  rm -f /workspace/app/mix.exs /workspace/app/mix.lock /workspace/app/AGENTS.md /workspace/app/*.db /workspace/app/*.db-*
+  mkdir -p /workspace/app/config /workspace/app/lib /workspace/app/priv
+  cp -a /mnt/app/mix.exs /workspace/app/mix.exs
+  [ -f /mnt/app/mix.lock ] && cp -a /mnt/app/mix.lock /workspace/app/mix.lock
+  cp -a /mnt/app/config/. /workspace/app/config/
+  cp -a /mnt/app/lib/. /workspace/app/lib/
+  cp -a /mnt/app/priv/. /workspace/app/priv/
+  [ -f /mnt/app/AGENTS.md ] && cp -a /mnt/app/AGENTS.md /workspace/app/AGENTS.md
+  # Zero-leak assertions before compiling
+  if [ -e /workspace/app/test ]; then
+    echo "ERROR: host test/ directory leaked into /workspace/app" >&2
+    exit 1
+  fi
+  if ls /workspace/app/*.db /workspace/app/*.db-* >/dev/null 2>&1; then
+    echo "ERROR: host SQLite *.db files leaked into /workspace/app" >&2
+    exit 1
+  fi
+}
+
 # Build directly at /workspace/app so Expert SQLite & manifest absolute paths match runtime 100%!
 rm -rf /workspace/app
 mkdir -p /workspace
@@ -564,14 +588,26 @@ if [ -f /mnt/cache/phx-app/_build/dev/lib/demo/ebin/Elixir.Demo.FastLiveDebugger
     DEPS_DIRTY=1
     echo "[phx] mix.exs changed or postgrex missing, fetching & compiling delta deps..."
   fi
+  if [ -f /mnt/app/mix.lock ] && ! cmp -s /mnt/cache/phx-app/mix.lock /mnt/app/mix.lock; then
+    DEPS_DIRTY=1
+    echo "[phx] mix.lock changed, fetching & compiling delta deps..."
+  fi
 
-  cp -a /mnt/app/mix.exs /workspace/app/mix.exs
-  cp -a /mnt/app/config/. /workspace/app/config/
-  cp -a /mnt/app/lib/. /workspace/app/lib/
-  rm -rf /workspace/app/priv/repo
-  mkdir -p /workspace/app/priv/repo
-  cp -a /mnt/app/priv/repo/. /workspace/app/priv/repo/
-  [ -f /mnt/app/AGENTS.md ] && cp -a /mnt/app/AGENTS.md /workspace/app/AGENTS.md
+  # Preserve compiled JS assets copied from deps into priv/static/assets and existing dev DB across clean allowlist staging
+  mkdir -p /tmp/phx_preserve
+  [ -f /workspace/app/priv/static/assets/phoenix.min.js ] && cp -a /workspace/app/priv/static/assets/phoenix.min.js /tmp/phx_preserve/
+  [ -f /workspace/app/priv/static/assets/phoenix_live_view.min.js ] && cp -a /workspace/app/priv/static/assets/phoenix_live_view.min.js /tmp/phx_preserve/
+  for dbfile in /workspace/app/demo_dev.db /workspace/app/demo_dev.db-wal /workspace/app/demo_dev.db-shm; do
+    [ -f "$dbfile" ] && cp -a "$dbfile" /tmp/phx_preserve/
+  done
+
+  stage_app_allowlist
+  [ -f /tmp/phx_preserve/phoenix.min.js ] && cp -a /tmp/phx_preserve/phoenix.min.js /workspace/app/priv/static/assets/
+  [ -f /tmp/phx_preserve/phoenix_live_view.min.js ] && cp -a /tmp/phx_preserve/phoenix_live_view.min.js /workspace/app/priv/static/assets/
+  for dbfile in /tmp/phx_preserve/demo_dev.db /tmp/phx_preserve/demo_dev.db-wal /tmp/phx_preserve/demo_dev.db-shm; do
+    [ -f "$dbfile" ] && cp -a "$dbfile" /workspace/app/
+  done
+  rm -rf /tmp/phx_preserve
 
   cd /workspace/app
   if [ "$DEPS_DIRTY" = "1" ]; then
@@ -579,6 +615,7 @@ if [ -f /mnt/cache/phx-app/_build/dev/lib/demo/ebin/Elixir.Demo.FastLiveDebugger
     mix deps.compile
   fi
   mix deps.compile live_debugger --force
+  rm -rf /workspace/app/_build/dev/lib/demo
   mix compile --force --warnings-as-errors
   test -f /workspace/app/_build/dev/lib/demo/ebin/Elixir.Demo.FastLiveDebuggerModuleAPI.beam
   test -f /workspace/app/_build/dev/lib/postgrex/ebin/Elixir.Postgrex.beam
@@ -597,10 +634,10 @@ if [ -f /mnt/cache/phx-app/_build/dev/lib/demo/ebin/Elixir.Demo.FastLiveDebugger
     cp -a /opt/phx/mix_home /mnt/cache/mix_home
     cp -a /opt/phx/hex_home /mnt/cache/hex_home
   else
+    rm -rf /mnt/cache/phx-app/config /mnt/cache/phx-app/lib /mnt/cache/phx-app/priv/repo
+    mkdir -p /mnt/cache/phx-app/config /mnt/cache/phx-app/lib /mnt/cache/phx-app/priv/repo
     cp -a /workspace/app/config/. /mnt/cache/phx-app/config/
     cp -a /workspace/app/lib/. /mnt/cache/phx-app/lib/
-    rm -rf /mnt/cache/phx-app/priv/repo
-    mkdir -p /mnt/cache/phx-app/priv/repo
     cp -a /workspace/app/priv/repo/. /mnt/cache/phx-app/priv/repo/
     rm -f /mnt/cache/phx-app/demo_dev.db /mnt/cache/phx-app/demo_dev.db-wal /mnt/cache/phx-app/demo_dev.db-shm
     cp -a /workspace/app/demo_dev.db* /mnt/cache/phx-app/
@@ -611,7 +648,11 @@ else
   if [ -d /mnt/cache/mix_home ]; then cp -a /mnt/cache/mix_home/. /opt/phx/mix_home/; fi
   if [ -d /mnt/cache/hex_home ]; then cp -a /mnt/cache/hex_home/. /opt/phx/hex_home/; fi
   mkdir -p /workspace/app
-  cp -a /mnt/app/. /workspace/app/
+  stage_app_allowlist
+  if [ -d /workspace/app/_build ] || [ -d /workspace/app/deps ]; then
+    echo "ERROR: host _build/ or deps/ leaked into cold /workspace/app" >&2
+    exit 1
+  fi
   cd /workspace/app
 
   mix deps.get

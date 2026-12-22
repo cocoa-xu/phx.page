@@ -1,0 +1,8 @@
+/_build/
+/deps/
+/.expert/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+erl_crash.dump

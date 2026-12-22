@@ -19,4 +19,5 @@ config :logger, :default_formatter,
 
 config :phoenix, :json_library, Jason
 
-import_config "#{config_env()}.exs"
+env_config = Path.expand("#{config_env()}.exs", __DIR__)
+if File.exists?(env_config), do: import_config("#{config_env()}.exs")

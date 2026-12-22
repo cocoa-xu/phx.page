@@ -318,8 +318,11 @@ test("24.2 Cold Red Team Audit regressions (BLOCKER-2, HIGH-3, HIGH-4, MEDIUM-5,
   assert.ok(cachedStart > 0 && coldBranchMarker > cachedStart, "Cached EROFS branch must be locatable");
   const cachedBranch = erofsSrc.slice(cachedStart, coldBranchMarker);
   assert.ok(
-    cachedBranch.includes("cp -a /mnt/app/priv/repo/. /workspace/app/priv/repo/"),
-    "Cached EROFS branch must sync /mnt/app/priv/repo/. into /workspace/app/priv/repo/"
+    erofsSrc.includes("stage_app_allowlist()") &&
+      erofsSrc.includes("cp -a /mnt/app/priv/. /workspace/app/priv/") &&
+      erofsSrc.includes("ERROR: host test/ directory leaked into /workspace/app") &&
+      cachedBranch.includes("stage_app_allowlist"),
+    "Cached EROFS branch must stage allowlisted app files including /mnt/app/priv/. cleanly via stage_app_allowlist"
   );
   assert.ok(
     cachedBranch.includes("if [ ! -f /workspace/app/demo_dev.db ]; then") &&

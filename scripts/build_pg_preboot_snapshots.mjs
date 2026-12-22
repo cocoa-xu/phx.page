@@ -169,7 +169,7 @@ try {
     const srcDev = await readGuest("/opt/phx/app/config/dev.exs");
     const srcTest = await readGuest("/opt/phx/app/config/test.exs");
 
-    const mixPatch = ensureMixDep(srcMix, "postgrex", ">= 0.0.0");
+    const mixPatch = ensureMixDep(srcMix, "postgrex", "~> 0.23.0");
     const repoPatch = patchRepoExAdapter(srcRepo, "postgres");
     const devPatch = patchDevExsRepoConfig(srcDev, {
       otpApp: "demo",

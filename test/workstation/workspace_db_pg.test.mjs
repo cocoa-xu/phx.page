@@ -337,7 +337,7 @@ test("17.4 switchDatabaseEngine('postgres') happy path patches files atomically,
   assert.ok(files["config/test.exs"].includes("example_task_board_test"));
   assert.equal(files["config/test.exs"].includes("DATABASE_URL"), false, "Patched config/test.exs must not use DATABASE_URL");
   assert.ok(files["config/test.exs"].includes("Ecto.Adapters.SQL.Sandbox"));
-  assert.ok(files["mix.exs"].includes('{:postgrex, ">= 0.0.0"}'));
+  assert.ok(files["mix.exs"].includes('{:postgrex, "~> 0.23.0"}'));
   assert.ok(files["lib/demo_web/live/home_live.ex"].includes("Demo.Repo.__adapter__()"));
 
   assert.ok(lastPhxEnv.includes("unset PHX_DB_PATH"));

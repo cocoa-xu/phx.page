@@ -14,6 +14,10 @@ defmodule Demo.MixProject do
     ]
   end
 
+  def cli do
+    [preferred_envs: [test: :test]]
+  end
+
   def application do
     [
       mod: {Demo.Application, []},
@@ -21,6 +25,7 @@ defmodule Demo.MixProject do
     ]
   end
 
+  defp elixirc_paths(:test), do: ["lib", "test/support"]
   defp elixirc_paths(_), do: ["lib"]
 
   defp deps do
@@ -29,10 +34,11 @@ defmodule Demo.MixProject do
       {:phoenix_ecto, "~> 4.5"},
       {:ecto_sql, "~> 3.12"},
       {:ecto_sqlite3, "~> 0.27.0"},
-      {:postgrex, ">= 0.0.0"},
+      {:postgrex, "~> 0.23.0"},
       {:phoenix_html, "~> 4.2"},
       {:phoenix_live_reload, "~> 1.5", only: :dev},
       {:phoenix_live_view, "~> 1.2.0"},
+      {:lazy_html, ">= 0.1.0", only: :test},
       {:bandit, "~> 1.5"},
       {:jason, "~> 1.4"},
       {:live_debugger, "~> 1.0", only: :dev},
@@ -45,7 +51,8 @@ defmodule Demo.MixProject do
     [
       setup: ["deps.get", "ecto.setup"],
       "ecto.setup": ["ecto.create", "ecto.migrate", "run priv/repo/seeds.exs"],
-      "ecto.reset": ["ecto.drop", "ecto.setup"]
+      "ecto.reset": ["ecto.drop", "ecto.setup"],
+      test: ["ecto.create --quiet", "ecto.migrate --quiet", "test"]
     ]
   end
 end

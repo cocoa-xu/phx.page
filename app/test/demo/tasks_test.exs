@@ -1,0 +1,132 @@
+defmodule Demo.TasksTest do
+  use Demo.DataCase, async: false
+
+  alias Demo.Tasks
+  alias Demo.Tasks.Task
+
+  test "cluster_aware?/0 and reactions/0 return expected metadata" do
+    assert Tasks.cluster_aware?() == true
+    reactions = Tasks.reactions()
+    assert length(reactions) == 8
+    assert Enum.all?(reactions, fn {emoji, label} -> is_binary(emoji) and is_binary(label) end)
+  end
+
+  test "CRUD lifecycle for tasks preserves order, status cycling, and deletion" do
+    assert Tasks.list_tasks() == []
+
+    assert {:ok, t1} = Tasks.create_task(%{title: "First task", priority: "low"})
+    assert t1.status == "todo"
+    assert t1.priority == "low"
+
+    assert {:ok, t2} = Tasks.create_task(%{title: "Second task", status: "doing", priority: "high"})
+    assert [%{id: id2}, %{id: id1}] = Tasks.list_tasks()
+    assert id2 == t2.id
+    assert id1 == t1.id
+
+    assert Tasks.get_task(t1.id).title == "First task"
+    assert Tasks.get_task(-999) == nil
+    assert Tasks.get_task!(t1.id).id == t1.id
+    assert_raise Ecto.NoResultsError, fn -> Tasks.get_task!(-999) end
+
+    assert {:ok, doing} = Tasks.cycle_status(t1)
+    assert doing.status == "doing"
+    assert {:ok, done} = Tasks.cycle_status(doing)
+    assert done.status == "done"
+    assert {:ok, todo_again} = Tasks.cycle_status(done)
+    assert todo_again.status == "todo"
+
+    assert {:ok, _deleted} = Tasks.delete_task(todo_again)
+    assert Tasks.get_task(t1.id) == nil
+  end
+
+  test "create_task/1 validates required title, status, and priority" do
+    assert {:error, changeset} = Tasks.create_task(%{title: ""})
+    assert "can't be blank" in errors_on(changeset).title
+
+    assert {:error, bad_status} = Tasks.create_task(%{title: "Valid", status: "archived"})
+    assert "is invalid" in errors_on(bad_status).status
+
+    assert {:error, bad_priority} = Tasks.create_task(%{title: "Valid", priority: "urgent"})
+    assert "is invalid" in errors_on(bad_priority).priority
+  end
+
+  test "toggle_reaction/3 and reaction_counts/1 track per-actor reactions and handle invalid input" do
+    assert {:ok, task} = Tasks.create_task(%{title: "Reactable"})
+    [{emoji, _label}, {emoji2, _} | _] = Tasks.reactions()
+
+    assert {:error, :invalid_emoji} = Tasks.toggle_reaction(task.id, "actor-a", "not-an-emoji")
+    assert {:error, :task_not_found} = Tasks.toggle_reaction(-12345, "actor-a", emoji)
+
+    assert {:ok, :added} = Tasks.toggle_reaction(task.id, "actor-a", emoji)
+    assert {:ok, :added} = Tasks.toggle_reaction(task.id, "actor-b", emoji)
+    assert {:ok, :added} = Tasks.toggle_reaction(task.id, "actor-b", emoji2)
+
+    counts_a = Tasks.reaction_counts("actor-a")
+    assert counts_a[task.id][emoji] == %{count: 2, mine?: true}
+    assert counts_a[task.id][emoji2] == %{count: 1, mine?: false}
+
+    counts_nil = Tasks.reaction_counts(nil)
+    assert counts_nil[task.id][emoji] == %{count: 2, mine?: false}
+
+    assert {:ok, :removed} = Tasks.toggle_reaction(task.id, "actor-a", emoji)
+    counts_a_after = Tasks.reaction_counts("actor-a")
+    assert counts_a_after[task.id][emoji] == %{count: 1, mine?: false}
+
+    # Deleting a task cascades its reactions
+    assert {:ok, _} = Tasks.delete_task(task)
+    assert Tasks.reaction_counts("actor-b") == %{}
+  end
+
+  test "get_counter/0, adjust_counter/1, and fetch_board_snapshot/1 stay consistent" do
+    assert Tasks.get_counter() == 0
+    assert {:ok, 1} = Tasks.adjust_counter(1)
+    assert {:ok, 6} = Tasks.adjust_counter(5)
+    assert {:ok, 4} = Tasks.adjust_counter(-2)
+    assert Tasks.get_counter() == 4
+
+    assert {:ok, task} = Tasks.create_task(%{title: "Snapshot task"})
+    [{emoji, _} | _] = Tasks.reactions()
+    assert {:ok, :added} = Tasks.toggle_reaction(task.id, "actor-snap", emoji)
+
+    assert {:ok, snapshot} = Tasks.fetch_board_snapshot("actor-snap")
+    assert Enum.map(snapshot.tasks, & &1.id) == [task.id]
+    assert snapshot.counter == 4
+    assert snapshot.reaction_counts[task.id][emoji] == %{count: 1, mine?: true}
+  end
+
+  test "primary partition (:pending or disconnected remote) returns :primary_unreachable without local fallback" do
+    assert {:ok, task} = Tasks.create_task(%{title: "Before partition"})
+    [{emoji, _} | _] = Tasks.reactions()
+
+    for primary_marker <- [:pending, :"offline_primary@127.0.0.1"] do
+      :persistent_term.put(:phx_cluster_primary, primary_marker)
+
+      assert {:error, :primary_unreachable} = Tasks.list_tasks()
+      assert {:error, :primary_unreachable} = Tasks.create_task(%{title: "Blocked"})
+      assert {:error, :primary_unreachable} = Tasks.cycle_status(task)
+      assert {:error, :primary_unreachable} = Tasks.delete_task(task)
+      assert {:error, :primary_unreachable} = Tasks.get_task(task.id)
+      assert {:error, :primary_unreachable} = Tasks.toggle_reaction(task.id, "actor-p", emoji)
+      assert {:error, :primary_unreachable} = Tasks.reaction_counts("actor-p")
+      assert {:error, :primary_unreachable} = Tasks.get_counter()
+      assert {:error, :primary_unreachable} = Tasks.adjust_counter(1)
+      assert {:error, :primary_unreachable} = Tasks.fetch_board_snapshot("actor-p")
+
+      assert_raise RuntimeError, "Primary database unreachable", fn ->
+        Tasks.get_task!(task.id)
+      end
+    end
+
+    :persistent_term.erase(:phx_cluster_primary)
+    assert [%Task{title: "Before partition"}] = Tasks.list_tasks()
+  end
+
+  test "stale delete raises Ecto.StaleEntryError" do
+    assert {:ok, task} = Tasks.create_task(%{title: "Delete twice"})
+    assert {:ok, _} = Tasks.delete_task(task)
+
+    assert_raise Ecto.StaleEntryError, fn ->
+      Tasks.delete_task(task)
+    end
+  end
+end

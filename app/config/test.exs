@@ -2,6 +2,7 @@ import Config
 
 config :demo, Demo.Repo,
   database: Path.expand("../demo_test.db", __DIR__),
+  pool: Ecto.Adapters.SQL.Sandbox,
   pool_size: 5
 
 config :demo, DemoWeb.Endpoint,

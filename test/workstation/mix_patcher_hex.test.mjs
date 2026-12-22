@@ -107,11 +107,12 @@ test("parseMixDeps parses real app/mix.exs accurately", () => {
   const deps = parseMixDeps(realMixExs);
   assert.equal(deps.get("phoenix"), "~> 1.8.0");
   assert.equal(deps.get("ecto_sqlite3"), "~> 0.27.0");
-  assert.equal(deps.get("postgrex"), ">= 0.0.0");
+  assert.equal(deps.get("postgrex"), "~> 0.23.0");
   assert.equal(deps.get("phoenix_live_reload"), "~> 1.5");
+  assert.equal(deps.get("lazy_html"), ">= 0.1.0");
   assert.equal(deps.get("live_debugger"), "~> 1.0");
   assert.equal(deps.get("req_llm"), "~> 1.33");
-  assert.equal(deps.size, 13);
+  assert.equal(deps.size, 14);
 });
 
 test("addDepToMixExs inserts cleanly into real app/mix.exs and rejects duplicates", () => {
@@ -498,20 +499,30 @@ test("17.2 Pure Elixir patchers and snippet builders: patchRepoExAdapter, patchD
   assert.equal(realTestPg.changed, true);
   assert.ok(realTestPg.content.includes('url: "postgres://postgres:postgres@127.0.0.1:5432/example_task_board_test"'));
   assert.equal(realTestPg.content.includes("DATABASE_URL"), false, "config/test.exs MUST NOT read DATABASE_URL");
-  assert.equal(realTestPg.content.includes("Sandbox"), false);
+  assert.ok(realTestPg.content.includes("pool: Ecto.Adapters.SQL.Sandbox"));
+
+  const testWithoutSandbox = `import Config\n\nconfig :demo, Demo.Repo,\n  database: Path.expand("../demo_test.db", __DIR__),\n  pool_size: 5\n`;
+  const testNoSandboxPg = patchTestExsRepoConfig(testWithoutSandbox, {
+    otpApp: "demo",
+    repoModule: "Demo.Repo",
+    targetEngine: "postgres",
+    dbName: "example_task_board_dev",
+  });
+  assert.equal(testNoSandboxPg.ok, true);
+  assert.equal(testNoSandboxPg.content.includes("Sandbox"), false);
 
   // ensureMixDep: already present vs insert after :ecto_sql vs insert after `[` vs reject injection
-  const alreadyPg = ensureMixDep(realMix, "postgrex", ">= 0.0.0");
+  const alreadyPg = ensureMixDep(realMix, "postgrex", "~> 0.23.0");
   assert.equal(alreadyPg.ok, true);
   assert.equal(alreadyPg.changed, false);
   assert.equal(alreadyPg.content, realMix);
 
-  const sqliteOnlyMix = realMix.replace('      {:postgrex, ">= 0.0.0"},\n', "");
-  const addedPg = ensureMixDep(sqliteOnlyMix, "postgrex", ">= 0.0.0");
+  const sqliteOnlyMix = realMix.replace('      {:postgrex, "~> 0.23.0"},\n', "");
+  const addedPg = ensureMixDep(sqliteOnlyMix, "postgrex", "~> 0.23.0");
   assert.equal(addedPg.ok, true);
   assert.equal(addedPg.changed, true);
   assert.ok(
-    addedPg.content.includes('      {:ecto_sql, "~> 3.12"},\n      {:postgrex, ">= 0.0.0"},\n      {:ecto_sqlite3, "~> 0.27.0"},'),
+    addedPg.content.includes('      {:ecto_sql, "~> 3.12"},\n      {:postgrex, "~> 0.23.0"},\n      {:ecto_sqlite3, "~> 0.27.0"},'),
     `Expected postgrex inserted cleanly right after :ecto_sql, got:\n${addedPg.content}`
   );
 
