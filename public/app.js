@@ -16125,7 +16125,7 @@ exportDropdown = createDropdown($("export-dropdown"), {
   },
   options: [
     { value: "p2p", label: "Share Live Preview (P2P)", sub: "Live WebRTC link & QR from this tab" },
-    { value: "cluster", label: "Cluster Console (PQC)", sub: "Multi-tab Blue/Green, A/B, and node enrollment" },
+    { value: "cluster", label: "Cluster Console", sub: "Multi-tab Blue/Green, A/B, and node enrollment" },
     { divider: true },
     { value: "zip", label: "Download Full Project (.zip)", sub: "Complete Mix app, DB migrations, assets & config" },
     { value: "exs", label: "Export HomeLive Only (.exs)", sub: "Only home_live.ex (use .zip for multi-file or DB apps)" },

@@ -1556,7 +1556,6 @@ export function createClusterConsole({
   const backupSection = el(doc, "section", "cc-panel");
   const backupHead = el(doc, "div", "cc-panel-head");
   backupHead.appendChild(el(doc, "span", "cc-panel-title", "Encrypted Backup File"));
-  backupHead.appendChild(el(doc, "span", "cc-muted", "AES-256-GCM"));
   backupSection.appendChild(backupHead);
 
   const backupPassRow = el(doc, "div", "cc-form-row");
@@ -2058,11 +2057,11 @@ export function createClusterConsole({
       } else if (!isSelf && mesh?.peers?.[node.nodeId]) {
         const mp = mesh.peers[node.nodeId];
         if (mp.beamLinked) {
-          const beamBadge = el(doc, "span", "cc-mesh-pill is-linked", "BEAM linked");
+          const beamBadge = el(doc, "span", "cc-mesh-pill is-linked", "BEAM");
           beamBadge.title = `Connected via Erlang Node.connect (${mp.erlNode || node.nodeId})`;
           titleRow.appendChild(beamBadge);
         } else if (mp.pqcState === "pqc_ready") {
-          titleRow.appendChild(el(doc, "span", "cc-mesh-pill", "PQC mesh"));
+          titleRow.appendChild(el(doc, "span", "cc-mesh-pill", "Mesh"));
         } else if (mp.pqcState === "connecting" || mp.pqcState === "handshaking") {
           titleRow.appendChild(el(doc, "span", "cc-mesh-pill", "Linking"));
         }
@@ -2075,20 +2074,24 @@ export function createClusterConsole({
         titleRow.appendChild(pgHostPill);
       }
       if (nodeBadges.isPgRemote) {
-        const pgRemotePill = el(doc, "span", "cc-pg-pill is-remote", "PG 17 via mesh");
+        const pgRemotePill = el(doc, "span", "cc-pg-pill is-remote", "PG 17");
         if (nodeBadges.remoteDbName) {
           pgRemotePill.title = `Connected to cluster PostgreSQL 17 (${nodeBadges.remoteDbName})`;
         }
         titleRow.appendChild(pgRemotePill);
       }
       if (nodeBadges.isNodeStale) {
-        const stalePill = el(doc, "span", "cc-stale-pill", "Stale");
+        const stalePill = el(doc, "span", "cc-stale-pill", "Env stale");
         stalePill.title = "Staged slot environment updates pending apply";
         titleRow.appendChild(stalePill);
       }
       const nodeCodeRelStatus = role !== "db" ? tagReleaseStatus[effectiveSlot] || null : null;
       const nodeCodeState = role !== "db" ? tagCodeState[effectiveSlot] || null : null;
-      if (nodeCodeRelStatus) {
+      const showNodeCodePill =
+        nodeCodeRelStatus &&
+        nodeCodeRelStatus.status !== "Live" &&
+        nodeCodeRelStatus.status !== "Synced";
+      if (showNodeCodePill) {
         const codePill = createCodeSyncPill(doc, nodeCodeRelStatus, nodeCodeState);
         if (codePill) {
           titleRow.appendChild(codePill);
@@ -2416,7 +2419,9 @@ export function createClusterConsole({
       const poolTop = el(doc, "div", "cc-flow-pool-top");
       const poolTitleGroup = el(doc, "div", "cc-flow-pool-title-group");
       poolTitleGroup.appendChild(el(doc, "span", "cc-flow-pool-name", lane.title));
-      if (laneRelStatus) {
+      const showLaneSyncPill =
+        laneRelStatus && !(lane.isAccepting && laneRelStatus.status === "Live");
+      if (showLaneSyncPill) {
         const syncPill = createCodeSyncPill(doc, laneRelStatus, laneCodeState);
         if (syncPill) poolTitleGroup.appendChild(syncPill);
       }
@@ -2425,6 +2430,10 @@ export function createClusterConsole({
         "span",
         `cc-flow-status${lane.isAccepting ? " is-accepting" : lane.standbyReady ? " is-ready" : ""}`
       );
+      if (!showLaneSyncPill && laneRelStatus) {
+        const liveTip = formatCodeSyncTooltip(laneCodeState, laneRelStatus);
+        if (liveTip) badge.title = liveTip;
+      }
       if (lane.isAccepting) {
         const dot = el(doc, "span", "cc-traffic-dot");
         dot.setAttribute("aria-hidden", "true");
@@ -3059,7 +3068,7 @@ export function createClusterConsole({
         !isController || trafficWebNodes.length === 0 || inFlightActions.has("router-pin");
 
       routerReadonlyNote.textContent = isController
-        ? "Signed ML-DSA-87 routing policy"
+        ? "Signed routing policy"
         : "Read-only member view (managed by Control Plane)";
     }
 
@@ -3169,9 +3178,9 @@ export function createClusterJoinDialog({
 
   const header = el(doc, "div", "ai-modal-header");
   const titleWrap = el(doc, "div");
-  const title = el(doc, "h3", "", "Joining Post-Quantum Cluster");
+  const title = el(doc, "h3", "", "Joining Cluster");
   title.id = "cluster-join-title";
-  const sub = el(doc, "p", "ai-modal-sub", "Verifying MLKEM1024-P384 and ML-DSA-87 handshake");
+  const sub = el(doc, "p", "ai-modal-sub", "Verifying encrypted handshake");
   titleWrap.appendChild(title);
   titleWrap.appendChild(sub);
   const btnClose = el(doc, "button", "icon-btn sm ai-modal-close", "×");
@@ -3191,7 +3200,7 @@ export function createClusterJoinDialog({
   metaRow.appendChild(varPill);
   card.appendChild(metaRow);
 
-  const statusLine = el(doc, "div", "cc-join-status", "Preparing local ML-DSA-87 keypair...");
+  const statusLine = el(doc, "div", "cc-join-status", "Preparing node keypair...");
   card.appendChild(statusLine);
 
   const sasWrap = el(doc, "div", "cc-join-sas-wrap hidden");
@@ -3233,7 +3242,7 @@ export function createClusterJoinDialog({
     errorBox.classList.add("hidden");
     errorBox.textContent = "";
     btnOpenConsole.classList.add("hidden");
-    statusLine.textContent = "Generating local ML-DSA-87 node identity...";
+    statusLine.textContent = "Generating node identity...";
     modalEl.classList.remove("hidden");
   }
 

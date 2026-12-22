@@ -8903,10 +8903,11 @@ await runTest("20.M6 Console Option A rendering: Sync from <liveTag> only on Sta
   assert.equal(findAll(greenPool, (n) => n.classList?.contains("cc-sync-from-btn")).length, 1, "Stale standby pool must render Sync from button");
 
   const bluePill = findAll(bluePool, (n) => n.classList?.contains("cc-sync-pill"))[0];
+  const blueFlowStatus = findAll(bluePool, (n) => n.classList?.contains("cc-flow-status"))[0];
   const greenPill = findAll(greenPool, (n) => n.classList?.contains("cc-sync-pill"))[0];
-  assert.ok(bluePill?.classList.contains("is-live") && bluePill.textContent === "Live");
+  assert.equal(bluePill, undefined, "Accepting Live pool must not render a duplicate Live code-sync pill");
+  assert.equal(blueFlowStatus?.title, "rev 14 (a1b2c3d4)", "Live pool status badge should carry code revision tooltip");
   assert.ok(greenPill?.classList.contains("is-stale") && greenPill.textContent === "Stale");
-  assert.equal(bluePill.title, "rev 14 (a1b2c3d4)");
   assert.equal(greenPill.title, "rev 9 (f0e1d2c3) from blue");
   assert.equal(/[—–·：:]/.test(greenPill.title), false, "Tooltip must contain zero banned punctuation");
 
