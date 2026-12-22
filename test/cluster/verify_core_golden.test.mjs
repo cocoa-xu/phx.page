@@ -64,8 +64,7 @@ test("verify_core golden parity across browser cluster_crypto.js and worker clus
   assert.equal(browserCrypto.verifyRevocationList(rev, { expectedClusterId: root.clusterId, expectedRootPubHash: root.rootPubHash }).ok, true);
   assert.equal(workerVerify.verifyRevocationList(rev, { expectedClusterId: root.clusterId }).ok, true);
 
-  // 3. Wave 2 mechanical extraction preserves pre-reconciliation per-site defaults (before Wave 2B)
-  // 3a. verifyRevocationList expectedRootPubHash checked by browser, ignored by worker default
+  // 3a. verifyRevocationList expectedRootPubHash enforced identically by browser and worker
   const wrongHash = "0".repeat(128);
   assert.equal(
     browserCrypto.verifyRevocationList(rev, { expectedClusterId: root.clusterId, expectedRootPubHash: wrongHash }).ok,
@@ -73,7 +72,7 @@ test("verify_core golden parity across browser cluster_crypto.js and worker clus
   );
   assert.equal(
     workerVerify.verifyRevocationList(rev, { expectedClusterId: root.clusterId, expectedRootPubHash: wrongHash }).ok,
-    true
+    false
   );
 
   // 3b. verifyRoutingPolicy nodeSlots: null rejected by browser, accepted by worker default (if validly signed)

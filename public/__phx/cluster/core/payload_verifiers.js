@@ -52,7 +52,6 @@ import {
 
 export function createPayloadVerifiers({ ml_dsa87, sha512, derivers, defaults = {} }) {
   const { deriveClusterId, deriveNodeId } = derivers;
-  const defaultEnforceRevocationRootPubHash = defaults.enforceRevocationRootPubHash !== false;
   const defaultAllowNullNodeSlots = Boolean(defaults.allowNullNodeSlots);
 
   function mlDsaVerifySafe(sigBytes, msgBytes, pubBytes) {
@@ -254,7 +253,6 @@ export function createPayloadVerifiers({ ml_dsa87, sha512, derivers, defaults = 
       expectedRootPubHash = null,
       currentEpoch = 0,
       requireStrictlyNewer = false,
-      enforceRootPubHash = defaultEnforceRevocationRootPubHash,
     } = {}
   ) {
     if (!isPlainObject(revList) || !isPlainObject(revList.payload) || typeof revList.sigB64 !== "string") {
@@ -307,10 +305,8 @@ export function createPayloadVerifiers({ ml_dsa87, sha512, derivers, defaults = 
     if (deriveClusterId(rootPubKey) !== expectedClusterId) {
       return { ok: false, error: "Revocation list root public key does not derive expectedClusterId" };
     }
-    if (enforceRootPubHash) {
-      const pinCheck = verifyRootPubHash(rootPubKey, expectedRootPubHash, "Revocation list");
-      if (!pinCheck.ok) return pinCheck;
-    }
+    const pinCheck = verifyRootPubHash(rootPubKey, expectedRootPubHash, "Revocation list");
+    if (!pinCheck.ok) return pinCheck;
 
     let signingInput;
     try {
