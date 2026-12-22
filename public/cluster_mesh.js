@@ -1325,9 +1325,10 @@ export function createClusterMesh({
     const prev = portOpQueues.get(port) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     portOpQueues.set(port, next);
-    next.finally(() => {
+    const cleanup = () => {
       if (portOpQueues.get(port) === next) portOpQueues.delete(port);
-    });
+    };
+    next.then(cleanup, cleanup);
     return next;
   }
 
@@ -1335,10 +1336,23 @@ export function createClusterMesh({
     const prev = peerBeamOpQueues.get(peerNodeId) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     peerBeamOpQueues.set(peerNodeId, next);
-    next.finally(() => {
+    const cleanup = () => {
       if (peerBeamOpQueues.get(peerNodeId) === next) peerBeamOpQueues.delete(peerNodeId);
-    });
+    };
+    next.then(cleanup, cleanup);
     return next;
+  }
+
+  function isBeamBootstrapStaleError(textOrErr) {
+    const msg = String(textOrErr?.message || textOrErr || "");
+    return (
+      msg.includes("PhxPage.ClusterMesh") ||
+      msg.includes("UndefinedFunctionError") ||
+      msg.includes("is not available") ||
+      msg.includes("HTTP 502") ||
+      msg.includes("HTTP 503") ||
+      msg.includes(":terminating")
+    );
   }
 
   function getRtcCtor() {
@@ -2018,11 +2032,24 @@ export function createClusterMesh({
       const safePeerRole = VALID_MESH_ROLES.has(rawPeerRole) ? rawPeerRole : "web";
       await enqueuePeerBeamOp(peer.nodeId, async () => {
         if (peer.closed || peers.get(peer.nodeId) !== peer) return;
-        const prepRes = await runElixir(
-          `PhxPage.ClusterMesh.prepare_peer("${peerShort}", ${relayPort}, "${pairCookie}", "${safePeerRole}")`
-        );
+        let prepRes;
+        try {
+          prepRes = await runElixir(
+            `PhxPage.ClusterMesh.prepare_peer("${peerShort}", ${relayPort}, "${pairCookie}", "${safePeerRole}")`
+          );
+        } catch (err) {
+          if (isBeamBootstrapStaleError(err)) {
+            beamBootstrapped = false;
+            beamNodeName = "";
+          }
+          throw err;
+        }
         const prepTxt = extractEvalText(prepRes);
         if (prepTxt.includes("** (")) {
+          if (isBeamBootstrapStaleError(prepTxt)) {
+            beamBootstrapped = false;
+            beamNodeName = "";
+          }
           throw new Error(prepTxt.slice(0, 240));
         }
       });

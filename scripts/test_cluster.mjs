@@ -10747,5 +10747,23 @@ await runTest("20.R6 Regression: emptying a standby pool clears ghost tagCodeSta
   }
 });
 
+await runTest("20.R7 Regression: cluster_mesh enqueuePeerBeamOp never emits unhandledRejection and recovers from stale beamBootstrapped", () => {
+  const src = fs.readFileSync(path.join(ROOT, "public/cluster_mesh.js"), "utf8");
+  assert.equal(
+    /portOpQueues\.set\([\s\S]{0,120}\n\s*next\.finally\(/.test(src),
+    false,
+    "enqueuePortOp must use next.then(cleanup, cleanup) instead of unattached next.finally()"
+  );
+  assert.equal(
+    /peerBeamOpQueues\.set\([\s\S]{0,120}\n\s*next\.finally\(/.test(src),
+    false,
+    "enqueuePeerBeamOp must use next.then(cleanup, cleanup) instead of unattached next.finally()"
+  );
+  assert.ok(
+    src.includes("isBeamBootstrapStaleError") && src.includes("beamBootstrapped = false;"),
+    "prepareLocalBeamForPeer must reset beamBootstrapped when Phoenix restarts during cold boot"
+  );
+});
+
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);
 if (failed > 0) process.exit(1);
