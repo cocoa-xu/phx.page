@@ -11,6 +11,12 @@
   const _strSlice = _uncurry(String.prototype.slice);
   const _strTrim = _uncurry(String.prototype.trim);
   const _strToLowerCase = _uncurry(String.prototype.toLowerCase);
+  const _strSplit = _uncurry(String.prototype.split);
+  const _strStartsWith = _uncurry(String.prototype.startsWith);
+  const _arrJoin = _uncurry(Array.prototype.join);
+  const _setHas = _uncurry(Set.prototype.has);
+  const _reExec = _uncurry(RegExp.prototype.exec);
+  const _decodeURIComponent = decodeURIComponent;
   const _objCreate = Object.create;
   const _objKeys = Object.keys;
   const _objDefineProperty = Object.defineProperty;
@@ -568,6 +574,7 @@
       "/preview_nav.js",
     ]);
     const BLOCKED_FORM_PREFIXES = [
+      "/__phx",
       "/__vm",
       "/__signal",
       "/__pkg",
@@ -582,36 +589,49 @@
     const CTRL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
     const matchesBlockedFormPathNormalized = (rawPath) => {
-      const collapsed = String(rawPath || "")
-        .replace(/\\/g, "/")
-        .replace(/\/+/g, "/")
-        .toLowerCase();
-      const segs = collapsed
-        .split("/")
-        .filter(Boolean)
-        .map((seg) => seg.split(";")[0]);
-      const cleanPath = segs.length > 0 ? `/${segs.join("/")}` : "/";
-      if (BLOCKED_FORM_EXACT_PATHS.has(cleanPath)) return true;
-      if (SHARE_ROOM_PATH_RE.test(cleanPath) || SHARE_CLUSTER_PATH_RE.test(cleanPath)) return true;
-      for (const prefix of BLOCKED_FORM_PREFIXES) {
-        if (cleanPath === prefix || cleanPath.startsWith(`${prefix}/`)) return true;
+      const lowered = _strToLowerCase(_String(rawPath || ""));
+      const withSlashes = _arrJoin(_strSplit(lowered, "\\"), "/");
+      const rawSegs = _strSplit(withSlashes, "/");
+      const segs = [];
+      for (let i = 0; i < rawSegs.length; i++) {
+        const part = rawSegs[i];
+        if (!part) continue;
+        const semiIdx = _strIndexOf(part, ";");
+        segs[segs.length] = semiIdx >= 0 ? _strSlice(part, 0, semiIdx) : part;
       }
-      for (const seg of segs) {
+      const cleanPath = segs.length > 0 ? `/${_arrJoin(segs, "/")}` : "/";
+      if (_setHas(BLOCKED_FORM_EXACT_PATHS, cleanPath)) return true;
+      if (
+        _reExec(SHARE_ROOM_PATH_RE, cleanPath) !== null ||
+        _reExec(SHARE_CLUSTER_PATH_RE, cleanPath) !== null
+      ) {
+        return true;
+      }
+      for (let i = 0; i < BLOCKED_FORM_PREFIXES.length; i++) {
+        const prefix = BLOCKED_FORM_PREFIXES[i];
+        if (cleanPath === prefix || _strStartsWith(cleanPath, `${prefix}/`)) return true;
+      }
+      for (let i = 0; i < segs.length; i++) {
+        const seg = segs[i];
         if (seg === "." || seg === ".." || seg === "tidewave") return true;
       }
       return false;
     };
 
     const isBlockedFormActionPath = (pathname) => {
-      const raw = String(pathname || "").split("?")[0].split("#")[0];
-      if (!raw.startsWith("/") || raw.startsWith("//")) return true;
+      const fullStr = _String(pathname || "");
+      const qIdx = _strIndexOf(fullStr, "?");
+      const noQuery = qIdx >= 0 ? _strSlice(fullStr, 0, qIdx) : fullStr;
+      const hIdx = _strIndexOf(noQuery, "#");
+      const raw = hIdx >= 0 ? _strSlice(noQuery, 0, hIdx) : noQuery;
+      if (!_strStartsWith(raw, "/") || _strStartsWith(raw, "//")) return true;
       if (matchesBlockedFormPathNormalized(raw)) return true;
       let current = raw;
       let converged = false;
       for (let pass = 0; pass < 4; pass++) {
         let next;
         try {
-          next = decodeURIComponent(current);
+          next = _decodeURIComponent(current);
         } catch {
           return true;
         }
@@ -624,7 +644,7 @@
       }
       if (!converged) {
         try {
-          if (decodeURIComponent(current) !== current) return true;
+          if (_decodeURIComponent(current) !== current) return true;
         } catch {
           return true;
         }
@@ -750,41 +770,43 @@
         if (hasFormAttr(form, "phx-submit") && !hasFormAttr(form, "phx-trigger-action")) return;
 
         const submitter = ev.submitter || null;
-        const rawMethod = (
-          (submitter ? getFormAttr(submitter, "formmethod") : null) ||
-          getFormAttr(form, "method") ||
-          "get"
-        )
-          .trim()
-          .toLowerCase();
+        const rawMethod = _strToLowerCase(
+          _strTrim(
+            _String(
+              (submitter ? getFormAttr(submitter, "formmethod") : null) ||
+                getFormAttr(form, "method") ||
+                "get"
+            )
+          )
+        );
         if (rawMethod === "dialog") return;
 
         const submitterTarget = submitter
-          ? String(getFormAttr(submitter, "formtarget") || "").trim()
+          ? _strTrim(_String(getFormAttr(submitter, "formtarget") || ""))
           : "";
-        const formTarget = String(getFormAttr(form, "target") || "").trim();
+        const formTarget = _strTrim(_String(getFormAttr(form, "target") || ""));
         let rawTarget = submitterTarget || formTarget;
         if (!rawTarget) {
           const baseEl =
             nativeDocQuerySelector &&
             typeof Document !== "undefined" &&
             document instanceof Document
-              ? nativeDocQuerySelector.call(document, "base[target]")
+              ? _call(nativeDocQuerySelector, document, "base[target]")
               : typeof document.querySelector === "function"
                 ? document.querySelector("base[target]")
                 : null;
-          rawTarget = String(getFormAttr(baseEl, "target") || "").trim();
+          rawTarget = _strTrim(_String(getFormAttr(baseEl, "target") || ""));
         }
-        rawTarget = rawTarget.toLowerCase();
+        rawTarget = _strToLowerCase(rawTarget);
         if (rawTarget && rawTarget !== "_self") return;
 
         const useSubmitterAction = Boolean(submitter && hasFormAttr(submitter, "formaction"));
         const rawAction = useSubmitterAction
           ? getFormAttr(submitter, "formaction")
           : getFormAttr(form, "action");
-        if (rawAction !== null && CTRL_CHAR_RE.test(String(rawAction))) return;
+        if (rawAction !== null && _reExec(CTRL_CHAR_RE, _String(rawAction)) !== null) return;
 
-        const trimmedAction = rawAction === null ? "" : String(rawAction).trim();
+        const trimmedAction = rawAction === null ? "" : _strTrim(_String(rawAction));
         let resolved;
         try {
           if (!trimmedAction) {
@@ -803,29 +825,35 @@
         if (resolved.protocol !== "http:" && resolved.protocol !== "https:") return;
         if (resolved.origin !== window.location.origin) return;
         if (resolved.username || resolved.password) return;
-        if (!resolved.pathname.startsWith("/") || resolved.pathname.startsWith("//")) return;
+        const resolvedPath = _String(resolved.pathname || "");
+        if (!_strStartsWith(resolvedPath, "/") || _strStartsWith(resolvedPath, "//")) return;
         if (resolved.searchParams.has("__dbg")) return;
         const existingVmParams = resolved.searchParams.getAll("__vm");
         if (existingVmParams.length > 0) {
-          const inheritedOwnVm4000ForGet =
-            rawMethod !== "post" &&
-            !trimmedAction &&
-            existingVmParams.every((v) => v === "4000");
+          let allVm4000 = true;
+          for (let i = 0; i < existingVmParams.length; i++) {
+            if (existingVmParams[i] !== "4000") {
+              allVm4000 = false;
+              break;
+            }
+          }
+          const inheritedOwnVm4000ForGet = rawMethod !== "post" && !trimmedAction && allVm4000;
           if (!inheritedOwnVm4000ForGet) return;
         }
-        if (isBlockedFormActionPath(resolved.pathname)) return;
+        if (isBlockedFormActionPath(resolvedPath)) return;
 
         const rawHostToken = getHostToken();
         const safeHostToken =
-          typeof rawHostToken === "string" && SAFE_TOKEN_RE.test(rawHostToken)
+          typeof rawHostToken === "string" && _reExec(SAFE_TOKEN_RE, rawHostToken) !== null
             ? rawHostToken
             : null;
         const existingHostParams = resolved.searchParams.getAll("__host");
-        if (
-          existingHostParams.length > 0 &&
-          (!safeHostToken || existingHostParams.some((v) => v !== safeHostToken))
-        ) {
-          return;
+        if (existingHostParams.length > 0) {
+          let allMatchHost = Boolean(safeHostToken);
+          for (let i = 0; i < existingHostParams.length && allMatchHost; i++) {
+            if (existingHostParams[i] !== safeHostToken) allMatchHost = false;
+          }
+          if (!allMatchHost) return;
         }
 
         if (rawMethod === "post") {
@@ -833,7 +861,9 @@
           if (safeHostToken) {
             resolved.searchParams.set("__host", safeHostToken);
           }
-          const safePathname = "/" + resolved.pathname.replace(/^\/+/, "");
+          let slashEnd = 0;
+          while (slashEnd < resolvedPath.length && resolvedPath[slashEnd] === "/") slashEnd++;
+          const safePathname = "/" + _strSlice(resolvedPath, slashEnd);
           const taggedUrl = resolved.origin + safePathname + resolved.search + resolved.hash;
           const targetEl = useSubmitterAction ? submitter : form;
           const attrName = useSubmitterAction ? "formaction" : "action";

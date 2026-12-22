@@ -1320,6 +1320,7 @@ function matchesStaticShellNormalized(rawPathname) {
     pathname === "/pkg_proxy.js" ||
     pathname === "/db_viewer.js" ||
     pathname === "/preview_nav.js" ||
+    pathname.startsWith("/__phx/") ||
     pathname.startsWith("/unkernel/") ||
     pathname.startsWith("/vendor/") ||
     pathname.startsWith("/dist/") ||

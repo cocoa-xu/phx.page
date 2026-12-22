@@ -5278,8 +5278,8 @@ await test("Subagent A: SW multi-host fail-closed, port 4007 isolation, /tidewav
   const liveWrangler = fs.readFileSync(path.join(ROOT, "infra", "site", "wrangler.live-staging.jsonc"), "utf8");
   assert.ok(liveWrangler.includes('"/share.html"'), "wrangler.live-staging.jsonc must include /share.html in run_worker_first");
 
-  const buildDist = fs.readFileSync(path.join(ROOT, "infra", "site", "build_staging_dist.mjs"), "utf8");
-  assert.ok(buildDist.includes("X-Frame-Options: SAMEORIGIN") && buildDist.includes("frame-ancestors 'self'"), "staging headers must include SAMEORIGIN + frame-ancestors 'self'");
+  const buildDist = fs.readFileSync(path.join(ROOT, "infra", "site", "build_dist.mjs"), "utf8");
+  assert.ok(buildDist.includes("X-Frame-Options: SAMEORIGIN") && buildDist.includes("frame-ancestors 'self'"), "site headers must include SAMEORIGIN + frame-ancestors 'self'");
 
   const imgWorker = fs.readFileSync(path.join(ROOT, "infra", "images-worker", "src", "index.js"), "utf8");
   assert.ok(imgWorker.includes('"X-Content-Type-Options": "nosniff"'), "images-worker must send nosniff");
@@ -9562,7 +9562,7 @@ await test("21.1 OG image PNG 1200x630 integrity, OpenGraph meta tags, sw.js all
   const ideHtml = fs.readFileSync(path.join(ROOT, "public/ide.html"), "utf8");
   const shareHtml = fs.readFileSync(path.join(ROOT, "public/share.html"), "utf8");
   const swSrc = fs.readFileSync(path.join(ROOT, "public/sw.js"), "utf8");
-  const buildDistSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_staging_dist.mjs"), "utf8");
+  const buildDistSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_dist.mjs"), "utf8");
 
   assert.ok(ideHtml.includes('property="og:image" content="https://phx.page/og-image.png"'));
   assert.ok(ideHtml.includes('name="twitter:card" content="summary_large_image"'));
@@ -9922,10 +9922,11 @@ await test("21.5 Helium & Neon security/correctness hardening regressions (snap 
   }
 
   // 5. Cloudflare _headers CORP detach & upload_staging_r2.sh PG snapshot entries
-  const stagingBuildSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_staging_dist.mjs"), "utf8");
+  const buildDistSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_dist.mjs"), "utf8");
   assert.ok(
-    stagingBuildSrc.includes("! Cross-Origin-Resource-Policy\n  Cross-Origin-Resource-Policy: cross-origin"),
-    "STAGING_HEADERS must detach CORP before overriding /og-image.png to cross-origin"
+    buildDistSrc.includes("! Cross-Origin-Resource-Policy") &&
+      buildDistSrc.includes("Cross-Origin-Resource-Policy: cross-origin"),
+    "build_dist.mjs must detach CORP before overriding /og-image.png to cross-origin"
   );
   const uploadSh = fs.readFileSync(path.join(ROOT, "infra/images-worker/upload_staging_r2.sh"), "utf8");
   assert.ok(
@@ -16757,18 +16758,17 @@ await test("26.2 Wildcard phx.direct subdomain hardening, ws_shim host-only cook
   assert.deepEqual(JSON.parse(JSON.stringify(writtenStoreCalls)), [{ name: "sid", value: "abc", path: "/" }]);
 
   // 2. Prod build script and configs wire phx.direct while staging stays path-based
-  const buildProdSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_prod_dist.mjs"), "utf8");
-  const buildStagingSrc = fs.readFileSync(path.join(ROOT, "infra/site/build_staging_dist.mjs"), "utf8");
+  const { ENVIRONMENTS, renderSiteRuntimeConfig, renderShareRuntimeConfig } = await import(
+    pathToFileURL(path.join(ROOT, "infra/site/build_dist.mjs")).href
+  );
   const liveProdWrangler = fs.readFileSync(path.join(ROOT, "infra/site/wrangler.live-prod.jsonc"), "utf8");
   const signalProdWrangler = fs.readFileSync(path.join(ROOT, "infra/signal-worker/wrangler.prod.jsonc"), "utf8");
 
-  assert.ok(buildProdSrc.includes('const PROD_CLUSTER_SHARE_BASE_HOST = "phx.direct";'));
-  assert.equal(
-    (buildProdSrc.match(/clusterShareBaseHost:\s*\$\{JSON\.stringify\(PROD_CLUSTER_SHARE_BASE_HOST\)\}/g) || []).length,
-    2,
-    "build_prod_dist.mjs must emit clusterShareBaseHost in both .dist-prod and .dist-live-prod runtime_config.js"
-  );
-  assert.equal(buildStagingSrc.includes("clusterShareBaseHost"), false, "build_staging_dist.mjs must stay unchanged");
+  assert.equal(ENVIRONMENTS.prod.clusterShareBaseHost, "phx.direct");
+  assert.ok(renderSiteRuntimeConfig(ENVIRONMENTS.prod).includes('clusterShareBaseHost: "phx.direct"'));
+  assert.ok(renderShareRuntimeConfig(ENVIRONMENTS.prod).includes('clusterShareBaseHost: "phx.direct"'));
+  assert.equal(renderSiteRuntimeConfig(ENVIRONMENTS.staging).includes("clusterShareBaseHost"), false);
+  assert.equal(renderShareRuntimeConfig(ENVIRONMENTS.staging).includes("clusterShareBaseHost"), false);
   assert.ok(liveProdWrangler.includes('"CLUSTER_SUBDOMAIN_BASE_HOST": "phx.direct"'));
   assert.ok(liveProdWrangler.includes('"pattern": "phx.direct/*"'));
   assert.ok(liveProdWrangler.includes('"pattern": "*.phx.direct/*"'));
@@ -16780,7 +16780,8 @@ await test("26.2 Wildcard phx.direct subdomain hardening, ws_shim host-only cook
   for (const rel of [
     "infra/signal-worker/src/protocol.js",
     "infra/site/share-worker.js",
-    "infra/site/build_prod_dist.mjs",
+    "infra/site/build_dist.mjs",
+    "infra/site/module_graph.mjs",
     "public/cluster_crypto.js",
     "public/cluster_manager.js",
     "public/share_viewer.js",
@@ -17107,11 +17108,13 @@ await test("26.3 abuse_ctl.mjs validation, safe env loading, KV and revoke orche
   // 5. Parity for /privacy, /abuse, /robots.txt, and /.well-known/security.txt across sw.js, ws_shim.js, preview_nav.js
   const swSrc = fs.readFileSync(path.join(ROOT, "public", "sw.js"), "utf8");
   const shimSrc = fs.readFileSync(path.join(ROOT, "public", "ws_shim.js"), "utf8");
-  const navSrc = fs.readFileSync(path.join(ROOT, "public", "preview_nav.js"), "utf8");
+  const { STATIC_SHELL_EXACT_PATHS: previewShellPaths } = await import(
+    pathToFileURL(path.join(ROOT, "public", "preview_nav.js")).href
+  );
   for (const p of ["/privacy", "/abuse", "/robots.txt", "/.well-known/security.txt"]) {
     assert.ok(swSrc.includes(`pathname === "${p}"`), `sw.js missing static shell path ${p}`);
     assert.ok(shimSrc.includes(`"${p}"`), `ws_shim.js missing blocked form path ${p}`);
-    assert.ok(navSrc.includes(`"${p}"`), `preview_nav.js missing static shell path ${p}`);
+    assert.ok(previewShellPaths.includes(p), `preview_nav.js missing static shell path ${p}`);
   }
 
   // 6. Wrangler run_worker_first and .gitignore checks

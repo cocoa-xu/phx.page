@@ -4,6 +4,15 @@
 // while keeping full http://localhost:4000/<path> display and copy support.
 // ============================================================================
 
+import {
+  STATIC_SHELL_EXACT_PATHS,
+  INTERNAL_ROUTE_PREFIXES,
+  SHARE_ROOM_PATH_RE,
+  SHARE_CLUSTER_PATH_RE,
+} from "./__phx/shared/static_shell_manifest.js";
+
+export { STATIC_SHELL_EXACT_PATHS };
+
 export const PREVIEW_LOCAL_ORIGIN = "http://localhost:4000";
 
 const CONTROL_OR_BACKSLASH_RE = /[\x00-\x1f\x7f\\]/;
@@ -11,74 +20,8 @@ const ALLOWED_LOCAL_PREFIX_RE = /^(?:http:\/\/)?(?:localhost|127\.0\.0\.1):4000(
 const ANY_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const HOST_PORT_RE = /^[a-zA-Z0-9.-]+:\d+(?=$|[/?#])/;
 
-// Exact parity with sw.js isStaticShellPath so no IDE shell asset can ever
-// load inside #preview-frame or leak ?__host= over the network.
-export const STATIC_SHELL_EXACT_PATHS = Object.freeze([
-  "/ide.html",
-  "/index.html",
-  "/favicon.svg",
-  "/og-image.png",
-  "/app.js",
-  "/app.css",
-  "/bridge.js",
-  "/browser_fs.js",
-  "/annotator.js",
-  "/agent.js",
-  "/ui_dropdown.js",
-  "/dock_layout.js",
-  "/editor_workbench.js",
-  "/tm_highlight.js",
-  "/live_debugger_bridge.js",
-  "/ld_bridge.js",
-  "/expert_lsp.js",
-  "/cdp_client.js",
-  "/export_import.js",
-  "/llm_bridge.js",
-  "/opfs_snap_cache.js",
-  "/zstd_worker.js",
-  "/ws_shim.js",
-  "/sw.js",
-  "/share",
-  "/share.html",
-  "/terms",
-  "/terms.html",
-  "/privacy",
-  "/abuse",
-  "/robots.txt",
-  "/.well-known/security.txt",
-  "/share_viewer.js",
-  "/p2p_protocol.js",
-  "/p2p_host.js",
-  "/qr_svg.js",
-  "/runtime_config.js",
-  "/terminal_panel.js",
-  "/hex_picker.js",
-  "/workspace_db.js",
-  "/pkg_proxy.js",
-  "/db_viewer.js",
-  "/preview_nav.js",
-  "/cluster_crypto.js",
-  "/cluster_store.js",
-  "/cluster_manager.js",
-  "/cluster_mesh.js",
-  "/cluster_code_sync.js",
-  "/cluster_console.js",
-  "/env_panel.js",
-  "/vendor/pqc_core.min.mjs",
-]);
-
 const INTERNAL_IDE_EXACT_PATHS = new Set(STATIC_SHELL_EXACT_PATHS);
-
-const INTERNAL_IDE_PREFIXES = [
-  "/__vm",
-  "/__signal",
-  "/__pkg",
-  "/__git",
-  "/unkernel",
-  "/vendor",
-  "/dist",
-  "/distros",
-];
+const INTERNAL_IDE_PREFIXES = INTERNAL_ROUTE_PREFIXES;
 
 const INTERNAL_QUERY_KEYS = ["__vm", "__host", "__dbg", "_t"];
 
@@ -93,6 +36,7 @@ function matchesBlockedNormalizedPath(rawPath) {
     .map((seg) => seg.split(";")[0]);
   const cleanPath = segs.length > 0 ? `/${segs.join("/")}` : "/";
   if (INTERNAL_IDE_EXACT_PATHS.has(cleanPath)) return true;
+  if (SHARE_ROOM_PATH_RE.test(cleanPath) || SHARE_CLUSTER_PATH_RE.test(cleanPath)) return true;
   for (const prefix of INTERNAL_IDE_PREFIXES) {
     if (cleanPath === prefix || cleanPath.startsWith(`${prefix}/`)) return true;
   }

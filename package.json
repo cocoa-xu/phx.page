@@ -14,12 +14,12 @@
   },
   "scripts": {
     "dev": "node scripts/dev_server.mjs",
-    "test": "node scripts/test_workstation_modules.mjs && node scripts/test_db_viewer.mjs && node scripts/test_cluster.mjs && node --test infra/signal-worker/test/signal_worker.test.mjs infra/images-worker/test/images_worker.test.mjs infra/site/test/share_worker.test.mjs infra/site/test/dns_hardening.test.mjs",
+    "test": "node --test 'test/**/*.test.mjs' && node scripts/test_workstation_modules.mjs && node scripts/test_db_viewer.mjs && node scripts/test_cluster.mjs && node --test infra/signal-worker/test/signal_worker.test.mjs infra/images-worker/test/images_worker.test.mjs infra/site/test/share_worker.test.mjs infra/site/test/dns_hardening.test.mjs",
     "test:cluster": "node scripts/test_cluster.mjs",
     "build:editor": "node scripts/build_editor_vendor.mjs",
     "build:pqc": "node scripts/build_pqc_vendor.mjs",
-    "build:staging": "node infra/site/build_staging_dist.mjs",
-    "build:prod": "node infra/site/build_prod_dist.mjs"
+    "build:staging": "node infra/site/build_dist.mjs --env staging",
+    "build:prod": "node infra/site/build_dist.mjs --env prod"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.4",

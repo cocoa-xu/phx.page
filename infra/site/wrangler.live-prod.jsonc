@@ -1,6 +1,6 @@
 {
   // phx.page production cross-origin Live Share and wildcard cluster viewer
-  // Built into ./.dist-live-prod via `node build_prod_dist.mjs`
+  // Built into ./.dist-live-prod via `node build_dist.mjs --env prod`
   "name": "phx-page-live",
   "main": "share-worker.js",
   "compatibility_date": "2026-12-01",

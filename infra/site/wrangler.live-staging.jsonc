@@ -1,6 +1,6 @@
 {
   // phx.page staging cross-origin Live Share viewer (live-staging.phx.page; prod: live.phx.page)
-  // Ultra-lightweight viewer bundle built into ./.dist-live-staging via `node build_staging_dist.mjs`
+  // Ultra-lightweight viewer bundle built into ./.dist-live-staging via `node build_dist.mjs --env staging`
   // html_handling: "none" prevents automatic .html -> extensionless redirects on /share.html
   // while share-worker.js serves /s/<roomId> and / directly from env.ASSETS with 200 OK.
   "name": "phx-page-live-staging",

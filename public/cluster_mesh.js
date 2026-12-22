@@ -2042,7 +2042,7 @@ export function createClusterMesh({
         } catch (err) {
           if (isBeamBootstrapStaleError(err)) {
             beamBootstrapped = false;
-            beamNodeName = "";
+            localErlNode = "";
           }
           throw err;
         }
@@ -2050,7 +2050,7 @@ export function createClusterMesh({
         if (prepTxt.includes("** (")) {
           if (isBeamBootstrapStaleError(prepTxt)) {
             beamBootstrapped = false;
-            beamNodeName = "";
+            localErlNode = "";
           }
           throw new Error(prepTxt.slice(0, 240));
         }

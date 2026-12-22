@@ -44,7 +44,7 @@ Upload to R2 (`phx-page-images/staging/...`):
 ## 3. Build the Two Staging Static Bundles
 
 ```bash
-node ./infra/site/build_staging_dist.mjs
+node ./infra/site/build_dist.mjs --env staging
 ```
 
 This generates two gitignored folders:
@@ -101,7 +101,8 @@ node --check ./infra/signal-worker/src/index.js
 node --check ./infra/signal-worker/src/protocol.js
 node --check ./infra/images-worker/src/index.js
 node --check ./infra/site/share-worker.js
-node --check ./infra/site/build_staging_dist.mjs
+node --check ./infra/site/build_dist.mjs
+node --check ./infra/site/module_graph.mjs
 
 # Unit tests
 node --test \
@@ -113,5 +114,5 @@ node --test \
 ./infra/images-worker/upload_staging_r2.sh --dry-run
 
 # Build static staging bundles
-node ./infra/site/build_staging_dist.mjs
+node ./infra/site/build_dist.mjs --env staging
 ```

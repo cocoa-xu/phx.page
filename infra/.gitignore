@@ -1,4 +1,4 @@
-# Generated static deployment bundles (rebuilt by site/build_staging_dist.mjs & site/build_prod_dist.mjs)
+# Generated static deployment bundles (rebuilt by site/build_dist.mjs)
 site/.dist-staging/
 site/.dist-live-staging/
 site/.dist-prod/
