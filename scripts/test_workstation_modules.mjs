@@ -10269,7 +10269,7 @@ await test("21.7 Live Preview local URL bar, preview history, and Google Meet-st
   assert.deepEqual(ws.sent.at(-1), {
     type: "signal",
     to: "p_alpha123",
-    payload: { type: "approval-denied" },
+    payload: { type: "approval-denied", reason: "declined" },
   });
 
   // Guest 2 joins, then host admits -> RTCPeerConnection created and offer sent
@@ -10307,7 +10307,7 @@ await test("21.7 Live Preview local URL bar, preview history, and Google Meet-st
   assert.deepEqual(ws.sent.at(-1), {
     type: "signal",
     to: "p_overflow",
-    payload: { type: "approval-denied" },
+    payload: { type: "approval-denied", reason: "capacity" },
   });
 
   // admitAllPending(expectedPeerIds) ONLY admits the snapshotted peer IDs (never newly knocking guests)
@@ -14461,7 +14461,7 @@ await test("24.14 SQL mobile editor sync, iOS kbd detection, CM6/xterm touch 16p
       const dd = createDropdown(host, {
         staticLabel: "Share",
         actionMenu: true,
-        options: [{ value: "p2p", label: "Share Live Preview (P2P)" }],
+        options: [{ value: "p2p", label: "Live Preview" }],
         onOpenChange: (isOpen) => events.push(isOpen),
       });
 
@@ -18454,6 +18454,692 @@ test("W6. Atomic guest swap script preflight, rollback, chmod +x, GNU stat, and 
   assert.ok(appSrc.includes("r.status === 502 || r.status === 503"), "app.js must treat 502/503 as server-not-ready");
   assert.ok(!agentSrc.includes("await onTurnEnd()"), "agent.js must fire-and-forget onTurnEnd without blocking turn completion");
   assert.ok(appSrc.includes("myGen !== bootGen || myTurnId !== agentTurnSeq"), "app.js onTurnEnd must guard bootGen and agentTurnSeq");
+});
+
+await test("25.1 Stage 2 workspace_db preferredClusterId round-trip, persistence reasons, and clear on template switch or external import", async () => {
+  const validCidA = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const validCidB = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
+  let activeJson = "";
+  const projJsonBySlug = new Map();
+
+  const makeMockVmExec = (opfsFlag = "1") => async (cmd) => {
+    if (cmd.includes("cat '/data/active_project.json'")) {
+      const body = activeJson ? `${activeJson}\n` : "";
+      return { code: 0, stdout: `OPFS_MOUNTED=${opfsFlag}\n${body}`, stderr: "" };
+    }
+    const perProjRead = /cat '\/data\/projects\/([a-z0-9_-]+)\/\.phx_project\.json'/.exec(cmd);
+    if (perProjRead) {
+      return { code: 0, stdout: projJsonBySlug.get(perProjRead[1]) || "", stderr: "" };
+    }
+    if (cmd.includes("/data/active_project.json") && cmd.includes("base64 -d")) {
+      const m = /'([A-Za-z0-9+/=]+)'\s*\|\s*base64 -d/.exec(cmd);
+      if (m) activeJson = Buffer.from(m[1], "base64").toString("utf8");
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    const perProjWrite = /\/data\/projects\/([a-z0-9_-]+)\/\.phx_project\.json/.exec(cmd);
+    if (perProjWrite && cmd.includes("base64 -d")) {
+      const m = /'([A-Za-z0-9+/=]+)'\s*\|\s*base64 -d/.exec(cmd);
+      if (m) projJsonBySlug.set(perProjWrite[1], Buffer.from(m[1], "base64").toString("utf8"));
+      return { code: 0, stdout: "", stderr: "" };
+    }
+    if (cmd.includes("MODE=SEEDED")) {
+      return {
+        code: 0,
+        stdout: "MODE=RESTORED\nMIX_CHANGED=0\nMIX_FILES_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n",
+        stderr: "",
+      };
+    }
+    if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+      return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // 1. Set, validate, persist to active_project.json and .phx_project.json, and hydrate after reload
+  const ctrl1 = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: makeMockVmExec("1"),
+  });
+  await ctrl1.initOpfsWorkspace();
+  assert.equal(ctrl1.getPreferredClusterId(), null);
+
+  const badRes = await ctrl1.setPreferredClusterId("not-a-cluster-id!");
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.persisted, false);
+  assert.equal(badRes.reason, "invalid_cluster_id");
+
+  const okRes = await ctrl1.setPreferredClusterId(validCidA);
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.persisted, true);
+  assert.equal(okRes.reason, null);
+  assert.equal(ctrl1.getPreferredClusterId(), validCidA);
+  assert.equal(JSON.parse(activeJson).preferredClusterId, validCidA);
+  assert.equal(JSON.parse(projJsonBySlug.get("example_task_board")).preferredClusterId, validCidA);
+  ctrl1.dispose();
+
+  // 2. Reload hydrates preferredClusterId from /data/active_project.json
+  const ctrl2 = createWorkspaceDbController({
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: makeMockVmExec("1"),
+  });
+  await ctrl2.initOpfsWorkspace();
+  assert.equal(ctrl2.getPreferredClusterId(), validCidA);
+  assert.equal(ctrl2.getActiveProject().preferredClusterId, validCidA);
+
+  // 3. Switching projects hydrates target project's own preferredClusterId
+  projJsonBySlug.set(
+    "second_proj",
+    JSON.stringify({
+      slug: "second_proj",
+      name: "Second Project",
+      template: "example-sqlite",
+      dbEngine: "sqlite",
+      dbDeleted: false,
+      preferredClusterId: validCidB,
+    })
+  );
+  await ctrl2.switchProject("second_proj", { restart: false });
+  assert.equal(ctrl2.getPreferredClusterId(), validCidB);
+  assert.equal(JSON.parse(activeJson).preferredClusterId, validCidB);
+
+  // 4. Applying a template clears preferredClusterId cleanly
+  await ctrl2.applyTemplate("blank-sqlite");
+  assert.equal(ctrl2.getPreferredClusterId(), null);
+  assert.equal(JSON.parse(activeJson).preferredClusterId, undefined);
+  ctrl2.dispose();
+
+  // 5. Unmounted OPFS returns ok true with persisted false and reason opfs_unmounted
+  const ctrlTemp = createWorkspaceDbController({
+    isDataDiskPersistent: () => false,
+    fetchImpl: async () => { throw new Error("offline"); },
+    execInVm: makeMockVmExec("0"),
+  });
+  await ctrlTemp.initOpfsWorkspace();
+  const unmountedRes = await ctrlTemp.setPreferredClusterId(validCidA);
+  assert.equal(unmountedRes.ok, true);
+  assert.equal(unmountedRes.persisted, false);
+  assert.equal(unmountedRes.reason, "opfs_unmounted");
+  assert.equal(ctrlTemp.getPreferredClusterId(), validCidA);
+  ctrlTemp.dispose();
+});
+
+await test("25.2 Stage 3 Unified Live Share toolbar/modal wiring, zero dual-host conflict, ClipboardItem pre-WS resolve, taint guard, and zero banned punctuation", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const consoleSrc = fs.readFileSync(path.join(ROOT, "public", "cluster_console.js"), "utf8");
+
+  // 1. Dual-host port-4000 conflict eliminated with zero p2pHostInstance or getP2pSuite in app.js
+  assert.equal(appSrc.includes("p2pHostInstance"), false, "app.js must not maintain separate p2pHostInstance");
+  assert.equal(appSrc.includes("getP2pSuite"), false, "app.js must not load legacy getP2pSuite");
+  assert.ok(appSrc.includes("deferBeamBootstrap: true"), "app.js must pass deferBeamBootstrap true to createClusterManager");
+  assert.ok(appSrc.includes("clusterManagerInstance.stopSharing()"), "stopP2pShare must delegate to clusterManagerInstance.stopSharing()");
+  assert.ok(appSrc.includes("clusterManagerInstance.resumeSignaling("), "app.js must call non-destructive resumeSignaling");
+  assert.ok(appSrc.includes("clusterManagerInstance.promoteClusterToPermanent("), "app.js must support in-place promoteClusterToPermanent");
+  assert.ok(appSrc.includes("clusterManagerInstance?.kickPeer("), "app.js must support per-guest kickPeer");
+
+  // 2. ClipboardItem resolved from deterministic shareUrl BEFORE connectCluster WS RTT
+  const startFnIdx = appSrc.indexOf("async function startUnifiedLiveShare(");
+  assert.ok(startFnIdx > 0, "startUnifiedLiveShare must exist");
+  const startFnEnd = appSrc.indexOf("async function quickStartP2pShareAndCopy(", startFnIdx);
+  assert.ok(startFnEnd > startFnIdx, "quickStartP2pShareAndCopy must follow startUnifiedLiveShare");
+  const startFnSlice = appSrc.slice(startFnIdx, startFnEnd);
+  const resolveIdx = startFnSlice.indexOf("resolveClipboardUrl?.(shareUrl)");
+  const connectIdx = startFnSlice.lastIndexOf("await manager.connectCluster(targetCid");
+  assert.ok(resolveIdx > 0 && connectIdx > resolveIdx, "ClipboardItem must resolve deterministic shareUrl BEFORE connectCluster WS RTT");
+
+  // 2b. Strict two-way binding (no !c.boundProjectSlug bypass), vaultProbeState known guard, DB/Worker guard, and cancelled lock cleanup
+  assert.equal(startFnSlice.includes("!c.boundProjectSlug"), false, "startUnifiedLiveShare must require strict boundProjectSlug === slug");
+  assert.ok(startFnSlice.includes("c.boundProjectSlug === slug"), "startUnifiedLiveShare must check strict c.boundProjectSlug === slug");
+  assert.ok(startFnSlice.includes('vs.vaultProbeState === "known"'), "Stale preferredClusterId clearing must guard on vaultProbeState === known");
+  assert.ok(
+    startFnSlice.includes('activeRole === "db" || activeRole === "worker"'),
+    "startUnifiedLiveShare must protect connected or connecting DB/Worker tabs"
+  );
+  assert.ok(
+    startFnSlice.includes("isCancelled: () => myCancelGen !== p2pCancelGen"),
+    "startUnifiedLiveShare must thread cancellation into acquireFirstAvailableNodeLock"
+  );
+  const openModalIdx = appSrc.indexOf("async function openP2pShareModal(");
+  const openModalSlice = appSrc.slice(openModalIdx, openModalIdx + 1800);
+  assert.ok(
+    openModalSlice.includes("!curProj.isNonWebMember"),
+    "openP2pShareModal autoStart must refuse disconnecting DB/Worker member tabs"
+  );
+
+  // 3. PG auto-advertise gated on liveNodeCount >= 2; onRealUserPersistAction skips ephemeral clusters
+  assert.match(
+    appSrc,
+    /liveNodeCount\s*>=\s*2\s*&&\s*st\.activeCluster\?\.role\s*===\s*"control"/,
+    "PG auto-advertise must be gated on liveNodeCount >= 2"
+  );
+  assert.ok(appSrc.includes("knownPermanentClusterCount"), "onRealUserPersistAction must track permanent clusters only");
+
+  // 4. External import taint guard stops share BEFORE locking vault and clears sessionStorage share IDs
+  const policyIdx = appSrc.indexOf("async function applyImportTrustPolicy(");
+  assert.ok(policyIdx > 0, "applyImportTrustPolicy must exist");
+  const policySlice = appSrc.slice(policyIdx, policyIdx + 2200);
+  assert.ok(policySlice.includes("sessionTaintedByUntrustedImport = true;"), "applyImportTrustPolicy must taint session when allowVault is false");
+  assert.ok(policySlice.includes("clearTabShareClusterIds();"), "applyImportTrustPolicy must clear tab share cluster IDs");
+  assert.ok(
+    policySlice.indexOf("await stopP2pShare({ closeModal: true });") <
+      policySlice.indexOf("await lockAndClearClusterVault();"),
+    "applyImportTrustPolicy must stop sharing BEFORE locking encrypted vault"
+  );
+  const confirmIdx = appSrc.indexOf("async function confirmUntrustedImport(");
+  const confirmSlice = appSrc.slice(confirmIdx, confirmIdx + 1200);
+  assert.ok(confirmSlice.includes("await applyImportTrustPolicy("), "confirmUntrustedImport must enforce applyImportTrustPolicy");
+  const exsIdx = appSrc.indexOf("async function importExsUrl(");
+  const exsSlice = appSrc.slice(exsIdx, exsIdx + 2400);
+  assert.ok(exsSlice.includes("sessionTaintedByUntrustedImport = true;"), "importExsUrl must taint session");
+  assert.ok(
+    exsSlice.includes("workspaceDbInstance?.setPreferredClusterId?.(null)"),
+    "importExsUrl must clear preferredClusterId on untrusted .exs import"
+  );
+  assert.ok(
+    exsSlice.indexOf("await stopP2pShare({ closeModal: true });") <
+      exsSlice.indexOf("await lockAndClearClusterVault();"),
+    "importExsUrl must stop sharing BEFORE locking encrypted vault"
+  );
+  const reproIdx = appSrc.indexOf('if (hash.startsWith("#repro="))');
+  const reproSlice = appSrc.slice(reproIdx, reproIdx + 1500);
+  assert.ok(
+    reproSlice.includes("workspaceDbInstance?.setPreferredClusterId?.(null)"),
+    "#repro= import must clear preferredClusterId on untrusted import"
+  );
+  const clearTabIdx = appSrc.indexOf("function clearTabShareClusterIds(");
+  const clearTabSlice = appSrc.slice(clearTabIdx, clearTabIdx + 2000);
+  assert.ok(
+    clearTabSlice.includes("clusterManagerInstance.deleteCluster(oldCid)"),
+    "clearTabShareClusterIds must delete stale ephemeral RAM clusters"
+  );
+
+  // 5. Template switch stops sharing and clears phx_share_cluster_id_<slug>
+  const tplIdx = appSrc.indexOf("async function applyProjectTemplate(");
+  const tplSlice = appSrc.slice(tplIdx, tplIdx + 1200);
+  assert.ok(tplSlice.includes("await stopP2pShare({ closeModal: true });"), "applyProjectTemplate must stop sharing");
+  assert.ok(tplSlice.includes("clearTabShareClusterIds("), "applyProjectTemplate must clear tab share cluster IDs");
+
+  // 6. pagehide flushes synchronous stopSharing({ sync true }) and pageshow bfcache restores Share + Cluster UI
+  assert.match(
+    appSrc,
+    /window\.addEventListener\("pagehide"[\s\S]{0,200}clusterManagerInstance\?\.stopSharing\?\.\(\{\s*sync:\s*true\s*\}\)/,
+    "pagehide must flush synchronous clusterManagerInstance.stopSharing({ sync true })"
+  );
+  assert.match(
+    appSrc,
+    /window\.addEventListener\("pageshow"[\s\S]{0,360}renderP2pShareUi\(curClusterSt\);[\s\S]{0,80}clusterConsoleInstance\?\.updateState\(curClusterSt\);/,
+    "pageshow bfcache restore must re-sync Share and Cluster UI"
+  );
+
+  // 7. #p2p-share-modal 4-view markup completeness, labelled fields, zero PQC buzzwords, zero banned punctuation
+  const shareModalStart = htmlSrc.indexOf('id="p2p-share-modal"');
+  const shareModalEnd = htmlSrc.indexOf('id="p2p-knock-toast"');
+  assert.ok(shareModalStart > 0 && shareModalEnd > shareModalStart);
+  const shareModalHtml = htmlSrc.slice(shareModalStart, shareModalEnd);
+  for (const requiredToken of [
+    "Live Preview",
+    'id="p2p-view-main"',
+    'id="p2p-view-promote"',
+    'id="p2p-view-unlock"',
+    'id="p2p-view-backup"',
+    "Make permanent",
+    "Save as permanent link",
+    'for="p2p-promote-name"',
+    'for="p2p-promote-pass"',
+    'for="p2p-unlock-pass"',
+    'for="p2p-export-pass"',
+    'for="p2p-import-file"',
+    'for="p2p-import-pass"',
+    'autocomplete="current-password"',
+    'autocomplete="new-password"',
+    "Start a temporary link instead",
+    "Replace saved link",
+    "Generate recovery key",
+    "Connected viewers",
+    "Open Cluster",
+    "Download backup",
+    "Import backup",
+    "Reset link",
+  ]) {
+    assert.ok(shareModalHtml.includes(requiredToken), `#p2p-share-modal must include ${requiredToken}`);
+  }
+  assert.equal(shareModalHtml.includes("New address"), false, "#p2p-share-modal footer must not include New address");
+  assert.equal(
+    /\b(?:ML-DSA|MLKEM|ML-KEM|CNSA|X25519|PQC|Post-Quantum|AES-256-GCM)\b/i.test(shareModalHtml),
+    false,
+    "#p2p-share-modal visible UI must contain zero PQC algorithm buzzwords"
+  );
+  assert.ok(appSrc.includes('"Stop serving from this tab"'), "2+ node Stop button must say Stop serving from this tab");
+  assert.ok(appSrc.includes('"Live (member)"'), "Member tabs must display Live (member)");
+  assert.ok(appSrc.includes('"Remove & reset link"'), "Open mode connected viewer action must say Remove & reset link");
+  assert.ok(appSrc.includes('{ value: "p2p", label: "Live Preview", sub: "Temporary or permanent link and QR for this tab" }'), "Share dropdown must use unified Live Preview label");
+
+  // 8. Quiet 1-node topbar, 4-view modal & fallback CSS classes exist and zero banned punctuation across all Stage 3 files
+  for (const cssCls of [
+    ".p2p-link-kind-badge",
+    ".p2p-main-grid",
+    ".p2p-why-callout",
+    ".p2p-qr-card",
+    ".p2p-viewers-section",
+    ".p2p-scale-row",
+    ".cc-traffic-pill.is-fallback",
+    ".cc-fallback-banner",
+    ".cc-local-join-strip",
+  ]) {
+    assert.ok(cssSrc.includes(cssCls), `app.css must define ${cssCls}`);
+  }
+  const shareStart = appSrc.indexOf("// ---- Unified Live Preview");
+  const shareEnd = appSrc.indexOf("// ---- Deploy to Fly.io");
+  assert.ok(shareStart > 0 && shareEnd > shareStart);
+  const appShareSlice = appSrc.slice(shareStart, shareEnd);
+  for (const [name, src] of [
+    ["ide.html", htmlSrc],
+    ["app.css", cssSrc],
+    ["cluster_console.js", consoleSrc],
+    ["app.js (Unified Live Preview section)", appShareSlice],
+  ]) {
+    assert.equal(/[—–·：]/.test(src), false, `${name} must contain zero banned punctuation`);
+  }
+});
+
+await test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediation Verification", async () => {
+  const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
+  const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
+  const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
+  const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
+  const cmSrc = fs.readFileSync(path.join(ROOT, "public", "cluster_manager.js"), "utf8");
+
+  // 1. #import-modal and #untrusted-import-modal Trust UI structure, honest disclosures, static inert, ARIA, zero banned punctuation, zero PQC jargon, zero XSS sinks
+  const importStart = htmlSrc.indexOf('<div id="import-modal"');
+  const untrustedStart = htmlSrc.indexOf('<div id="untrusted-import-modal"');
+  const shareStart = htmlSrc.indexOf('<div id="p2p-share-modal"');
+  assert.ok(importStart > 0 && untrustedStart > importStart && shareStart > untrustedStart);
+  const importModalHtml = htmlSrc.slice(importStart, untrustedStart);
+  const untrustedModalHtml = htmlSrc.slice(untrustedStart, shareStart);
+
+  for (const [label, prefix, slice] of [
+    ["#import-modal", "import", importModalHtml],
+    ["#untrusted-import-modal", "untrusted", untrustedModalHtml],
+  ]) {
+    for (const token of [
+      "trust-modal-card",
+      `id="${prefix}-trust-sandbox"`,
+      `name="${prefix}-trust-mode" value="sandbox" checked`,
+      "Isolated sandbox",
+      "Recommended",
+      `id="${prefix}-trust-sandbox-desc"`,
+      "Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.",
+      `id="${prefix}-trust-project"`,
+      `name="${prefix}-trust-mode" value="trust" aria-expanded="false" aria-controls="${prefix}-trust-perms-panel"`,
+      "Trust this project",
+      `id="${prefix}-trust-project-desc"`,
+      "Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.",
+      `id="${prefix}-trust-perms-panel" class="trust-perms-panel is-collapsed" aria-hidden="true" inert`,
+      "Permissions",
+      `id="${prefix}-perm-storage" class="trust-perm-checkbox" type="checkbox" checked`,
+      `for="${prefix}-perm-storage"`,
+      "Workspace storage and databases",
+      "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).",
+      `id="${prefix}-perm-apikeys" class="trust-perm-checkbox" type="checkbox"`,
+      `for="${prefix}-perm-apikeys"`,
+      "Keep AI API keys",
+      "Keep your in-memory AI provider keys active in this tab.",
+      `id="${prefix}-perm-vault" class="trust-perm-checkbox" type="checkbox"`,
+      `for="${prefix}-perm-vault"`,
+      "Allow saved permanent links (Vault)",
+      "Allow unlocking your encrypted browser vault in this tab.",
+      "Trusted imports run directly on this origin. Only trust repositories you wrote or audited.",
+      "Run in sandbox",
+    ]) {
+      assert.ok(slice.includes(token), `${label} must include ${token}`);
+    }
+    assert.equal(slice.includes(`id="${prefix}-perm-apikeys" class="trust-perm-checkbox" type="checkbox" checked`), false, `${label} apiKeys checkbox must default unchecked`);
+    assert.equal(slice.includes(`id="${prefix}-perm-vault" class="trust-perm-checkbox" type="checkbox" checked`), false, `${label} vault checkbox must default unchecked`);
+    assert.equal(/[—–·：]/.test(slice), false, `${label} must contain zero banned punctuation`);
+    const sliceNoUrls = slice.replace(/https?:\/\/[^\s<"']*/g, "");
+    assert.equal(sliceNoUrls.includes(":"), false, `${label} must contain zero prose colons`);
+    assert.equal(
+      /\b(?:ML-DSA|MLKEM|ML-KEM|CNSA|X25519|PQC|Post-Quantum|AES-256-GCM)\b/i.test(slice),
+      false,
+      `${label} must contain zero PQC jargon`
+    );
+  }
+
+  // Topbar #storage-badge and CSS polish
+  assert.ok(htmlSrc.includes('id="storage-badge" class="storage-sandbox-badge hidden"'), "ide.html must include topbar #storage-badge");
+  assert.ok(
+    htmlSrc.includes('title="Isolated temporary VM. Saved projects, databases, API keys, and browser vault cannot be accessed."'),
+    "#storage-badge must include accurate sandbox tooltip"
+  );
+  for (const cssToken of [
+    ".storage-sandbox-badge",
+    ".temp-storage-banner.is-sandbox",
+    ".trust-modal-card",
+    "width: 520px;",
+    ".trust-mode-group",
+    ".trust-mode-card",
+    ".trust-rec-pill",
+    ".trust-perms-panel",
+    ".trust-perms-panel.is-collapsed",
+    ".trust-perm-item.is-locked",
+    ".trust-perms-footnote",
+  ]) {
+    assert.ok(cssSrc.includes(cssToken), `app.css must define ${cssToken}`);
+  }
+
+  const forbiddenSink = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b|\beval\s*\(|\bnew\s+Function\s*\(/;
+  assert.equal(forbiddenSink.test(htmlSrc), false, "ide.html must have zero XSS sinks");
+  assert.equal(forbiddenSink.test(appSrc), false, "app.js must have zero XSS sinks");
+  assert.equal(/[—–·：]/.test(htmlSrc), false, "ide.html must contain zero banned punctuation");
+  assert.equal(/[—–·：]/.test(cssSrc), false, "app.css must contain zero banned punctuation");
+  assert.equal(
+    /\b(?:ML-DSA|MLKEM|ML-KEM|CNSA|PQC|Post-Quantum)\b/i.test(htmlSrc),
+    false,
+    "ide.html must contain zero PQC jargon"
+  );
+
+  // 2. Dedicated sandbox origin detection, millisecond-0 lockdown & storage scrubbing, and cross-origin handoff (BLOCKER-1)
+  assert.ok(
+    appSrc.includes('const IS_DEDICATED_SANDBOX_ORIGIN = Boolean(\n  RUNTIME_CFG.isSandboxOrigin === true || /^sandbox(?:-staging)?\\.phx\\.page$/i.test(CURRENT_HOST)\n);'),
+    "app.js must detect IS_DEDICATED_SANDBOX_ORIGIN from runtime config or hostname"
+  );
+  assert.ok(appSrc.includes("const CONFIGURED_SANDBOX_ORIGIN = IS_LOCAL_DEV_HOST"), "app.js must compute CONFIGURED_SANDBOX_ORIGIN with null on local dev");
+  assert.ok(appSrc.includes("const CONFIGURED_PRIMARY_ORIGIN ="), "app.js must compute CONFIGURED_PRIMARY_ORIGIN");
+  assert.ok(
+    appSrc.includes('const swReloadGuard = window.sessionStorage.getItem("phx_sw_claim_reload_ts");') &&
+      appSrc.includes("window.localStorage.clear();") &&
+      appSrc.includes("window.sessionStorage.clear();"),
+    "app.js must scrub localStorage and sessionStorage at millisecond 0 while preserving SW reload-loop guard"
+  );
+  assert.ok(appSrc.includes("let sandboxStorageLocked = IS_DEDICATED_SANDBOX_ORIGIN;"), "sandboxStorageLocked must lock at millisecond 0 on dedicated sandbox origin");
+  assert.ok(appSrc.includes("let sessionTaintedByUntrustedImport = IS_DEDICATED_SANDBOX_ORIGIN;"), "sessionTaintedByUntrustedImport must lock at millisecond 0 on dedicated sandbox origin");
+  assert.ok(appSrc.includes("let apiKeysLockedByUntrusted = IS_DEDICATED_SANDBOX_ORIGIN;"), "apiKeysLockedByUntrusted must lock at millisecond 0 on dedicated sandbox origin");
+  assert.ok(
+    appSrc.includes('const win = window.open("", "_blank");') &&
+      appSrc.includes("win.opener = null;") &&
+      appSrc.includes("win.location.replace(sandboxUrl);") &&
+      !appSrc.includes('window.open(sandboxUrl, "_blank", "noopener")'),
+    "#import-modal sandbox handoff must detect popup blocking safely without hijacking the primary tab"
+  );
+  assert.ok(
+    appSrc.includes('link.rel = "noopener noreferrer";') &&
+      appSrc.includes('link.textContent = "Open in isolated sandbox";'),
+    "#import-modal must show a clickable fallback sandbox link if popup is blocked instead of navigating primary tab away"
+  );
+  assert.ok(
+    appSrc.includes('for (const key of ["repo", "ref", "subdir", "url"])') &&
+      appSrc.includes('rawHash.startsWith("#repro=")'),
+    "buildDedicatedSandboxUrlFromCurrentLocation must strictly allowlist import query params and #repro= hash"
+  );
+  const confirmUntrustedIdx = appSrc.indexOf("async function confirmUntrustedImport()");
+  const confirmUntrustedSlice = appSrc.slice(confirmUntrustedIdx, confirmUntrustedIdx + 1200);
+  assert.ok(
+    confirmUntrustedSlice.includes("if (policy.mode === \"sandbox\" || !policy.allowStorage)") &&
+      confirmUntrustedSlice.includes("const sandboxUrl = buildDedicatedSandboxUrlFromCurrentLocation(window.location);") &&
+      confirmUntrustedSlice.includes("window.location.replace(sandboxUrl);"),
+    "confirmUntrustedImport must hand off any sandbox or !allowStorage selection via window.location.replace(sandboxUrl)"
+  );
+  assert.ok(
+    appSrc.includes("Isolated sandbox origin. Your saved projects, databases, API keys, and browser vault on ${primaryHost} cannot be accessed."),
+    "Dedicated sandbox origin must display exact sandbox origin banner copy using primaryHost"
+  );
+  assert.ok(
+    appSrc.includes('buttonText: "Open my workspace"') &&
+      appSrc.includes("window.location.assign(`${CONFIGURED_PRIMARY_ORIGIN}/`);"),
+    "Dedicated sandbox origin banner must link Open my workspace to CONFIGURED_PRIMARY_ORIGIN + /"
+  );
+  assert.ok(
+    appSrc.includes("const effectiveAllowApiKeys = Boolean(\n    effectiveAllowStorage && allowApiKeys && !apiKeysLockedByUntrusted\n  );"),
+    "applyImportTrustPolicy must couple effectiveAllowApiKeys to effectiveAllowStorage"
+  );
+  assert.ok(
+    appSrc.includes("Local dev mode runs the temporary VM in this origin."),
+    "Local dev fallback must show honest in-origin disclosure"
+  );
+
+  // 3. bootPreset enforces effectiveForceTemporary, Opus I1 ephemeral disk name, and HIGH-2 llmProxy detach
+  const bootIdx = appSrc.indexOf("async function bootPreset(");
+  const bootEnd = appSrc.indexOf("// ---- Explorer Header Toolbar", bootIdx);
+  assert.ok(bootIdx > 0 && bootEnd > bootIdx);
+  const bootSlice = appSrc.slice(bootIdx, bootEnd);
+  assert.match(
+    bootSlice,
+    /const effectiveForceTemporary = Boolean\(\s*forceTemporary \|\| sandboxStorageLocked \|\| IS_DEDICATED_SANDBOX_ORIGIN\s*\);/,
+    "bootPreset must enforce effectiveForceTemporary for sandboxStorageLocked and IS_DEDICATED_SANDBOX_ORIGIN"
+  );
+  assert.match(
+    bootSlice,
+    /const usePersistentOpfsDisk =\s*!shouldBootTemporary &&\s*!sandboxStorageLocked &&\s*!IS_DEDICATED_SANDBOX_ORIGIN/,
+    "bootPreset must forbid persistent OPFS disk when temporary or sandboxed"
+  );
+  assert.match(
+    bootSlice,
+    /const usePgPreboot = Boolean\(\s*usePersistentOpfsDisk\s*&&\s*!effectiveForceTemporary\s*&&\s*!sandboxStorageLocked/,
+    "bootPreset must forbid usePgPreboot when effectiveForceTemporary or sandboxStorageLocked"
+  );
+  assert.ok(
+    bootSlice.includes('name: "phx_poc_sandbox_ephemeral",') &&
+      !bootSlice.includes('name: sandboxStorageLocked ? "phx_poc_sandbox_ephemeral" : dataDiskName'),
+    "Opus I1: bootPreset must ALWAYS use phx_poc_sandbox_ephemeral whenever !usePersistentOpfsDisk"
+  );
+  assert.ok(
+    bootSlice.includes("if (isLlmProxyDisabled()) {\n      detachLlmProxy();\n    } else {\n      llmProxy = attachLlmProxy(vm, getProviderConfig, 4099);\n    }"),
+    "HIGH-2: bootPreset must not attach llmProxy when sandboxed or API keys are locked"
+  );
+  const getProvIdx = appSrc.indexOf("function getProviderConfig(provider)");
+  const getProvSlice = appSrc.slice(getProvIdx, getProvIdx + 260);
+  assert.ok(
+    getProvSlice.includes('if (isLlmProxyDisabled()) {\n    return { apiKey: null, baseUrl: null, apiFormat: "openai_chat" };\n  }'),
+    "HIGH-2: getProviderConfig must return null credentials when llmProxy is disabled"
+  );
+  assert.ok(
+    appSrc.includes("if (!opfsReleasedOnPagehide || sandboxStorageLocked) return;"),
+    "pageshow bfcache restore must not escalate a sandboxed tab back to OPFS"
+  );
+
+  // 4. HIGH-1: Local folder mount blocked across buildProjectMenuOptions, projectMenuDropdown, btnMountLocal, and btnMountConfirm (pre and post await)
+  const projMenuIdx = appSrc.indexOf("function buildProjectMenuOptions()");
+  const projMenuEnd = appSrc.indexOf("// ---- mix.exs Change Banner", projMenuIdx);
+  const projMenuSlice = appSrc.slice(projMenuIdx, projMenuEnd);
+  assert.ok(
+    projMenuSlice.includes('if (!isSandboxed) {\n    opts.push({ value: "mount-local"'),
+    "HIGH-1: buildProjectMenuOptions must omit mount-local when sandboxed"
+  );
+  assert.ok(
+    projMenuSlice.includes('else if (act === "mount-local") {\n        if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN)'),
+    "HIGH-1: projectMenuDropdown onChange must block mount-local when sandboxed"
+  );
+  const mountConfirmIdx = appSrc.indexOf('btnMountConfirm.addEventListener("click"');
+  const mountConfirmSlice = appSrc.slice(mountConfirmIdx, mountConfirmIdx + 1700);
+  const mountGuardCount = (mountConfirmSlice.match(/sandboxStorageLocked \|\| IS_DEDICATED_SANDBOX_ORIGIN/g) || []).length;
+  assert.ok(mountGuardCount >= 4, `HIGH-1: btnMountConfirm must re-check sandbox lock at entry, after showDirectoryPicker, before vm.mount, and after vm.mount (found ${mountGuardCount})`);
+
+  // 5. HIGH-2: saveAiSettingsModal rejects key entry once locked
+  const saveAiIdx = appSrc.indexOf("function saveAiSettingsModal()");
+  const saveAiEnd = appSrc.indexOf('btnToggleKey?.addEventListener("click"', saveAiIdx);
+  const saveAiSlice = appSrc.slice(saveAiIdx, saveAiEnd);
+  assert.ok(
+    saveAiSlice.includes("if (modalDraftKey && isApiKeysLocked())") &&
+      saveAiSlice.includes("if (modalDraftKey && !isApiKeysLocked())"),
+    "HIGH-2: saveAiSettingsModal must reject key entry while API keys are locked"
+  );
+
+  // 6. MEDIUM-2: claimOpfsStorageHere race guards (entry, runClaim, handoff loop, post-await releaseOpfsLock) + banner & badge copy
+  const claimIdx = appSrc.indexOf("async function claimOpfsStorageHere()");
+  const claimEnd = appSrc.indexOf('btnClaimOpfs?.addEventListener("click"', claimIdx);
+  const claimSlice = appSrc.slice(claimIdx, claimEnd);
+  const claimSandboxGuards = (claimSlice.match(/sandboxStorageLocked \|\| IS_DEDICATED_SANDBOX_ORIGIN/g) || []).length;
+  assert.ok(
+    claimSandboxGuards >= 6 && claimSlice.includes("if (lockRes.acquired) releaseOpfsLock();"),
+    `MEDIUM-2: claimOpfsStorageHere must re-check sandboxStorageLocked before and after awaits and release acquired lock (found ${claimSandboxGuards} guards)`
+  );
+  const bannerIdx = appSrc.indexOf("function showTempStorageBanner(");
+  const bannerSlice = appSrc.slice(bannerIdx, bannerIdx + 900);
+  assert.ok(bannerSlice.includes('mode === "sandbox"') && bannerSlice.includes("const copy = getSandboxUiCopy();"), "showTempStorageBanner must use dynamic truthful sandbox copy");
+  assert.ok(bannerSlice.includes('btnDismissTempBanner.classList.add("hidden");'), "sandbox banner must hide Keep temporary button");
+  assert.ok(
+    appSrc.includes("window.location.assign(window.location.origin + window.location.pathname);"),
+    "Reload into my workspace must navigate to clean origin + pathname"
+  );
+  const badgeIdx = appSrc.indexOf("function syncStorageBadge()");
+  const badgeSlice = appSrc.slice(badgeIdx, badgeIdx + 1200);
+  assert.ok(badgeSlice.includes("if (isSandboxed)"), "syncStorageBadge must support sandbox mode");
+  assert.ok(badgeSlice.includes('storageLabel.textContent = "Sandbox";'), "syncStorageBadge must display Sandbox label");
+  assert.ok(badgeSlice.includes('btnStorageClaim.classList.add("hidden");'), "syncStorageBadge must hide Claim button in sandbox mode");
+
+  // 7. Cold ?url= / ?repo= / #repro= boots temporary before user decision, Cancel strips ?join= too (RT LOW-4), maybeImportFromUrlOrHash passes dynamic isColdUrlBoot (RT LOW-3) and runs direct on dedicated sandbox origin
+  const initIdx = appSrc.indexOf("async function init()");
+  const initSlice = appSrc.slice(initIdx);
+  assert.ok(
+    initSlice.includes("const pendingUrlImport = detectPendingExternalUrlImport(window.location);"),
+    "init must detect pending external URL import before first bootPreset"
+  );
+  assert.ok(
+    initSlice.includes("const bootTemp = Boolean(IS_DEDICATED_SANDBOX_ORIGIN || hasPendingExternalUrlImport);") &&
+      initSlice.includes("forceTemporary: bootTemp,"),
+    "init must boot with forceTemporary true on dedicated sandbox origin or pending external URL import"
+  );
+  const stripIdx = appSrc.indexOf("function stripExternalImportUrlParams()");
+  const stripSlice = appSrc.slice(stripIdx, stripIdx + 550);
+  for (const param of ['"url"', '"repo"', '"ref"', '"subdir"', '"join"', '"role"', '"variant"', '"label"']) {
+    assert.ok(stripSlice.includes(`clean.searchParams.delete(${param});`), `RT LOW-4: stripExternalImportUrlParams must delete ${param}`);
+  }
+  assert.ok(stripSlice.includes('clean.hash.startsWith("#ek=")'), "RT LOW-4: stripExternalImportUrlParams must strip #ek=");
+  const maybeImportIdx = appSrc.indexOf("async function maybeImportFromUrlOrHash(");
+  const maybeImportEnd = appSrc.indexOf("async function importExsUrl(", maybeImportIdx);
+  const maybeImportSlice = appSrc.slice(maybeImportIdx, maybeImportEnd);
+  assert.ok(maybeImportSlice.includes("const isColdUrlBoot = Boolean(pendingColdExternalUrlBoot);"), "RT LOW-3: maybeImportFromUrlOrHash must compute dynamic isColdUrlBoot");
+  assert.equal(maybeImportSlice.includes("isColdUrlBoot: true"), false, "RT LOW-3: maybeImportFromUrlOrHash must not hardcode isColdUrlBoot: true");
+  assert.ok(maybeImportSlice.includes("if (IS_DEDICATED_SANDBOX_ORIGIN) {\n        await runDirectDedicatedSandboxImport("), "Dedicated sandbox origin must proceed directly into sterile sandbox import");
+
+  const cancelIdx = appSrc.indexOf("function cancelUntrustedImport()");
+  const cancelSlice = appSrc.slice(cancelIdx, cancelIdx + 800);
+  assert.ok(cancelSlice.includes("stripExternalImportUrlParams();"), "cancelUntrustedImport must strip external URL params");
+  assert.match(
+    cancelSlice,
+    /bootPreset\(currentPresetKey \|\| "4c-1g",\s*\{\s*forceTemporary:\s*false,\s*skipDirtyConfirm:\s*true,\s*\}\)/,
+    "cancelUntrustedImport must reboot cleanly into persistent storage after cold URL boot cancel"
+  );
+
+  // 8. phx_poc_last_db_engine NOT written while sandboxStorageLocked
+  const dbEngineWriteMatches = [...appSrc.matchAll(/writePref\("phx_poc_last_db_engine"/g)];
+  assert.equal(dbEngineWriteMatches.length, 2, "Expected exactly 2 phx_poc_last_db_engine write sites");
+  for (const m of dbEngineWriteMatches) {
+    const guardWindow = appSrc.slice(Math.max(0, m.index - 220), m.index);
+    assert.ok(
+      guardWindow.includes("!sandboxStorageLocked") && guardWindow.includes("opfsMountedInVm"),
+      "Every phx_poc_last_db_engine write must guard on !sandboxStorageLocked && opfsMountedInVm"
+    );
+  }
+
+  // 9. #import-modal error handling (RT LOW-1), applyImportTrustPolicy (MEDIUM-1, MEDIUM-2, Opus M2 + RT LOW-2), and Opus L5 modal focus
+  const importConfirmIdx = appSrc.indexOf('btnImportConfirm.addEventListener("click"');
+  const importConfirmSlice = appSrc.slice(importConfirmIdx, importConfirmIdx + 1700);
+  assert.equal(
+    importConfirmSlice.includes("showUntrustedImportConfirmation"),
+    false,
+    "#import-modal must not open a second confirmation modal"
+  );
+  assert.ok(
+    importConfirmSlice.includes("let trackBootGenForImport = false;") &&
+      importConfirmSlice.includes("if (trackBootGenForImport && activeGen !== bootGen) return;"),
+    "RT LOW-1: btnImportConfirm must not swallow errors when bootGen advances during applyImportTrustPolicy"
+  );
+  const trustFnIdx = appSrc.indexOf("async function applyImportTrustPolicy(");
+  const trustFnEnd = appSrc.indexOf("function showUntrustedImportConfirmation(", trustFnIdx);
+  const trustFnSlice = appSrc.slice(trustFnIdx, trustFnEnd);
+  assert.ok(trustFnSlice.includes("await unmountLocalFolder("), "applyImportTrustPolicy must always unmount local folder");
+  assert.ok(
+    trustFnSlice.includes("const effectiveAllowVault = Boolean(effectiveAllowStorage && allowVault && !sessionTaintedByUntrustedImport);"),
+    "MEDIUM-1: effectiveAllowVault must require effectiveAllowStorage"
+  );
+  assert.ok(trustFnSlice.includes("apiKeysLockedByUntrusted = true;") && trustFnSlice.includes("detachLlmProxy();"), "HIGH-2: applyImportTrustPolicy must monotonically lock API keys and detach llmProxy");
+  assert.ok(trustFnSlice.includes("closeDbConfirmModal({ restoreFocus: false });"), "MEDIUM-2: entering sandbox mode must close #db-confirm-modal");
+  assert.ok(trustFnSlice.includes("sandboxStorageLocked = true;"), "applyImportTrustPolicy must lock sandboxStorageLocked when !allowStorage");
+  assert.ok(
+    trustFnSlice.includes("Workspace storage is in use by another tab. Imported into temporary memory instead."),
+    "Opus M2 + RT LOW-2: Cold Trust + Storage fallback must warn clearly when another tab holds OPFS"
+  );
+  const showUntrustedIdx = appSrc.indexOf("function showUntrustedImportConfirmation(");
+  const showUntrustedSlice = appSrc.slice(showUntrustedIdx, showUntrustedIdx + 1200);
+  assert.ok(
+    showUntrustedSlice.includes("(refs.sandboxRadio || btnUntrustedImportConfirm)?.focus();"),
+    "Opus L5: showUntrustedImportConfirmation must move keyboard focus into #untrusted-import-modal"
+  );
+
+  // 10. Non-escalation rules in UI & JS policy reader (Storage, API keys, Vault coupled to Storage, aria-expanded)
+  const trustUiIdx = appSrc.indexOf("function syncTrustControlsUi(");
+  const trustUiEnd = appSrc.indexOf("function bindTrustControls(", trustUiIdx);
+  const trustUiSlice = appSrc.slice(trustUiIdx, trustUiEnd);
+  assert.ok(trustUiSlice.includes('refs.trustRadio?.setAttribute("aria-expanded", isTrust ? "true" : "false");'), "Opus L4: syncTrustControlsUi must toggle aria-expanded");
+  assert.ok(trustUiSlice.includes("const apiKeysLocked = Boolean("), "HIGH-2: syncTrustControlsUi must disable apiKeysCheckbox once locked");
+  assert.ok(trustUiSlice.includes("!storageEnabled"), "MEDIUM-1: syncTrustControlsUi must uncheck and disable Vault when Storage is unchecked");
+  assert.ok(
+    trustUiSlice.includes("const allowVault = Boolean(allowStorage && !sessionTaintedByUntrustedImport && refs.vaultCheckbox?.checked);"),
+    "MEDIUM-1: readTrustPolicyFromControls must tie allowVault to allowStorage"
+  );
+  assert.equal(/[—–·：]/.test(trustUiSlice + trustFnSlice), false, "Trust helpers in app.js must contain zero banned punctuation");
+
+  // 11. Opus M3: Scrub leftover PQC jargon from user-facing logs/status/errors in cluster_manager.js
+  for (const forbiddenPqcLog of [
+    "Created ML-DSA-87 cluster",
+    "signed ML-DSA-87 cert",
+    "Generating local ML-DSA-87 node keypair",
+    "Running MLKEM1024-P384 and ML-DSA-87 handshake",
+    "before PQC handshake completed",
+    "authenticated PQC handshake transcript",
+    "Invalid ML-DSA-87 public key length",
+  ]) {
+    assert.equal(cmSrc.includes(forbiddenPqcLog), false, `Opus M3: cluster_manager.js must not contain user-facing PQC jargon (${forbiddenPqcLog})`);
+  }
+  assert.ok(cmSrc.includes("Created cluster "), "cluster_manager.js must emit clean cluster creation log");
+  assert.ok(cmSrc.includes('"Generating node key"'), "cluster_manager.js must emit clean node key status");
+  assert.ok(cmSrc.includes('"Securing connection"'), "cluster_manager.js must emit clean handshake status");
+
+  // 12. Behavioral verification: workspace_db.js startPostgres works cleanly in sandbox mode (!opfsMounted) on ephemeral RAM /data and NEVER touches /dev/wdd
+  const pgSandboxCmds = [];
+  let pgRunning = false;
+  const sandboxCtrl = createWorkspaceDbController({
+    isDataDiskPersistent: () => false,
+    execInVm: async (cmd) => {
+      pgSandboxCmds.push(cmd);
+      if (cmd.includes("OPFS_MOUNTED=") && cmd.includes("ACTIVE_PROJECT_JSON") === false && cmd.includes("PG_AVAIL=")) {
+        return {
+          code: 0,
+          stdout: `OPFS_MOUNTED=0\nPG_AVAIL=1\nPG_RUN=${pgRunning ? 1 : 0}\nEXISTS=${pgRunning ? 1 : 0}\nSIZE=1024\n`,
+          stderr: "",
+        };
+      }
+      if (cmd.includes("OPFS_MOUNTED=")) {
+        return { code: 0, stdout: "OPFS_MOUNTED=0\n", stderr: "" };
+      }
+      if (cmd.includes("pg-start")) {
+        pgRunning = true;
+        return { code: 0, stdout: "PG_OK\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    logVm: () => {},
+  });
+  const initSandboxRes = await sandboxCtrl.initOpfsWorkspace();
+  assert.equal(initSandboxRes.opfsMounted, false, "Sandbox initOpfsWorkspace must keep opfsMounted=false");
+  pgSandboxCmds.length = 0;
+  const pgStartRes = await sandboxCtrl.startPostgres({ dbName: "sandbox_repo_dev", ensureDb: true });
+  assert.equal(pgStartRes.ok, true, "startPostgres must succeed in sandbox mode (!opfsMounted)");
+  assert.equal(pgStartRes.db.opfsMounted, false, "startPostgres in sandbox must report opfsMounted=false");
+  assert.equal(pgStartRes.db.postgresRunning, true, "startPostgres in sandbox must report postgresRunning=true");
+  assert.ok(
+    pgSandboxCmds.some((c) => c.includes("/data/databases/postgres/17/main") && c.includes("sandbox_repo_dev")),
+    "startPostgres in sandbox must initialize ephemeral RAM /data/databases/postgres/17/main"
+  );
+  assert.equal(
+    pgSandboxCmds.some((c) => c.includes("/dev/wdd")),
+    false,
+    "startPostgres must NEVER reference or mount /dev/wdd"
+  );
+  sandboxCtrl.dispose();
+  assert.equal(wdbSrc.includes("/dev/wdd") && wdbSrc.slice(wdbSrc.indexOf("async function _startPostgresInternal"), wdbSrc.indexOf("async function _stopPostgresInternal")).includes("/dev/wdd"), false, "_startPostgresInternal must never touch /dev/wdd");
 });
 
 console.log(`\nSummary: ${passed} passed, ${failed} failed\n`);

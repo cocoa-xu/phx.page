@@ -23,6 +23,7 @@
 
 const DEFAULT_ALLOWED_ORIGINS = [
   "https://staging.phx.page",
+  "https://sandbox-staging.phx.page",
   "https://live-staging.phx.page",
 ];
 

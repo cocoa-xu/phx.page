@@ -64,10 +64,14 @@ const utf8Dec = new TextDecoder("utf-8", { fatal: true });
 const ENROLL_FRAME_JSON = 0x20;
 const ENROLL_FRAME_AEAD = 0x21;
 const MAX_ENROLL_FRAME_BYTES = 256 * 1024;
-const CONTROL_CERT_TTL_MS = 365 * 24 * 60 * 60 * 1000;
-const CONTROL_CERT_RENEW_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const CONTROL_CERT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CONTROL_CERT_RENEW_WINDOW_MS = 24 * 60 * 60 * 1000;
+const CERT_RENEW_RETRY_BACKOFF_MS = 5 * 60 * 1000;
+const CERT_UPDATE_ACK_TIMEOUT_MS = 15_000;
+const MEMBER_CERT_RENEW_WINDOW_MS = 24 * 60 * 60 * 1000;
 const CERT_NOT_BEFORE_BACKDATE_MS = 5 * 60 * 1000;
 const DEFAULT_MEMBER_CERT_DAYS = 30;
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 const DEFAULT_ENROLL_TTL_MS = 300_000;
 const DEFAULT_ENROLL_ACK_TIMEOUT_MS = 8_000;
 const CLUSTER_PING_INTERVAL_MS = 25_000;
@@ -627,12 +631,36 @@ export function createClusterManager({
   onStatusLog = null,
   doc = null,
   useSubdomain = false,
+  approvalMode = "open",
+  deferBeamBootstrap = false,
+  controlCertTtlMs = CONTROL_CERT_TTL_MS,
+  controlCertRenewWindowMs = CONTROL_CERT_RENEW_WINDOW_MS,
+  certRenewRetryDelayMs = CERT_RENEW_RETRY_BACKOFF_MS,
+  certUpdateAckTimeoutMs = CERT_UPDATE_ACK_TIMEOUT_MS,
+  now = null,
   pingIntervalMs = CLUSTER_PING_INTERVAL_MS,
   connectTimeoutMs = CLUSTER_CONNECT_TIMEOUT_MS,
   reconnectDelaysMs = CLUSTER_RECONNECT_DELAYS_MS,
   enrollAckTimeoutMs = DEFAULT_ENROLL_ACK_TIMEOUT_MS,
 } = {}) {
   const vault = store || getDefaultClusterStore();
+  const currentTimeMs = () => (typeof now === "function" ? now() : Date.now());
+  const resolvedControlCertTtlMs =
+    Number.isFinite(controlCertTtlMs) && controlCertTtlMs > 0
+      ? controlCertTtlMs
+      : CONTROL_CERT_TTL_MS;
+  const resolvedControlCertRenewWindowMs =
+    Number.isFinite(controlCertRenewWindowMs) && controlCertRenewWindowMs > 0
+      ? controlCertRenewWindowMs
+      : CONTROL_CERT_RENEW_WINDOW_MS;
+  const resolvedCertRenewRetryDelayMs =
+    Number.isFinite(certRenewRetryDelayMs) && certRenewRetryDelayMs > 0
+      ? certRenewRetryDelayMs
+      : CERT_RENEW_RETRY_BACKOFF_MS;
+  const resolvedCertUpdateAckTimeoutMs =
+    Number.isFinite(certUpdateAckTimeoutMs) && certUpdateAckTimeoutMs > 0
+      ? certUpdateAckTimeoutMs
+      : CERT_UPDATE_ACK_TIMEOUT_MS;
   const WsCtor = WebSocketImpl || globalThis.WebSocket;
   const PcCtor = RTCPeerConnectionImpl || globalThis.RTCPeerConnection;
   const webLocks =
@@ -668,24 +696,39 @@ export function createClusterManager({
 
   let cachedClusters = [];
   let activeClusterId = null;
+  let activeNodeId = null;
   let connectionState = "offline"; // "offline" | "connecting" | "connected" | "error"
   let lastError = null;
   let serveWebFlag = true;
   let localDraining = false;
   let liveNodes = [];
   let activeIceServers = DEFAULT_ICE_SERVERS;
+  let currentApprovalMode = approvalMode === "approval" ? "approval" : "open";
+  let activePeers = [];
+  let pendingPeers = [];
 
   let clusterWs = null;
   let clusterPingTimer = null;
   let clusterConnectTimer = null;
   let clusterReconnectTimer = null;
+  let certRenewTimer = null;
+  let certUpdateAckTimer = null;
+  let pendingCertUpdateExpiresAt = 0;
+  let pendingCertUpdatePrevExpiresAt = 0;
+  let pendingCertUpdateRecord = null;
+  let serverConfirmedCertExpiresAt = 0;
+  let certUpdateConsecutiveFailures = 0;
   let clusterReconnectAttempt = 0;
   let clusterMissedPongs = 0;
   let clusterSessionGen = 0;
   let clusterConnectAttemptSeq = 0;
   let intentionalDisconnect = false;
   let pendingConnectReject = null;
-  let releaseNodeLockFn = null;
+  let heldNodeLock = null; // null | { clusterId, nodeId, release, settledPromise }
+  let pendingLockReleasePromise = null;
+  let activeOpenSocketFn = null;
+  let pendingResumeWaiters = [];
+  let stopSharingInFlight = null;
 
   let currentVm = null;
   let p2pHost = null;
@@ -716,7 +759,17 @@ export function createClusterManager({
     } catch {}
   }
 
-  function clearClusterTimers() {
+  function clearPendingCertUpdate() {
+    if (certUpdateAckTimer) {
+      clearTimeout(certUpdateAckTimer);
+      certUpdateAckTimer = null;
+    }
+    pendingCertUpdateExpiresAt = 0;
+    pendingCertUpdatePrevExpiresAt = 0;
+    pendingCertUpdateRecord = null;
+  }
+
+  function clearClusterTimers({ keepCertRenew = false } = {}) {
     if (clusterPingTimer) {
       clearInterval(clusterPingTimer);
       clusterPingTimer = null;
@@ -729,55 +782,136 @@ export function createClusterManager({
       clearTimeout(clusterReconnectTimer);
       clusterReconnectTimer = null;
     }
-  }
-
-  function releaseActiveNodeLock() {
-    const rel = releaseNodeLockFn;
-    releaseNodeLockFn = null;
-    if (typeof rel === "function") {
-      try { rel(); } catch {}
+    clearPendingCertUpdate();
+    if (!keepCertRenew && certRenewTimer) {
+      clearTimeout(certRenewTimer);
+      certRenewTimer = null;
     }
   }
 
-  async function acquireNodeLock(clusterId, nodeId) {
-    releaseActiveNodeLock();
+  function flushResumeWaiters({ ok = false, state = null, error = null } = {}) {
+    if (pendingResumeWaiters.length === 0) return;
+    const waiters = pendingResumeWaiters.splice(0);
+    for (const w of waiters) {
+      try {
+        if (ok) w.resolve(state);
+        else w.reject(error instanceof Error ? error : new Error(String(error || "Signaling resume failed")));
+      } catch {}
+    }
+  }
+
+  function releaseActiveNodeLock() {
+    const held = heldNodeLock;
+    heldNodeLock = null;
+    if (typeof held?.release === "function") {
+      try { held.release(); } catch {}
+    }
+    if (held?.settledPromise) {
+      const prev = pendingLockReleasePromise;
+      pendingLockReleasePromise = prev
+        ? Promise.allSettled([prev, held.settledPromise])
+        : held.settledPromise.catch(() => {});
+    }
+  }
+
+  async function acquireSingleNodeLockHandle(clusterId, nodeId) {
     if (!webLocks || typeof webLocks.request !== "function") {
-      return true;
+      return { acquired: true, release: null, settledPromise: null };
     }
     const lockName = `phx_cluster_node_${clusterId}_${nodeId}`;
     return await new Promise((resolve) => {
       let settled = false;
+      let settledPromise = null;
       try {
-        webLocks
-          .request(lockName, { ifAvailable: true }, (lock) => {
+        settledPromise = Promise.resolve(
+          webLocks.request(lockName, { ifAvailable: true }, (lock) => {
             if (!lock) {
               if (!settled) {
                 settled = true;
-                resolve(false);
+                resolve({ acquired: false, release: null, settledPromise: null });
               }
               return;
             }
             return new Promise((releaseResolve) => {
-              releaseNodeLockFn = releaseResolve;
               if (!settled) {
                 settled = true;
-                resolve(true);
+                queueMicrotask(() => {
+                  resolve({ acquired: true, release: releaseResolve, settledPromise });
+                });
               }
             });
           })
-          .catch(() => {
-            if (!settled) {
-              settled = true;
-              resolve(true);
-            }
-          });
+        ).catch(() => {
+          if (!settled) {
+            settled = true;
+            resolve({ acquired: true, release: null, settledPromise: null });
+          }
+        });
       } catch {
         if (!settled) {
           settled = true;
-          resolve(true);
+          resolve({ acquired: true, release: null, settledPromise: null });
         }
       }
     });
+  }
+
+  async function acquireFirstAvailableNodeLock(
+    clusterId,
+    candidateNodeIds,
+    { isCancelled = null } = {}
+  ) {
+    const checkCancelled = () => typeof isCancelled === "function" && Boolean(isCancelled());
+    if (checkCancelled()) {
+      return { acquired: false, nodeId: null, cancelled: true };
+    }
+    if (pendingLockReleasePromise) {
+      const toWait = pendingLockReleasePromise;
+      await toWait.catch(() => {});
+      if (pendingLockReleasePromise === toWait) {
+        pendingLockReleasePromise = null;
+      }
+      if (checkCancelled()) {
+        return { acquired: false, nodeId: null, cancelled: true };
+      }
+    }
+    const candidates = [];
+    const seen = new Set();
+    for (const rawId of candidateNodeIds || []) {
+      if (typeof rawId === "string" && NODE_ID_RE.test(rawId) && !seen.has(rawId)) {
+        seen.add(rawId);
+        candidates.push(rawId);
+      }
+    }
+    for (const nid of candidates) {
+      if (checkCancelled()) {
+        return { acquired: false, nodeId: null, cancelled: true };
+      }
+      if (heldNodeLock && heldNodeLock.clusterId === clusterId && heldNodeLock.nodeId === nid) {
+        return { acquired: true, nodeId: nid };
+      }
+      const res = await acquireSingleNodeLockHandle(clusterId, nid);
+      if (checkCancelled()) {
+        if (res.acquired && typeof res.release === "function") {
+          try { res.release(); } catch {}
+        }
+        return { acquired: false, nodeId: null, cancelled: true };
+      }
+      if (res.acquired) {
+        const prev = heldNodeLock;
+        heldNodeLock = {
+          clusterId,
+          nodeId: nid,
+          release: res.release,
+          settledPromise: res.settledPromise,
+        };
+        if (prev && typeof prev.release === "function") {
+          try { prev.release(); } catch {}
+        }
+        return { acquired: true, nodeId: nid };
+      }
+    }
+    return { acquired: false, nodeId: null };
   }
 
   function summarizeCluster(rec) {
@@ -794,6 +928,14 @@ export function createClusterManager({
       clusterId: rec.clusterId,
       name: rec.name,
       isController: Boolean(rec.isController && rec.rootKeypair),
+      isEphemeral: Boolean(
+        typeof vault.isEphemeralCluster === "function" && vault.isEphemeralCluster(rec.clusterId)
+      ),
+      boundProjectSlug: rec.boundProjectSlug || null,
+      approvalMode:
+        rec.approvalMode === "approval" || rec.approvalMode === "open"
+          ? rec.approvalMode
+          : null,
       rootPubHash: rec.rootKeypair?.rootPubHash || null,
       viewerKey: rec.viewerKey || null,
       viewerKeyEpoch: rec.viewerKeyEpoch || rec.viewerKeyPolicy?.payload?.keyEpoch || (rec.viewerKey ? 1 : 0),
@@ -869,15 +1011,53 @@ export function createClusterManager({
       activeClusterId ? desiredSlotEnvByCluster.get(activeClusterId)?.config || null : null;
     const activeMeshSlotEnv =
       meshStatus && meshStatus.clusterId === activeClusterId ? meshStatus.slotEnvConfig : null;
+    const vaultStatus =
+      typeof vault.getVaultStatus === "function"
+        ? vault.getVaultStatus()
+        : {
+            mode: "ram",
+            locked: false,
+            needsUnlock: false,
+            vaultChangedInAnotherTab: false,
+            hasEncryptedVault: false,
+            vaultProbeState: "unknown",
+          };
+    const isEphemeral = Boolean(
+      activeClusterId &&
+        typeof vault.isEphemeralCluster === "function" &&
+        vault.isEphemeralCluster(activeClusterId)
+    );
+    const isPinnedPermanent = Boolean(
+      activeRec && !isEphemeral && vaultStatus.mode === "encrypted_idb" && !vaultStatus.locked
+    );
+    const signalingOffline = Boolean(connectionState === "error" && localViewerCount > 0);
+    const shareState =
+      (connectionState === "connected" && serveWebFlag) || localViewerCount > 0
+        ? "live"
+        : connectionState === "connecting"
+          ? "starting"
+          : connectionState === "error" && localViewerCount === 0
+            ? "error"
+            : "off";
+    const liveViewerSum = liveNodes.reduce((acc, n) => acc + (Number(n?.viewerCount) || 0), 0);
+    const clusterViewerCount = Math.max(liveViewerSum, localViewerCount);
     return {
       clusters: cachedClusters.map(summarizeCluster),
       activeClusterId,
       activeCluster: activeSummary,
       connectionState,
+      shareState,
+      signalingOffline,
+      isEphemeral,
+      isPinnedPermanent,
       lastError,
       serveWeb: serveWebFlag,
       draining: localDraining,
+      approvalMode: currentApprovalMode,
+      activePeers: activePeers.map((p) => ({ ...p })),
+      pendingPeers: pendingPeers.map((p) => ({ ...p })),
       localViewerCount,
+      clusterViewerCount,
       nodes: liveNodes.map((n) => ({ ...n })),
       routingPolicy: activeRec?.routingPolicy || null,
       revocationEpoch: activeSummary?.revocationEpoch || 0,
@@ -898,7 +1078,7 @@ export function createClusterManager({
         : codeSyncEngine
           ? codeSyncEngine.getTagReleaseStatus()
           : {},
-      vaultStatus: typeof vault.getVaultStatus === "function" ? vault.getVaultStatus() : { mode: "ram", locked: false, hasEncryptedVault: false },
+      vaultStatus,
     };
   }
 
@@ -913,14 +1093,29 @@ export function createClusterManager({
 
   async function refreshCacheFromStore() {
     cachedClusters = await vault.listClusters();
+    const isEphem = (cid) =>
+      Boolean(cid && typeof vault.isEphemeralCluster === "function" && vault.isEphemeralCluster(cid));
     const storedActive = await vault.getActiveClusterId();
-    if (storedActive && cachedClusters.some((c) => c.clusterId === storedActive)) {
+    if (
+      activeClusterId &&
+      isEphem(activeClusterId) &&
+      cachedClusters.some((c) => c.clusterId === activeClusterId)
+    ) {
+      // Preserve active ephemeral cluster in memory without persisting activeClusterId to IDB
+    } else if (storedActive && cachedClusters.some((c) => c.clusterId === storedActive)) {
       activeClusterId = storedActive;
     } else if (cachedClusters.length > 0) {
-      activeClusterId = cachedClusters[0].clusterId;
-      await vault.setActiveClusterId(activeClusterId);
+      const firstPermanent = cachedClusters.find((c) => !isEphem(c.clusterId));
+      activeClusterId = (firstPermanent || cachedClusters[0]).clusterId;
+      if (!isEphem(activeClusterId)) {
+        await vault.setActiveClusterId(activeClusterId);
+      }
     } else {
       activeClusterId = null;
+    }
+    if (connectionState === "offline") {
+      const curRec = getActiveRecordCached();
+      activeNodeId = curRec?.nodeIdentity?.nodeId || null;
     }
     emitState();
     return getState();
@@ -1033,10 +1228,14 @@ export function createClusterManager({
         const merged = Math.max(curMax, nextEpoch);
         controllerRebaseEpochByCluster.set(cid, merged);
         void vault
-          .updateCluster(cid, (cur) => ({
-            ...cur,
-            controllerRebaseEpoch: Math.max(cur.controllerRebaseEpoch || 0, merged),
-          }))
+          .updateCluster(
+            cid,
+            (cur) => ({
+              ...cur,
+              controllerRebaseEpoch: Math.max(cur.controllerRebaseEpoch || 0, merged),
+            }),
+            { nodeId: nid, pinTab: false }
+          )
           .catch(() => {});
       },
       onPersistTagCodeState: (persisted) => {
@@ -1065,17 +1264,21 @@ export function createClusterManager({
         };
         persistedTagSyncByCluster.set(persistKey, mergedMem);
         void vault
-          .updateCluster(cid, (cur) => ({
-            ...cur,
-            persistedTagCodeState: {
-              ...(cur.persistedTagCodeState || {}),
-              ...nextTagStates,
-            },
-            verifiedRebaseCmds: {
-              ...(cur.verifiedRebaseCmds || {}),
-              ...nextEncodedCmds,
-            },
-          }))
+          .updateCluster(
+            cid,
+            (cur) => ({
+              ...cur,
+              persistedTagCodeState: {
+                ...(cur.persistedTagCodeState || {}),
+                ...nextTagStates,
+              },
+              verifiedRebaseCmds: {
+                ...(cur.verifiedRebaseCmds || {}),
+                ...nextEncodedCmds,
+              },
+            }),
+            { nodeId: nid, pinTab: false }
+          )
           .catch(() => {});
       },
       onStateChange: (snap) => emitState(snap),
@@ -1130,6 +1333,7 @@ export function createClusterManager({
     clusterMesh = createClusterMesh({
       getVm: () => currentVm,
       RTCPeerConnectionImpl: PcCtor,
+      deferBeamBootstrap: Boolean(deferBeamBootstrap),
       sendNodeSignal: (targetNodeId, payload) =>
         sendClusterWs({ type: "signal", target: targetNodeId, payload }),
       ...(epochAuth
@@ -1480,7 +1684,10 @@ export function createClusterManager({
     liveNodes = [];
     localDraining = false;
     activeClusterId = clusterId;
-    await vault.setActiveClusterId(clusterId);
+    activeNodeId = rec.nodeIdentity?.nodeId || null;
+    if (!isEphemeralCluster(clusterId)) {
+      await vault.setActiveClusterId(clusterId);
+    }
     await refreshCacheFromStore();
     return summarizeCluster(rec);
   }
@@ -1496,6 +1703,24 @@ export function createClusterManager({
     const status = await vault.unlockEncryptedVault(passphrase, opts);
     await refreshCacheFromStore();
     log("[cluster] Unlocked encrypted IndexedDB cluster vault");
+    return status;
+  }
+
+  async function resetEncryptedVault(newPassphrase, opts = {}) {
+    if (typeof vault.resetEncryptedVault !== "function") {
+      throw new Error("Encrypted vault reset is not supported by this store");
+    }
+    const activeIsEphem = Boolean(
+      activeClusterId &&
+        typeof vault.isEphemeralCluster === "function" &&
+        vault.isEphemeralCluster(activeClusterId)
+    );
+    if (!activeIsEphem && connectionState !== "offline") {
+      disconnectCluster();
+    }
+    const status = await vault.resetEncryptedVault(newPassphrase, opts);
+    await refreshCacheFromStore();
+    log("[cluster] Replaced encrypted IndexedDB cluster vault");
     return status;
   }
 
@@ -1529,17 +1754,38 @@ export function createClusterManager({
   function getVaultStatus() {
     return typeof vault.getVaultStatus === "function"
       ? vault.getVaultStatus()
-      : { mode: "ram", locked: false, hasEncryptedVault: false };
+      : {
+          mode: "ram",
+          locked: false,
+          needsUnlock: false,
+          vaultChangedInAnotherTab: false,
+          hasEncryptedVault: false,
+          vaultProbeState: "unknown",
+        };
+  }
+
+  function isEphemeralCluster(clusterId = activeClusterId) {
+    return Boolean(
+      clusterId &&
+        typeof vault.isEphemeralCluster === "function" &&
+        vault.isEphemeralCluster(clusterId)
+    );
   }
 
   // --------------------------------------------------------------------------
   // Cluster Creation, Backup, Restore & Deletion
   // --------------------------------------------------------------------------
 
-  async function createCluster({ name = "My Cluster", variant = "blue", label = "node-1" } = {}) {
+  async function createCluster({
+    name = "My Cluster",
+    variant = "blue",
+    label = "node-1",
+    ephemeral = false,
+    boundProjectSlug = null,
+  } = {}) {
     const resolvedVariant = VALID_VARIANTS.includes(variant) ? variant : "blue";
     const resolvedLabel = validateLabelOrFallback(label, "node-1");
-    const now = Date.now();
+    const now = currentTimeMs();
 
     const root = generateClusterRoot(now);
     const rootPubBytes = base64UrlToBytes(root.rootPubKeyB64);
@@ -1559,7 +1805,7 @@ export function createClusterManager({
       allowedPorts: defaultAllowedPortsForRole("control"),
       issuedAt: now,
       notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
-      expiresAt: now + CONTROL_CERT_TTL_MS,
+      expiresAt: now + resolvedControlCertTtlMs,
       revocationEpoch: 1,
     });
 
@@ -1599,6 +1845,8 @@ export function createClusterManager({
         rootSecretKeyB64: root.rootSecretKeyB64,
         rootPubHash: root.rootPubHash,
       },
+      boundProjectSlug: ephemeral ? null : boundProjectSlug || null,
+      approvalMode: currentApprovalMode,
       viewerKey: root.viewerKey,
       viewerKeyEpoch: 1,
       viewerKeyPolicy,
@@ -1623,12 +1871,44 @@ export function createClusterManager({
       updatedAt: now,
     };
 
-    const saved = await vault.saveCluster(record);
-    await vault.setActiveClusterId(saved.clusterId);
+    const isEphem = Boolean(ephemeral);
+    const saved = await vault.saveCluster(record, { pinTab: false, ephemeral: isEphem });
+    if (!isEphem) {
+      await vault.setActiveClusterId(saved.clusterId);
+    }
     activeClusterId = saved.clusterId;
+    activeNodeId = saved.nodeIdentity.nodeId;
     await refreshCacheFromStore();
-    log(`[cluster] Created ML-DSA-87 cluster ${saved.name} (${saved.clusterId})`);
+    log(`[cluster] Created cluster ${saved.name} (${saved.clusterId})`);
     return saved;
+  }
+
+  async function promoteClusterToPermanent(clusterId = activeClusterId, nameOrOpts = {}, maybeOpts = {}) {
+    if (typeof vault.promoteClusterToPermanent !== "function") {
+      throw new Error("Promoting temporary clusters is not supported by this store");
+    }
+    if (!clusterId) {
+      throw new Error("Select or create a cluster first");
+    }
+    const promoted = await vault.promoteClusterToPermanent(clusterId, nameOrOpts, maybeOpts);
+    activeClusterId = promoted.clusterId;
+    if (
+      activeClusterId === promoted.clusterId &&
+      connectionState === "connected" &&
+      clusterWs &&
+      clusterWs.readyState === 1
+    ) {
+      sendClusterWs({
+        type: "cluster-node-state",
+        draining: localDraining,
+        serveWeb: serveWebFlag,
+        viewerKeyEpoch: promoted.viewerKeyEpoch || 0,
+        ephemeral: false,
+      });
+    }
+    await refreshCacheFromStore();
+    log(`[cluster] Saved cluster ${promoted.name} (${promoted.clusterId}) to permanent vault`);
+    return promoted;
   }
 
   async function deleteCluster(clusterId = activeClusterId) {
@@ -1650,8 +1930,8 @@ export function createClusterManager({
     return await vault.exportClusterBackup(clusterIdOrAll, passphrase, opts);
   }
 
-  async function importClusterBackup(blobText, passphrase) {
-    const res = await vault.importClusterBackup(blobText, passphrase);
+  async function importClusterBackup(blobText, passphrase, opts = {}) {
+    const res = await vault.importClusterBackup(blobText, passphrase, opts);
     await refreshCacheFromStore();
     log(`[cluster] Restored ${res.count} cluster(s) from encrypted backup`);
     return res;
@@ -1661,61 +1941,262 @@ export function createClusterManager({
   // Live Cluster Signaling & P2pHost Integration
   // --------------------------------------------------------------------------
 
-  async function ensureControllerCryptoState(record) {
-    const now = Date.now();
+  async function ensureControllerCryptoState(record, { pinTab = false } = {}) {
+    const now = currentTimeMs();
     const cert = record.nodeCert;
     const isController = Boolean(record.isController && record.rootKeypair);
     if (!isController) {
+      const localRoot =
+        typeof vault.getClusterRoot === "function"
+          ? await vault.getClusterRoot(record.clusterId)
+          : null;
+      const memberNeedRenew =
+        !cert ||
+        !cert.payload ||
+        now > cert.payload.expiresAt ||
+        cert.payload.expiresAt - now <= MEMBER_CERT_RENEW_WINDOW_MS;
+      if (memberNeedRenew && localRoot?.rootKeypair) {
+        const updatedMember = await vault.updateCluster(
+          record.clusterId,
+          (cur) => {
+            const rootPubBytes = base64UrlToBytes(localRoot.rootKeypair.rootPubKeyB64);
+            const rootSecBytes = base64UrlToBytes(localRoot.rootKeypair.rootSecretKeyB64);
+            const nodePubBytes = base64UrlToBytes(cur.nodeIdentity.nodePubKeyB64);
+            const prevPayload = cur.nodeCert?.payload || {};
+            const role = VALID_NODE_ROLES.includes(prevPayload.role) ? prevPayload.role : "web";
+            const variant = VALID_VARIANTS.includes(prevPayload.variant) ? prevPayload.variant : "green";
+            const label = validateLabelOrFallback(prevPayload.label, cur.nodeIdentity.nodeId);
+            const revEpoch = Math.max(
+              Number.isSafeInteger(localRoot.revocationList?.payload?.epoch)
+                ? localRoot.revocationList.payload.epoch
+                : 1,
+              Number.isSafeInteger(cur.revocationList?.payload?.epoch)
+                ? cur.revocationList.payload.epoch
+                : 1,
+              Number.isSafeInteger(prevPayload.revocationEpoch) ? prevPayload.revocationEpoch : 1
+            );
+            const newCert = signNodeCertificate(rootSecBytes, rootPubBytes, {
+              clusterId: cur.clusterId,
+              nodePubKeyBytes: nodePubBytes,
+              label,
+              role,
+              variant,
+              meshIp: prevPayload.meshIp || "",
+              allowedPorts: Array.isArray(prevPayload.allowedPorts)
+                ? prevPayload.allowedPorts
+                : defaultAllowedPortsForRole(role),
+              issuedAt: now,
+              notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
+              expiresAt: now + DEFAULT_MEMBER_CERT_DAYS * 24 * 60 * 60 * 1000,
+              revocationEpoch: revEpoch,
+            });
+            return {
+              ...cur,
+              nodeCert: newCert,
+              knownNodes: {
+                ...(cur.knownNodes || {}),
+                [cur.nodeIdentity.nodeId]: {
+                  ...(cur.knownNodes?.[cur.nodeIdentity.nodeId] || {}),
+                  nodeId: cur.nodeIdentity.nodeId,
+                  label,
+                  role,
+                  variant,
+                  expiresAt: newCert.payload.expiresAt,
+                },
+              },
+            };
+          },
+          { nodeId: record.nodeIdentity.nodeId, pinTab }
+        );
+        cachedClusters = await vault.listClusters();
+        log(`[cluster] Renewed 30d member certificate locally for ${record.nodeIdentity.nodeId}`);
+        return updatedMember;
+      }
       if (!cert || !cert.payload || now > cert.payload.expiresAt) {
         throw new Error("Node certificate has expired. Re-enroll this node from the Control Plane.");
       }
       return record;
     }
 
+    const certLifetime =
+      cert?.payload &&
+      Number.isSafeInteger(cert.payload.expiresAt) &&
+      Number.isSafeInteger(cert.payload.issuedAt)
+        ? cert.payload.expiresAt - cert.payload.issuedAt
+        : 0;
+    const isLegacyOverlong = certLifetime > resolvedControlCertTtlMs;
     const needCertRenew =
       !cert ||
       !cert.payload ||
       now > cert.payload.expiresAt ||
-      cert.payload.expiresAt - now <= CONTROL_CERT_RENEW_WINDOW_MS;
+      cert.payload.expiresAt - now <= resolvedControlCertRenewWindowMs ||
+      isLegacyOverlong;
     const needViewerKeyPolicy = !record.viewerKeyPolicy && Boolean(record.viewerKey);
     if (!needCertRenew && !needViewerKeyPolicy) {
       return record;
     }
 
-    const updated = await vault.updateCluster(record.clusterId, (cur) => {
-      const rootPubBytes = base64UrlToBytes(cur.rootKeypair.rootPubKeyB64);
-      const rootSecBytes = base64UrlToBytes(cur.rootKeypair.rootSecretKeyB64);
-      const next = { ...cur };
-      if (needCertRenew) {
-        const nodePubBytes = base64UrlToBytes(cur.nodeIdentity.nodePubKeyB64);
-        next.nodeCert = signNodeCertificate(rootSecBytes, rootPubBytes, {
-          clusterId: cur.clusterId,
-          nodePubKeyBytes: nodePubBytes,
-          label: cur.nodeCert?.payload?.label || "node-1",
-          role: "control",
-          variant: cur.nodeCert?.payload?.variant || "blue",
-          meshIp: cur.nodeCert?.payload?.meshIp || "10.42.0.1",
-          allowedPorts: defaultAllowedPortsForRole("control"),
-          issuedAt: now,
-          notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
-          expiresAt: now + CONTROL_CERT_TTL_MS,
-          revocationEpoch: cur.revocationList?.payload?.epoch || 1,
-        });
-      }
-      if (needViewerKeyPolicy && cur.viewerKey) {
-        const ep = Math.max(1, Number(cur.viewerKeyEpoch) || 1);
-        next.viewerKeyEpoch = ep;
-        next.viewerKeyPolicy = signViewerKeyPolicy(rootSecBytes, rootPubBytes, {
-          clusterId: cur.clusterId,
-          keyEpoch: ep,
-          viewerKnockHash: computeClusterViewerKnockHash(cur.clusterId, cur.viewerKey),
-          updatedAt: now,
-        });
-      }
-      return next;
-    });
+    const updated = await vault.updateCluster(
+      record.clusterId,
+      (cur) => {
+        const rootPubBytes = base64UrlToBytes(cur.rootKeypair.rootPubKeyB64);
+        const rootSecBytes = base64UrlToBytes(cur.rootKeypair.rootSecretKeyB64);
+        const next = { ...cur };
+        if (needCertRenew) {
+          const nodePubBytes = base64UrlToBytes(cur.nodeIdentity.nodePubKeyB64);
+          const label = cur.nodeCert?.payload?.label || "node-1";
+          const variant = cur.nodeCert?.payload?.variant || "blue";
+          next.nodeCert = signNodeCertificate(rootSecBytes, rootPubBytes, {
+            clusterId: cur.clusterId,
+            nodePubKeyBytes: nodePubBytes,
+            label,
+            role: "control",
+            variant,
+            meshIp: cur.nodeCert?.payload?.meshIp || "10.42.0.1",
+            allowedPorts: defaultAllowedPortsForRole("control"),
+            issuedAt: now,
+            notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
+            expiresAt: now + resolvedControlCertTtlMs,
+            revocationEpoch: cur.revocationList?.payload?.epoch || 1,
+          });
+          next.knownNodes = {
+            ...(cur.knownNodes || {}),
+            [cur.nodeIdentity.nodeId]: {
+              ...(cur.knownNodes?.[cur.nodeIdentity.nodeId] || {}),
+              nodeId: cur.nodeIdentity.nodeId,
+              label,
+              role: "control",
+              variant,
+              expiresAt: next.nodeCert.payload.expiresAt,
+            },
+          };
+        }
+        if (needViewerKeyPolicy && cur.viewerKey) {
+          const ep = Math.max(1, Number(cur.viewerKeyEpoch) || 1);
+          next.viewerKeyEpoch = ep;
+          next.viewerKeyPolicy = signViewerKeyPolicy(rootSecBytes, rootPubBytes, {
+            clusterId: cur.clusterId,
+            keyEpoch: ep,
+            viewerKnockHash: computeClusterViewerKnockHash(cur.clusterId, cur.viewerKey),
+            updatedAt: now,
+          });
+        }
+        return next;
+      },
+      { nodeId: record.nodeIdentity.nodeId, pinTab }
+    );
     cachedClusters = await vault.listClusters();
     return updated;
+  }
+
+  function scheduleControllerCertRenewal(record, gen, { delayOverrideMs = null } = {}) {
+    if (certRenewTimer) {
+      clearTimeout(certRenewTimer);
+      certRenewTimer = null;
+    }
+    if (gen !== clusterSessionGen || intentionalDisconnect) return;
+    if (!record || !record.isController || !record.rootKeypair) return;
+    const expiresAt = record.nodeCert?.payload?.expiresAt;
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) return;
+
+    const renewAt = expiresAt - resolvedControlCertRenewWindowMs;
+    const rawDelay =
+      Number.isFinite(delayOverrideMs) && delayOverrideMs >= 0
+        ? delayOverrideMs
+        : renewAt - currentTimeMs();
+    const delayMs = rawDelay <= 0 ? 25 : Math.min(rawDelay, MAX_TIMER_DELAY_MS);
+    const cid = record.clusterId;
+    const nid = record.nodeIdentity?.nodeId || activeNodeId;
+
+    certRenewTimer = setTimeout(() => {
+      certRenewTimer = null;
+      if (gen !== clusterSessionGen || intentionalDisconnect || activeClusterId !== cid) return;
+      void (async () => {
+        try {
+          const latestRec = await vault.getCluster(cid, { nodeId: nid });
+          if (gen !== clusterSessionGen || intentionalDisconnect || !latestRec) return;
+          const latestExp = latestRec.nodeCert?.payload?.expiresAt || 0;
+          const serverSynced =
+            connectionState !== "connected" ||
+            (serverConfirmedCertExpiresAt > 0 && latestExp <= serverConfirmedCertExpiresAt);
+          if (serverSynced && latestExp - currentTimeMs() > resolvedControlCertRenewWindowMs) {
+            scheduleControllerCertRenewal(latestRec, gen);
+            return;
+          }
+          const refreshed =
+            latestExp - currentTimeMs() > resolvedControlCertRenewWindowMs
+              ? latestRec
+              : await ensureControllerCryptoState(latestRec, { pinTab: false });
+          if (gen !== clusterSessionGen || intentionalDisconnect) return;
+          if (refreshed?.nodeCert) {
+            const refreshedExp = refreshed.nodeCert.payload?.expiresAt || 0;
+            clusterMesh?.updateLocalCert?.(refreshed.nodeCert);
+            emitState();
+            log(`[cluster] Proactively renewed controller certificate for ${cid}`);
+            if (connectionState === "connected") {
+              if (clusterWs && clusterWs.readyState === 1) {
+                // Hot-refresh node certificate in-band and wait for cluster-node-cert-updated ack
+                clearPendingCertUpdate();
+                pendingCertUpdateExpiresAt = refreshedExp;
+                pendingCertUpdatePrevExpiresAt = Math.min(
+                  latestExp,
+                  serverConfirmedCertExpiresAt || latestExp
+                );
+                pendingCertUpdateRecord = refreshed;
+                certUpdateAckTimer = setTimeout(() => {
+                  certUpdateAckTimer = null;
+                  if (
+                    gen !== clusterSessionGen ||
+                    intentionalDisconnect ||
+                    activeClusterId !== cid ||
+                    pendingCertUpdateExpiresAt !== refreshedExp
+                  ) {
+                    return;
+                  }
+                  certUpdateConsecutiveFailures += 1;
+                  clearPendingCertUpdate();
+                  log(`[cluster] Timed out waiting for certificate update ack for ${cid}`);
+                  if (connectionState === "connected" && typeof activeOpenSocketFn === "function") {
+                    activeOpenSocketFn(true, { forceReplaceOpenWs: true });
+                  }
+                  scheduleControllerCertRenewal(refreshed, gen, {
+                    delayOverrideMs: resolvedCertRenewRetryDelayMs,
+                  });
+                }, resolvedCertUpdateAckTimeoutMs);
+                certUpdateAckTimer.unref?.();
+                sendClusterWs({
+                  type: "cluster-node-cert-update",
+                  nodeCert: refreshed.nodeCert,
+                });
+                return;
+              }
+              if (typeof activeOpenSocketFn === "function") {
+                activeOpenSocketFn(true, { forceReplaceOpenWs: true });
+                scheduleControllerCertRenewal(refreshed, gen, {
+                  delayOverrideMs: resolvedCertRenewRetryDelayMs,
+                });
+                return;
+              }
+            }
+            if (refreshedExp > latestExp) {
+              scheduleControllerCertRenewal(refreshed, gen);
+            } else {
+              scheduleControllerCertRenewal(refreshed, gen, {
+                delayOverrideMs: resolvedCertRenewRetryDelayMs,
+              });
+            }
+          }
+        } catch (err) {
+          log(`[cluster] Proactive controller certificate renewal failed (${err?.message || err})`);
+          if (gen === clusterSessionGen && !intentionalDisconnect && activeClusterId === cid) {
+            scheduleControllerCertRenewal(record, gen, {
+              delayOverrideMs: resolvedCertRenewRetryDelayMs,
+            });
+          }
+        }
+      })();
+    }, delayMs);
+    certRenewTimer.unref?.();
   }
 
   function ensureP2pHostInstance() {
@@ -1724,9 +2205,27 @@ export function createClusterManager({
     p2pHost = createP2pHost({
       vm: currentVm,
       getVm: () => currentVm,
-      approvalMode: "open",
+      approvalMode: currentApprovalMode,
       onStateChange: (st) => {
         localViewerCount = Number(st?.viewerCount) || 0;
+        activePeers = Array.isArray(st?.activePeers) ? st.activePeers.map((p) => ({ ...p })) : [];
+        pendingPeers = Array.isArray(st?.pendingPeers) ? st.pendingPeers.map((p) => ({ ...p })) : [];
+        if (
+          connectionState === "error" &&
+          localViewerCount === 0 &&
+          (heldNodeLock || activeOpenSocketFn || certRenewTimer || certUpdateAckTimer || codeSyncEngine)
+        ) {
+          clearClusterTimers();
+          releaseActiveNodeLock();
+          activeOpenSocketFn = null;
+          if (p2pHost) {
+            try { p2pHost.stop(); } catch {}
+          }
+          if (clusterMesh) {
+            try { clusterMesh.stop(); } catch {}
+          }
+          destroyCodeSyncEngine();
+        }
         emitState();
       },
       onLog: (line) => log(line),
@@ -1734,14 +2233,77 @@ export function createClusterManager({
     return p2pHost;
   }
 
-  function disconnectCluster({ keepError = false } = {}) {
+  function setApprovalMode(mode) {
+    currentApprovalMode = mode === "open" ? "open" : "approval";
+    if (p2pHost && typeof p2pHost.setApprovalMode === "function") {
+      p2pHost.setApprovalMode(currentApprovalMode);
+    }
+    const activeRec = getActiveRecordCached();
+    if (
+      activeClusterId &&
+      activeRec &&
+      activeRec.isController &&
+      activeRec.approvalMode !== currentApprovalMode
+    ) {
+      const targetCid = activeClusterId;
+      const targetNid = activeNodeId;
+      const nextMode = currentApprovalMode;
+      void vault
+        .updateCluster(
+          targetCid,
+          (cur) => (cur.approvalMode === nextMode ? null : { ...cur, approvalMode: nextMode }),
+          { nodeId: targetNid, pinTab: false }
+        )
+        .then(async () => {
+          cachedClusters = await vault.listClusters();
+          emitState();
+        })
+        .catch(() => {});
+    }
+    emitState();
+    return currentApprovalMode;
+  }
+
+  function admitPeer(peerId) {
+    if (!p2pHost || typeof p2pHost.admitPeer !== "function") return false;
+    return p2pHost.admitPeer(peerId);
+  }
+
+  function denyPeer(peerId, reason = "declined") {
+    if (!p2pHost || typeof p2pHost.denyPeer !== "function") return false;
+    return p2pHost.denyPeer(peerId, reason);
+  }
+
+  function admitAllPending(expectedPeerIds = null) {
+    if (!p2pHost || typeof p2pHost.admitAllPending !== "function") return 0;
+    return p2pHost.admitAllPending(expectedPeerIds);
+  }
+
+  async function kickPeer(peerId) {
+    if (!p2pHost || typeof p2pHost.kickPeer !== "function") return false;
+    return await p2pHost.kickPeer(peerId);
+  }
+
+  function getActivePeers() {
+    return activePeers.map((p) => ({ ...p }));
+  }
+
+  function getPendingPeers() {
+    return pendingPeers.map((p) => ({ ...p }));
+  }
+
+  function disconnectCluster({ keepError = false, preserveLockForClusterId = null } = {}) {
     intentionalDisconnect = true;
     clusterSessionGen++;
     clusterConnectAttemptSeq++;
+    stopSharingInFlight = null;
+    serverConfirmedCertExpiresAt = 0;
+    certUpdateConsecutiveFailures = 0;
     clearClusterTimers();
     clusterReconnectAttempt = 0;
+    activeOpenSocketFn = null;
 
-    // Cancel any pending connectCluster() promise so callers never hang
+    // Cancel any pending connectCluster() or resumeSignaling() promises so callers never hang
     const cancelPending = pendingConnectReject;
     pendingConnectReject = null;
 
@@ -1753,7 +2315,14 @@ export function createClusterManager({
       } catch {}
     }
 
-    releaseActiveNodeLock();
+    const keepCurrentLock = Boolean(
+      preserveLockForClusterId &&
+        heldNodeLock &&
+        heldNodeLock.clusterId === preserveLockForClusterId
+    );
+    if (!keepCurrentLock) {
+      releaseActiveNodeLock();
+    }
 
     if (p2pHost) {
       try {
@@ -1767,6 +2336,8 @@ export function createClusterManager({
     }
     destroyCodeSyncEngine();
     localViewerCount = 0;
+    activePeers = [];
+    pendingPeers = [];
     liveNodes = [];
     localDraining = false;
     connectionState = keepError ? "error" : "offline";
@@ -1775,9 +2346,159 @@ export function createClusterManager({
     }
     emitState();
 
+    const cancelErr = new Error(lastError || "Cluster connection cancelled");
+    flushResumeWaiters({ ok: false, error: cancelErr });
     if (typeof cancelPending === "function") {
-      cancelPending(new Error(lastError || "Cluster connection cancelled"));
+      cancelPending(cancelErr);
     }
+  }
+
+  function stopSharing({ sync = false } = {}) {
+    if (connectionState === "offline" && localViewerCount === 0) {
+      releaseActiveNodeLock();
+      return Promise.resolve({ mode: "offline", remainingNodes: 0 });
+    }
+    const otherNodes = liveNodes.filter(
+      (n) => n && typeof n.nodeId === "string" && n.nodeId !== activeNodeId
+    );
+    const otherWebNodes = otherNodes.filter(
+      (n) => n.serveWeb !== false && canRoleServeWeb(n.role || "web") && !n.draining
+    );
+
+    if (sync) {
+      // Synchronous teardown path for pagehide unload and bfcache freeze
+      intentionalDisconnect = true;
+      if (otherNodes.length >= 1 && otherWebNodes.length > 0) {
+        const activeRec = getActiveRecordCached();
+        sendClusterWs({
+          type: "cluster-node-state",
+          draining: false,
+          serveWeb: false,
+          viewerKeyEpoch: activeRec?.viewerKeyEpoch || 0,
+        });
+        if (p2pHost) {
+          try {
+            if (typeof p2pHost.stopWithByeSync === "function") {
+              p2pHost.stopWithByeSync("reroute", { denyPendingReason: "reroute" });
+            } else {
+              p2pHost.stop();
+            }
+          } catch {}
+        }
+        sendClusterWs({ type: "cluster-node-stop" });
+      } else {
+        sendClusterWs({ type: "cluster-node-stop" });
+        if (p2pHost) {
+          try {
+            if (typeof p2pHost.stopWithByeSync === "function") {
+              p2pHost.stopWithByeSync("host-stopped");
+            } else {
+              p2pHost.stop();
+            }
+          } catch {}
+        }
+      }
+      disconnectCluster();
+      return Promise.resolve({
+        mode: "disconnected",
+        remainingNodes: otherNodes.length,
+        remainingWebNodes: otherWebNodes.length,
+      });
+    }
+
+    if (stopSharingInFlight) {
+      return stopSharingInFlight;
+    }
+
+    const op = (async () => {
+      const stopGen = clusterSessionGen;
+      // At 2+ live nodes, stop web serving from this tab while keeping mesh, code sync, and Postgres alive
+      if (connectionState === "connected" && otherNodes.length >= 1) {
+        serveWebFlag = false;
+        localDraining = false;
+        const activeRec = getActiveRecordCached();
+        sendClusterWs({
+          type: "cluster-node-state",
+          draining: false,
+          serveWeb: false,
+          viewerKeyEpoch: activeRec?.viewerKeyEpoch || 0,
+        });
+        const byeReason = otherWebNodes.length > 0 ? "reroute" : "host-stopped";
+        const denyPendingReason = otherWebNodes.length > 0 ? "reroute" : "declined";
+        if (p2pHost) {
+          try {
+            if (typeof p2pHost.stopWithBye === "function") {
+              await p2pHost.stopWithBye(byeReason, { denyPendingReason });
+            } else {
+              p2pHost.stop();
+            }
+          } catch {}
+        }
+        if (stopGen === clusterSessionGen && !serveWebFlag) {
+          localViewerCount = 0;
+          activePeers = [];
+          pendingPeers = [];
+          emitState();
+          log("[cluster] Stopped serving web traffic from this tab while staying connected to cluster mesh");
+        }
+        return {
+          mode: "serving_stopped",
+          remainingNodes: otherNodes.length,
+          remainingWebNodes: otherWebNodes.length,
+        };
+      }
+
+      // 1-node stop marks intentionalDisconnect first to prevent reconnect flash during BYE drain
+      intentionalDisconnect = true;
+      sendClusterWs({ type: "cluster-node-stop" });
+      if (p2pHost) {
+        try {
+          if (typeof p2pHost.stopWithBye === "function") {
+            await p2pHost.stopWithBye("host-stopped");
+          } else {
+            p2pHost.stop();
+          }
+        } catch {}
+      }
+      if (stopGen === clusterSessionGen) {
+        disconnectCluster();
+      }
+      return { mode: "disconnected", remainingNodes: 0 };
+    })().finally(() => {
+      if (stopSharingInFlight === op) {
+        stopSharingInFlight = null;
+      }
+    });
+    stopSharingInFlight = op;
+    return op;
+  }
+
+  async function resumeSignaling(clusterId = activeClusterId) {
+    if (!clusterId) {
+      throw new Error("Select or create a cluster first");
+    }
+    if (activeClusterId !== clusterId || !activeOpenSocketFn || intentionalDisconnect) {
+      return await connectCluster(clusterId, {
+        serveWeb: serveWebFlag,
+        approvalMode: currentApprovalMode,
+      });
+    }
+    if (connectionState === "connected" && clusterWs && clusterWs.readyState === 1) {
+      return getState();
+    }
+    if (connectionState === "connecting") {
+      return await new Promise((resolve, reject) => {
+        pendingResumeWaiters.push({ resolve, reject });
+      });
+    }
+    clusterReconnectAttempt = 0;
+    lastError = null;
+    connectionState = "connecting";
+    emitState();
+    return await new Promise((resolve, reject) => {
+      pendingResumeWaiters.push({ resolve, reject });
+      activeOpenSocketFn(true, { forceReplaceOpenWs: true, fromResumeSignaling: true });
+    });
   }
 
   async function applyIncomingPolicyIfNewer(clusterId, incomingPolicy) {
@@ -1800,11 +2521,15 @@ export function createClusterManager({
       return;
     }
 
-    await vault.updateCluster(clusterId, (cur) => {
-      const curEp = cur.routingPolicy?.payload?.policyEpoch || 0;
-      if (check.payload.policyEpoch <= curEp) return null;
-      return { ...cur, routingPolicy: incomingPolicy };
-    });
+    await vault.updateCluster(
+      clusterId,
+      (cur) => {
+        const curEp = cur.routingPolicy?.payload?.policyEpoch || 0;
+        if (check.payload.policyEpoch <= curEp) return null;
+        return { ...cur, routingPolicy: incomingPolicy };
+      },
+      { nodeId: activeNodeId, pinTab: false }
+    );
     cachedClusters = await vault.listClusters();
     if (activeClusterId === clusterId) {
       codeSyncEngine?.handleRoutingPolicyUpdate?.(incomingPolicy);
@@ -1837,11 +2562,15 @@ export function createClusterManager({
       return null;
     }
 
-    await vault.updateCluster(clusterId, (cur) => {
-      const curEp = cur.revocationList?.payload?.epoch || 0;
-      if (check.payload.epoch <= curEp) return null;
-      return { ...cur, revocationList: incomingRevList };
-    });
+    await vault.updateCluster(
+      clusterId,
+      (cur) => {
+        const curEp = cur.revocationList?.payload?.epoch || 0;
+        if (check.payload.epoch <= curEp) return null;
+        return { ...cur, revocationList: incomingRevList };
+      },
+      { nodeId: activeNodeId, pinTab: false }
+    );
     cachedClusters = await vault.listClusters();
     return incomingRevList;
   }
@@ -1874,22 +2603,26 @@ export function createClusterManager({
 
     let staleMemberKeyDetected = false;
     let heldMemberKeyEpoch = 0;
-    await vault.updateCluster(clusterId, (cur) => {
-      const curEp = cur.viewerKeyPolicy?.payload?.keyEpoch || 0;
-      if (check.payload.keyEpoch <= curEp) return null;
-      const keyMatches =
-        Boolean(cur.viewerKey) &&
-        computeClusterViewerKnockHash(clusterId, cur.viewerKey) === check.payload.viewerKnockHash;
-      if (!cur.isController && !keyMatches) {
-        staleMemberKeyDetected = true;
-        heldMemberKeyEpoch = cur.viewerKeyEpoch || 1;
-      }
-      return {
-        ...cur,
-        viewerKeyPolicy: incomingVkPolicy,
-        viewerKeyEpoch: keyMatches ? check.payload.keyEpoch : (cur.viewerKeyEpoch || 0),
-      };
-    });
+    await vault.updateCluster(
+      clusterId,
+      (cur) => {
+        const curEp = cur.viewerKeyPolicy?.payload?.keyEpoch || 0;
+        if (check.payload.keyEpoch <= curEp) return null;
+        const keyMatches =
+          Boolean(cur.viewerKey) &&
+          computeClusterViewerKnockHash(clusterId, cur.viewerKey) === check.payload.viewerKnockHash;
+        if (!cur.isController && !keyMatches) {
+          staleMemberKeyDetected = true;
+          heldMemberKeyEpoch = cur.viewerKeyEpoch || 1;
+        }
+        return {
+          ...cur,
+          viewerKeyPolicy: incomingVkPolicy,
+          viewerKeyEpoch: keyMatches ? check.payload.keyEpoch : (cur.viewerKeyEpoch || 0),
+        };
+      },
+      { nodeId: activeNodeId, pinTab: false }
+    );
     cachedClusters = await vault.listClusters();
     if (staleMemberKeyDetected && activeClusterId === clusterId) {
       serveWebFlag = false;
@@ -1907,33 +2640,182 @@ export function createClusterManager({
     }
   }
 
-  async function connectCluster(clusterId = activeClusterId, { serveWeb = true } = {}) {
+  async function refreshKnownNodesFromTopology(clusterId, nodesList) {
+    if (!Array.isArray(nodesList) || nodesList.length === 0) return;
+    const curRec =
+      cachedClusters.find((c) => c.clusterId === clusterId) ||
+      (await vault.getCluster(clusterId, { nodeId: activeNodeId }));
+    const known = curRec?.knownNodes || {};
+    const unknownPeers = nodesList.filter(
+      (n) => n && typeof n.nodeId === "string" && NODE_ID_RE.test(n.nodeId) && !known[n.nodeId]
+    );
+    if (unknownPeers.length === 0) return;
+
+    await vault
+      .updateCluster(
+        clusterId,
+        (cur) => {
+          const nextKnown = { ...(cur.knownNodes || {}) };
+          let changed = false;
+          for (const peer of unknownPeers) {
+            if (!nextKnown[peer.nodeId]) {
+              nextKnown[peer.nodeId] = {
+                nodeId: peer.nodeId,
+                label: validateLabelOrFallback(peer.label, peer.nodeId),
+                role: VALID_NODE_ROLES.includes(peer.role) ? peer.role : "web",
+                variant: VALID_VARIANTS.includes(peer.variant) ? peer.variant : "blue",
+                ...(Number.isSafeInteger(peer.expiresAt) ? { expiresAt: peer.expiresAt } : {}),
+              };
+              changed = true;
+            }
+          }
+          return changed ? { ...cur, knownNodes: nextKnown } : null;
+        },
+        { nodeId: activeNodeId, pinTab: false }
+      )
+      .catch(() => {});
+    cachedClusters = await vault.listClusters();
+  }
+
+  async function connectCluster(
+    clusterId = activeClusterId,
+    { serveWeb = true, approvalMode: nextApprovalMode = undefined, nodeId: explicitNodeId = null } = {}
+  ) {
     if (!clusterId) {
       throw new Error("Select or create a cluster first");
     }
-    // Reject previous connection / pending promise cleanly before starting new one
-    disconnectCluster();
+    if (nextApprovalMode !== undefined) {
+      currentApprovalMode = nextApprovalMode === "approval" ? "approval" : "open";
+    }
+
+    // Re-enable web serving in-place on a 2+ node tab without disrupting mesh, code sync, or PG
+    if (
+      connectionState === "connected" &&
+      activeClusterId === clusterId &&
+      !serveWebFlag &&
+      serveWeb === true &&
+      (!explicitNodeId || explicitNodeId === activeNodeId)
+    ) {
+      const activeRec =
+        (await vault.getCluster(clusterId, { nodeId: activeNodeId })) || getActiveRecordCached();
+      const role = activeRec?.nodeCert?.payload?.role || "web";
+      const keyMatches =
+        activeRec &&
+        localViewerKeyMatchesPolicy(clusterId, activeRec.viewerKey, activeRec.viewerKeyPolicy);
+      if (
+        connectionState === "connected" &&
+        activeClusterId === clusterId &&
+        canRoleServeWeb(role) &&
+        keyMatches
+      ) {
+        serveWebFlag = true;
+        stopSharingInFlight = null;
+        const host = ensureP2pHostInstance();
+        if (host) {
+          host.startClusterNodeMode({
+            clusterId,
+            secret: activeRec.viewerKey,
+            iceServers: activeIceServers,
+            shareUrl: formatClusterShareUrl(clusterId, activeRec.viewerKey),
+            approvalMode: currentApprovalMode,
+            sendSignal: (peerId, payload) =>
+              sendClusterWs({ type: "signal", target: peerId, payload }),
+          });
+        }
+        sendClusterWs({
+          type: "cluster-node-state",
+          draining: localDraining,
+          serveWeb: true,
+          viewerKeyEpoch: activeRec.viewerKeyEpoch || 0,
+        });
+        emitState();
+        return getState();
+      }
+    }
+
+    // Reject previous connection cleanly while preserving a pre-probed lock for this same cluster
+    const preservePreProbedLock =
+      connectionState === "offline" &&
+      heldNodeLock &&
+      heldNodeLock.clusterId === clusterId &&
+      (!explicitNodeId || heldNodeLock.nodeId === explicitNodeId);
+    disconnectCluster({
+      preserveLockForClusterId: preservePreProbedLock ? clusterId : null,
+    });
     const myAttemptSeq = ++clusterConnectAttemptSeq;
 
-    let record = await vault.getCluster(clusterId);
-    if (myAttemptSeq !== clusterConnectAttemptSeq) {
-      throw new Error("Cluster connection cancelled");
-    }
-    if (!record) {
-      throw new Error("Cluster not found in vault");
-    }
-    record = await ensureControllerCryptoState(record);
-    if (myAttemptSeq !== clusterConnectAttemptSeq) {
-      throw new Error("Cluster connection cancelled");
+    // Build candidate nodeIds for atomic ifAvailable Web Lock probing
+    let candidateNodeIds = [];
+    if (explicitNodeId && NODE_ID_RE.test(explicitNodeId)) {
+      candidateNodeIds = [explicitNodeId];
+    } else if (typeof vault.listClusterNodes === "function") {
+      const allNodes = await vault.listClusterNodes(clusterId);
+      if (myAttemptSeq !== clusterConnectAttemptSeq) {
+        releaseActiveNodeLock();
+        throw new Error("Cluster connection cancelled");
+      }
+      const existingNodeIds = new Set(
+        allNodes
+          .map((n) => n?.nodeIdentity?.nodeId)
+          .filter((id) => typeof id === "string" && NODE_ID_RE.test(id))
+      );
+      const pinnedId =
+        typeof vault.getTabNodePin === "function" ? vault.getTabNodePin(clusterId) : null;
+      if (pinnedId && NODE_ID_RE.test(pinnedId)) {
+        if (existingNodeIds.has(pinnedId)) {
+          candidateNodeIds = [pinnedId];
+        } else if (typeof vault.setTabNodePin === "function") {
+          // Clear stale tab pin that no longer exists in this vault before falling back
+          vault.setTabNodePin(clusterId, null);
+        }
+      }
+      if (candidateNodeIds.length === 0 && allNodes.length > 0) {
+        const sorted = [...allNodes].sort((a, b) => {
+          if (a.isController && !b.isController) return -1;
+          if (!a.isController && b.isController) return 1;
+          return (b.updatedAt || 0) - (a.updatedAt || 0);
+        });
+        candidateNodeIds = sorted
+          .map((n) => n?.nodeIdentity?.nodeId)
+          .filter((id) => typeof id === "string" && NODE_ID_RE.test(id));
+      }
+    } else {
+      const pinnedId =
+        typeof vault.getTabNodePin === "function" ? vault.getTabNodePin(clusterId) : null;
+      if (pinnedId && NODE_ID_RE.test(pinnedId)) {
+        candidateNodeIds = [pinnedId];
+      }
     }
 
-    // Acquire per-node Web Lock so two tabs cannot battle over the same nodeId
-    const lockAcquired = await acquireNodeLock(clusterId, record.nodeIdentity.nodeId);
-    if (myAttemptSeq !== clusterConnectAttemptSeq) {
+    if (candidateNodeIds.length === 0) {
+      const fallbackRec = await vault.getCluster(clusterId, { nodeId: explicitNodeId });
+      if (myAttemptSeq !== clusterConnectAttemptSeq) {
+        releaseActiveNodeLock();
+        throw new Error("Cluster connection cancelled");
+      }
+      if (!fallbackRec) {
+        releaseActiveNodeLock();
+        throw new Error("Cluster not found in vault");
+      }
+      candidateNodeIds = [fallbackRec.nodeIdentity.nodeId];
+    }
+
+    // Drop any preserved lock that is not in the validated candidate list
+    if (
+      heldNodeLock &&
+      (heldNodeLock.clusterId !== clusterId || !candidateNodeIds.includes(heldNodeLock.nodeId))
+    ) {
+      releaseActiveNodeLock();
+    }
+
+    const lockRes = await acquireFirstAvailableNodeLock(clusterId, candidateNodeIds, {
+      isCancelled: () => myAttemptSeq !== clusterConnectAttemptSeq,
+    });
+    if (myAttemptSeq !== clusterConnectAttemptSeq || lockRes.cancelled) {
       releaseActiveNodeLock();
       throw new Error("Cluster connection cancelled");
     }
-    if (!lockAcquired) {
+    if (!lockRes.acquired || !lockRes.nodeId) {
       const msg = "This node is already connected in another tab";
       connectionState = "error";
       lastError = msg;
@@ -1941,16 +2823,46 @@ export function createClusterManager({
       throw new Error(msg);
     }
 
-    await vault.setActiveClusterId(clusterId);
+    let record = await vault.getCluster(clusterId, { nodeId: lockRes.nodeId });
     if (myAttemptSeq !== clusterConnectAttemptSeq) {
       releaseActiveNodeLock();
       throw new Error("Cluster connection cancelled");
     }
+    if (!record) {
+      releaseActiveNodeLock();
+      throw new Error("Cluster not found in vault");
+    }
+    if (record.nodeIdentity?.nodeId !== lockRes.nodeId) {
+      releaseActiveNodeLock();
+      throw new Error("Cluster node lock mismatch");
+    }
+
+    // Pin tab ownership ONLY after acquiring the lock and verifying exact record match
+    if (typeof vault.setTabNodePin === "function") {
+      vault.setTabNodePin(clusterId, lockRes.nodeId);
+    }
+    record = await ensureControllerCryptoState(record, { pinTab: false });
+    if (myAttemptSeq !== clusterConnectAttemptSeq) {
+      releaseActiveNodeLock();
+      throw new Error("Cluster connection cancelled");
+    }
+
+    const isEphem = Boolean(
+      typeof vault.isEphemeralCluster === "function" && vault.isEphemeralCluster(clusterId)
+    );
+    if (!isEphem) {
+      await vault.setActiveClusterId(clusterId);
+      if (myAttemptSeq !== clusterConnectAttemptSeq) {
+        releaseActiveNodeLock();
+        throw new Error("Cluster connection cancelled");
+      }
+    }
     activeClusterId = clusterId;
+    activeNodeId = record.nodeIdentity.nodeId;
     intentionalDisconnect = false;
     const myGen = ++clusterSessionGen;
     const role = record.nodeCert?.payload?.role || "web";
-    // HIGH-1 least privilege: db/worker nodes NEVER advertise serveWeb: true
+    // HIGH-1 least privilege ensures db/worker nodes NEVER advertise serveWeb true
     serveWebFlag = Boolean(serveWeb) && canRoleServeWeb(role) && Boolean(record.viewerKey);
     localDraining = false;
     connectionState = "connecting";
@@ -1985,25 +2897,44 @@ export function createClusterManager({
 
       pendingConnectReject = finishReject;
 
-      const openSocket = (isReconnect = false) => {
+      const openSocket = (isReconnect = false, { forceReplaceOpenWs = false } = {}) => {
         if (myGen !== clusterSessionGen || intentionalDisconnect) return;
-        clearClusterTimers();
+        clearClusterTimers({ keepCertRenew: true });
+        const prevWs = forceReplaceOpenWs ? clusterWs : null;
+        if (prevWs) {
+          prevWs._phxSuperseded = true;
+          try { prevWs.close(1000, "Signaling reconnected"); } catch {}
+        }
         let ready = false;
         let closeHandled = false;
+        let sentAuthCertExpiresAt = 0;
         const ws = new WsCtor(wsUrl);
         clusterWs = ws;
 
         clusterConnectTimer = setTimeout(() => {
           clusterConnectTimer = null;
-          if (myGen !== clusterSessionGen || ready || closeHandled) return;
-          try { ws.close(); } catch {}
+          if (myGen !== clusterSessionGen || ready || closeHandled || ws._phxSuperseded) return;
           if (!isReconnect && !settled) {
+            closeHandled = true;
+            if (clusterWs === ws) {
+              if (clusterPingTimer) {
+                clearInterval(clusterPingTimer);
+                clusterPingTimer = null;
+              }
+              clearPendingCertUpdate();
+              clusterWs = null;
+            }
+            try { ws.close(); } catch {}
             releaseActiveNodeLock();
+            activeOpenSocketFn = null;
             connectionState = "error";
             lastError = "Timed out connecting to cluster signaling";
             emitState();
-            finishReject(new Error(lastError));
+            const timeoutErr = new Error(lastError);
+            flushResumeWaiters({ ok: false, error: timeoutErr });
+            finishReject(timeoutErr);
           } else {
+            try { ws.close(); } catch {}
             onSocketClosed();
           }
         }, connectTimeoutMs);
@@ -2033,7 +2964,7 @@ export function createClusterManager({
         };
 
         const onSocketClosed = () => {
-          if (closeHandled) return;
+          if (closeHandled || ws._phxSuperseded) return;
           closeHandled = true;
           if (clusterConnectTimer) {
             clearTimeout(clusterConnectTimer);
@@ -2044,16 +2975,20 @@ export function createClusterManager({
               clearInterval(clusterPingTimer);
               clusterPingTimer = null;
             }
+            clearPendingCertUpdate();
             clusterWs = null;
           }
           if (myGen !== clusterSessionGen || intentionalDisconnect) return;
 
           if (!isReconnect && !ready && !settled) {
             releaseActiveNodeLock();
+            activeOpenSocketFn = null;
             connectionState = "error";
             lastError = lastError || "Cluster signaling closed before node authenticated";
             emitState();
-            finishReject(new Error(lastError));
+            const closeErr = new Error(lastError);
+            flushResumeWaiters({ ok: false, error: closeErr });
+            finishReject(closeErr);
             return;
           }
 
@@ -2069,17 +3004,27 @@ export function createClusterManager({
               }
             }, delayMs);
             clusterReconnectTimer.unref?.();
+          } else if (localViewerCount > 0) {
+            // Keep Web Lock, P2pHost, and live viewers running while signaling is offline
+            connectionState = "error";
+            lastError = "Lost connection to cluster signaling";
+            emitState();
+            flushResumeWaiters({ ok: false, error: new Error(lastError) });
           } else {
+            clearClusterTimers();
             releaseActiveNodeLock();
+            activeOpenSocketFn = null;
             if (p2pHost) {
               try { p2pHost.stop(); } catch {}
             }
             if (clusterMesh) {
               try { clusterMesh.stop(); } catch {}
             }
+            destroyCodeSyncEngine();
             connectionState = "error";
             lastError = "Lost connection to cluster signaling";
             emitState();
+            flushResumeWaiters({ ok: false, error: new Error(lastError) });
           }
         };
 
@@ -2113,11 +3058,11 @@ export function createClusterManager({
               return;
             }
             try {
-              let latestRec = (await vault.getCluster(clusterId)) || record;
-              latestRec = await ensureControllerCryptoState(latestRec);
+              let latestRec = (await vault.getCluster(clusterId, { nodeId: activeNodeId })) || record;
+              latestRec = await ensureControllerCryptoState(latestRec, { pinTab: false });
               record = latestRec;
               const nodeSecBytes = base64UrlToBytes(latestRec.nodeIdentity.nodeSecretKeyB64);
-              const ts = Date.now();
+              const ts = currentTimeMs();
               const challengeSigB64 = signChallenge(nodeSecBytes, {
                 purpose: "signal-node-auth",
                 clusterId,
@@ -2137,12 +3082,16 @@ export function createClusterManager({
                 : latestRec.viewerKey
                   ? 1
                   : 0;
+              const isEphemeralNow = Boolean(
+                typeof vault.isEphemeralCluster === "function" && vault.isEphemeralCluster(clusterId)
+              );
               const authFrame = {
                 type: "cluster-node-auth",
                 cert: latestRec.nodeCert,
                 challengeSigB64,
                 ts,
                 serveWeb: effectiveServeWeb,
+                ephemeral: isEphemeralNow,
                 ...(effectiveServeWeb ? { viewerKeyEpoch: heldKeyEpoch } : {}),
               };
               if (nodeRole === "control") {
@@ -2159,6 +3108,7 @@ export function createClusterManager({
                   authFrame.revocationList = latestRec.revocationList;
                 }
               }
+              sentAuthCertExpiresAt = latestRec.nodeCert?.payload?.expiresAt || 0;
               sendClusterWs(authFrame);
             } catch (err) {
               lastError = err?.message || "Failed to sign cluster challenge";
@@ -2172,6 +3122,8 @@ export function createClusterManager({
               clearTimeout(clusterConnectTimer);
               clusterConnectTimer = null;
             }
+            clearPendingCertUpdate();
+            certUpdateConsecutiveFailures = 0;
             ready = true;
             clusterReconnectAttempt = 0;
             clusterMissedPongs = 0;
@@ -2186,7 +3138,12 @@ export function createClusterManager({
 
             // Start/re-bind P2pHost SYNCHRONOUSLY before ANY await so early
             // peer-joined frames arriving in the very next microtask are NEVER dropped!
-            const cachedRec = cachedClusters.find((c) => c.clusterId === clusterId) || record;
+            const cachedRec =
+              cachedClusters.find(
+                (c) => c.clusterId === clusterId && c.nodeIdentity?.nodeId === activeNodeId
+              ) || record;
+            serverConfirmedCertExpiresAt =
+              sentAuthCertExpiresAt || cachedRec?.nodeCert?.payload?.expiresAt || 0;
             const nodeRole = cachedRec?.nodeCert?.payload?.role || "web";
             const readyVkPolicy = msg.viewerKeyPolicy || cachedRec?.viewerKeyPolicy || null;
             const readyKeyMatches = localViewerKeyMatchesPolicy(clusterId, cachedRec?.viewerKey, readyVkPolicy);
@@ -2202,7 +3159,7 @@ export function createClusterManager({
                   secret: cachedRec.viewerKey,
                   iceServers: activeIceServers,
                   shareUrl: formatClusterShareUrl(clusterId, cachedRec.viewerKey),
-                  approvalMode: "open",
+                  approvalMode: currentApprovalMode,
                   sendSignal: (peerId, payload) =>
                     sendClusterWs({ type: "signal", target: peerId, payload }),
                 });
@@ -2218,7 +3175,7 @@ export function createClusterManager({
               });
             }
 
-            // Phase 2: Start or reuse PQC Node-to-Node WebRTC Mesh SYNCHRONOUSLY before
+            // Start or reuse Node-to-Node WebRTC Mesh SYNCHRONOUSLY before
             // any await so early node-to-node WebRTC offers are NEVER dropped, and transient
             // signaling WS reconnects preserve live direct BEAM links!
             const meshInst = ensureClusterMeshInstance(cachedRec);
@@ -2238,6 +3195,8 @@ export function createClusterManager({
                     revocationList: cachedRec.revocationList || null,
                     iceServers: activeIceServers,
                   });
+                } else {
+                  meshInst.updateLocalCert?.(cachedRec.nodeCert);
                 }
                 if (desiredLocalPgProvider?.active) {
                   try {
@@ -2285,10 +3244,15 @@ export function createClusterManager({
               await applyIncomingViewerKeyPolicyIfNewer(clusterId, msg.viewerKeyPolicy);
               if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
             }
+            await refreshKnownNodesFromTopology(clusterId, liveNodes);
+            if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
 
+            scheduleControllerCertRenewal(cachedRec, myGen);
             emitState();
             log(`[cluster] Node ${record.nodeIdentity.nodeId} connected to cluster ${clusterId}`);
-            finishResolve(getState());
+            const finalState = getState();
+            flushResumeWaiters({ ok: true, state: finalState });
+            finishResolve(finalState);
             return;
           }
 
@@ -2314,8 +3278,34 @@ export function createClusterManager({
               await applyIncomingViewerKeyPolicyIfNewer(clusterId, msg.viewerKeyPolicy);
               if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
             }
+            await refreshKnownNodesFromTopology(clusterId, liveNodes);
+            if (myGen !== clusterSessionGen || clusterWs !== ws || intentionalDisconnect) return;
             clusterMesh?.syncTopology?.(liveNodes, activeIceServers);
             emitState();
+            return;
+          }
+
+          if (msg.type === "cluster-node-cert-updated") {
+            if (pendingCertUpdateExpiresAt <= 0) return;
+            const ackedExp = Number.isSafeInteger(msg.expiresAt) ? msg.expiresAt : 0;
+            if (ackedExp > 0 && ackedExp < pendingCertUpdateExpiresAt) {
+              return;
+            }
+            const confirmedExp = ackedExp || pendingCertUpdateExpiresAt;
+            const prevExp = pendingCertUpdatePrevExpiresAt;
+            const confirmedRec = pendingCertUpdateRecord || getActiveRecordCached();
+            serverConfirmedCertExpiresAt = Math.max(serverConfirmedCertExpiresAt, confirmedExp);
+            certUpdateConsecutiveFailures = 0;
+            clearPendingCertUpdate();
+            if (confirmedRec) {
+              if (confirmedExp > prevExp) {
+                scheduleControllerCertRenewal(confirmedRec, myGen);
+              } else {
+                scheduleControllerCertRenewal(confirmedRec, myGen, {
+                  delayOverrideMs: resolvedCertRenewRetryDelayMs,
+                });
+              }
+            }
             return;
           }
 
@@ -2351,6 +3341,31 @@ export function createClusterManager({
             const errMsg = String(msg.message || code || "Cluster signaling error");
             lastError = errMsg;
             log(`[cluster] Signaling error (${errMsg})`);
+            if (
+              (code === "cert_update_rejected" || code === "rate_limited") &&
+              pendingCertUpdateExpiresAt > 0
+            ) {
+              const failedRec = pendingCertUpdateRecord || getActiveRecordCached();
+              clearPendingCertUpdate();
+              if (code === "cert_update_rejected") {
+                certUpdateConsecutiveFailures += 1;
+              }
+              if (
+                code === "cert_update_rejected" &&
+                certUpdateConsecutiveFailures >= 2 &&
+                connectionState === "connected" &&
+                typeof activeOpenSocketFn === "function"
+              ) {
+                activeOpenSocketFn(true, { forceReplaceOpenWs: true });
+              }
+              if (failedRec) {
+                scheduleControllerCertRenewal(failedRec, myGen, {
+                  delayOverrideMs: resolvedCertRenewRetryDelayMs,
+                });
+              }
+              emitState();
+              return;
+            }
             // node_replaced is final (no 2s reconnect ping-pong loop!)
             if (
               code === "node_replaced" ||
@@ -2369,7 +3384,7 @@ export function createClusterManager({
         };
 
         ws.onerror = () => {
-          if (myGen !== clusterSessionGen) return;
+          if (myGen !== clusterSessionGen || ws._phxSuperseded) return;
           if (!ready && !isReconnect && !settled) {
             lastError = "Failed to connect to cluster signaling";
           }
@@ -2380,8 +3395,125 @@ export function createClusterManager({
         };
       };
 
+      activeOpenSocketFn = openSocket;
       openSocket(false);
     });
+  }
+
+  async function joinLocalClusterAsMember(
+    clusterId = activeClusterId,
+    {
+      role = "web",
+      variant = undefined,
+      label = undefined,
+      validDays = DEFAULT_MEMBER_CERT_DAYS,
+      autoConnect = true,
+      approvalMode: memberApprovalMode = undefined,
+    } = {}
+  ) {
+    if (!clusterId || !CLUSTER_ID_RE.test(clusterId)) {
+      throw new Error("Select a permanent cluster before adding another tab");
+    }
+    if (typeof vault.isEphemeralCluster === "function" && vault.isEphemeralCluster(clusterId)) {
+      throw new Error("Save this cluster as permanent before adding another tab");
+    }
+    if (!VALID_NODE_ROLES.includes(role) || role === "control") {
+      throw new Error("Local member role must be web, db, or worker");
+    }
+    const rootRec =
+      typeof vault.getClusterRoot === "function" ? await vault.getClusterRoot(clusterId) : null;
+    if (!rootRec?.rootKeypair) {
+      throw new Error("Unlocked cluster root key is required to add a local member tab");
+    }
+
+    const now = currentTimeMs();
+    const resolvedVariant =
+      variant !== undefined && variant !== null && variant !== ""
+        ? variant
+        : pickAutoEnrollmentVariant(role, rootRec);
+    if (!VALID_VARIANTS.includes(resolvedVariant)) {
+      throw new Error("Invalid member variant");
+    }
+    const cleanLabel = validateLabelOrFallback(label, pickAutoEnrollmentLabel(role, rootRec));
+    const boundedDays =
+      Number.isFinite(validDays) && validDays >= 1 && validDays <= 365
+        ? Math.floor(validDays)
+        : DEFAULT_MEMBER_CERT_DAYS;
+
+    const rootPubBytes = base64UrlToBytes(rootRec.rootKeypair.rootPubKeyB64);
+    const rootSecBytes = base64UrlToBytes(rootRec.rootKeypair.rootSecretKeyB64);
+    const nodeIdentity = generateNodeIdentity(now);
+    const nodePubBytes = base64UrlToBytes(nodeIdentity.nodePubKeyB64);
+    const webAllowed = canRoleServeWeb(role);
+    const revEpoch = Number.isSafeInteger(rootRec.revocationList?.payload?.epoch)
+      ? rootRec.revocationList.payload.epoch
+      : 1;
+
+    const cert = signNodeCertificate(rootSecBytes, rootPubBytes, {
+      clusterId,
+      nodePubKeyBytes: nodePubBytes,
+      label: cleanLabel,
+      role,
+      variant: resolvedVariant,
+      allowedPorts: defaultAllowedPortsForRole(role),
+      issuedAt: now,
+      notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
+      expiresAt: now + boundedDays * 24 * 60 * 60 * 1000,
+      revocationEpoch: revEpoch,
+    });
+
+    const memberRecord = {
+      clusterId,
+      name: rootRec.name || `Cluster ${clusterId.slice(0, 8)}`,
+      isController: false,
+      rootKeypair: null,
+      viewerKey: webAllowed ? rootRec.viewerKey : null,
+      viewerKeyEpoch: webAllowed
+        ? rootRec.viewerKeyEpoch || rootRec.viewerKeyPolicy?.payload?.keyEpoch || 1
+        : 0,
+      viewerKeyPolicy: webAllowed ? rootRec.viewerKeyPolicy || null : null,
+      nodeIdentity: {
+        nodeId: nodeIdentity.nodeId,
+        nodePubKeyB64: nodeIdentity.nodePubKeyB64,
+        nodeSecretKeyB64: nodeIdentity.nodeSecretKeyB64,
+      },
+      nodeCert: cert,
+      routingPolicy: rootRec.routingPolicy || null,
+      revocationList: rootRec.revocationList || null,
+      knownNodes: {
+        ...(rootRec.knownNodes || {}),
+        [nodeIdentity.nodeId]: {
+          nodeId: nodeIdentity.nodeId,
+          label: cleanLabel,
+          role,
+          variant: resolvedVariant,
+          expiresAt: cert.payload.expiresAt,
+        },
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await vault.saveCluster(memberRecord, { pinTab: false });
+    await refreshCacheFromStore();
+    log(`[cluster] Created local member node ${nodeIdentity.nodeId} (${cleanLabel}) for cluster ${clusterId}`);
+
+    if (autoConnect) {
+      await connectCluster(clusterId, {
+        serveWeb: webAllowed,
+        nodeId: nodeIdentity.nodeId,
+        ...(memberApprovalMode !== undefined ? { approvalMode: memberApprovalMode } : {}),
+      });
+    }
+
+    return {
+      clusterId,
+      nodeId: nodeIdentity.nodeId,
+      cert,
+      role,
+      variant: resolvedVariant,
+      label: cleanLabel,
+    };
   }
 
   // --------------------------------------------------------------------------
@@ -2973,7 +4105,7 @@ export function createClusterManager({
 
               if (packet.kind === "aead") {
                 if (!inv.channel || !inv.session) {
-                  throw new Error("Received encrypted enrollment payload before PQC handshake completed");
+                  throw new Error("Received encrypted enrollment payload before secure handshake completed");
                 }
                 const payload = inv.channel.decryptJson(packet.bytes);
 
@@ -3001,7 +4133,7 @@ export function createClusterManager({
                   derivedNodeId !== inv.session.peerNodeId ||
                   payload.nodePubKeyB64 !== inv.session.enrollRequest?.nodePubKeyB64
                 ) {
-                  throw new Error("Joiner CSR key does not match authenticated PQC handshake transcript");
+                  throw new Error("Joiner CSR key does not match authenticated handshake transcript");
                 }
 
                 // HIGH-2: Strictly bind CSR role & variant to invite AND handshake transcript
@@ -3306,7 +4438,7 @@ export function createClusterManager({
     } catch {}
 
     inv.status = "approved";
-    log(`[cluster] Approved and signed ML-DSA-87 cert for node ${approval.nodeId} (${finalLabel})`);
+    log(`[cluster] Approved node ${approval.nodeId} (${finalLabel})`);
     cleanupInviteSession(enrollId);
 
     return {
@@ -3398,7 +4530,7 @@ export function createClusterManager({
       } catch {}
     };
 
-    emitJoinStatus("generating_keys", "Generating local ML-DSA-87 node keypair");
+    emitJoinStatus("generating_keys", "Generating node key");
     const nodeIdentity = generateNodeIdentity(Date.now());
     const nodePubBytes = base64UrlToBytes(nodeIdentity.nodePubKeyB64);
     const nodeSecBytes = base64UrlToBytes(nodeIdentity.nodeSecretKeyB64);
@@ -3599,7 +4731,7 @@ export function createClusterManager({
         );
 
         const sendHello = () => {
-          emitJoinStatus("handshaking", "Running MLKEM1024-P384 and ML-DSA-87 handshake");
+          emitJoinStatus("handshaking", "Securing connection");
           const hello = initiator.createHello();
           framer.sendJson(hello).catch(fail);
         };
@@ -3820,7 +4952,7 @@ export function createClusterManager({
     }
     const pubBytes = base64UrlToBytes(csr.nodePubKeyB64);
     if (pubBytes.length !== ML_DSA_87_PUB_BYTES) {
-      throw new Error("Invalid ML-DSA-87 public key length in CSR");
+      throw new Error("Invalid public key length in CSR");
     }
     if (deriveNodeId(pubBytes) !== csr.nodeId) {
       throw new Error("CSR nodeId does not match nodePubKeyB64");
@@ -4045,12 +5177,27 @@ export function createClusterManager({
     updateSlotEnv,
     selectCluster,
     createCluster,
+    promoteClusterToPermanent,
+    isEphemeralCluster,
     connectCluster,
     disconnectCluster,
+    stopSharing,
+    resumeSignaling,
+    setApprovalMode,
+    admitPeer,
+    denyPeer,
+    admitAllPending,
+    kickPeer,
+    getActivePeers,
+    getPendingPeers,
+    acquireFirstAvailableNodeLock,
+    releaseNodeLock: releaseActiveNodeLock,
+    joinLocalClusterAsMember,
     deleteCluster,
     exportClusterBackup,
     importClusterBackup,
     unlockEncryptedVault,
+    resetEncryptedVault,
     lockEncryptedVault,
     hasEncryptedVault,
     getVaultStatus,

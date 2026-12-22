@@ -1254,6 +1254,7 @@ export function createClusterMesh({
   connectTimeoutMs = MESH_CONNECT_TIMEOUT_MS,
   reconnectDelaysMs = MESH_RECONNECT_DELAYS_MS,
   slotEnvWaitMs = 1500,
+  deferBeamBootstrap = false,
   now = null,
 } = {}) {
   const lightTidewave = evalElixir
@@ -1280,6 +1281,7 @@ export function createClusterMesh({
 
   let beamBootstrapped = false;
   let beamBootstrapTouched = false;
+  let activeDeferBeamBootstrap = Boolean(deferBeamBootstrap);
   let lastBootstrapShortName = "";
   let beamBootstrapPromise = null;
   let beamRetryTimer = null;
@@ -2775,8 +2777,7 @@ export function createClusterMesh({
     if (
       !didEmitApply &&
       (Object.keys(localAppliedSlotEnv.env).length > 0 ||
-        Boolean(localAppliedSlotEnv.pgProviderNodeId) ||
-        Boolean(localEffectiveSlot))
+        Boolean(localAppliedSlotEnv.pgProviderNodeId))
     ) {
       emitSlotEnvChange({
         apply: true,
@@ -3525,6 +3526,7 @@ export function createClusterMesh({
     rootPubHash,
     revocationList = null,
     iceServers: servers = [],
+    deferBeamBootstrap: startDeferBeamBootstrap = undefined,
   }) {
     if (!cid || !CLUSTER_ID_RE.test(cid) || !nodeId || !NODE_ID_RE.test(nodeId)) {
       throw new Error("Invalid cluster mesh start parameters");
@@ -3537,6 +3539,10 @@ export function createClusterMesh({
     meshGen += 1;
     startGen += 1;
     active = true;
+    activeDeferBeamBootstrap =
+      startDeferBeamBootstrap !== undefined
+        ? Boolean(startDeferBeamBootstrap)
+        : Boolean(deferBeamBootstrap);
     clusterId = cid;
     myNodeId = nodeId;
     myRole = role || "web";
@@ -3569,12 +3575,37 @@ export function createClusterMesh({
       localAppliedSlotEnv = { slot: "", epoch: 0, pgProviderNodeId: "", env: {} };
     }
     emitMeshState();
-    void ensureGuestBeamBootstrapped();
+    if (!activeDeferBeamBootstrap) {
+      void ensureGuestBeamBootstrapped();
+    }
   }
 
   function updateRevocations(revocationList) {
     if (!active || !clusterId || !expectedRootPubHash) return false;
     return applyVerifiedRevocationListInternal(revocationList);
+  }
+
+  function updateLocalCert(newCert) {
+    if (!active || !clusterId || !myNodeId) return false;
+    if (
+      !newCert ||
+      typeof newCert !== "object" ||
+      !newCert.payload ||
+      typeof newCert.sigB64 !== "string"
+    ) {
+      return false;
+    }
+    if (newCert.payload.clusterId !== clusterId || newCert.payload.nodeId !== myNodeId) {
+      return false;
+    }
+    const curIssued = Number.isSafeInteger(myCert?.payload?.issuedAt) ? myCert.payload.issuedAt : 0;
+    const nextIssued = Number.isSafeInteger(newCert.payload.issuedAt) ? newCert.payload.issuedAt : 0;
+    if (nextIssued < curIssued) {
+      return false;
+    }
+    myCert = newCert;
+    log(`[cluster-mesh] Refreshed local node certificate (expires ${newCert.payload.expiresAt})`);
+    return true;
   }
 
   function syncTopology(nodesList = [], nextIceServers = null) {
@@ -3709,11 +3740,14 @@ export function createClusterMesh({
     beamBootstrapped = false;
     beamBootstrapPromise = null;
     void reconcileRemotePgProvider();
-    if (
-      Object.keys(localAppliedSlotEnv.env || {}).length > 0 ||
-      (myRole !== "db" && Boolean(localAppliedSlotEnv.slot))
-    ) {
+    if (Object.keys(localAppliedSlotEnv.env || {}).length > 0) {
       emitSlotEnvChange({ apply: true });
+    }
+    const hasActivePeers = Array.from(peers.values()).some(
+      (peer) => !peer.closed && (peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked")
+    );
+    if (activeDeferBeamBootstrap && !hasActivePeers) {
+      return;
     }
     const ok = await ensureGuestBeamBootstrapped();
     if (!ok) return;
@@ -3742,7 +3776,6 @@ export function createClusterMesh({
     clearSlotEnvFallbackTimer();
     slotEnvFallbackExpired = false;
     const hadAppliedEnv = Object.keys(localAppliedSlotEnv.env || {}).length > 0;
-    const hadAppliedSlot = Boolean(localAppliedSlotEnv.slot);
     localPgProvider = null;
     slotEnvConfig = sanitizeSlotEnvConfig(null);
     lastSlotEnvEpochTag = "";
@@ -3794,7 +3827,7 @@ export function createClusterMesh({
     if (hadRemotePg) {
       emitClusterPgChange(null);
     }
-    if (hadAppliedEnv || hadAppliedSlot) {
+    if (hadAppliedEnv) {
       emitSlotEnvChange({ apply: true, env: {}, slot: "" });
     }
     emitMeshState();
@@ -3806,6 +3839,7 @@ export function createClusterMesh({
     isActiveFor,
     syncTopology,
     updateRevocations,
+    updateLocalCert,
     setLocalPgProvider,
     setSlotEnvConfig,
     restoreSlotEnvConfig,

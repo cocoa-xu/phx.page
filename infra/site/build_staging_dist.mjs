@@ -24,6 +24,8 @@ const shareOutDir = path.join(siteDir, ".dist-live-staging");
 const STAGING_MANIFEST_URL = "https://images-staging.phx.page/staging/manifest.json";
 const STAGING_SIGNAL_URL = "wss://signal-staging.phx.page/__signal";
 const STAGING_SHARE_ORIGIN = "https://live-staging.phx.page";
+const STAGING_SANDBOX_ORIGIN = "https://sandbox-staging.phx.page";
+const STAGING_PRIMARY_ORIGIN = "https://staging.phx.page";
 const STAGING_PKG_MIRROR_BASE = "https://images-staging.phx.page/__pkg";
 const STAGING_GIT_MIRROR_BASE = "https://images-staging.phx.page/__git";
 
@@ -129,6 +131,8 @@ const STAGING_RUNTIME_CONFIG = `window.__PHX_CONFIG__ = {
   manifestUrl: ${JSON.stringify(STAGING_MANIFEST_URL)},
   signalUrl: ${JSON.stringify(STAGING_SIGNAL_URL)},
   shareOrigin: ${JSON.stringify(STAGING_SHARE_ORIGIN)},
+  sandboxOrigin: ${JSON.stringify(STAGING_SANDBOX_ORIGIN)},
+  primaryOrigin: ${JSON.stringify(STAGING_PRIMARY_ORIGIN)},
   pkgMirrorBase: ${JSON.stringify(STAGING_PKG_MIRROR_BASE)},
   gitMirrorBase: ${JSON.stringify(STAGING_GIT_MIRROR_BASE)},
 };

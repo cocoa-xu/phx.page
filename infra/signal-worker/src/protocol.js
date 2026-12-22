@@ -48,6 +48,7 @@ export const ENROLL_DEFAULT_TTL_MS = 300_000;
 export const MAX_PENDING_SOCKETS = 4;
 export const PENDING_SOCKET_TTL_MS = 5_000;
 export const PENDING_ALARM_DELAY_MS = 10_000;
+export const EPHEMERAL_IDLE_CLEANUP_MS = 2 * 60 * 60 * 1000;
 export const SIGNAL_RATE_WINDOW_MS = 10_000;
 export const SIGNAL_RATE_MAX_FRAMES = 60;
 export const ROOM_JOIN_RATE_WINDOW_MS = 60_000;
@@ -63,6 +64,7 @@ const VIEWER_SEED_HEX_RE = /^[0-9a-fA-F]{16,128}$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 export const ALLOWED_SIGNAL_PAYLOAD_TYPES = new Set(["offer", "answer", "candidate"]);
 export const HOST_ONLY_SIGNAL_PAYLOAD_TYPES = new Set(["approval-pending", "approval-denied"]);
+export const ALLOWED_APPROVAL_DENIED_REASONS = new Set(["declined", "timeout", "capacity", "reroute"]);
 
 export function canServeWebRole(role) {
   return role === "web" || role === "control";
@@ -70,9 +72,10 @@ export function canServeWebRole(role) {
 
 const roomTurnCache = new WeakMap(); // ctx -> { iceServers, expiresAt, inFlight }
 const roomHostAuthCache = new WeakMap(); // ctx -> hostAuthHash (64-hex, bound on first host-open)
-const clusterStateCache = new WeakMap(); // ctx -> { loaded, revocationList, revokedSet, routingPolicy, viewerKeyPolicy, viewerKnockHash }
+const clusterStateCache = new WeakMap(); // ctx -> { loaded, revocationList, revokedSet, routingPolicy, viewerKeyPolicy, viewerKnockHash, ephemeral, ephemeralIdleAt }
 const clusterMldsaRateCache = new WeakMap(); // ctx -> { windowStart, count }
 const enrollStateCache = new WeakMap(); // ctx -> { loaded, burned, enrollKnockHash, expiresAt }
+const ephemeralIdleTtlCache = new WeakMap(); // ctx -> configured idle cleanup TTL ms
 
 export const DEFAULT_ALLOWED_ORIGINS = [
   "https://staging.phx.page",
@@ -326,6 +329,13 @@ function sanitizeSignalPayload(role, payload) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return null;
   const type = payload.type;
   if (role === "host" && HOST_ONLY_SIGNAL_PAYLOAD_TYPES.has(type)) {
+    if (type === "approval-denied") {
+      const out = { type };
+      if (typeof payload.reason === "string" && ALLOWED_APPROVAL_DENIED_REASONS.has(payload.reason)) {
+        out.reason = payload.reason;
+      }
+      return { kind: "approval", payload: out };
+    }
     return { kind: "approval", payload: { type } };
   }
   if (type === "offer") {
@@ -424,7 +434,28 @@ function createEmptyClusterState() {
     routingPolicy: null,
     viewerKeyPolicy: null,
     viewerKnockHash: null,
+    ephemeral: null,
+    ephemeralIdleAt: null,
   };
+}
+
+function resolveEphemeralIdleMs(ctx, env = null, deps = null) {
+  if (Number.isFinite(deps?.ephemeralIdleCleanupMs) && deps.ephemeralIdleCleanupMs > 0) {
+    const val = Math.floor(deps.ephemeralIdleCleanupMs);
+    ephemeralIdleTtlCache.set(ctx, val);
+    return val;
+  }
+  const cached = ephemeralIdleTtlCache.get(ctx);
+  if (Number.isFinite(cached) && cached > 0) {
+    return cached;
+  }
+  const envVal = Number(env?.EPHEMERAL_IDLE_CLEANUP_MS);
+  if (Number.isFinite(envVal) && envVal > 0) {
+    const val = Math.floor(envVal);
+    ephemeralIdleTtlCache.set(ctx, val);
+    return val;
+  }
+  return EPHEMERAL_IDLE_CLEANUP_MS;
 }
 
 async function loadClusterState(ctx) {
@@ -433,12 +464,15 @@ async function loadClusterState(ctx) {
   const state = createEmptyClusterState();
   if (typeof ctx?.storage?.get === "function") {
     // Propagate storage errors so callers fail closed without poisoning clusterStateCache.
-    const [revList, policy, viewerKeyPolicy, knockHash] = await Promise.all([
-      ctx.storage.get("clusterRevocationList"),
-      ctx.storage.get("clusterRoutingPolicy"),
-      ctx.storage.get("clusterViewerKeyPolicy"),
-      ctx.storage.get("clusterViewerKnockHash"),
-    ]);
+    const [revList, policy, viewerKeyPolicy, knockHash, storedEphemeral, storedIdleAt] =
+      await Promise.all([
+        ctx.storage.get("clusterRevocationList"),
+        ctx.storage.get("clusterRoutingPolicy"),
+        ctx.storage.get("clusterViewerKeyPolicy"),
+        ctx.storage.get("clusterViewerKnockHash"),
+        ctx.storage.get("clusterEphemeral"),
+        ctx.storage.get("clusterEphemeralIdleAt"),
+      ]);
     if (revList && typeof revList === "object") state.revocationList = revList;
     if (policy && typeof policy === "object") state.routingPolicy = policy;
     if (viewerKeyPolicy && typeof viewerKeyPolicy === "object") {
@@ -453,10 +487,74 @@ async function loadClusterState(ctx) {
     ) {
       state.viewerKnockHash = state.viewerKeyPolicy.payload.viewerKnockHash;
     }
+    if (storedEphemeral === true) {
+      state.ephemeral = true;
+    } else if (
+      storedEphemeral === false ||
+      state.revocationList !== null ||
+      state.routingPolicy !== null ||
+      state.viewerKeyPolicy !== null ||
+      state.viewerKnockHash !== null
+    ) {
+      state.ephemeral = false;
+    }
+    if (Number.isSafeInteger(storedIdleAt) && storedIdleAt > 0) {
+      state.ephemeralIdleAt = storedIdleAt;
+    }
     rebuildClusterRevokedSet(state);
   }
   clusterStateCache.set(ctx, state);
   return state;
+}
+
+async function clearEphemeralIdleDeadline(ctx, state) {
+  if (!state) return;
+  const hadDeadline = state.ephemeralIdleAt !== null;
+  state.ephemeralIdleAt = null;
+  clusterStateCache.set(ctx, state);
+  if (hadDeadline && typeof ctx?.storage?.delete === "function") {
+    try {
+      await ctx.storage.delete("clusterEphemeralIdleAt");
+    } catch {}
+  }
+}
+
+async function wipeEphemeralClusterState(ctx) {
+  clusterStateCache.delete(ctx);
+  roomTurnCache.delete(ctx);
+  if (typeof ctx?.storage?.delete === "function") {
+    const keys = [
+      "clusterRoutingPolicy",
+      "clusterViewerKeyPolicy",
+      "clusterViewerKnockHash",
+      "clusterRevocationList",
+      "clusterEphemeral",
+      "clusterEphemeralIdleAt",
+      "turnCache",
+    ];
+    await Promise.allSettled(keys.map((k) => ctx.storage.delete(k)));
+  }
+}
+
+async function maybeScheduleEphemeralIdleCleanup(ctx, state, now, excludeWs = null) {
+  if (!state || state.ephemeral !== true) return false;
+  if (
+    getClusterNodeSockets(ctx, excludeWs).length > 0 ||
+    getClusterViewerSockets(ctx, excludeWs).length > 0
+  ) {
+    return false;
+  }
+  const idleMs = resolveEphemeralIdleMs(ctx);
+  const idleAt = now + idleMs;
+  state.ephemeralIdleAt = idleAt;
+  clusterStateCache.set(ctx, state);
+  if (typeof ctx?.storage?.put === "function") {
+    try {
+      await ctx.storage.put("clusterEphemeralIdleAt", idleAt);
+    } catch {}
+  }
+  await scheduleClusterAlarmIfNeeded(ctx, now, state);
+  return true;
 }
 
 async function persistClusterField(ctx, state, storageKey, fieldName, value) {
@@ -656,20 +754,20 @@ function findClusterViewerByPeerId(ctx, peerId, excludeWs = null) {
   return null;
 }
 
-function computeClusterViewerCounts(ctx, excludeViewerWs = null) {
+function computeClusterViewerCounts(ctx, excludeViewerWs = null, { admittedOnly = false } = {}) {
   const counts = new Map();
   for (const vws of getClusterViewerSockets(ctx, excludeViewerWs)) {
     const vAtt = readAttachment(vws);
-    if (vAtt?.targetNodeId) {
-      counts.set(vAtt.targetNodeId, (counts.get(vAtt.targetNodeId) || 0) + 1);
-    }
+    if (!vAtt?.targetNodeId) continue;
+    if (admittedOnly && vAtt.admitted !== true && vAtt.reattached !== true) continue;
+    counts.set(vAtt.targetNodeId, (counts.get(vAtt.targetNodeId) || 0) + 1);
   }
   return counts;
 }
 
 function buildClusterNodesList(ctx, state, now, excludeWs = null) {
   const { revokedSet } = getRevocationInfo(state);
-  const viewerCounts = computeClusterViewerCounts(ctx);
+  const viewerCounts = computeClusterViewerCounts(ctx, null, { admittedOnly: true });
   const nodes = [];
   for (const nws of getClusterNodeSockets(ctx, excludeWs)) {
     const att = readAttachment(nws);
@@ -808,7 +906,7 @@ function getEarliestClusterCertExpiry(ctx) {
   return earliest;
 }
 
-async function scheduleClusterAlarmIfNeeded(ctx, now) {
+async function scheduleClusterAlarmIfNeeded(ctx, now, state = null) {
   if (typeof ctx?.storage?.setAlarm !== "function") return;
   let desired = null;
   for (const ws of getPendingSockets(ctx)) {
@@ -823,6 +921,18 @@ async function scheduleClusterAlarmIfNeeded(ctx, now) {
   if (earliestCert !== null) {
     const certAlarm = earliestCert + 1;
     if (desired === null || certAlarm < desired) desired = certAlarm;
+  }
+  const resolvedState = state || clusterStateCache.get(ctx) || null;
+  if (
+    resolvedState?.ephemeral === true &&
+    typeof resolvedState.ephemeralIdleAt === "number" &&
+    resolvedState.ephemeralIdleAt > 0 &&
+    getClusterNodeSockets(ctx).length === 0 &&
+    getClusterViewerSockets(ctx).length === 0
+  ) {
+    if (desired === null || resolvedState.ephemeralIdleAt < desired) {
+      desired = resolvedState.ephemeralIdleAt;
+    }
   }
   if (desired === null) return;
   const targetAlarm = Math.max(now + 1_000, desired);
@@ -862,6 +972,44 @@ function failoverViewersForNode(ctx, clusterId, failedNodeId, reason, state, now
     safeClose(vws, 1000, "Cluster host failover");
   }
   return affected.length;
+}
+
+function notifyViewersNodeSignalLost(ctx, clusterId, failedNodeId, state, now, excludeNodeWs = null) {
+  const remainingWebNodes = getHealthyClusterWebNodes(ctx, state, now, excludeNodeWs).length;
+  let notified = 0;
+  for (const vws of getClusterViewerSockets(ctx)) {
+    const vAtt = readAttachment(vws);
+    if (!vAtt || vAtt.closed || vAtt.targetNodeId !== failedNodeId) continue;
+    if (vAtt.admitted === true || vAtt.reattached === true) {
+      safeJsonSend(vws, {
+        type: "cluster-host-failover",
+        clusterId,
+        failedNodeId,
+        reason: "node-signal-lost",
+        remainingWebNodes,
+      });
+    } else {
+      // Hard-close unadmitted viewers so pending sockets never linger as zombie slots,
+      // while sending node-signal-lost so waiting viewers retry cleanly instead of settling offline
+      writeAttachment(vws, {
+        ...vAtt,
+        role: null,
+        peerId: null,
+        targetNodeId: null,
+        closed: true,
+      });
+      safeJsonSend(vws, {
+        type: "cluster-host-failover",
+        clusterId,
+        failedNodeId,
+        reason: "node-signal-lost",
+        remainingWebNodes,
+      });
+      safeClose(vws, 1000, "Cluster host failover");
+    }
+    notified += 1;
+  }
+  return notified;
 }
 
 function kickRevokedOrExpiredClusterNodes(ctx, clusterId, state, now, excludeWs = null) {
@@ -918,9 +1066,13 @@ function closeAllEnrollSockets(ctx, code, reason, errorFrame = null) {
   return closedCount;
 }
 
-function handleClusterDisconnectSync(ctx, ws, prevAtt, state, now) {
+function handleClusterDisconnectSync(ctx, ws, prevAtt, state, now, { hardFailover = false } = {}) {
   if (prevAtt.role === "node" && prevAtt.nodeId) {
-    failoverViewersForNode(ctx, prevAtt.clusterId, prevAtt.nodeId, "node-offline", state, now, ws);
+    if (hardFailover) {
+      failoverViewersForNode(ctx, prevAtt.clusterId, prevAtt.nodeId, "node-offline", state, now, ws);
+    } else {
+      notifyViewersNodeSignalLost(ctx, prevAtt.clusterId, prevAtt.nodeId, state, now, ws);
+    }
     broadcastClusterTopology(ctx, prevAtt.clusterId, state, now, ws);
   } else if (prevAtt.role === "viewer" && prevAtt.peerId) {
     if (prevAtt.targetNodeId) {
@@ -931,6 +1083,10 @@ function handleClusterDisconnectSync(ctx, ws, prevAtt, state, now) {
     }
     broadcastClusterTopology(ctx, prevAtt.clusterId, state, now, ws);
   }
+  if (state?.ephemeral === true) {
+    return maybeScheduleEphemeralIdleCleanup(ctx, state, now, ws);
+  }
+  return null;
 }
 
 function handleEnrollDisconnect(ctx, ws, prevAtt) {
@@ -963,7 +1119,13 @@ function notifyPeerDisconnected(ctx, ws, role, peerId, hostTeardownReason = "Hos
   }
 }
 
-function markClosedAndClose(ctx, ws, code = 1000, reason = "", { notify = true, now = Date.now() } = {}) {
+function markClosedAndClose(
+  ctx,
+  ws,
+  code = 1000,
+  reason = "",
+  { notify = true, now = Date.now(), hardFailover = false } = {}
+) {
   const att = readAttachment(ws);
   if (att && !att.closed) {
     writeAttachment(ws, {
@@ -978,15 +1140,15 @@ function markClosedAndClose(ctx, ws, code = 1000, reason = "", { notify = true, 
       if (att.mode === "cluster") {
         const cached = clusterStateCache.get(ctx);
         if (cached && cached.loaded) {
-          handleClusterDisconnectSync(ctx, ws, att, cached, now);
+          handleClusterDisconnectSync(ctx, ws, att, cached, now, { hardFailover });
         } else if (typeof ctx?.storage?.get === "function") {
           void loadClusterState(ctx)
             .then((state) => {
-              handleClusterDisconnectSync(ctx, ws, att, state, now);
+              handleClusterDisconnectSync(ctx, ws, att, state, now, { hardFailover });
             })
             .catch(() => {});
         } else {
-          handleClusterDisconnectSync(ctx, ws, att, createEmptyClusterState(), now);
+          handleClusterDisconnectSync(ctx, ws, att, createEmptyClusterState(), now, { hardFailover });
         }
       } else if (att.mode === "enroll") {
         handleEnrollDisconnect(ctx, ws, att);
@@ -1083,7 +1245,42 @@ export async function handleRoomAlarm(ctx, now = Date.now()) {
     }
   }
 
-  // 4. Reschedule next alarm for earliest of pending timeout, enroll TTL, or active cluster cert expiry
+  // 3b. Wipe idle ephemeral cluster DO storage when zero active sockets remain past idle deadline
+  let ephemeralNextAlarm = null;
+  const maybeEphemeralCached = clusterStateCache.get(ctx);
+  let hasPersistedEphemeral = maybeEphemeralCached?.ephemeral === true;
+  if (!hasPersistedEphemeral && !maybeEphemeralCached && typeof ctx?.storage?.get === "function") {
+    try {
+      hasPersistedEphemeral = (await ctx.storage.get("clusterEphemeral")) === true;
+    } catch {}
+  }
+  if (hasPersistedEphemeral) {
+    const ephemState = await loadClusterState(ctx);
+    if (ephemState.ephemeral === true) {
+      const liveNodesCount = getClusterNodeSockets(ctx).length;
+      const liveViewersCount = getClusterViewerSockets(ctx).length;
+      const pendingCount = getPendingSockets(ctx).length;
+      if (liveNodesCount === 0 && liveViewersCount === 0) {
+        if (pendingCount === 0 && ephemState.ephemeralIdleAt && now >= ephemState.ephemeralIdleAt) {
+          await wipeEphemeralClusterState(ctx);
+        } else if (!ephemState.ephemeralIdleAt) {
+          const idleAt = now + resolveEphemeralIdleMs(ctx);
+          ephemState.ephemeralIdleAt = idleAt;
+          clusterStateCache.set(ctx, ephemState);
+          if (typeof ctx?.storage?.put === "function") {
+            try { await ctx.storage.put("clusterEphemeralIdleAt", idleAt); } catch {}
+          }
+          ephemeralNextAlarm = idleAt;
+        } else if (ephemState.ephemeralIdleAt > now) {
+          ephemeralNextAlarm = ephemState.ephemeralIdleAt;
+        } else {
+          ephemeralNextAlarm = now + 1_000;
+        }
+      }
+    }
+  }
+
+  // 4. Reschedule next alarm for earliest of pending timeout, enroll TTL, cert expiry, or ephemeral idle cleanup
   let nextAlarm = null;
   if (oldestRemaining !== null) {
     nextAlarm = Math.max(now + 1_000, nextExpiryAt ?? oldestRemaining + PENDING_SOCKET_TTL_MS + 100);
@@ -1095,6 +1292,10 @@ export async function handleRoomAlarm(ctx, now = Date.now()) {
   if (earliestCert !== null) {
     const certAlarm = Math.max(now + 1_000, earliestCert + 1);
     nextAlarm = nextAlarm === null ? certAlarm : Math.min(nextAlarm, certAlarm);
+  }
+  if (ephemeralNextAlarm !== null) {
+    const idleAlarm = Math.max(now + 1_000, ephemeralNextAlarm);
+    nextAlarm = nextAlarm === null ? idleAlarm : Math.min(nextAlarm, idleAlarm);
   }
   if (nextAlarm !== null && typeof ctx?.storage?.setAlarm === "function") {
     try {
@@ -1526,6 +1727,8 @@ async function handleInternalRoomRevoke(ctx, request) {
       "clusterRoutingPolicy",
       "clusterViewerKeyPolicy",
       "clusterViewerKnockHash",
+      "clusterEphemeral",
+      "clusterEphemeralIdleAt",
       "enrollState",
     ];
     await Promise.allSettled(keysToDelete.map((k) => ctx.storage.delete(k)));
@@ -1609,6 +1812,9 @@ export async function handleRoomFetch(ctx, env, request, deps = {}) {
   }
 
   const now = resolveCtxNow(ctx, deps);
+  if (deps?.ephemeralIdleCleanupMs !== undefined || env?.EPHEMERAL_IDLE_CLEANUP_MS !== undefined) {
+    resolveEphemeralIdleMs(ctx, env, deps);
+  }
 
   // ---- Cluster Room DO (mode: "cluster") ----
   if (route.mode === "cluster") {
@@ -1869,7 +2075,10 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
         code: "cert_invalid",
         message: "Node certificate expired or revoked",
       });
-      markClosedAndClose(ctx, ws, 1008, "Node certificate expired or revoked", { now });
+      markClosedAndClose(ctx, ws, 1008, "Node certificate expired or revoked", {
+        now,
+        hardFailover: true,
+      });
       return;
     }
 
@@ -2028,6 +2237,74 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       return;
     }
 
+    if (type === "cluster-node-cert-update") {
+      if (!checkControlPlaneRateLimit()) return;
+      if (!requireMldsaBudget()) return;
+      const certRes = verifyNodeCertificate(msg.nodeCert, {
+        expectedClusterId: clusterId,
+        now,
+        minEpoch: 0,
+        revokedNodeIds: revokedSet,
+      });
+      if (!certRes.ok) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "cert_update_rejected",
+          message: certRes.error,
+        });
+        return;
+      }
+      if (
+        certRes.payload.clusterId !== clusterId ||
+        certRes.payload.nodeId !== curAtt.nodeId ||
+        certRes.payload.role !== curAtt.nodeRole
+      ) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "cert_update_rejected",
+          message: "Updated certificate identity does not match authenticated node",
+        });
+        return;
+      }
+      if (
+        !Number.isSafeInteger(certRes.payload.expiresAt) ||
+        certRes.payload.expiresAt <= now
+      ) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "cert_update_rejected",
+          message: "Updated certificate must have a valid future expiry",
+        });
+        return;
+      }
+      if (
+        typeof curAtt.certExpiresAt === "number" &&
+        certRes.payload.expiresAt < curAtt.certExpiresAt
+      ) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "cert_update_rejected",
+          message: "Updated certificate expiry cannot move backward",
+        });
+        return;
+      }
+      const latestAtt = readAttachment(ws) || curAtt;
+      if (latestAtt.closed || latestAtt.role !== "node") return;
+      writeAttachment(ws, {
+        ...latestAtt,
+        label: certRes.payload.label,
+        variant: certRes.payload.variant,
+        certExpiresAt: certRes.payload.expiresAt,
+        certRevocationEpoch: certRes.payload.revocationEpoch,
+      });
+      await scheduleClusterAlarmIfNeeded(ctx, now, state);
+      safeJsonSend(ws, {
+        type: "cluster-node-cert-updated",
+        expiresAt: certRes.payload.expiresAt,
+      });
+      return;
+    }
+
     if (type === "cluster-node-state") {
       if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
       if (msg.serveWeb === true && !canServeWebRole(curAtt.nodeRole)) {
@@ -2037,6 +2314,10 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
           message: "Only web and control nodes can serve web traffic",
         });
         return;
+      }
+      if (curAtt.nodeRole === "control" && msg.ephemeral === false && state.ephemeral === true) {
+        await persistClusterField(ctx, state, "clusterEphemeral", "ephemeral", false);
+        await clearEphemeralIdleDeadline(ctx, state);
       }
       const latestAtt = readAttachment(ws) || curAtt;
       const nextServeWeb =
@@ -2058,6 +2339,25 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
         viewerKeyEpoch: nextViewerKeyEpoch,
       });
       broadcastClusterTopology(ctx, clusterId, state, now);
+      return;
+    }
+
+    if (type === "cluster-node-stop") {
+      if (!checkControlPlaneRateLimit()) return;
+      const stopAtt = readAttachment(ws);
+      if (!stopAtt || stopAtt.closed || stopAtt.role !== "node" || !stopAtt.nodeId) return;
+      const stoppingNodeId = stopAtt.nodeId;
+      writeAttachment(ws, {
+        ...stopAtt,
+        role: null,
+        nodeId: null,
+        serveWeb: false,
+        closed: true,
+      });
+      failoverViewersForNode(ctx, clusterId, stoppingNodeId, "host-stopped", state, now, ws);
+      broadcastClusterTopology(ctx, clusterId, state, now, ws);
+      await maybeScheduleEphemeralIdleCleanup(ctx, state, now, ws);
+      safeClose(ws, 1000, "Cluster node stopped");
       return;
     }
 
@@ -2172,11 +2472,43 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
           });
           return;
         }
+        let admittedIceServers = null;
+        let newlyAdmitted = false;
+        if (sanitized.kind === "standard" && sanitized.payload.type === "offer") {
+          if (!vAtt.closed && vAtt.admitted !== true) {
+            writeAttachment(targetViewer, { ...vAtt, admitted: true });
+            newlyAdmitted = true;
+            const roomIce = await getCachedRoomIceServers(ctx, env, fetchImpl, now);
+            const postVAtt = readAttachment(targetViewer);
+            const postNodeAtt = readAttachment(ws);
+            const latestRev = getRevocationInfo(state);
+            if (
+              !postVAtt ||
+              postVAtt.closed ||
+              postVAtt.role !== "viewer" ||
+              postVAtt.targetNodeId !== curAtt.nodeId ||
+              !postNodeAtt ||
+              postNodeAtt.closed ||
+              postNodeAtt.role !== "node" ||
+              postNodeAtt.nodeId !== curAtt.nodeId ||
+              !isClusterNodeCertCurrentlyValid(postNodeAtt, latestRev.revokedSet, now)
+            ) {
+              return;
+            }
+            if (roomIce.length > DEFAULT_ICE_SERVERS.length) {
+              admittedIceServers = roomIce;
+            }
+          }
+        }
         safeJsonSend(targetViewer, {
           type: "signal",
           from: curAtt.nodeId,
           payload: sanitized.payload,
+          ...(admittedIceServers ? { iceServers: admittedIceServers } : {}),
         });
+        if (newlyAdmitted) {
+          broadcastClusterTopology(ctx, clusterId, state, now);
+        }
         if (sanitized.kind === "approval" && sanitized.payload.type === "approval-denied") {
           markClosedAndClose(ctx, targetViewer, 1000, "Join request declined", { notify: false, now });
           broadcastClusterTopology(ctx, clusterId, state, now);
@@ -2271,6 +2603,15 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
         });
         return;
       }
+      const curViewerAtt = readAttachment(ws) || att;
+      if (curViewerAtt.admitted !== true) {
+        safeJsonSend(ws, {
+          type: "error",
+          code: "awaiting_approval",
+          message: "Waiting for host approval",
+        });
+        return;
+      }
       const state = await loadClusterState(ctx);
       const { revokedSet } = getRevocationInfo(state);
       const targetNodeWs = findClusterNodeById(ctx, att.targetNodeId, ws);
@@ -2295,7 +2636,9 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       type === "cluster-policy-update" ||
       type === "cluster-revocation-update" ||
       type === "cluster-viewer-knock-update" ||
+      type === "cluster-node-cert-update" ||
       type === "cluster-node-state" ||
+      type === "cluster-node-stop" ||
       type === "cluster-reroute-viewers"
     ) {
       if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
@@ -2421,6 +2764,26 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       });
       markClosedAndClose(ctx, ws, 1008, "Authentication failed", { now });
       return;
+    }
+
+    // Clear any pending idle cleanup deadline once a valid node authenticates
+    await clearEphemeralIdleDeadline(ctx, state);
+    if (msg.ephemeral === true) {
+      if (
+        state.ephemeral === null &&
+        state.routingPolicy === null &&
+        state.revocationList === null &&
+        state.viewerKeyPolicy === null &&
+        state.viewerKnockHash === null
+      ) {
+        await persistClusterField(ctx, state, "clusterEphemeral", "ephemeral", true);
+      }
+    } else if (state.ephemeral === true) {
+      // Promoted permanent node clears clusterEphemeral immediately so idle GC never wipes it
+      await persistClusterField(ctx, state, "clusterEphemeral", "ephemeral", false);
+    } else if (state.ephemeral === null) {
+      state.ephemeral = false;
+      clusterStateCache.set(ctx, state);
     }
 
     // Optional revocation list update
@@ -2662,7 +3025,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       });
     }
 
-    await scheduleClusterAlarmIfNeeded(ctx, now);
+    await scheduleClusterAlarmIfNeeded(ctx, now, state);
     broadcastClusterTopology(ctx, clusterId, state, now, null, {
       includeFullPolicies: policyOrRevUpdated,
     });
@@ -2814,6 +3177,8 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
         label: currentTarget.label,
         viewerSeedHex,
         requestedVariant,
+        admitted: false,
+        reattached: true,
         registeredAt: now,
         closed: false,
       });
@@ -2832,12 +3197,21 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
     // 2. Gather healthy web nodes (enforcing role, active viewerKeyEpoch, and MAX_VIEWERS_PER_NODE cap)
     const healthyWebNodes = getHealthyClusterWebNodes(ctx, state, now);
     if (healthyWebNodes.length === 0) {
+      const eligibleWithoutCap = getHealthyClusterWebNodes(ctx, state, now, null, {
+        includeViewerCounts: false,
+        enforcePerNodeCap: false,
+      });
+      const offlineReason = eligibleWithoutCap.length > 0 ? "capacity" : "no-nodes";
+      const closeReason =
+        offlineReason === "capacity"
+          ? "All web nodes are at viewer capacity"
+          : "No healthy web nodes available";
       safeJsonSend(ws, {
         type: "host-offline",
         clusterId,
-        reason: "No healthy web nodes available",
+        reason: offlineReason,
       });
-      markClosedAndClose(ctx, ws, 1000, "No healthy web nodes available", { notify: false, now });
+      markClosedAndClose(ctx, ws, 1000, closeReason, { notify: false, now });
       return;
     }
 
@@ -2862,9 +3236,9 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       safeJsonSend(ws, {
         type: "host-offline",
         clusterId,
-        reason: "No healthy web nodes available",
+        reason: "capacity",
       });
-      markClosedAndClose(ctx, ws, 1000, "No healthy web nodes available", { notify: false, now });
+      markClosedAndClose(ctx, ws, 1000, "All web nodes are at viewer capacity", { notify: false, now });
       return;
     }
 
@@ -2873,7 +3247,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       safeJsonSend(ws, {
         type: "host-offline",
         clusterId,
-        reason: "No healthy web nodes available",
+        reason: "no-nodes",
       });
       markClosedAndClose(ctx, ws, 1000, "No healthy web nodes available", { notify: false, now });
       return;
@@ -2889,7 +3263,7 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
 
     const effectiveChosenVariant = getEffectiveNodeVariant(chosen, state?.routingPolicy);
 
-    // Bind viewer synchronously before awaiting ICE servers
+    // Bind viewer synchronously as not yet admitted; omit TURN credentials until the host sends an offer.
     writeAttachment(ws, {
       ...(readAttachment(ws) || postLoadAtt),
       mode: "cluster",
@@ -2902,30 +3276,10 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       label: chosen.label,
       viewerSeedHex,
       requestedVariant,
+      admitted: false,
       registeredAt: now,
       closed: false,
     });
-
-    const iceServers = await getCachedRoomIceServers(ctx, env, fetchImpl, now);
-    const postIceAtt = readAttachment(ws);
-    if (!postIceAtt || postIceAtt.closed || postIceAtt.role !== "viewer") return;
-
-    const latestRev = getRevocationInfo(state);
-    const liveTargetWs = findClusterNodeById(ctx, chosen.nodeId, ws);
-    const liveTargetAtt = liveTargetWs ? readAttachment(liveTargetWs) : null;
-    if (!liveTargetWs || !isClusterNodeCertCurrentlyValid(liveTargetAtt, latestRev.revokedSet, now)) {
-      const remainingWebNodes = getHealthyClusterWebNodes(ctx, state, now).length;
-      writeAttachment(ws, { ...postIceAtt, role: null, peerId: null, targetNodeId: null, closed: true });
-      safeJsonSend(ws, {
-        type: "cluster-host-failover",
-        clusterId,
-        failedNodeId: chosen.nodeId,
-        reason: "node-offline",
-        remainingWebNodes,
-      });
-      safeClose(ws, 1000, "Cluster host failover");
-      return;
-    }
 
     safeJsonSend(ws, {
       type: "cluster-joined",
@@ -2934,9 +3288,9 @@ async function handleClusterMessage(ctx, env, ws, att, msg, { fetchImpl, now, ch
       targetNodeId: chosen.nodeId,
       variant: effectiveChosenVariant,
       label: chosen.label,
-      iceServers,
+      iceServers: DEFAULT_ICE_SERVERS,
     });
-    safeJsonSend(liveTargetWs, {
+    safeJsonSend(targetNodeWs, {
       type: "peer-joined",
       peerId,
       clusterId,
@@ -3373,6 +3727,9 @@ async function handleEnrollMessage(ctx, env, ws, att, msg, { fetchImpl, now, che
 export async function handleRoomMessage(ctx, env, ws, message, deps = {}) {
   const fetchImpl = deps.fetch || globalThis.fetch;
   const now = resolveCtxNow(ctx, deps);
+  if (deps?.ephemeralIdleCleanupMs !== undefined || env?.EPHEMERAL_IDLE_CLEANUP_MS !== undefined) {
+    resolveEphemeralIdleMs(ctx, env, deps);
+  }
 
   if (typeof message !== "string") {
     safeJsonSend(ws, {
@@ -3895,14 +4252,15 @@ export function handleRoomClose(ctx, ws, deps = {}) {
   if (att.mode === "cluster") {
     const cached = clusterStateCache.get(ctx);
     if (cached && cached.loaded) {
-      handleClusterDisconnectSync(ctx, ws, att, cached, now);
+      const cleanupOp = handleClusterDisconnectSync(ctx, ws, att, cached, now);
       safeClose(ws, 1000, "Closed");
-      return;
+      return cleanupOp || undefined;
     }
     if (typeof ctx?.storage?.get === "function") {
       return loadClusterState(ctx)
-        .then((state) => {
-          handleClusterDisconnectSync(ctx, ws, att, state, now);
+        .then(async (state) => {
+          const cleanupOp = handleClusterDisconnectSync(ctx, ws, att, state, now);
+          if (cleanupOp) await cleanupOp;
           safeClose(ws, 1000, "Closed");
         })
         .catch(() => {

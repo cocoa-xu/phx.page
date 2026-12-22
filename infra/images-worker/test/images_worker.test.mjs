@@ -1470,3 +1470,15 @@ test("/__git/ blocks traversal, double-encoding, @ SSRF, query injection, non-GE
     }
   );
 });
+
+test("dedicated sandbox origins are allowlisted in images-worker CORS configs", async () => {
+  const env = createEnv();
+  env.ALLOWED_ORIGINS = "https://staging.phx.page,https://sandbox-staging.phx.page,https://live-staging.phx.page";
+  const res = await worker.fetch(
+    req("/staging/manifest.json", { headers: { Origin: "https://sandbox-staging.phx.page" } }),
+    env
+  );
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), "https://sandbox-staging.phx.page");
+  assert.equal(res.headers.get("Cross-Origin-Resource-Policy"), "cross-origin");
+});

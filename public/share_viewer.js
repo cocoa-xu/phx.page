@@ -51,6 +51,8 @@ const APPROVAL_WAIT_TIMEOUT_MS = 5 * 60 * 1000;
 const CLUSTER_SIGNAL_KEEPALIVE_MS = 25000;
 const CLUSTER_FAILOVER_RECONNECT_MS = 250;
 const CLUSTER_FAILOVER_ZERO_NODES_MS = 2000;
+const CLUSTER_ZERO_NODE_RETRY_DELAYS_MS = Object.freeze([1500, 3000, 5000]);
+const CLUSTER_LIVENESS_PROBE_TIMEOUT_MS = 2000;
 const CLUSTER_FAILOVER_WINDOW_MS = 90000;
 const CLUSTER_FAILOVER_MAX_ATTEMPTS = 6;
 const CLUSTER_SIGNAL_RECONNECT_MS = 1000;
@@ -334,6 +336,8 @@ export function createP2pViewerClient({
   connectTimeoutMs = CONNECT_TIMEOUT_MS,
   failoverReconnectDelayMs = CLUSTER_FAILOVER_RECONNECT_MS,
   failoverZeroNodesDelayMs = CLUSTER_FAILOVER_ZERO_NODES_MS,
+  failoverZeroNodesDelaysMs = null,
+  livenessProbeTimeoutMs = CLUSTER_LIVENESS_PROBE_TIMEOUT_MS,
   signalReconnectDelayMs = CLUSTER_SIGNAL_RECONNECT_MS,
   storage = null,
 } = {}) {
@@ -350,8 +354,9 @@ export function createP2pViewerClient({
   const baseIceServers = mergeIceServers(iceServers, DEFAULT_ICE_SERVERS);
   let activeIceServers = baseIceServers;
 
-  let state = "idle"; // "idle" | "connecting" | "authenticating" | "live" | "reconnecting" | "offline" | "error"
+  let state = "idle"; // "idle" | "connecting" | "authenticating" | "live" | "reconnecting" | "offline" | "denied" | "error"
   let error = null;
+  let stateReason = null;
   let mode = null;
   let rttMs = null;
   let activeTargetNodeId = null;
@@ -364,6 +369,7 @@ export function createP2pViewerClient({
   let ctrlDc = null;
   let httpDc = null;
   let authenticated = false;
+  let everLive = false;
   let pendingAuth = null;
   let closed = false;
   let sessionEpoch = 0;
@@ -379,11 +385,13 @@ export function createP2pViewerClient({
   let signalKeepaliveTimer = null;
   let signalBgReconnectTimer = null;
   let signalBgReconnectAttempts = 0;
+  let livenessProbeTimer = null;
+  let livenessProbePending = false;
   let failoverTimer = null;
   let failoverInProgress = false;
   let failoverAttempts = 0;
+  let zeroNodeRetryCount = 0;
   let failoverWindowStart = 0;
-  let approvalDeniedFailoverUsed = false;
   let connectResolve = null;
   let connectReject = null;
 
@@ -420,21 +428,31 @@ export function createP2pViewerClient({
     }
   }
 
+  function clearLivenessProbe() {
+    livenessProbePending = false;
+    if (livenessProbeTimer) {
+      clearTimeout(livenessProbeTimer);
+      livenessProbeTimer = null;
+    }
+  }
+
   function getState() {
     return {
       state,
       mode,
       rttMs,
       error,
+      reason: stateReason,
       targetNodeId: activeTargetNodeId,
       variant: activeVariant,
       nodeLabel: activeNodeLabel,
     };
   }
 
-  function setState(nextState, nextError = null) {
+  function setState(nextState, nextError = null, nextReason = null) {
     state = nextState;
     error = nextError;
+    stateReason = nextReason;
     try {
       onStateChange?.(getState());
     } catch {}
@@ -490,12 +508,14 @@ export function createP2pViewerClient({
     if (closed || !authenticated) return;
     if (!httpDc || httpDc.readyState !== "open") return;
     clearConnectTimer();
+    clearLivenessProbe();
+    everLive = true;
     failoverInProgress = false;
     failoverAttempts = 0;
-    approvalDeniedFailoverUsed = false;
+    zeroNodeRetryCount = 0;
     signalBgReconnectAttempts = 0;
     if (state !== "live") {
-      setState("live", null);
+      setState("live", null, null);
       startStatsPolling();
     }
     if (isClusterMode) {
@@ -542,6 +562,7 @@ export function createP2pViewerClient({
     clearConnectTimer();
     clearSignalKeepalive();
     clearSignalBgReconnect();
+    clearLivenessProbe();
     if (statsTimer) {
       clearInterval(statsTimer);
       statsTimer = null;
@@ -581,6 +602,7 @@ export function createP2pViewerClient({
     pc = null;
     signalWs = null;
     authenticated = false;
+    byeHandled = false;
     pendingAuth = null;
     offerReceived = false;
     remoteDescSet = false;
@@ -590,24 +612,25 @@ export function createP2pViewerClient({
     activeIceServers = baseIceServers;
   }
 
-  function teardown(nextState, reason, { authFailed = false } = {}) {
+  function teardown(nextState, reasonText, { authFailed = false, reason = null } = {}) {
     if (closed) return;
     closed = true;
     failoverInProgress = false;
     sessionEpoch += 1;
     clearFailoverTimer();
+    clearLivenessProbe();
     if (authFailed) {
       clearRoomSecretStorage(effectiveRoomId, storage);
     }
     detachAttemptResources();
-    failAllPending(reason || "Connection closed");
+    failAllPending(reasonText || "Connection closed");
 
-    setState(nextState, reason || null);
+    setState(nextState, reasonText || null, reason);
     if (connectReject) {
       const rej = connectReject;
       connectResolve = null;
       connectReject = null;
-      rej(new Error(reason || "Connection failed"));
+      rej(new Error(reasonText || "Connection failed"));
     }
   }
 
@@ -676,6 +699,34 @@ export function createP2pViewerClient({
     statsTimer.unref?.();
   }
 
+  let byeHandled = false;
+
+  function normalizeInBandByeReason(rawReason) {
+    if (rawReason === "host-stopped" || rawReason === "kicked" || rawReason === "reroute") {
+      return rawReason;
+    }
+    return "kicked";
+  }
+
+  function handleInBandBye(rawReason) {
+    if (closed || byeHandled) return;
+    byeHandled = true;
+    const byeReason = normalizeInBandByeReason(rawReason);
+    if (byeReason === "host-stopped") {
+      teardown("offline", "The host stopped sharing this preview.", { reason: "host-stopped" });
+      return;
+    }
+    if (byeReason === "reroute" && isClusterMode) {
+      triggerClusterFailover({
+        failedNodeId: activeTargetNodeId,
+        reason: "reroute",
+        remainingWebNodes: 1,
+      });
+      return;
+    }
+    teardown("offline", "The host removed this viewer session.", { reason: "kicked" });
+  }
+
   async function handleCtrlFrame(raw) {
     if (closed) return;
     const frame = decodeFrame(raw);
@@ -689,10 +740,10 @@ export function createP2pViewerClient({
         frame.type !== MSG.AUTH_OK &&
         frame.type !== MSG.AUTH_FAIL
       ) {
-        throw new Error(`Unexpected pre-auth ctrl frame type: ${frame.type}`);
+        throw new Error(`Unexpected pre-auth ctrl frame type (${frame.type})`);
       }
-    } else if (frame.type !== MSG.PONG) {
-      throw new Error(`Unexpected post-auth ctrl frame type: ${frame.type}`);
+    } else if (frame.type !== MSG.PONG && frame.type !== MSG.BYE) {
+      throw new Error(`Unexpected post-auth ctrl frame type (${frame.type})`);
     }
 
     let reasm = ctrlReassemblers.get(frame.type);
@@ -810,10 +861,16 @@ export function createP2pViewerClient({
     }
 
     if (frame.type === MSG.PONG) {
+      clearLivenessProbe();
       if (typeof payload?.ts === "number") {
         const delta = Math.max(0, Date.now() - payload.ts);
         emitStats(mode || "P2P Direct", delta);
       }
+      return;
+    }
+
+    if (frame.type === MSG.BYE) {
+      handleInBandBye(payload?.reason);
       return;
     }
   }
@@ -1048,20 +1105,48 @@ export function createP2pViewerClient({
       connectTimer = setTimeout(() => {
         connectTimer = null;
         if (!closed && myEpoch === sessionEpoch && state === "waiting_approval") {
-          teardown("offline", "Timed out waiting for host approval");
+          teardown("offline", "No response from the host tab.", { reason: "timeout" });
         }
       }, APPROVAL_WAIT_TIMEOUT_MS);
-      setState("waiting_approval", null);
+      setState("waiting_approval", null, null);
       return;
     }
     if (payload.type === "approval-denied") {
       if (authenticated) return;
-      if (isClusterMode && !approvalDeniedFailoverUsed) {
-        approvalDeniedFailoverUsed = true;
-        triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "approval-denied" });
+      const denyReason = typeof payload.reason === "string" ? payload.reason : "";
+      if (denyReason === "declined") {
+        teardown("denied", "The host declined this join request.", { reason: "declined" });
         return;
       }
-      teardown("denied", "The host declined this join request");
+      if (denyReason === "timeout") {
+        teardown("offline", "No response from the host tab.", { reason: "timeout" });
+        return;
+      }
+      if (denyReason === "reroute") {
+        if (isClusterMode) {
+          triggerClusterFailover({
+            failedNodeId: activeTargetNodeId,
+            reason: "reroute",
+            remainingWebNodes: 1,
+          });
+          return;
+        }
+        teardown("offline", "The host tab is currently offline.", { reason: "no-nodes" });
+        return;
+      }
+      if (denyReason === "capacity" || (!denyReason && state !== "waiting_approval")) {
+        if (isClusterMode && failoverAttempts === 0) {
+          triggerClusterFailover({
+            failedNodeId: activeTargetNodeId,
+            reason: "capacity",
+            remainingWebNodes: 1,
+          });
+          return;
+        }
+        teardown("offline", "Too many viewers are connected right now.", { reason: "capacity" });
+        return;
+      }
+      teardown("denied", "The host declined this join request.", { reason: "declined" });
       return;
     }
     if (payload.type === "candidate" && payload.candidate) {
@@ -1124,20 +1209,112 @@ export function createP2pViewerClient({
     }
   }
 
+  function resolveZeroNodeRetryDelays() {
+    if (Array.isArray(failoverZeroNodesDelaysMs) && failoverZeroNodesDelaysMs.length > 0) {
+      return failoverZeroNodesDelaysMs;
+    }
+    if (
+      failoverZeroNodesDelayMs !== undefined &&
+      failoverZeroNodesDelayMs !== null &&
+      failoverZeroNodesDelayMs !== CLUSTER_FAILOVER_ZERO_NODES_MS &&
+      Number.isFinite(failoverZeroNodesDelayMs) &&
+      failoverZeroNodesDelayMs >= 0
+    ) {
+      const base = failoverZeroNodesDelayMs;
+      return [base, base * 2, Math.round((base * 10) / 3)];
+    }
+    return CLUSTER_ZERO_NODE_RETRY_DELAYS_MS;
+  }
+
   function computeClusterFailoverDelay(attempt, reason, remainingWebNodes) {
     const normalBase =
       Number.isFinite(failoverReconnectDelayMs) && failoverReconnectDelayMs >= 0
         ? failoverReconnectDelayMs
         : CLUSTER_FAILOVER_RECONNECT_MS;
+    const zeroDelays = resolveZeroNodeRetryDelays();
     const zeroBase =
-      Number.isFinite(failoverZeroNodesDelayMs) && failoverZeroNodesDelayMs >= 0
-        ? failoverZeroNodesDelayMs
+      Number.isFinite(zeroDelays?.[0]) && zeroDelays[0] >= 0
+        ? zeroDelays[0]
         : CLUSTER_FAILOVER_ZERO_NODES_MS;
     const isZeroPool =
-      remainingWebNodes === 0 || reason === "host-offline" || reason === "timeout";
+      remainingWebNodes === 0 ||
+      reason === "host-offline" ||
+      reason === "no-nodes" ||
+      reason === "timeout";
     const base = isZeroPool ? Math.max(normalBase, zeroBase) : normalBase;
     const cap = isZeroPool ? Math.max(base * 4, 8000) : Math.max(base * 16, 4000);
     return Math.min(cap, Math.round(base * Math.pow(2, Math.max(0, attempt - 1))));
+  }
+
+  function startCtrlLivenessProbe(myEpoch, failedNodeId, remainingWebNodes) {
+    if (closed || myEpoch !== sessionEpoch || !authenticated) return;
+    const handleProbeDead = () => {
+      if (closed || myEpoch !== sessionEpoch || failoverInProgress) return;
+      triggerClusterFailover({
+        failedNodeId: failedNodeId || activeTargetNodeId,
+        reason: "node-offline",
+        remainingWebNodes,
+      });
+    };
+    if (!ctrlDc || ctrlDc.readyState !== "open") {
+      handleProbeDead();
+      return;
+    }
+    if (livenessProbePending) return;
+    livenessProbePending = true;
+    const timeoutMs =
+      Number.isFinite(livenessProbeTimeoutMs) && livenessProbeTimeoutMs > 0
+        ? livenessProbeTimeoutMs
+        : CLUSTER_LIVENESS_PROBE_TIMEOUT_MS;
+    livenessProbeTimer = setTimeout(() => {
+      livenessProbeTimer = null;
+      if (!livenessProbePending || closed || myEpoch !== sessionEpoch) return;
+      livenessProbePending = false;
+      handleProbeDead();
+    }, timeoutMs);
+    livenessProbeTimer.unref?.();
+    const pingFrames = encodeJsonFrames(MSG.PING, 0, { ts: Date.now() });
+    sendFramesWithBackpressure(ctrlDc, pingFrames).catch(() => {
+      if (!livenessProbePending || closed || myEpoch !== sessionEpoch) return;
+      clearLivenessProbe();
+      handleProbeDead();
+    });
+  }
+
+  function handleClusterFailoverFrame(msg, myEpoch) {
+    if (closed || myEpoch !== sessionEpoch) return;
+    if (msg.failedNodeId && activeTargetNodeId && msg.failedNodeId !== activeTargetNodeId) {
+      return;
+    }
+    const failedNodeId = msg.failedNodeId || activeTargetNodeId;
+    const reason = typeof msg.reason === "string" ? msg.reason : "node-offline";
+    const remainingWebNodes =
+      typeof msg.remainingWebNodes === "number" ? msg.remainingWebNodes : null;
+
+    if (reason === "host-stopped") {
+      if (remainingWebNodes !== null && remainingWebNodes > 0) {
+        triggerClusterFailover({ failedNodeId, reason: "reroute", remainingWebNodes });
+      } else {
+        teardown("offline", "The host stopped sharing this preview.", { reason: "host-stopped" });
+      }
+      return;
+    }
+
+    if (reason === "node-signal-lost") {
+      if (authenticated && ctrlDc && ctrlDc.readyState === "open") {
+        startCtrlLivenessProbe(myEpoch, failedNodeId, remainingWebNodes);
+        return;
+      }
+      triggerClusterFailover({ failedNodeId, reason: "node-signal-lost", remainingWebNodes });
+      return;
+    }
+
+    if (reason === "node-offline" && remainingWebNodes === 0 && !everLive) {
+      teardown("offline", "The host tab is currently offline.", { reason: "no-nodes" });
+      return;
+    }
+
+    triggerClusterFailover({ failedNodeId, reason, remainingWebNodes });
   }
 
   function triggerClusterFailover({ failedNodeId = null, reason = "node-offline", remainingWebNodes = null } = {}) {
@@ -1149,9 +1326,31 @@ export function createP2pViewerClient({
     } else {
       failoverAttempts += 1;
     }
-    if (failoverAttempts > CLUSTER_FAILOVER_MAX_ATTEMPTS) {
-      teardown("offline", "Unable to reach a healthy cluster node");
-      return;
+
+    const isZeroPoolRetry =
+      remainingWebNodes === 0 && reason !== "reroute" && reason !== "node-replaced";
+    let delay;
+    if (isZeroPoolRetry && everLive) {
+      zeroNodeRetryCount += 1;
+      const zeroDelays = resolveZeroNodeRetryDelays();
+      if (zeroNodeRetryCount > zeroDelays.length) {
+        if (reason === "capacity") {
+          teardown("offline", "Too many viewers are connected right now.", { reason: "capacity" });
+        } else {
+          teardown("offline", "The host tab is currently offline.", { reason: "no-nodes" });
+        }
+        return;
+      }
+      delay = zeroDelays[zeroNodeRetryCount - 1];
+    } else if (isZeroPoolRetry && reason === "capacity") {
+      const zeroDelays = resolveZeroNodeRetryDelays();
+      delay = zeroDelays[0];
+    } else {
+      if (failoverAttempts > CLUSTER_FAILOVER_MAX_ATTEMPTS) {
+        teardown("offline", "The host tab is currently offline.", { reason: "no-nodes" });
+        return;
+      }
+      delay = computeClusterFailoverDelay(failoverAttempts, reason, remainingWebNodes);
     }
 
     failoverInProgress = true;
@@ -1160,13 +1359,18 @@ export function createP2pViewerClient({
     const failoverEpoch = sessionEpoch;
     detachAttemptResources();
     etagCache.clear();
-    failAllPending("Reconnecting to healthy node...");
-    setState("reconnecting", "Reconnecting to healthy node...");
+    const reconnectMsg =
+      reason === "capacity"
+        ? "Finding an available tab."
+        : reason === "reroute"
+          ? "Switching to another available tab."
+          : "Reconnecting to healthy node...";
+    failAllPending(reconnectMsg);
+    setState("reconnecting", reconnectMsg, reason);
     try {
       onClusterFailover?.({ failedNodeId, reason, remainingWebNodes });
     } catch {}
 
-    const delay = computeClusterFailoverDelay(failoverAttempts, reason, remainingWebNodes);
     failoverTimer = setTimeout(() => {
       failoverTimer = null;
       if (closed || failoverEpoch !== sessionEpoch) return;
@@ -1248,12 +1452,7 @@ export function createP2pViewerClient({
         return;
       }
       if (msg.type === "cluster-host-failover") {
-        if (msg.failedNodeId && activeTargetNodeId && msg.failedNodeId !== activeTargetNodeId) return;
-        triggerClusterFailover({
-          failedNodeId: msg.failedNodeId || activeTargetNodeId,
-          reason: msg.reason || "node-offline",
-          remainingWebNodes: typeof msg.remainingWebNodes === "number" ? msg.remainingWebNodes : null,
-        });
+        handleClusterFailoverFrame(msg, myEpoch);
         return;
       }
       if (msg.type === "error") {
@@ -1389,14 +1588,7 @@ export function createP2pViewerClient({
         }
 
         if (msg.type === "cluster-host-failover") {
-          if (msg.failedNodeId && activeTargetNodeId && msg.failedNodeId !== activeTargetNodeId) {
-            return;
-          }
-          triggerClusterFailover({
-            failedNodeId: msg.failedNodeId || activeTargetNodeId,
-            reason: msg.reason || "node-offline",
-            remainingWebNodes: typeof msg.remainingWebNodes === "number" ? msg.remainingWebNodes : null,
-          });
+          handleClusterFailoverFrame(msg, myEpoch);
           return;
         }
 
@@ -1410,11 +1602,30 @@ export function createP2pViewerClient({
 
         if (msg.type === "host-offline") {
           if (!authenticated && !closed) {
-            triggerClusterFailover({
-              failedNodeId: activeTargetNodeId,
-              reason: "host-offline",
-              remainingWebNodes: 0,
-            });
+            const offlineReason = msg.reason === "capacity" ? "capacity" : "no-nodes";
+            if (offlineReason === "capacity") {
+              if (everLive || failoverAttempts === 0) {
+                triggerClusterFailover({
+                  failedNodeId: activeTargetNodeId,
+                  reason: "capacity",
+                  remainingWebNodes: 0,
+                });
+              } else {
+                teardown("offline", "Too many viewers are connected right now.", {
+                  reason: "capacity",
+                });
+              }
+              return;
+            }
+            if (everLive) {
+              triggerClusterFailover({
+                failedNodeId: activeTargetNodeId,
+                reason: "no-nodes",
+                remainingWebNodes: 0,
+              });
+            } else {
+              teardown("offline", "The host tab is currently offline.", { reason: "no-nodes" });
+            }
           }
           return;
         }
@@ -1427,7 +1638,15 @@ export function createP2pViewerClient({
           if (!authenticated && !closed) {
             const isOffline = msg.code === "room_not_found";
             if (isOffline) {
-              triggerClusterFailover({ failedNodeId: activeTargetNodeId, reason: "host-offline", remainingWebNodes: 0 });
+              if (everLive) {
+                triggerClusterFailover({
+                  failedNodeId: activeTargetNodeId,
+                  reason: "no-nodes",
+                  remainingWebNodes: 0,
+                });
+              } else {
+                teardown("offline", "The host tab is currently offline.", { reason: "no-nodes" });
+              }
             } else {
               teardown("error", msg.message || msg.code || "Signaling error");
             }
@@ -1529,11 +1748,14 @@ export function createP2pViewerClient({
 
     clearFailoverTimer();
     clearSignalBgReconnect();
+    clearLivenessProbe();
+    everLive = false;
     failoverInProgress = false;
     failoverAttempts = 0;
+    zeroNodeRetryCount = 0;
     failoverWindowStart = 0;
     signalBgReconnectAttempts = 0;
-    approvalDeniedFailoverUsed = false;
+    stateReason = null;
     detachAttemptResources();
 
     if (connectReject) {
@@ -2453,7 +2675,7 @@ function bootShareViewerPage() {
         const curState = client.getState().state;
         updateClusterRouteUI(curState, variant, label);
       },
-      onClusterFailover: () => {
+      onClusterFailover: ({ reason } = {}) => {
         if (activeClient !== client) return;
         if (frameBooted && pendingFailoverReloadPath === null) {
           pendingFailoverReloadPath = captureCurrentFramePath();
@@ -2462,12 +2684,11 @@ function bootShareViewerPage() {
         updateClusterRouteUI("reconnecting", null, null, "Selecting node...");
         updateReloadButtonState(false);
         updateStatusUI("connecting", "Reconnecting...");
-        showOverlay(
-          "connecting",
-          "Reconnecting to healthy node...",
-          "Switching to a healthy cluster web node",
-          false
-        );
+        const detail =
+          reason === "capacity"
+            ? "Finding an available tab."
+            : "Switching to another available tab.";
+        showOverlay("connecting", "Reconnecting...", detail, false);
       },
       onStateChange: (st) => {
         if (activeClient !== client) return;
@@ -2523,12 +2744,13 @@ function bootShareViewerPage() {
           updateStatusUI("connecting", "Reconnecting...");
           if (isClusterMode) {
             updateClusterRouteUI("reconnecting", null, null, "Selecting node...");
-            showOverlay(
-              "connecting",
-              st.error || "Reconnecting to healthy node...",
-              "Switching to a healthy cluster web node",
-              false
-            );
+            const reconnectDetail =
+              st.reason === "capacity"
+                ? "Finding an available tab."
+                : st.reason === "no-nodes"
+                  ? "Trying to reconnect to the host tab."
+                  : "Switching to another available tab.";
+            showOverlay("connecting", "Reconnecting...", reconnectDetail, false);
           }
         } else if (st.state === "denied") {
           resetShareTitle();
@@ -2538,7 +2760,7 @@ function bootShareViewerPage() {
           showOverlay(
             "offline",
             "Join request declined",
-            st.error || "The host did not admit this session",
+            st.error || "The host declined this join request.",
             true
           );
           if (retryBtn) {
@@ -2556,16 +2778,28 @@ function bootShareViewerPage() {
           resetShareTitle();
           updateConnectionUI("Offline", "offline");
           updateClusterRouteUI("offline", null, null, "No active node");
-          updateStatusUI("offline", "Offline");
-          showOverlay(
-            "offline",
-            isClusterMode ? "Cluster nodes offline" : "Host went offline",
-            st.error ||
-              (isClusterMode
-                ? "No healthy web nodes are currently online"
-                : "Host tab closed or stopped sharing"),
-            true
-          );
+          let statusLabel = "Offline";
+          let title = "Preview offline";
+          let detail = st.error || "The host tab is currently offline.";
+          if (st.reason === "host-stopped") {
+            statusLabel = "Stopped";
+            title = "Sharing stopped";
+            detail = "The host stopped sharing this preview.";
+          } else if (st.reason === "kicked") {
+            statusLabel = "Disconnected";
+            title = "Disconnected";
+            detail = "The host removed this viewer session.";
+          } else if (st.reason === "timeout") {
+            statusLabel = "Timed out";
+            title = "Approval timed out";
+            detail = "No response from the host tab.";
+          } else if (st.reason === "capacity") {
+            statusLabel = "At capacity";
+            title = "Preview at capacity";
+            detail = "Too many viewers are connected right now.";
+          }
+          updateStatusUI("offline", statusLabel);
+          showOverlay("offline", title, detail, true);
         } else if (st.state === "error") {
           resetShareTitle();
           updateConnectionUI("Offline", "offline");
@@ -2574,7 +2808,7 @@ function bootShareViewerPage() {
           showOverlay(
             "offline",
             "Connection failed",
-            st.error || "Unable to connect to the Live Share host",
+            st.error || "Unable to connect to the host tab.",
             true
           );
         }

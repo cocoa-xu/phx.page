@@ -43,6 +43,10 @@
         <span class="vm-status-dot" aria-hidden="true"></span>
         <span id="vm-status-text" class="vm-status-text">Starting...</span>
       </div>
+      <button id="storage-badge" class="storage-sandbox-badge hidden" type="button" title="Isolated temporary VM. Saved projects, databases, API keys, and browser vault cannot be accessed." aria-label="Isolated sandbox mode">
+        <span class="storage-sandbox-dot" aria-hidden="true"></span>
+        <span>Sandbox</span>
+      </button>
     </div>
 
     <div class="topbar-right">
@@ -512,6 +516,7 @@
                   <span id="preview-share-pending-label">1 waiting</span>
                 </button>
                 <button id="btn-preview-share-stop" class="preview-share-stop-btn hidden" type="button" title="Stop Live Share immediately" aria-label="Stop Live Share">Stop</button>
+                <button id="btn-preview-share-node-role" class="preview-share-role-btn hidden" type="button" title="Open Cluster Console">Database node</button>
               </div>
             </div>
             <div class="preview-stage">
@@ -1197,101 +1202,391 @@
 
   <!-- Import Repository or Single-File .exs Modal -->
   <div id="import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="import-modal-title">
-    <div class="modal-card">
+    <div class="modal-card ai-modal-card trust-modal-card">
       <h3 id="import-modal-title">Import Repository or Single-File LiveView</h3>
       <p class="modal-desc">
         Paste a public GitHub or GitLab repository (<code>owner/repo</code>, <code>owner/repo@v1.0.0</code>, <code>https://github.com/owner/repo</code>, <code>https://gitlab.com/group/repo</code>) or a raw <code>https://</code> <code>.exs</code> Gist URL.
       </p>
-      <p class="modal-desc">
-        Imported code executes inside this VM. Active RAM API keys are cleared and any mounted local folder is unmounted before applying the import. Reload this tab before re-entering API keys.
-      </p>
-      <input id="inp-import-url" type="text" class="modal-input" placeholder="owner/repo, https://github.com/owner/repo, or https://gist.githubusercontent.com/..." autocomplete="off" spellcheck="false" />
-      <div class="modal-actions">
+      <label for="inp-import-url" class="trust-field-label">Repository or raw file URL</label>
+      <input id="inp-import-url" type="text" class="modal-input trust-url-input" placeholder="owner/repo, https://github.com/owner/repo, or https://gist.githubusercontent.com/..." autocomplete="off" spellcheck="false" />
+      <div id="import-modal-error" class="ai-form-error trust-modal-error hidden" role="alert"></div>
+      <div class="trust-mode-group" role="radiogroup" aria-label="Workspace trust mode">
+        <label class="trust-mode-card is-selected" data-trust-card="sandbox">
+          <input id="import-trust-sandbox" class="trust-mode-radio" type="radio" name="import-trust-mode" value="sandbox" checked />
+          <span class="trust-mode-body">
+            <span class="trust-mode-head">
+              <span class="trust-mode-title">Isolated sandbox</span>
+              <span class="trust-rec-pill">Recommended</span>
+            </span>
+            <span id="import-trust-sandbox-desc" class="trust-mode-desc">Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.</span>
+          </span>
+        </label>
+        <label class="trust-mode-card" data-trust-card="trust">
+          <input id="import-trust-project" class="trust-mode-radio" type="radio" name="import-trust-mode" value="trust" aria-expanded="false" aria-controls="import-trust-perms-panel" />
+          <span class="trust-mode-body">
+            <span class="trust-mode-head">
+              <span class="trust-mode-title">Trust this project</span>
+            </span>
+            <span id="import-trust-project-desc" class="trust-mode-desc">Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.</span>
+          </span>
+        </label>
+      </div>
+      <div id="import-trust-perms-panel" class="trust-perms-panel is-collapsed" aria-hidden="true" inert>
+        <div class="trust-perms-inner">
+          <div class="trust-perms-heading">Permissions</div>
+          <div class="trust-perms-list">
+            <div class="trust-perm-item" id="import-perm-row-storage">
+              <input id="import-perm-storage" class="trust-perm-checkbox" type="checkbox" checked />
+              <label for="import-perm-storage" class="trust-perm-copy">
+                <span class="trust-perm-title">Workspace storage and databases</span>
+                <span id="import-perm-storage-help" class="trust-perm-help">Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).</span>
+              </label>
+            </div>
+            <div class="trust-perm-item" id="import-perm-row-apikeys">
+              <input id="import-perm-apikeys" class="trust-perm-checkbox" type="checkbox" />
+              <label for="import-perm-apikeys" class="trust-perm-copy">
+                <span class="trust-perm-title">Keep AI API keys</span>
+                <span id="import-perm-apikeys-help" class="trust-perm-help">Keep your in-memory AI provider keys active in this tab.</span>
+              </label>
+            </div>
+            <div class="trust-perm-item" id="import-perm-row-vault">
+              <input id="import-perm-vault" class="trust-perm-checkbox" type="checkbox" />
+              <label for="import-perm-vault" class="trust-perm-copy">
+                <span class="trust-perm-title">Allow saved permanent links (Vault)</span>
+                <span id="import-perm-vault-help" class="trust-perm-help">Allow unlocking your encrypted browser vault in this tab.</span>
+              </label>
+            </div>
+          </div>
+          <p class="trust-perms-footnote">Trusted imports run directly on this origin. Only trust repositories you wrote or audited.</p>
+        </div>
+      </div>
+      <div class="modal-actions trust-modal-actions">
         <button id="btn-import-cancel" class="btn" type="button">Cancel</button>
-        <button id="btn-import-confirm" class="btn primary" type="button">Import &amp; Run</button>
+        <button id="btn-import-confirm" class="btn primary" type="button">Run in sandbox</button>
       </div>
     </div>
   </div>
 
-  <!-- Explicit Confirmation Modal for External #repro= / ?url= Imports -->
+  <!-- Explicit Confirmation Modal for External #repro= / ?repo= / ?url= Imports -->
   <div id="untrusted-import-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="untrusted-import-title">
-    <div class="modal-card">
+    <div class="modal-card ai-modal-card trust-modal-card">
       <h3 id="untrusted-import-title">Confirm External Code Import</h3>
       <p id="untrusted-import-desc" class="modal-desc"></p>
       <pre id="untrusted-import-list" class="untrusted-import-list"></pre>
       <p id="untrusted-import-key-note" class="modal-desc ai-form-error hidden" role="note"></p>
-      <p class="modal-desc">
-        Imported Elixir code executes inside this VM and renders in the same browser origin as this IDE tab. Only import code you trust. Active in-memory API keys are cleared and any mounted local folder is unmounted before applying the import. Reload this tab before re-entering API keys.
-      </p>
-      <div class="modal-actions">
+      <div class="trust-mode-group" role="radiogroup" aria-label="Workspace trust mode">
+        <label class="trust-mode-card is-selected" data-trust-card="sandbox">
+          <input id="untrusted-trust-sandbox" class="trust-mode-radio" type="radio" name="untrusted-trust-mode" value="sandbox" checked />
+          <span class="trust-mode-body">
+            <span class="trust-mode-head">
+              <span class="trust-mode-title">Isolated sandbox</span>
+              <span class="trust-rec-pill">Recommended</span>
+            </span>
+            <span id="untrusted-trust-sandbox-desc" class="trust-mode-desc">Opens in an isolated sandbox origin (sandbox.phx.page) with a temporary VM. Your saved projects, databases, API keys, and browser vault on phx.page cannot be accessed.</span>
+          </span>
+        </label>
+        <label class="trust-mode-card" data-trust-card="trust">
+          <input id="untrusted-trust-project" class="trust-mode-radio" type="radio" name="untrusted-trust-mode" value="trust" aria-expanded="false" aria-controls="untrusted-trust-perms-panel" />
+          <span class="trust-mode-body">
+            <span class="trust-mode-head">
+              <span class="trust-mode-title">Trust this project</span>
+            </span>
+            <span id="untrusted-trust-project-desc" class="trust-mode-desc">Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.</span>
+          </span>
+        </label>
+      </div>
+      <div id="untrusted-trust-perms-panel" class="trust-perms-panel is-collapsed" aria-hidden="true" inert>
+        <div class="trust-perms-inner">
+          <div class="trust-perms-heading">Permissions</div>
+          <div class="trust-perms-list">
+            <div class="trust-perm-item" id="untrusted-perm-row-storage">
+              <input id="untrusted-perm-storage" class="trust-perm-checkbox" type="checkbox" checked />
+              <label for="untrusted-perm-storage" class="trust-perm-copy">
+                <span class="trust-perm-title">Workspace storage and databases</span>
+                <span id="untrusted-perm-storage-help" class="trust-perm-help">Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).</span>
+              </label>
+            </div>
+            <div class="trust-perm-item" id="untrusted-perm-row-apikeys">
+              <input id="untrusted-perm-apikeys" class="trust-perm-checkbox" type="checkbox" />
+              <label for="untrusted-perm-apikeys" class="trust-perm-copy">
+                <span class="trust-perm-title">Keep AI API keys</span>
+                <span id="untrusted-perm-apikeys-help" class="trust-perm-help">Keep your in-memory AI provider keys active in this tab.</span>
+              </label>
+            </div>
+            <div class="trust-perm-item" id="untrusted-perm-row-vault">
+              <input id="untrusted-perm-vault" class="trust-perm-checkbox" type="checkbox" />
+              <label for="untrusted-perm-vault" class="trust-perm-copy">
+                <span class="trust-perm-title">Allow saved permanent links (Vault)</span>
+                <span id="untrusted-perm-vault-help" class="trust-perm-help">Allow unlocking your encrypted browser vault in this tab.</span>
+              </label>
+            </div>
+          </div>
+          <p class="trust-perms-footnote">Trusted imports run directly on this origin. Only trust repositories you wrote or audited.</p>
+        </div>
+      </div>
+      <div class="modal-actions trust-modal-actions">
         <button id="btn-untrusted-import-cancel" class="btn" type="button">Cancel</button>
-        <button id="btn-untrusted-import-confirm" class="btn primary" type="button">Confirm &amp; Apply</button>
+        <button id="btn-untrusted-import-confirm" class="btn primary" type="button">Run in sandbox</button>
       </div>
     </div>
   </div>
 
-  <!-- Frosted-Glass Live Share (P2P) Modal -->
+  <!-- Frosted-Glass Live Preview Modal -->
   <div id="p2p-share-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="p2p-share-title">
-    <div class="modal-card ai-modal-card p2p-modal-card">
-      <div class="ai-modal-header p2p-modal-header">
-        <div class="p2p-header-title-wrap">
-          <h3 id="p2p-share-title">Share Live Preview (P2P)</h3>
-          <div class="p2p-status-meta">
-            <span id="p2p-status-badge" class="p2p-status-badge state-off">
-              <span id="p2p-status-dot" class="p2p-status-dot" aria-hidden="true"></span>
-              <span id="p2p-status-text">Starting...</span>
-            </span>
-            <span id="p2p-viewer-count" class="p2p-viewer-count">0 viewers</span>
+    <div id="p2p-modal-card" class="modal-card ai-modal-card p2p-modal-card" data-view="main">
+      <div class="p2p-modal-topbar">
+        <div id="p2p-header-main" class="p2p-header-main">
+          <h3 id="p2p-share-title" class="p2p-modal-title">Live Preview</h3>
+          <span id="p2p-link-kind-badge" class="p2p-link-kind-badge hidden">Temporary</span>
+          <span id="p2p-status-badge" class="p2p-status-badge state-off">
+            <span id="p2p-status-dot" class="p2p-status-dot" aria-hidden="true"></span>
+            <span id="p2p-status-text">Off</span>
+          </span>
+          <span id="p2p-viewer-count" class="p2p-viewer-count">0 viewers</span>
+        </div>
+
+        <div id="p2p-header-sub" class="p2p-header-sub hidden">
+          <button id="btn-p2p-sub-back" class="p2p-back-btn" type="button" aria-label="Back to Live Preview">
+            <span class="p2p-back-arrow" aria-hidden="true">&#8592;</span>
+            <span>Back</span>
+          </button>
+          <h3 id="p2p-sub-title" class="p2p-modal-title">Save as permanent link</h3>
+        </div>
+
+        <button id="btn-p2p-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Live Preview">×</button>
+      </div>
+
+      <!-- View 1 Main -->
+      <div id="p2p-view-main" class="p2p-view p2p-view-main">
+        <div id="p2p-share-error" class="ai-form-error p2p-share-error hidden" role="alert"></div>
+
+        <div id="p2p-signaling-offline-row" class="p2p-signal-strip hidden" role="status" aria-live="polite">
+          <span class="p2p-signal-strip-text">Signaling offline. Connected viewers stay live.</span>
+          <button id="btn-p2p-resume-signal" class="btn sm primary" type="button">Reconnect</button>
+        </div>
+
+        <div id="p2p-nonweb-panel" class="p2p-nonweb-panel hidden">
+          <p id="p2p-nonweb-copy" class="p2p-sub-intro">This tab is connected as a cluster worker node and does not serve web previews.</p>
+          <div class="p2p-nonweb-actions">
+            <button id="btn-p2p-nonweb-cluster" class="btn primary" type="button">Open Cluster</button>
           </div>
         </div>
-        <button id="btn-p2p-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Live Share">×</button>
-      </div>
 
-      <div id="p2p-share-error" class="ai-form-error p2p-share-error hidden" role="alert"></div>
-
-      <div class="p2p-url-row">
-        <input id="p2p-share-url" type="text" readonly class="ai-field-input p2p-url-input" placeholder="Generating encrypted share link..." aria-label="Live Share URL" autocomplete="off" spellcheck="false" />
-        <button id="btn-p2p-copy" class="btn sm primary" type="button" disabled>Copy Link</button>
-        <a id="link-p2p-open" class="btn sm p2p-open-link disabled" href="#" target="_blank" rel="noopener noreferrer" aria-disabled="true" tabindex="-1">Open Tab</a>
-      </div>
-
-      <div class="p2p-access-box">
-        <div class="p2p-access-head">
-          <span class="p2p-access-label">Guest access</span>
-          <span id="p2p-access-hint" class="p2p-access-hint">Host approves each guest</span>
+        <div id="p2p-url-section" class="p2p-url-row">
+          <input id="p2p-share-url" type="text" readonly class="ai-field-input p2p-url-input" placeholder="Generating encrypted share link..." aria-label="Live Preview URL" autocomplete="off" spellcheck="false" />
+          <button id="btn-p2p-copy" class="btn primary p2p-url-btn" type="button" disabled>Copy link</button>
+          <a id="link-p2p-open" class="btn p2p-url-btn p2p-open-link disabled" href="#" target="_blank" rel="noopener noreferrer" aria-disabled="true" tabindex="-1">Open</a>
         </div>
-        <div id="p2p-access-segmented" class="mp-seg mp-seg-2" role="radiogroup" aria-label="Live Share Guest Access">
-          <button class="mp-seg-btn active" type="button" data-access-mode="approval" role="radio" aria-checked="true">Ask to join</button>
-          <button class="mp-seg-btn" type="button" data-access-mode="open" role="radio" aria-checked="false">Anyone with link</button>
+
+        <div id="p2p-main-grid" class="p2p-main-grid">
+          <div class="p2p-controls-col">
+            <div id="p2p-permanence-section" class="p2p-control-section">
+              <div id="p2p-ephemeral-strip" class="p2p-strip-row hidden">
+                <span id="p2p-ephemeral-copy" class="p2p-row-copy">Temporary link for this tab</span>
+                <button id="btn-p2p-promote-toggle" class="btn sm p2p-promote-btn" type="button">Make permanent</button>
+              </div>
+              <div id="p2p-permanent-strip" class="p2p-strip-row is-permanent hidden">
+                <div class="p2p-perm-status">
+                  <span class="p2p-perm-dot" aria-hidden="true"></span>
+                  <span id="p2p-permanent-copy" class="p2p-row-copy">Permanent link saved on this device</span>
+                </div>
+                <div class="p2p-inline-links">
+                  <button id="btn-p2p-backup-open" class="mp-link-btn" type="button">Backup</button>
+                  <button id="btn-p2p-open-keys" class="mp-link-btn" type="button">Keys</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="p2p-access-box" class="p2p-control-section p2p-access-section">
+              <div class="p2p-section-head">
+                <span class="p2p-section-label">Guest access</span>
+                <span id="p2p-access-hint" class="p2p-section-hint">You approve each guest</span>
+              </div>
+              <div id="p2p-access-segmented" class="mp-seg mp-seg-2 p2p-access-seg" role="radiogroup" aria-label="Live Preview Guest Access">
+                <button class="mp-seg-btn active" type="button" data-access-mode="approval" role="radio" aria-checked="true">Ask to join</button>
+                <button class="mp-seg-btn" type="button" data-access-mode="open" role="radio" aria-checked="false">Open</button>
+              </div>
+              <p id="p2p-access-multinode-note" class="p2p-subtle-note hidden">Approval applies on this control tab. Member tabs accept open visitors.</p>
+            </div>
+
+            <div id="p2p-pending-section" class="p2p-control-section p2p-pending-section hidden" aria-live="polite">
+              <div class="p2p-pending-head">
+                <span id="p2p-pending-title" class="p2p-pending-title">Waiting to join</span>
+                <button id="btn-p2p-admit-all" class="mp-link-btn" type="button">Admit all</button>
+              </div>
+              <div id="p2p-pending-list" class="p2p-pending-list"></div>
+            </div>
+
+            <div id="p2p-viewers-section" class="p2p-control-section p2p-viewers-section hidden" aria-live="polite">
+              <div class="p2p-viewers-head">
+                <span id="p2p-viewers-title" class="p2p-viewers-title">Connected viewers</span>
+              </div>
+              <div id="p2p-viewers-list" class="p2p-viewers-list"></div>
+            </div>
+
+            <div id="p2p-scale-row" class="p2p-control-section p2p-scale-row">
+              <span class="p2p-row-copy is-muted">Scale across tabs or devices</span>
+              <button id="btn-p2p-scale-up" class="mp-link-btn p2p-scale-link" type="button">Open Cluster</button>
+            </div>
+          </div>
+
+          <div id="p2p-qr-wrap" class="p2p-qr-col">
+            <div class="p2p-qr-card">
+              <div id="p2p-qr-box" class="p2p-qr-box is-empty" aria-label="Share link QR code"></div>
+              <p class="p2p-qr-caption">Scan to open on phone</p>
+            </div>
+          </div>
+        </div>
+
+        <div id="p2p-rotate-warn" class="p2p-rotate-warn hidden" role="status" aria-live="polite">
+          Resetting the link disconnects current viewers on all tabs. Click Confirm reset to proceed.
+        </div>
+
+        <div id="p2p-main-footer" class="p2p-main-footer">
+          <div class="p2p-footer-actions">
+            <div class="p2p-footer-left">
+              <button id="btn-p2p-stop" class="btn ai-delete-btn" type="button">Stop</button>
+              <button id="btn-p2p-rotate" class="btn" type="button" title="Rotate link key and disconnect current viewers">Reset link</button>
+            </div>
+            <div class="ai-modal-footer-right">
+              <button id="btn-p2p-done" class="btn primary" type="button">Done</button>
+            </div>
+          </div>
+          <p class="p2p-footnote">Preview runs on port 4000 only. Source files and keys stay on your device. <a href="/terms" target="_blank" rel="noopener noreferrer">Terms</a></p>
         </div>
       </div>
 
-      <div id="p2p-pending-section" class="p2p-pending-section hidden" aria-live="polite">
-        <div class="p2p-pending-head">
-          <span id="p2p-pending-title" class="p2p-pending-title">Waiting to join</span>
-          <button id="btn-p2p-admit-all" class="mp-link-btn" type="button">Admit all</button>
+      <!-- View 2 Save as permanent link -->
+      <div id="p2p-view-promote" class="p2p-view p2p-view-sub hidden">
+        <div class="p2p-why-callout">
+          Your link address is derived from a key generated on this device. Because phx.page has no accounts or servers storing your identity, saving this key in your browser vault is how you keep and reclaim the exact same permanent link after closing or reloading this tab.
         </div>
-        <div id="p2p-pending-list" class="p2p-pending-list"></div>
+
+        <form id="p2p-promote-form" class="p2p-sub-form" autocomplete="on">
+          <div class="p2p-field">
+            <label for="p2p-promote-name" class="p2p-field-label">Link name</label>
+            <input id="p2p-promote-name" type="text" maxlength="64" class="ai-field-input p2p-text-input" placeholder="My Phoenix App" autocomplete="off" spellcheck="false" />
+            <p class="p2p-field-hint">Label used to recognize this permanent link in your browser vault and backup files.</p>
+          </div>
+
+          <div id="p2p-promote-unlocked-note" class="p2p-unlocked-callout hidden" role="status">
+            Your browser vault is already unlocked. Saving adds this link to your vault without changing the URL.
+          </div>
+
+          <div id="p2p-promote-pass-wrap" class="p2p-field">
+            <div class="p2p-field-label-row">
+              <label id="p2p-promote-pass-label" for="p2p-promote-pass" class="p2p-field-label">Vault passphrase</label>
+              <button id="btn-p2p-promote-gen-key" class="mp-link-btn p2p-accent-link" type="button">Generate recovery key</button>
+            </div>
+            <input id="p2p-promote-pass" type="password" autocomplete="new-password" class="ai-field-input p2p-pass-input" placeholder="At least 10 characters" />
+            <p id="p2p-promote-pass-hint" class="p2p-field-hint">Protects this link's key in your browser. You can export an encrypted backup file anytime to move it to another device.</p>
+            <div id="p2p-promote-recovery-box" class="p2p-recovery-panel hidden">
+              <div class="p2p-recovery-row">
+                <code id="p2p-promote-recovery-code" class="p2p-recovery-code"></code>
+                <button id="btn-p2p-promote-copy-key" class="btn sm" type="button">Copy</button>
+              </div>
+              <p class="p2p-recovery-note">Save this key in a password manager before continuing.</p>
+            </div>
+          </div>
+
+          <div id="p2p-promote-error" class="ai-form-error p2p-inline-error hidden" role="alert"></div>
+
+          <div class="p2p-sub-footer">
+            <button id="btn-p2p-promote-cancel" class="btn" type="button">Cancel</button>
+            <button id="btn-p2p-promote-submit" class="btn primary" type="submit">Save permanent link</button>
+          </div>
+        </form>
       </div>
 
-      <div class="p2p-qr-wrap">
-        <div id="p2p-qr-box" class="p2p-qr-box is-empty" aria-label="Share link QR code"></div>
-        <p class="p2p-qr-caption">Scan with phone camera or send link to test live</p>
+      <!-- View 3 Unlock saved link -->
+      <div id="p2p-view-unlock" class="p2p-view p2p-view-sub hidden" aria-live="polite">
+        <p id="p2p-unlock-copy" class="p2p-sub-intro">This project is linked to a saved permanent address. Enter your browser vault passphrase to restore the same link.</p>
+
+        <div id="p2p-unlock-error" class="ai-form-error p2p-inline-error hidden" role="alert"></div>
+
+        <form id="p2p-unlock-form" class="p2p-sub-form" autocomplete="on">
+          <div class="p2p-field">
+            <label for="p2p-unlock-pass" class="p2p-field-label">Vault passphrase</label>
+            <div class="p2p-inline-input-row">
+              <input id="p2p-unlock-pass" type="password" autocomplete="current-password" class="ai-field-input p2p-pass-input" placeholder="Enter your vault passphrase" />
+              <button id="btn-p2p-unlock-submit" class="btn primary p2p-inline-submit" type="submit">Unlock</button>
+            </div>
+          </div>
+        </form>
+
+        <div class="p2p-unlock-secondary">
+          <button id="btn-p2p-use-temp" class="mp-link-btn" type="button">Start a temporary link instead</button>
+          <button id="btn-p2p-replace-vault-toggle" class="mp-link-btn danger" type="button">Replace saved link</button>
+        </div>
+
+        <div id="p2p-replace-vault-box" class="p2p-replace-panel hidden">
+          <p class="p2p-field-hint">Set a new browser vault passphrase with at least 10 characters. Previous saved links in this browser will be cleared.</p>
+          <div class="p2p-field">
+            <div class="p2p-field-label-row">
+              <label for="p2p-replace-vault-pass" class="p2p-field-label">New passphrase</label>
+              <button id="btn-p2p-replace-gen-key" class="mp-link-btn p2p-accent-link" type="button">Generate recovery key</button>
+            </div>
+            <input id="p2p-replace-vault-pass" type="password" autocomplete="new-password" class="ai-field-input p2p-pass-input" placeholder="At least 10 characters" />
+            <div id="p2p-replace-recovery-box" class="p2p-recovery-panel hidden">
+              <div class="p2p-recovery-row">
+                <code id="p2p-replace-recovery-code" class="p2p-recovery-code"></code>
+                <button id="btn-p2p-replace-copy-key" class="btn sm" type="button">Copy</button>
+              </div>
+              <p class="p2p-recovery-note">Save this key in a password manager before continuing.</p>
+            </div>
+          </div>
+          <div class="p2p-replace-actions">
+            <button id="btn-p2p-replace-cancel" class="btn sm" type="button">Cancel</button>
+            <button id="btn-p2p-replace-confirm" class="btn sm ai-delete-btn" type="button">Replace</button>
+          </div>
+        </div>
       </div>
 
-      <p class="p2p-privacy-note">App-only preview share on port 4000. Source files, Tidewave MCP, LiveDebugger, and API keys stay private on your device. Closing this tab stops sharing.</p>
+      <!-- View 4 Backup and restore -->
+      <div id="p2p-view-backup" class="p2p-view p2p-view-sub hidden">
+        <div id="p2p-backup-tabs" class="mp-seg mp-seg-2 p2p-backup-tabs" role="tablist" aria-label="Backup and restore mode">
+          <button id="btn-p2p-backup-tab-export" class="mp-seg-btn active" type="button" role="tab" aria-selected="true" data-backup-tab="export">Export</button>
+          <button id="btn-p2p-backup-tab-import" class="mp-seg-btn" type="button" role="tab" aria-selected="false" data-backup-tab="import">Import</button>
+        </div>
 
-      <div class="modal-actions ai-modal-footer">
-        <div class="p2p-footer-left">
-          <button id="btn-p2p-stop" class="btn ai-delete-btn" type="button">Stop Sharing</button>
-          <button id="btn-p2p-rotate" class="btn" type="button" title="Close current room and generate a fresh link &amp; secret">New Link</button>
+        <div id="p2p-backup-export-pane" class="p2p-backup-pane" role="tabpanel">
+          <p class="p2p-sub-intro">Download an encrypted backup file (.phx-vault.json) for this permanent link so you can move it to another computer or self-hosted instance.</p>
+          <div class="p2p-field">
+            <div class="p2p-field-label-row">
+              <label for="p2p-export-pass" class="p2p-field-label">Backup passphrase</label>
+              <button id="btn-p2p-export-gen-key" class="mp-link-btn p2p-accent-link" type="button">Generate recovery key</button>
+            </div>
+            <input id="p2p-export-pass" type="password" autocomplete="new-password" class="ai-field-input p2p-pass-input" placeholder="At least 10 characters" />
+            <div id="p2p-export-recovery-box" class="p2p-recovery-panel hidden">
+              <div class="p2p-recovery-row">
+                <code id="p2p-export-recovery-code" class="p2p-recovery-code"></code>
+                <button id="btn-p2p-export-copy-key" class="btn sm" type="button">Copy</button>
+              </div>
+              <p class="p2p-recovery-note">Save this key in a password manager before continuing.</p>
+            </div>
+          </div>
+          <div class="p2p-sub-footer">
+            <button id="btn-p2p-export-download" class="btn primary" type="button">Download backup</button>
+          </div>
         </div>
-        <div class="ai-modal-footer-right">
-          <button id="btn-p2p-done" class="btn primary" type="button">Done</button>
+
+        <div id="p2p-backup-import-pane" class="p2p-backup-pane hidden" role="tabpanel">
+          <p class="p2p-sub-intro">Restore a permanent link from an encrypted .phx-vault.json backup file into your browser vault.</p>
+          <div class="p2p-field">
+            <label for="p2p-import-file" class="p2p-field-label">Backup file</label>
+            <input id="p2p-import-file" type="file" accept=".json,.phx-vault.json,application/json" class="p2p-file-input" />
+          </div>
+          <div class="p2p-field">
+            <label for="p2p-import-pass" class="p2p-field-label">Backup passphrase</label>
+            <input id="p2p-import-pass" type="password" autocomplete="off" class="ai-field-input p2p-pass-input" placeholder="Enter the backup passphrase" />
+          </div>
+          <div class="p2p-sub-footer">
+            <button id="btn-p2p-import-submit" class="btn primary" type="button">Import backup</button>
+          </div>
         </div>
+
+        <div id="p2p-backup-msg" class="p2p-backup-msg hidden" role="status" aria-live="polite"></div>
       </div>
-
-      <p class="p2p-terms-note"><span id="p2p-terms-copy">You approve each guest before they connect.</span> <a href="/terms" target="_blank" rel="noopener noreferrer">Terms</a></p>
     </div>
   </div>
 
@@ -1431,12 +1726,12 @@
     </div>
   </div>
 
-  <!-- Post-Quantum Cluster Console Modal -->
+  <!-- Cluster Console Modal -->
   <div id="cluster-console-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-console-title">
     <div id="cluster-console-root" class="modal-card ai-modal-card cc-modal-card"></div>
   </div>
 
-  <!-- Post-Quantum Cluster Node Enrollment Joiner Dialog -->
+  <!-- Cluster Node Enrollment Joiner Dialog -->
   <div id="cluster-join-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-join-title"></div>
 
   <script src="/runtime_config.js"></script>

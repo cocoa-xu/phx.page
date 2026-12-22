@@ -25,7 +25,14 @@ import {
   MANUAL_CERT_BUNDLE_FORMAT,
 } from "../public/cluster_manager.js";
 import { createP2pHost } from "../public/p2p_host.js";
-import { createClusterConsole, createClusterJoinDialog } from "../public/cluster_console.js";
+import {
+  MSG as P2P_MSG,
+  encodeJsonFrames as encodeP2pJsonFrames,
+  decodeFrame as decodeP2pFrame,
+  decodeJsonPayload as decodeP2pJsonPayload,
+  computeAuthProof as computeP2pAuthProof,
+} from "../public/p2p_protocol.js";
+import { createClusterConsole, createClusterJoinDialog, getNodeTrafficStatus } from "../public/cluster_console.js";
 import {
   ERLANG_DIST_PORT,
   POSTGRES_MESH_PORT,
@@ -3234,12 +3241,23 @@ await runTest("17.6 Console skips hidden renders, preserves DOM across unchanged
   const rec = await mgr.createCluster({ name: "Perf Console", variant: "blue", label: "web-blue" });
 
   const ui = createClusterConsole({ modalEl, rootEl, manager: mgr, topbarLabelEl: topbarLabel, doc });
-  // Hidden modal MUST skip full DOM render on updateState while updating topbar label
+  // Hidden modal MUST skip full DOM render on updateState while keeping 1-node topbar quiet and updating at 2+ nodes
   assert.equal(ui.getRenderCount(), 0);
   const st = mgr.getState();
   ui.updateState({ ...st, connectionState: "connected", nodes: [{ nodeId: rec.nodeIdentity.nodeId, label: "web-blue", role: "control", variant: "blue", viewerCount: 1 }] });
   assert.equal(ui.getRenderCount(), 0, "Hidden modal must skip full render on updateState");
-  assert.equal(topbarLabel.textContent, "Cluster (1)", "Topbar indicator must still update while modal is hidden");
+  assert.equal(topbarLabel.textContent, "Cluster", "1-node live cluster keeps topbar label quiet");
+  ui.updateState({
+    ...st,
+    connectionState: "connected",
+    nodes: [
+      { nodeId: rec.nodeIdentity.nodeId, label: "web-blue", role: "control", variant: "blue", viewerCount: 1 },
+      { nodeId: "bbbbbbbbbbbbbbbb", label: "web-green", role: "web", variant: "green", viewerCount: 0 },
+    ],
+  });
+  assert.equal(ui.getRenderCount(), 0, "Hidden modal must still skip full render at 2+ nodes");
+  assert.equal(topbarLabel.textContent, "Cluster (2)", "Topbar indicator must still update while modal is hidden at 2+ nodes");
+  ui.updateState({ ...st, connectionState: "connected", nodes: [{ nodeId: rec.nodeIdentity.nodeId, label: "web-blue", role: "control", variant: "blue", viewerCount: 1 }] });
 
   // Open modal -> renders once; repeating identical state preserves select option & node card DOM references!
   ui.open();
@@ -10763,6 +10781,2275 @@ await runTest("20.R7 Regression: cluster_mesh enqueuePeerBeamOp never emits unha
     src.includes("isBeamBootstrapStaleError") && src.includes("beamBootstrapped = false;"),
     "prepareLocalBeamForPeer must reset beamBootstrapped when Phoenix restarts during cold boot"
   );
+});
+
+// ============================================================================
+// Section 21 Stage 2 Cluster Store, Manager, Mesh, and Binding Invariants
+// ============================================================================
+
+await runTest("21.1 Closure-only ephemeralClusterIds isolation and promoteClusterToPermanent with boundProjectSlug", async () => {
+  let storedBlob = null;
+  let writeCount = 0;
+  const driver = {
+    async readPrimaryBlob() { return storedBlob ? structuredClone(storedBlob) : null; },
+    async writePrimaryBlob(b) { writeCount += 1; storedBlob = structuredClone(b); },
+    async deletePrimaryBlob() { storedBlob = null; },
+    async close() {},
+  };
+
+  const store = createClusterStore({ blobDriver: driver, tabPinStorage: null });
+  await store.unlockEncryptedVault("vault-master-pass-1234", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const writesAfterUnlock = writeCount;
+
+  const mgr = createClusterManager({ store });
+  await mgr.init();
+
+  // Create permanent cluster first so we can verify ephemeral creation never overrides activeClusterId in IDB
+  const perm = await mgr.createCluster({ name: "Permanent App", variant: "blue", label: "node-1" });
+  const writesAfterPerm = writeCount;
+  assert.ok(writesAfterPerm > writesAfterUnlock, "Permanent cluster must flush to encrypted IDB");
+  assert.equal(store.isEphemeralCluster(perm.clusterId), false);
+  assert.equal(await store.getActiveClusterId(), perm.clusterId);
+
+  // Create ephemeral cluster (zero IDB writes, not a field on record, never replaces persisted activeClusterId)
+  const ephem = await mgr.createCluster({ name: "Live Preview", variant: "blue", label: "node-1", ephemeral: true });
+  assert.equal(writeCount, writesAfterPerm, "Ephemeral create must trigger zero IDB writes");
+  assert.equal(store.isEphemeralCluster(ephem.clusterId), true);
+  assert.equal(mgr.isEphemeralCluster(ephem.clusterId), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(ephem, "ephemeral"), false, "ephemeral must be closure-only, never a record field");
+  assert.equal(mgr.getState().isEphemeral, true);
+  assert.equal(mgr.getState().isPinnedPermanent, false);
+  assert.equal(await store.getActiveClusterId(), perm.clusterId, "Persisted activeClusterId must stay on permanent cluster");
+
+  // Explicit setActiveClusterId and updateCluster on ephemeral cluster must skip IDB flush
+  await store.setActiveClusterId(ephem.clusterId);
+  await store.updateCluster(ephem.clusterId, (cur) => ({ ...cur, name: "Still Temp" }));
+  assert.equal(writeCount, writesAfterPerm, "Mutations and setActiveClusterId on ephemeral cluster must skip IDB flush");
+
+  // Single export of ephemeral cluster is rejected; "all" export omits ephemeral cluster
+  await assert.rejects(
+    () => store.exportClusterBackup(ephem.clusterId, "backup-passphrase-1234", { scryptParams: { N: 1024, r: 8, p: 1 } }),
+    /Temporary clusters cannot be exported/i
+  );
+  const allBlob = await store.exportClusterBackup("all", "backup-passphrase-1234", {
+    scryptParams: { N: 1024, r: 8, p: 1 },
+  });
+  const decAll = cryptoCore.decryptClusterBackup(allBlob, "backup-passphrase-1234");
+  assert.equal(decAll.clusters.length, 1);
+  assert.equal(decAll.clusters[0].clusterId, perm.clusterId);
+
+  // Deleting an ephemeral cluster creates zero tombstones and zero IDB writes
+  const ephemToDelete = await mgr.createCluster({ name: "Temp Drop", ephemeral: true });
+  await store.deleteCluster(ephemToDelete.clusterId);
+  assert.equal(writeCount, writesAfterPerm, "Deleting ephemeral cluster must skip IDB flush and tombstones");
+
+  // Re-unlock in fresh store before promotion confirms ephemeral cluster was never written to IDB
+  const verifyStoreBefore = createClusterStore({ blobDriver: driver, tabPinStorage: null });
+  await verifyStoreBefore.unlockEncryptedVault("vault-master-pass-1234");
+  assert.equal(await verifyStoreBefore.getCluster(ephem.clusterId), null);
+  assert.ok(await verifyStoreBefore.getCluster(perm.clusterId));
+
+  // Invalid boundProjectSlug rejected cleanly
+  await assert.rejects(
+    () => mgr.promoteClusterToPermanent(ephem.clusterId, { name: "Bad", boundProjectSlug: "INVALID SLUG!" }),
+    /Invalid boundProjectSlug/i
+  );
+
+  // Promote ephemeral cluster in-place keeping identical clusterId & shareUrl, setting name and boundProjectSlug
+  const urlBeforePromote = mgr.getClusterShareUrl(ephem.clusterId);
+  const promoted = await mgr.promoteClusterToPermanent(ephem.clusterId, {
+    name: "Saved Task Board",
+    boundProjectSlug: "example_task_board",
+  });
+  assert.equal(promoted.clusterId, ephem.clusterId);
+  assert.equal(promoted.name, "Saved Task Board");
+  assert.equal(promoted.boundProjectSlug, "example_task_board");
+  assert.equal(mgr.getClusterShareUrl(ephem.clusterId), urlBeforePromote);
+  assert.equal(store.isEphemeralCluster(ephem.clusterId), false);
+  assert.equal(mgr.getState().isEphemeral, false);
+  assert.equal(mgr.getState().isPinnedPermanent, true);
+  assert.ok(writeCount > writesAfterPerm, "Promoting cluster must flush to encrypted IDB");
+
+  // Fresh store unlock restores promoted cluster with boundProjectSlug intact
+  const verifyStoreAfter = createClusterStore({ blobDriver: driver, tabPinStorage: null });
+  await verifyStoreAfter.unlockEncryptedVault("vault-master-pass-1234");
+  const restored = await verifyStoreAfter.getCluster(ephem.clusterId);
+  assert.equal(restored?.name, "Saved Task Board");
+  assert.equal(restored?.boundProjectSlug, "example_task_board");
+  assert.equal(restored?.viewerKey, ephem.viewerKey);
+
+  mgr.destroy();
+});
+
+await runTest("21.2 needsUnlock after fresh load, resetEncryptedVault, >= 10 char new passphrase vs >= 4 char legacy decrypt, and recovery key", async () => {
+  let storedBlob = null;
+  const driver = {
+    async readPrimaryBlob() { return storedBlob ? structuredClone(storedBlob) : null; },
+    async writePrimaryBlob(b) { storedBlob = structuredClone(b); },
+    async deletePrimaryBlob() { storedBlob = null; },
+    async close() {},
+  };
+
+  // Recovery key helper generates >= 10 char 128-bit grouped base32 key
+  const recKey = cryptoCore.generateRecoveryKey();
+  assert.match(recKey, /^[a-z2-7]{5}-[a-z2-7]{5}-[a-z2-7]{5}-[a-z2-7]{5}-[a-z2-7]{6}$/);
+  assert.ok(recKey.length >= 26);
+
+  // New vault creation, resetEncryptedVault, and encryptClusterBackup enforce >= 10 char floor
+  const storeA = createClusterStore({ blobDriver: driver, tabPinStorage: null });
+  await assert.rejects(
+    () => storeA.unlockEncryptedVault("short9999", { scryptParams: { N: 1024, r: 8, p: 1 } }),
+    /at least 10 characters/i
+  );
+  await assert.rejects(
+    () => storeA.resetEncryptedVault("short9999", { scryptParams: { N: 1024, r: 8, p: 1 } }),
+    /at least 10 characters/i
+  );
+  assert.throws(
+    () => cryptoCore.encryptClusterBackup({ ok: true }, "short9999", { scryptParams: { N: 1024, r: 8, p: 1 } }),
+    /at least 10 characters/i
+  );
+
+  // Legacy >= 4 char encrypted backup still decrypts cleanly
+  const legacyBackup = cryptoCore.encryptClusterBackup(
+    { legacy: true },
+    "ab12",
+    { scryptParams: { N: 1024, r: 8, p: 1 }, minPassphraseLength: 4 }
+  );
+  assert.deepEqual(cryptoCore.decryptClusterBackup(legacyBackup, "ab12"), { legacy: true });
+
+  // Create vault with recovery key and save a cluster
+  await storeA.unlockEncryptedVault(recKey, { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const mgrA = createClusterManager({ store: storeA });
+  await mgrA.init();
+  const cOld = await mgrA.createCluster({ name: "Old Cluster" });
+  assert.equal(storeA.getVaultStatus().needsUnlock, false);
+
+  // Simulate page reload (F5) where fresh store has locked === false, mode === "ram", hasEncryptedVault === true, needsUnlock === true
+  const reloadedStore = createClusterStore({ blobDriver: driver, tabPinStorage: null });
+  const reloadedMgr = createClusterManager({ store: reloadedStore });
+  await reloadedMgr.init();
+  const stAfterReload = reloadedMgr.getVaultStatus();
+  assert.equal(stAfterReload.locked, false);
+  assert.equal(stAfterReload.mode, "ram");
+  assert.equal(stAfterReload.hasEncryptedVault, true);
+  assert.equal(stAfterReload.needsUnlock, true, "needsUnlock must be true after reload when encrypted blob exists");
+
+  // Ephemeral cluster stays alive in RAM even when user chooses resetEncryptedVault to replace forgotten vault
+  const ephemLive = await reloadedMgr.createCluster({ name: "Temp Active", ephemeral: true });
+  const resetSt = await reloadedMgr.resetEncryptedVault("brand-new-pass-2026", {
+    scryptParams: { N: 1024, r: 8, p: 1 },
+  });
+  assert.equal(resetSt.mode, "encrypted_idb");
+  assert.equal(resetSt.locked, false);
+  assert.equal(resetSt.needsUnlock, false);
+  assert.equal(await reloadedStore.getCluster(cOld.clusterId), null, "Old vault cluster must be cleared after reset");
+  assert.ok(await reloadedStore.getCluster(ephemLive.clusterId), "Live ephemeral cluster must remain in RAM after reset");
+
+  // Verify old passphrase fails and new passphrase unlocks cleanly
+  const verifyNew = createClusterStore({ blobDriver: driver, tabPinStorage: null });
+  await assert.rejects(() => verifyNew.unlockEncryptedVault(recKey), /passphrase|corrupted/i);
+  await verifyNew.unlockEncryptedVault("brand-new-pass-2026");
+  assert.equal((await verifyNew.listClusters()).length, 0);
+
+  mgrA.destroy();
+  reloadedMgr.destroy();
+});
+
+await runTest("21.3 Fail-closed persistIfEncryptedEnabled on salt mismatch, concurrent creation lock, and cross-device importClusterBackup", async () => {
+  let sharedBlob = null;
+  let lockChain = Promise.resolve();
+  const serializedLocks = {
+    request(_name, fn) {
+      const next = lockChain.then(() => fn());
+      lockChain = next.catch(() => {});
+      return next;
+    },
+  };
+  const makeDriver = () => ({
+    async readPrimaryBlob() { return sharedBlob ? structuredClone(sharedBlob) : null; },
+    async writePrimaryBlob(b) { sharedBlob = structuredClone(b); },
+    async deletePrimaryBlob() { sharedBlob = null; },
+    async close() {},
+  });
+  const makeSession = () => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => m.set(k, String(v)),
+      removeItem: (k) => m.delete(k),
+    };
+  };
+
+  // Concurrent first-time vault creation under cross-tab lock never clobbers
+  const raceTab1 = createClusterStore({ blobDriver: makeDriver(), locksImpl: serializedLocks });
+  const raceTab2 = createClusterStore({ blobDriver: makeDriver(), locksImpl: serializedLocks });
+  const r1Mgr = createClusterManager({ store: raceTab1 });
+  const r2Mgr = createClusterManager({ store: raceTab2 });
+  await r1Mgr.init();
+  await r2Mgr.init();
+  const c1 = await r1Mgr.createCluster({ name: "Race A" });
+  const c2 = await r2Mgr.createCluster({ name: "Race B" });
+  await Promise.all([
+    raceTab1.unlockEncryptedVault("concurrent-vault-pass", { scryptParams: { N: 1024, r: 8, p: 1 } }),
+    raceTab2.unlockEncryptedVault("concurrent-vault-pass", { scryptParams: { N: 1024, r: 8, p: 1 } }),
+  ]);
+  const verifyRace = createClusterStore({ blobDriver: makeDriver() });
+  await verifyRace.unlockEncryptedVault("concurrent-vault-pass");
+  assert.ok(await verifyRace.getCluster(c1.clusterId), "Tab 1 cluster must survive concurrent vault creation");
+  assert.ok(await verifyRace.getCluster(c2.clusterId), "Tab 2 cluster must survive concurrent vault creation");
+
+  // Tab 1 resets vault (fresh salt/pass); stale Tab 2 must FAIL CLOSED and NEVER overwrite Tab 1's new vault!
+  await raceTab1.resetEncryptedVault("tab1-replaced-pass-99", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const cNew = await r1Mgr.createCluster({ name: "Tab 1 Fresh" });
+  const blobSnapshotAfterReset = structuredClone(sharedBlob);
+
+  await assert.rejects(
+    () => raceTab2.updateCluster(c2.clusterId, (cur) => ({ ...cur, name: "Stale Clobber" })),
+    /Vault changed in another tab/i
+  );
+  const tab2Status = raceTab2.getVaultStatus();
+  assert.equal(tab2Status.locked, true);
+  assert.equal(tab2Status.needsUnlock, true);
+  assert.equal(tab2Status.vaultChangedInAnotherTab, true);
+  assert.deepEqual(sharedBlob, blobSnapshotAfterReset, "Stale tab DEK MUST NOT overwrite replaced encrypted blob");
+
+  // Locked vault rejects importClusterBackup
+  const backupBlob = await raceTab1.exportClusterBackup(cNew.clusterId, "export-passphrase-123", {
+    scryptParams: { N: 1024, r: 8, p: 1 },
+  });
+  await assert.rejects(
+    () => raceTab2.importClusterBackup(backupBlob, "export-passphrase-123"),
+    /Unlock the encrypted vault before importing/i
+  );
+
+  // RAM mode with requireEncryptedVault rejects cleanly
+  const ramStore = createClusterStore({ memoryOnly: true });
+  await assert.rejects(
+    () => ramStore.importClusterBackup(backupBlob, "export-passphrase-123", { requireEncryptedVault: true }),
+    /Create or unlock an encrypted vault/i
+  );
+
+  // Cross-device import into fresh unlocked vault leaves tab unpinned and mints fresh local nodeId + 7d controller cert
+  let deviceBBlob = null;
+  const deviceBSession = makeSession();
+  const deviceBStore = createClusterStore({
+    blobDriver: {
+      async readPrimaryBlob() { return deviceBBlob ? structuredClone(deviceBBlob) : null; },
+      async writePrimaryBlob(b) { deviceBBlob = structuredClone(b); },
+      async deletePrimaryBlob() { deviceBBlob = null; },
+      async close() {},
+    },
+    tabPinStorage: deviceBSession,
+  });
+  await deviceBStore.unlockEncryptedVault("device-b-vault-pass", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const impRes = await deviceBStore.importClusterBackup(backupBlob, "export-passphrase-123", {
+    requireEncryptedVault: true,
+  });
+  assert.equal(impRes.count, 1);
+  assert.equal(impRes.persisted, true);
+  assert.equal(deviceBStore.getTabNodePin(cNew.clusterId), null, "importClusterBackup must default to pinTab false");
+  const importedView = await deviceBStore.getCluster(cNew.clusterId);
+  assert.ok(importedView);
+  assert.notEqual(
+    importedView.nodeIdentity.nodeId,
+    cNew.nodeIdentity.nodeId,
+    "Cross-device controller import must mint a fresh local nodeId"
+  );
+  assert.equal(impRes.mintedNodeIds[cNew.clusterId], importedView.nodeIdentity.nodeId);
+  const certCheck = cryptoCore.verifyNodeCertificate(importedView.nodeCert, {
+    expectedClusterId: cNew.clusterId,
+    expectedRootPubHash: cNew.rootKeypair.rootPubHash,
+    now: Date.now(),
+  });
+  assert.equal(certCheck.ok, true, "Freshly minted cross-device controller cert must verify");
+
+  r1Mgr.destroy();
+  r2Mgr.destroy();
+});
+
+await runTest("21.4 Bounded timestamped tombstones (256 cap, 30d TTL) and stale record comparison in upsertValidatedRecordInMemory", async () => {
+  let fakeNow = Date.now();
+  let sharedBlob = null;
+  const makeDriver = () => ({
+    async readPrimaryBlob() { return sharedBlob ? structuredClone(sharedBlob) : null; },
+    async writePrimaryBlob(b) { sharedBlob = structuredClone(b); },
+    async deletePrimaryBlob() { sharedBlob = null; },
+    async close() {},
+  });
+
+  const tabA = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  const tabB = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await tabA.unlockEncryptedVault("tombstone-pass-1234", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const mgrA = createClusterManager({ store: tabA, now: () => fakeNow });
+  await mgrA.init();
+  const cX = await mgrA.createCluster({ name: "Will Delete" });
+  const cY = await mgrA.createCluster({ name: "Keep Alive" });
+
+  // Tab B unlocks while cX exists
+  await tabB.unlockEncryptedVault("tombstone-pass-1234", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  assert.ok(await tabB.getCluster(cX.clusterId));
+
+  // Tab A deletes cX at T + 5000 -> tombstone written to shared encrypted blob
+  fakeNow += 5000;
+  await tabA.deleteCluster(cX.clusterId);
+  assert.equal(await tabA.getCluster(cX.clusterId), null);
+
+  // Tab B mutates cY -> read-merge-write applies remote tombstone and evicts stale cX instead of resurrecting it
+  fakeNow += 1000;
+  await tabB.updateCluster(cY.clusterId, (cur) => ({ ...cur, name: "Keep Alive v2" }));
+  assert.equal(await tabB.getCluster(cX.clusterId), null, "Remote tombstone must evict stale deleted cluster in Tab B");
+
+  // Unlocking in Tab C confirms cX stays deleted
+  const tabC = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await tabC.unlockEncryptedVault("tombstone-pass-1234");
+  assert.equal(await tabC.getCluster(cX.clusterId), null, "Tombstoned cluster must NOT resurrect on reload");
+
+  // Inspect decrypted vault blob directly to verify exact 256 cap and 30d TTL expiry
+  const { scrypt: pqcScrypt, gcm: pqcGcm } = await import("../public/vendor/pqc_core.min.mjs");
+  const decryptStoredBlob = (blobObj, pass) => {
+    const enc = new TextEncoder();
+    const dec = new TextDecoder("utf-8", { fatal: true });
+    const salt = cryptoCore.base64UrlToBytes(blobObj.kdf.saltB64);
+    const nonce = cryptoCore.base64UrlToBytes(blobObj.aead.nonceB64);
+    const ct = cryptoCore.base64UrlToBytes(blobObj.ciphertextB64);
+    const key = pqcScrypt(enc.encode(pass), salt, {
+      N: blobObj.kdf.N,
+      r: blobObj.kdf.r,
+      p: blobObj.kdf.p,
+      dkLen: 32,
+    });
+    const header = { format: blobObj.format, kdf: blobObj.kdf, aead: blobObj.aead };
+    const aad = cryptoCore.concatBytes(
+      enc.encode("phx.cluster.vault-blob/1\0"),
+      enc.encode(cryptoCore.jcsStringify(header))
+    );
+    return JSON.parse(dec.decode(pqcGcm(key, nonce, aad).decrypt(ct)));
+  };
+
+  // Cap at 256 tombstones & expire after 30-day TTL
+  const baseNode = cryptoCore.generateNodeIdentity(fakeNow);
+  const b32 = "abcdefghijklmnopqrstuvwxyz234567";
+  const makeUniqueCid = (idx) => {
+    let n = idx;
+    let suffix = "";
+    for (let k = 0; k < 6; k++) {
+      suffix = b32[n & 31] + suffix;
+      n >>>= 5;
+    }
+    return `aaaaaaaaaaaaaaaaaaaa${suffix}`;
+  };
+  const oldestCid = makeUniqueCid(0);
+  for (let i = 0; i < 270; i++) {
+    fakeNow += 10;
+    await tabA.deleteCluster(makeUniqueCid(i), { nodeId: baseNode.nodeId, deleteAllNodes: false });
+  }
+  const decCapped = decryptStoredBlob(sharedBlob, "tombstone-pass-1234");
+  assert.equal(decCapped.deleted.length, 256, "Persisted tombstones must be capped at 256 entries");
+  assert.equal(
+    decCapped.deleted.some((t) => t.clusterId === oldestCid),
+    false,
+    "Oldest tombstones must be evicted first when exceeding 256 cap"
+  );
+
+  // Advance clock 31 days -> expired tombstones prune to 0 on next persist
+  fakeNow += 31 * 24 * 60 * 60 * 1000;
+  await tabA.updateCluster(cY.clusterId, (cur) => ({ ...cur, name: "After TTL" }));
+  const decAfterTtl = decryptStoredBlob(sharedBlob, "tombstone-pass-1234");
+  assert.equal(decAfterTtl.deleted.length, 0, "Tombstones older than 30 days must expire cleanly");
+
+  const tabE = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await tabE.unlockEncryptedVault("tombstone-pass-1234");
+  assert.equal((await tabE.getCluster(cY.clusterId))?.name, "After TTL");
+  mgrA.destroy();
+});
+
+await runTest("21.5 Single-owner approvalMode across reconnect, deferBeamBootstrap, 1-node Stop (0 Phoenix restarts), and 2+ node Stop serving from this tab", async () => {
+  const { MockRTCPeerConnection } = createMockRtcEnvironment();
+  const sentFrames = [];
+  const byeCalls = [];
+  const slotEnvEvents = [];
+  const beamEvalCalls = [];
+  let currentWs = null;
+  let hostRef = null;
+  let topologyNodes = [];
+
+  class Stage2MockWs {
+    constructor(url) {
+      currentWs = this;
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "stage2nonce1234567890" });
+      });
+    }
+    _recv(o) { queueMicrotask(() => { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) }); }); }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      sentFrames.push(m);
+      if (m.type === "cluster-node-auth") {
+        this._recv({
+          type: "cluster-node-ready",
+          clusterId: this.cid,
+          nodeId: m.cert.payload.nodeId,
+          iceServers: [],
+          nodes: topologyNodes.length > 0
+            ? topologyNodes
+            : [{ nodeId: m.cert.payload.nodeId, role: "control", variant: "blue", serveWeb: m.serveWeb !== false, draining: false }],
+        });
+      }
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({});
+    }
+  }
+
+  const store = createClusterStore({ memoryOnly: true });
+  const mgr = createClusterManager({
+    store,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: Stage2MockWs,
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+    approvalMode: "approval",
+    deferBeamBootstrap: true,
+    reconnectDelaysMs: [15],
+    onSlotEnvChange: (ev) => slotEnvEvents.push(ev),
+    createClusterMesh: (opts) =>
+      createClusterMesh({
+        ...opts,
+        RTCPeerConnectionImpl: MockRTCPeerConnection,
+        evalElixir: async (code) => {
+          beamEvalCalls.push(code);
+          return "ok";
+        },
+      }),
+    createP2pHost: (opts) => {
+      const h = createP2pHost({ ...opts, RTCPeerConnectionImpl: MockRTCPeerConnection });
+      const origStopWithBye = h.stopWithBye.bind(h);
+      h.stopWithBye = async (reason, byeOpts) => {
+        byeCalls.push({ reason, byeOpts });
+        return await origStopWithBye(reason, byeOpts);
+      };
+      hostRef = h;
+      return h;
+    },
+  });
+  await mgr.init();
+  const rec = await mgr.createCluster({ name: "Single Tab Live", ephemeral: true });
+  await mgr.connectCluster(rec.clusterId, { serveWeb: true });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Verify deferBeamBootstrap skipped eager BEAM bootstrap AND VM reboot with 0 peers stays at 0 BEAM RPCs
+  mgr.notifyGuestBeamRestarted();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(beamEvalCalls.length, 0, "1-node deferBeamBootstrap must execute zero BEAM RPCs");
+
+  // Verify single-owner approvalMode persists across signaling drop + reconnect!
+  assert.equal(mgr.getState().approvalMode, "approval");
+  assert.equal(mgr.getState().shareState, "live");
+  currentWs._recv({ type: "peer-joined", peerId: "p_guest_1", clusterId: rec.clusterId });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mgr.getPendingPeers().length, 1);
+  assert.equal(mgr.getPendingPeers()[0].peerId, "p_guest_1");
+
+  // Drop WS -> reconnects -> startClusterNodeMode rebind MUST preserve "approval" (NOT revert to "open")!
+  currentWs.close();
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(mgr.getState().connectionState, "connected");
+  assert.equal(mgr.getState().approvalMode, "approval", "approvalMode must persist across reconnect");
+  assert.equal(hostRef.getState().approvalMode, "approval");
+
+  // Deny pending guest cleanly
+  assert.equal(mgr.denyPeer("p_guest_1", "declined"), true);
+  assert.equal(mgr.getPendingPeers().length, 0);
+  assert.ok(
+    sentFrames.some((f) => f.type === "signal" && f.target === "p_guest_1" && f.payload?.type === "approval-denied" && f.payload?.reason === "declined")
+  );
+
+  // 1-node Stop -> Live -> Stop triggers cluster-node-stop, MSG.BYE host-stopped, and ZERO slotEnvChange / Phoenix restarts
+  const stop1 = await mgr.stopSharing();
+  assert.equal(stop1.mode, "disconnected");
+  assert.ok(sentFrames.some((f) => f.type === "cluster-node-stop"), "1-node stopSharing must send cluster-node-stop");
+  assert.equal(byeCalls.at(-1)?.reason, "host-stopped");
+  assert.equal(slotEnvEvents.length, 0, "1-node Stop must emit ZERO slotEnvChange events");
+
+  // Repeat Live -> Stop cycle to verify restoreSlotEnvConfig also triggers 0 slotEnvChange events
+  await mgr.connectCluster(rec.clusterId, { serveWeb: true });
+  await new Promise((r) => setTimeout(r, 20));
+  await mgr.stopSharing();
+  assert.equal(slotEnvEvents.length, 0, "Stop -> Live -> Stop cycle must emit ZERO slotEnvChange events");
+
+  // 2+ node Stop serving from this tab preserves clusterWs & clusterMesh and sends reroute BYE!
+  const node2Id = cryptoCore.generateNodeIdentity().nodeId;
+  topologyNodes = [
+    { nodeId: rec.nodeIdentity.nodeId, role: "control", variant: "blue", serveWeb: true, draining: false },
+    { nodeId: node2Id, role: "web", variant: "green", serveWeb: true, draining: false },
+  ];
+  await mgr.connectCluster(rec.clusterId, { serveWeb: true });
+  await new Promise((r) => setTimeout(r, 25));
+  currentWs._recv({ type: "peer-joined", peerId: "p_guest_2", clusterId: rec.clusterId });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(mgr.getPendingPeers().length, 1);
+
+  const stop2 = await mgr.stopSharing();
+  assert.equal(stop2.mode, "serving_stopped");
+  assert.equal(stop2.remainingWebNodes, 1);
+  assert.equal(mgr.getState().connectionState, "connected", "2+ node Stop serving must keep clusterWs connected");
+  assert.equal(mgr.getState().serveWeb, false);
+  assert.equal(mgr.getState().mesh?.active, true, "2+ node Stop serving must keep clusterMesh alive");
+  assert.equal(byeCalls.at(-1)?.reason, "reroute", "2+ node Stop serving with other web node must send reroute BYE");
+  assert.equal(byeCalls.at(-1)?.byeOpts?.denyPendingReason, "reroute");
+  assert.ok(
+    sentFrames.some((f) => f.type === "cluster-node-state" && f.serveWeb === false && f.draining === false)
+  );
+
+  // Re-enabling web serving in-place resumes serving without tearing down mesh
+  await mgr.connectCluster(rec.clusterId, { serveWeb: true });
+  assert.equal(mgr.getState().serveWeb, true);
+  assert.equal(mgr.getState().connectionState, "connected");
+  assert.equal(mgr.getState().mesh?.active, true);
+
+  mgr.destroy();
+});
+
+await runTest("21.6 resumeSignaling preserves active viewers and Web Lock on signaling exhaustion and auto-releases when last viewer leaves", async () => {
+  const heldLocks = new Set();
+  const mockLocks = {
+    request(name, opts, cb) {
+      if (opts?.ifAvailable && heldLocks.has(name)) return Promise.resolve(cb(null));
+      heldLocks.add(name);
+      return Promise.resolve(cb({ name })).finally(() => heldLocks.delete(name));
+    },
+  };
+
+  let failConnect = false;
+  let lastWs = null;
+  class ResumeMockWs {
+    constructor(url) {
+      lastWs = this;
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        if (failConnect) {
+          this.readyState = 3;
+          this.onerror?.({});
+          this.onclose?.({});
+          return;
+        }
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "resumenonce1234567890" });
+      });
+    }
+    _recv(o) { queueMicrotask(() => { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) }); }); }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      if (m.type === "cluster-node-auth") {
+        this._recv({ type: "cluster-node-ready", clusterId: this.cid, nodeId: m.cert.payload.nodeId, iceServers: [], nodes: [] });
+      }
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({});
+    }
+  }
+
+  let stopCalls = 0;
+  let rebindCalls = 0;
+  let hostOnStateChange = null;
+  let fakeViewerCount = 0;
+  const fakeP2pHost = {
+    setVm() {},
+    startClusterNodeMode() {
+      rebindCalls += 1;
+      hostOnStateChange?.({ viewerCount: fakeViewerCount, activePeers: fakeViewerCount > 0 ? [{ peerId: "v1", shortId: "V1", connectedAt: 1 }] : [], pendingPeers: [] });
+    },
+    stop() {
+      stopCalls += 1;
+      fakeViewerCount = 0;
+    },
+    stopWithBye() {
+      stopCalls += 1;
+      fakeViewerCount = 0;
+      return Promise.resolve();
+    },
+    setApprovalMode() {},
+    handleClusterPeerJoined() {},
+    handleClusterPeerLeft() {},
+    handleClusterSignal() {},
+  };
+
+  const store = createClusterStore({ memoryOnly: true });
+  const mgr = createClusterManager({
+    store,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: ResumeMockWs,
+    locksImpl: mockLocks,
+    reconnectDelaysMs: [10],
+    createP2pHost: (opts) => {
+      hostOnStateChange = opts.onStateChange;
+      return fakeP2pHost;
+    },
+  });
+  await mgr.init();
+  const rec = await mgr.createCluster({ name: "Survive Blip", ephemeral: true });
+  await mgr.connectCluster(rec.clusterId, { serveWeb: true });
+  assert.equal(heldLocks.size, 1);
+
+  // Simulate 1 active live viewer connected
+  fakeViewerCount = 1;
+  hostOnStateChange({ viewerCount: 1, activePeers: [{ peerId: "v1", shortId: "V1", connectedAt: 1 }], pendingPeers: [] });
+  assert.equal(mgr.getState().localViewerCount, 1);
+  assert.equal(mgr.getActivePeers().length, 1);
+
+  // Signaling drops and retries exhaust while viewer is connected -> MUST keep Web Lock & p2pHost alive!
+  failConnect = true;
+  const stopsBeforeDrop = stopCalls;
+  lastWs.close();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(mgr.getState().connectionState, "error");
+  assert.equal(mgr.getState().signalingOffline, true);
+  assert.equal(mgr.getState().shareState, "live");
+  assert.equal(stopCalls, stopsBeforeDrop, "Exhausted signaling retries with live viewers MUST NOT call p2pHost.stop()");
+  assert.equal(heldLocks.size, 1, "Node Web Lock must remain held while localViewerCount > 0");
+
+  // resumeSignaling(cid) reconnects WS cleanly WITHOUT calling disconnectCluster() or p2pHost.stop()
+  failConnect = false;
+  const rebindsBefore = rebindCalls;
+  await mgr.resumeSignaling(rec.clusterId);
+  assert.equal(mgr.getState().connectionState, "connected");
+  assert.equal(mgr.getState().signalingOffline, false);
+  assert.equal(stopCalls, stopsBeforeDrop, "resumeSignaling must NOT call p2pHost.stop()");
+  assert.ok(rebindCalls > rebindsBefore);
+  assert.equal(heldLocks.size, 1);
+
+  // Drop again until signalingOffline, then last viewer disconnects -> Web Lock MUST auto-release!
+  failConnect = true;
+  lastWs.close();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(mgr.getState().signalingOffline, true);
+  assert.equal(heldLocks.size, 1);
+
+  fakeViewerCount = 0;
+  hostOnStateChange({ viewerCount: 0, activePeers: [], pendingPeers: [] });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(heldLocks.size, 0, "Retained Web Lock must auto-release when last viewer leaves");
+  assert.equal(mgr.getState().signalingOffline, false);
+  assert.equal(mgr.getState().shareState, "error");
+
+  mgr.destroy();
+});
+
+await runTest("21.7 Atomic ifAvailable lock probing, zero locks.query, pinTab false, and unknown topology peer knownNodes refresh", async () => {
+  const mgrSrc = fs.readFileSync(path.join(ROOT, "public/cluster_manager.js"), "utf8");
+  assert.equal(/\blocks\.query\b/.test(mgrSrc), false, "cluster_manager.js must never call navigator.locks.query()");
+
+  let sharedBlob = null;
+  const makeDriver = () => ({
+    async readPrimaryBlob() { return sharedBlob ? structuredClone(sharedBlob) : null; },
+    async writePrimaryBlob(b) { sharedBlob = structuredClone(b); },
+    async deletePrimaryBlob() { sharedBlob = null; },
+    async close() {},
+  });
+  const makeSession = () => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => m.set(k, String(v)),
+      removeItem: (k) => m.delete(k),
+    };
+  };
+
+  const heldLocks = new Set();
+  const lockCalls = [];
+  const mockLocks = {
+    request(name, opts, cb) {
+      lockCalls.push({ name, ifAvailable: Boolean(opts?.ifAvailable) });
+      if (opts?.ifAvailable && heldLocks.has(name)) return Promise.resolve(cb(null));
+      heldLocks.add(name);
+      return Promise.resolve(cb({ name })).finally(() => heldLocks.delete(name));
+    },
+  };
+
+  let wsInstances = [];
+  class TopoMockWs {
+    constructor(url) {
+      wsInstances.push(this);
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "topononce123456789012" });
+      });
+    }
+    _recv(o) { queueMicrotask(() => { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) }); }); }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      if (m.type === "cluster-node-auth") {
+        this.nodeId = m.cert.payload.nodeId;
+        this._recv({ type: "cluster-node-ready", clusterId: this.cid, nodeId: this.nodeId, iceServers: [], nodes: [] });
+      }
+    }
+    close() { this.readyState = 3; this.onclose?.({}); }
+  }
+
+  const tab1Session = makeSession();
+  const tab2Session = makeSession();
+  const tab1Store = createClusterStore({ blobDriver: makeDriver(), tabPinStorage: tab1Session });
+  const tab2Store = createClusterStore({ blobDriver: makeDriver(), tabPinStorage: tab2Session });
+  await tab1Store.unlockEncryptedVault("lock-probe-pass-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+
+  const tab1Mgr = createClusterManager({
+    store: tab1Store,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: TopoMockWs,
+    locksImpl: mockLocks,
+  });
+  await tab1Mgr.init();
+  const ctrlRec = await tab1Mgr.createCluster({ name: "Multi Node Lock Test" });
+  await tab1Mgr.connectCluster(ctrlRec.clusterId, { serveWeb: false });
+
+  // Tab 2 unlocks same vault and creates a second local member node (30d cert) without overwriting Tab 1's pin
+  await tab2Store.unlockEncryptedVault("lock-probe-pass-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const tab2Mgr = createClusterManager({
+    store: tab2Store,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: TopoMockWs,
+    locksImpl: mockLocks,
+  });
+  await tab2Mgr.init();
+  const joined = await tab2Mgr.joinLocalClusterAsMember(ctrlRec.clusterId, { role: "web", autoConnect: false });
+  assert.notEqual(joined.nodeId, ctrlRec.nodeIdentity.nodeId);
+  assert.equal(tab2Store.getTabNodePin(ctrlRec.clusterId), null, "Must not pin session before winning node Web Lock");
+
+  // Fresh Tab 2 connects without specifying nodeId, probes node-1 (busy), then atomically acquires node-2 and pins post-lock!
+  await tab2Mgr.connectCluster(ctrlRec.clusterId, { serveWeb: false });
+  assert.equal(tab2Store.getTabNodePin(ctrlRec.clusterId), joined.nodeId, "Tab 2 must pin acquired nodeId after winning lock");
+  assert.equal(tab1Store.getTabNodePin(ctrlRec.clusterId), ctrlRec.nodeIdentity.nodeId, "Tab 1 pin must remain untouched");
+  assert.ok(lockCalls.every((c) => c.ifAvailable === true), "All lock acquisitions must use atomic ifAvailable true");
+
+  // updateCluster with pinTab false must NOT alter tab pin
+  await tab1Store.updateCluster(
+    ctrlRec.clusterId,
+    (cur) => ({ ...cur, name: "Multi Node Renamed" }),
+    { nodeId: joined.nodeId, pinTab: false }
+  );
+  assert.equal(tab1Store.getTabNodePin(ctrlRec.clusterId), ctrlRec.nodeIdentity.nodeId, "updateCluster pinTab false must preserve tab pin");
+
+  // Unknown topology peer announced to Tab 1 refreshes knownNodes cleanly
+  const mysteryNodeId = cryptoCore.generateNodeIdentity().nodeId;
+  wsInstances[0]._recv({
+    type: "cluster-topology",
+    clusterId: ctrlRec.clusterId,
+    nodes: [
+      { nodeId: ctrlRec.nodeIdentity.nodeId, label: "node-1", role: "control", variant: "blue", serveWeb: false },
+      { nodeId: mysteryNodeId, label: "remote-green", role: "web", variant: "green", serveWeb: true },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  const refreshedKnown = tab1Mgr.getState().activeCluster?.knownNodes || {};
+  assert.equal(refreshedKnown[mysteryNodeId]?.label, "remote-green", "Unknown topology peer must be refreshed into knownNodes");
+
+  tab1Mgr.destroy();
+  tab2Mgr.destroy();
+});
+
+await runTest("21.8 7d/1d controller cert proactive renewal, mesh updateLocalCert, legacy > 7d re-sign, and 30d member cert local re-sign", async () => {
+  let fakeNow = Date.now();
+  const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
+  const THIRTY_DAYS = 30 * 24 * 60 * 60 * 1000;
+
+  let sharedBlob = null;
+  const makeDriver = () => ({
+    async readPrimaryBlob() { return sharedBlob ? structuredClone(sharedBlob) : null; },
+    async writePrimaryBlob(b) { sharedBlob = structuredClone(b); },
+    async deletePrimaryBlob() { sharedBlob = null; },
+    async close() {},
+  });
+
+  const authCertsSeen = [];
+  const meshCertUpdates = [];
+  let meshStopCalls = 0;
+
+  class CertMockWs {
+    constructor(url) {
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "certnonce123456789012" });
+      });
+    }
+    _recv(o) { queueMicrotask(() => { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) }); }); }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      if (m.type === "cluster-node-auth") {
+        authCertsSeen.push(m.cert);
+        this._recv({ type: "cluster-node-ready", clusterId: this.cid, nodeId: m.cert.payload.nodeId, iceServers: [], nodes: [] });
+      }
+    }
+    close() { this.readyState = 3; this.onclose?.({}); }
+  }
+
+  // Part A checks default 7d controller cert and legacy 365d re-sign down to 7d
+  const storeA = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await storeA.unlockEncryptedVault("cert-ttl-pass-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const mgrA = createClusterManager({
+    store: storeA,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: CertMockWs,
+    now: () => fakeNow,
+  });
+  await mgrA.init();
+  const c1 = await mgrA.createCluster({ name: "Cert TTL Test" });
+  assert.equal(c1.nodeCert.payload.expiresAt - c1.nodeCert.payload.issuedAt, SEVEN_DAYS, "New controller cert TTL must be 7d");
+
+  // Plant a legacy 365d cert on c1 -> connect must re-sign ONCE down to 7d
+  const legacy365Cert = cryptoCore.signNodeCertificate(
+    cryptoCore.base64UrlToBytes(c1.rootKeypair.rootSecretKeyB64),
+    cryptoCore.base64UrlToBytes(c1.rootKeypair.rootPubKeyB64),
+    {
+      clusterId: c1.clusterId,
+      nodePubKeyBytes: cryptoCore.base64UrlToBytes(c1.nodeIdentity.nodePubKeyB64),
+      label: "node-1",
+      role: "control",
+      variant: "blue",
+      meshIp: "10.42.0.1",
+      allowedPorts: [4000, 5432],
+      issuedAt: fakeNow,
+      notBefore: fakeNow - 60_000,
+      expiresAt: fakeNow + 365 * 24 * 60 * 60 * 1000,
+      revocationEpoch: 1,
+    }
+  );
+  await storeA.updateCluster(c1.clusterId, (cur) => ({ ...cur, nodeCert: legacy365Cert }));
+  fakeNow += 5000;
+  await mgrA.connectCluster(c1.clusterId, { serveWeb: false });
+  const afterLegacy = await storeA.getCluster(c1.clusterId);
+  assert.equal(
+    afterLegacy.nodeCert.payload.expiresAt - afterLegacy.nodeCert.payload.issuedAt,
+    SEVEN_DAYS,
+    "Legacy > 7d controller cert must be re-signed down to 7d"
+  );
+  const issuedAfterLegacy = afterLegacy.nodeCert.payload.issuedAt;
+  mgrA.disconnectCluster();
+
+  // Subsequent connect must NOT needlessly re-sign the 7d cert
+  fakeNow += 10_000;
+  await mgrA.connectCluster(c1.clusterId, { serveWeb: false });
+  assert.equal((await storeA.getCluster(c1.clusterId)).nodeCert.payload.issuedAt, issuedAfterLegacy);
+  mgrA.disconnectCluster();
+
+  // Part B checks same-browser 30d member cert local re-sign when expiring and local vault holds root
+  const joined = await mgrA.joinLocalClusterAsMember(c1.clusterId, { role: "web", autoConnect: false });
+  assert.equal(joined.cert.payload.expiresAt - joined.cert.payload.issuedAt, THIRTY_DAYS, "Member cert TTL must be 30d");
+  fakeNow += 29.5 * 24 * 60 * 60 * 1000; // Inside 24h renew window
+  await mgrA.connectCluster(c1.clusterId, { serveWeb: false, nodeId: joined.nodeId });
+  const renewedMember = await storeA.getCluster(c1.clusterId, { nodeId: joined.nodeId });
+  assert.ok(renewedMember.nodeCert.payload.expiresAt > joined.cert.payload.expiresAt, "Expiring member cert must locally re-sign when vault holds root");
+  assert.equal(renewedMember.nodeCert.payload.expiresAt - renewedMember.nodeCert.payload.issuedAt, THIRTY_DAYS);
+  mgrA.destroy();
+
+  // Part C checks proactive controller cert renewal timer refreshing mesh cert via updateLocalCert without tearing down peers
+  let realNowOffset = 0;
+  const liveClock = () => Date.now() + realNowOffset;
+  const storeB = createClusterStore({ memoryOnly: true, now: liveClock });
+  const mgrB = createClusterManager({
+    store: storeB,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: CertMockWs,
+    controlCertTtlMs: 250,
+    controlCertRenewWindowMs: 120,
+    now: liveClock,
+    createClusterMesh: () => ({
+      _active: false,
+      _cid: null,
+      _nid: null,
+      start(opts) { this._active = true; this._cid = opts.clusterId; this._nid = opts.nodeId; },
+      stop() { meshStopCalls += 1; this._active = false; },
+      isActiveFor(cid, nid) { return this._active && this._cid === cid && this._nid === nid; },
+      syncTopology() {},
+      updateLocalCert(cert) { meshCertUpdates.push(cert); return true; },
+      setLocalEffectiveSlot() {},
+      getStatus() { return { active: this._active, clusterId: this._cid, peers: {}, pg: { providing: false, remote: null, providers: [] }, slotEnvConfig: { epoch: 0, slots: { blue: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 }, green: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 }, canary: { pgProviderNodeId: "", env: {}, stagedEpoch: 0, applyEpoch: 0 } } } }; },
+    }),
+  });
+  await mgrB.init();
+  const cPro = await mgrB.createCluster({ name: "Proactive Renew" });
+  const origExp = cPro.nodeCert.payload.expiresAt;
+  const stopsBeforeRenew = meshStopCalls;
+  await mgrB.connectCluster(cPro.clusterId, { serveWeb: false });
+
+  // Wait for proactive timer (~130ms) to fire, renew cert, update mesh cert, and re-authenticate signaling
+  const renewedOk = await waitUntil(() => meshCertUpdates.length >= 1, 2000, 10);
+  assert.equal(renewedOk, true, "Proactive cert renewal timer must call clusterMesh.updateLocalCert");
+  assert.ok(meshCertUpdates[0].payload.expiresAt > origExp, "Proactively renewed cert must advance expiresAt");
+  assert.equal(meshStopCalls, stopsBeforeRenew, "Proactive renewal must NOT tear down clusterMesh");
+  mgrB.destroy();
+
+  // Part D checks direct cluster_mesh.updateLocalCert rejects wrong node/cluster and monotonic downgrade, accepts newer cert
+  const { MockRTCPeerConnection } = createMockRtcEnvironment();
+  const rootM = cryptoCore.generateClusterRoot();
+  const nodeM = cryptoCore.generateNodeIdentity();
+  const certOld = cryptoCore.signNodeCertificate(
+    cryptoCore.base64UrlToBytes(rootM.rootSecretKeyB64),
+    cryptoCore.base64UrlToBytes(rootM.rootPubKeyB64),
+    {
+      clusterId: rootM.clusterId,
+      nodePubKeyBytes: cryptoCore.base64UrlToBytes(nodeM.nodePubKeyB64),
+      label: "node-1",
+      role: "control",
+      variant: "blue",
+      allowedPorts: [4000],
+      issuedAt: Date.now() - 10_000,
+      notBefore: Date.now() - 20_000,
+      expiresAt: Date.now() + 60_000,
+      revocationEpoch: 1,
+    }
+  );
+  const certNew = cryptoCore.signNodeCertificate(
+    cryptoCore.base64UrlToBytes(rootM.rootSecretKeyB64),
+    cryptoCore.base64UrlToBytes(rootM.rootPubKeyB64),
+    {
+      clusterId: rootM.clusterId,
+      nodePubKeyBytes: cryptoCore.base64UrlToBytes(nodeM.nodePubKeyB64),
+      label: "node-1",
+      role: "control",
+      variant: "blue",
+      allowedPorts: [4000],
+      issuedAt: Date.now(),
+      notBefore: Date.now() - 10_000,
+      expiresAt: Date.now() + 120_000,
+      revocationEpoch: 1,
+    }
+  );
+  const meshDirect = createClusterMesh({
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+    deferBeamBootstrap: true,
+    evalElixir: async () => "ok",
+  });
+  meshDirect.start({
+    clusterId: rootM.clusterId,
+    nodeId: nodeM.nodeId,
+    role: "control",
+    nodeCert: certOld,
+    nodeSecretKeyB64: nodeM.nodeSecretKeyB64,
+    rootPubHash: rootM.rootPubHash,
+  });
+  assert.equal(meshDirect.updateLocalCert(certNew), true, "updateLocalCert must accept newer valid cert");
+  assert.equal(meshDirect.updateLocalCert(certOld), false, "updateLocalCert must reject older issuedAt cert");
+  assert.equal(meshDirect.updateLocalCert(c1.nodeCert), false, "updateLocalCert must reject mismatched clusterId/nodeId");
+  meshDirect.stop();
+});
+
+await runTest("21.9 Stage 3 Console quiet 1-node topbar rule (live + error), honest fallback status, explicit Switch live traffic action, and Join as Node 2", async () => {
+  // 1. Unit checks for getNodeTrafficStatus fallback across blue-green, ab-weighted, and manual-pin
+  const blueCtrl = { nodeId: "aaaaaaaaaaaaaaaa", label: "node-1", role: "control", variant: "blue", viewerCount: 0 };
+  const greenWeb = { nodeId: "bbbbbbbbbbbbbbbb", label: "node-2", role: "web", variant: "green", viewerCount: 0 };
+
+  const bgGreenActive = { payload: { mode: "blue-green", activeVariant: "green", weights: { blue: 0, green: 100 } } };
+  const fbBlue = getNodeTrafficStatus(blueCtrl, bgGreenActive, [blueCtrl]);
+  assert.equal(fbBlue.state, "fallback");
+  assert.equal(fbBlue.label, "Accepting traffic (fallback)");
+  assert.equal(fbBlue.isFallback, true);
+
+  const normalWithGreen = getNodeTrafficStatus(blueCtrl, bgGreenActive, [blueCtrl, greenWeb]);
+  assert.equal(normalWithGreen.state, "standby");
+  assert.equal(normalWithGreen.isFallback, false);
+
+  const abGreenOnly = { payload: { mode: "ab-weighted", weights: { blue: 0, green: 100 } } };
+  const fbAb = getNodeTrafficStatus(blueCtrl, abGreenOnly, [blueCtrl]);
+  assert.equal(fbAb.state, "fallback");
+  assert.equal(fbAb.label, "Accepting traffic (fallback)");
+
+  const pinOffline = { payload: { mode: "manual-pin", pinnedNodeId: "cccccccccccccccc" } };
+  const fbPin = getNodeTrafficStatus(blueCtrl, pinOffline, [blueCtrl]);
+  assert.equal(fbPin.state, "fallback");
+  assert.equal(fbPin.label, "Accepting traffic (fallback)");
+
+  // 2. Interactive Console checks (quiet 1-node topbar, fallback switch button, passphrase branching, recovery key, Join as Node 2)
+  function makeDoc() {
+    function makeEl(tag, ns = null) {
+      const classes = new Set();
+      const attrs = new Map();
+      const listeners = new Map();
+      const children = [];
+      return {
+        tagName: String(tag).toUpperCase(),
+        namespaceURI: ns,
+        children,
+        dataset: {},
+        style: {},
+        value: "",
+        checked: false,
+        disabled: false,
+        readOnly: false,
+        href: "",
+        title: "",
+        id: "",
+        placeholder: "",
+        autocomplete: "",
+        textContent: "",
+        get firstChild() { return children[0] || null; },
+        get className() { return Array.from(classes).join(" "); },
+        set className(val) {
+          classes.clear();
+          for (const c of String(val || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); }
+            else if (force) classes.add(c);
+            else classes.delete(c);
+          },
+          contains(c) { return classes.has(c); },
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.get(k) ?? null; },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        appendChild(ch) { children.push(ch); return ch; },
+        removeChild(ch) { const i = children.indexOf(ch); if (i >= 0) children.splice(i, 1); return ch; },
+        focus() {},
+        select() {},
+        click() {
+          for (const fn of listeners.get("click") || []) fn({ target: this, stopPropagation() {} });
+        },
+      };
+    }
+    return { activeElement: null, createElement: (t) => makeEl(t), createElementNS: (ns, t) => makeEl(t, ns) };
+  }
+  function findAll(node, pred, out = []) {
+    if (pred(node)) out.push(node);
+    for (const ch of node.children || []) findAll(ch, pred, out);
+    return out;
+  }
+
+  const doc = makeDoc();
+  const modalEl = doc.createElement("div");
+  modalEl.classList.add("hidden");
+  const rootEl = doc.createElement("div");
+  const topbarBtn = doc.createElement("button");
+  const topbarDot = doc.createElement("span");
+  const topbarLabel = doc.createElement("span");
+
+  const switchedSlots = [];
+  const joinNode2Calls = [];
+  const unlockCalls = [];
+  const importCalls = [];
+  let taintedFlag = false;
+
+  let st = {
+    clusters: [{
+      clusterId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      name: "Stage3 App",
+      isController: true,
+      isEphemeral: false,
+      role: "control",
+      variant: "blue",
+      nodeId: blueCtrl.nodeId,
+      label: "node-1",
+      shareUrl: "https://aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct/#k=testkey1234567890",
+      knownNodes: { [blueCtrl.nodeId]: { nodeId: blueCtrl.nodeId, role: "control", variant: "blue" } },
+    }],
+    activeClusterId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    activeCluster: {
+      clusterId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+      name: "Stage3 App",
+      isController: true,
+      isEphemeral: false,
+      role: "control",
+      variant: "blue",
+      nodeId: blueCtrl.nodeId,
+      label: "node-1",
+      shareUrl: "https://aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct/#k=testkey1234567890",
+      knownNodes: { [blueCtrl.nodeId]: { nodeId: blueCtrl.nodeId, role: "control", variant: "blue" } },
+    },
+    connectionState: "connected",
+    approvalMode: "approval",
+    nodes: [blueCtrl],
+    routingPolicy: bgGreenActive,
+    pendingEnrollments: [],
+    activeInvite: null,
+    mesh: null,
+    vaultStatus: { mode: "ram", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: false },
+  };
+
+  const stubMgr = {
+    getState: () => st,
+    async setBlueGreen(slot) { switchedSlots.push(slot); },
+    async joinLocalClusterAsMember(cid, opts) {
+      joinNode2Calls.push({ cid, opts });
+      return { clusterId: cid, nodeId: greenWeb.nodeId, label: "node-2", variant: "green" };
+    },
+    async unlockEncryptedVault(pass) { unlockCalls.push(pass); },
+    async resetEncryptedVault() {},
+    async importClusterBackup(blob, pass, opts) {
+      importCalls.push({ blob, pass, opts });
+      return { count: 1 };
+    },
+    async exportClusterBackup() { return "{}"; },
+  };
+
+  const ui = createClusterConsole({
+    modalEl,
+    rootEl,
+    manager: stubMgr,
+    topbarBtnEl: topbarBtn,
+    topbarDotEl: topbarDot,
+    topbarLabelEl: topbarLabel,
+    isSessionTainted: () => taintedFlag,
+    doc,
+  });
+
+  // Quiet 1-node topbar on connected live AND on error
+  assert.equal(topbarLabel.textContent, "Cluster");
+  assert.equal(topbarDot.classList.contains("hidden"), true, "1-node live topbar must suppress green dot");
+  assert.equal(topbarBtn.classList.contains("is-cluster-live"), false);
+
+  st = { ...st, connectionState: "error", nodes: [] };
+  ui.updateState(st);
+  assert.equal(topbarLabel.textContent, "Cluster");
+  assert.equal(topbarDot.classList.contains("hidden"), true, "1-node error topbar must suppress red error dot");
+
+  // 2-node live topbar shows Cluster (2) + green live dot
+  st = {
+    ...st,
+    connectionState: "connected",
+    nodes: [blueCtrl, greenWeb],
+    activeCluster: {
+      ...st.activeCluster,
+      knownNodes: {
+        [blueCtrl.nodeId]: { nodeId: blueCtrl.nodeId },
+        [greenWeb.nodeId]: { nodeId: greenWeb.nodeId },
+      },
+    },
+  };
+  ui.updateState(st);
+  assert.equal(topbarLabel.textContent, "Cluster (2)");
+  assert.equal(topbarDot.classList.contains("is-live"), true);
+
+  // Back to 1-node fallback (activeVariant=green, only blue controller online)
+  st = { ...st, connectionState: "connected", nodes: [blueCtrl] };
+  ui.open();
+  ui.updateState(st);
+
+  const fallbackBtn = findAll(rootEl, (n) => n.classList?.contains("cc-fallback-switch-btn"))[0];
+  assert.ok(fallbackBtn, "Fallback banner switch button must exist");
+  assert.equal(fallbackBtn.textContent, "Switch live traffic to Blue");
+  fallbackBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(switchedSlots, ["blue"], "Clicking Switch live traffic to Blue must call setBlueGreen('blue')");
+
+  // Same-browser Join as Node 2 when unlocked permanent cluster is offline in Tab 2
+  st = {
+    ...st,
+    connectionState: "offline",
+    nodes: [],
+    approvalMode: "approval",
+    vaultStatus: { mode: "encrypted_idb", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: true },
+  };
+  ui.updateState(st);
+  const joinBtn = findAll(rootEl, (n) => n.classList?.contains("cc-join-node2-btn"))[0];
+  assert.ok(joinBtn && !joinBtn.disabled, "Join as Node 2 button must be active for unlocked offline permanent cluster");
+  joinBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(joinNode2Calls.length, 1);
+  assert.equal(joinNode2Calls[0].opts.approvalMode, "approval", "Join as Node 2 must inherit approvalMode");
+
+  // Keys tab passphrase branching requires >= 10 chars for new vault and allows >= 4 chars for unlock
+  ui.switchTab("keys");
+  st = {
+    ...st,
+    vaultStatus: { mode: "ram", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: false },
+  };
+  ui.updateState(st);
+  const passInputs = findAll(rootEl, (n) => n.tagName === "INPUT" && n.type === "password");
+  const vaultPassEl = passInputs[0];
+  const vaultSubmitBtn = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Save Encrypted in Browser")[0];
+  assert.equal(vaultPassEl.autocomplete, "new-password");
+  vaultPassEl.value = "short";
+  vaultSubmitBtn.click();
+  assert.equal(unlockCalls.length, 0, "New vault creation must reject < 10 char passphrase");
+
+  const genKeyBtns = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Generate recovery key");
+  assert.ok(genKeyBtns.length >= 2, "Keys tab must expose Generate recovery key buttons");
+  genKeyBtns[0].click();
+  assert.ok(vaultPassEl.value.length >= 26, "Generate recovery key must fill high-entropy key");
+  vaultSubmitBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(unlockCalls.length, 1);
+
+  // Unlock existing vault allows 4-char legacy passphrase and uses autocomplete=current-password
+  st = {
+    ...st,
+    vaultStatus: { mode: "ram", locked: true, needsUnlock: true, vaultChangedInAnotherTab: false, hasEncryptedVault: true },
+  };
+  ui.updateState(st);
+  assert.equal(vaultPassEl.autocomplete, "current-password");
+  assert.equal(vaultSubmitBtn.textContent, "Unlock Saved Clusters");
+  vaultPassEl.value = "1234";
+  vaultSubmitBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(unlockCalls.length, 2, "Unlocking existing vault must accept 4-char legacy passphrase");
+
+  // Tainted session disables unlock & import
+  taintedFlag = true;
+  ui.updateState(st);
+  assert.equal(vaultSubmitBtn.disabled, true, "Tainted session must disable vault unlock button");
+
+  // Route A import passes pinTab false, requireEncryptedVault true, mintFreshNodeId true
+  taintedFlag = false;
+  st = {
+    ...st,
+    vaultStatus: { mode: "encrypted_idb", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: true },
+  };
+  ui.updateState(st);
+  const backupPassEl = passInputs[2];
+  const backupTextEl = findAll(rootEl, (n) => n.tagName === "TEXTAREA" && n.placeholder.includes(".phx-vault.json"))[0];
+  const importBackupBtn = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Import Backup").at(-1);
+  backupPassEl.value = "valid-passphrase-123";
+  backupTextEl.value = "{\"format\":\"phx.cluster.backup/1\"}";
+  importBackupBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(importCalls.length, 1);
+  assert.deepEqual(importCalls[0].opts, {
+    pinTab: false,
+    requireEncryptedVault: true,
+    mintFreshNodeId: true,
+  });
+
+  ui.destroy();
+});
+
+await runTest("21.10 Audit remediation store invariants (atomic promote rollback, stale-tab tombstone durability, Date.now-free merge, vaultChangedInAnotherTab RAM clear, vaultProbeState, single-node import knownNodes)", async () => {
+  let fakeNow = 1_780_000_000_000;
+  let sharedBlob = null;
+  let failNextWrite = false;
+  let failNextRead = false;
+  const makeDriver = () => ({
+    async readPrimaryBlob() {
+      if (failNextRead) throw new Error("Transient IDB read failure");
+      return sharedBlob ? structuredClone(sharedBlob) : null;
+    },
+    async writePrimaryBlob(b) {
+      if (failNextWrite) throw new Error("Simulated IDB quota error");
+      sharedBlob = structuredClone(b);
+    },
+    async deletePrimaryBlob() { sharedBlob = null; },
+    async close() {},
+  });
+
+  // 1. vaultProbeState stays "unknown" on transient IDB read error and sets "known" when blob exists
+  const probeStore = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  assert.equal(probeStore.getVaultStatus().vaultProbeState, "unknown");
+  failNextRead = true;
+  await probeStore.hasEncryptedVault();
+  assert.equal(probeStore.getVaultStatus().vaultProbeState, "unknown", "Transient IDB read failure must keep vaultProbeState unknown");
+  assert.equal(probeStore.getVaultStatus().hasEncryptedVault, false);
+  failNextRead = false;
+  await probeStore.hasEncryptedVault();
+  assert.equal(probeStore.getVaultStatus().vaultProbeState, "known", "Successful IDB read must set vaultProbeState known");
+
+  // 2. promoteClusterToPermanent fails closed when vault is locked and rolls back atomically on persist failure
+  const tab1 = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await tab1.unlockEncryptedVault("audit-vault-pass-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const mgr1 = createClusterManager({ store: tab1, now: () => fakeNow });
+  await mgr1.init();
+
+  const ephemRec = await mgr1.createCluster({ name: "Temp Rollback", ephemeral: true });
+  failNextWrite = true;
+  await assert.rejects(
+    () => mgr1.promoteClusterToPermanent(ephemRec.clusterId, { name: "Should Rollback", boundProjectSlug: "demo_app" }),
+    /Simulated IDB quota error/
+  );
+  failNextWrite = false;
+  assert.equal(tab1.isEphemeralCluster(ephemRec.clusterId), true, "Failed promote must roll back ephemeralClusterIds");
+  assert.equal((await tab1.getCluster(ephemRec.clusterId))?.name, "Temp Rollback", "Failed promote must roll back cluster name");
+  assert.equal((await tab1.getCluster(ephemRec.clusterId))?.boundProjectSlug, null, "Failed promote must roll back boundProjectSlug");
+  assert.equal(await tab1.getActiveClusterId(), null, "Failed promote must roll back activeClusterId");
+
+  // Locked store rejects promoteClusterToPermanent fail-closed
+  const lockedStore = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  const lockedMgr = createClusterManager({ store: lockedStore, now: () => fakeNow });
+  await lockedMgr.init();
+  assert.equal(lockedStore.getVaultStatus().needsUnlock, true);
+  const ephemLocked = await lockedMgr.createCluster({ name: "Temp While Locked", ephemeral: true });
+  await assert.rejects(
+    () => lockedStore.promoteClusterToPermanent(ephemLocked.clusterId, { name: "Blocked" }),
+    /Unlock the encrypted vault before promoting/i
+  );
+  assert.equal(lockedStore.isEphemeralCluster(ephemLocked.clusterId), true);
+
+  // Concurrent vault creation detecting existing blob sets knownHasEncryptedBlob true and vaultProbeState known even if passphrase mismatches
+  const concStore = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  assert.equal(concStore.getVaultStatus().vaultProbeState, "unknown");
+  await assert.rejects(
+    () => concStore.unlockEncryptedVault("different-passphrase-123", { scryptParams: { N: 1024, r: 8, p: 1 } }),
+    /passphrase|corrupted/i
+  );
+  assert.equal(concStore.getVaultStatus().hasEncryptedVault, true);
+  assert.equal(concStore.getVaultStatus().vaultProbeState, "known");
+
+  // importClusterBackup probes IDB when vaultProbeState is unknown and rejects locked vault
+  const permForExport = await mgr1.createCluster({ name: "Exportable App", boundProjectSlug: "export_app" });
+  const backupBlob = await tab1.exportClusterBackup(permForExport.clusterId, "backup-secret-1234", {
+    scryptParams: { N: 1024, r: 8, p: 1 },
+  });
+  const unprobedStore = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  assert.equal(unprobedStore.getVaultStatus().vaultProbeState, "unknown");
+  await assert.rejects(
+    () => unprobedStore.importClusterBackup(backupBlob, "backup-secret-1234"),
+    /Unlock the encrypted vault before importing/i
+  );
+  assert.equal(unprobedStore.getVaultStatus().vaultProbeState, "known");
+
+  // 3. Cross-device single-node importClusterBackup with mintFreshNodeId prunes replaced self entry so knownNodes stays size 1
+  let deviceBBlob = null;
+  const deviceBStore = createClusterStore({
+    blobDriver: {
+      async readPrimaryBlob() { return deviceBBlob ? structuredClone(deviceBBlob) : null; },
+      async writePrimaryBlob(b) { deviceBBlob = structuredClone(b); },
+      async deletePrimaryBlob() { deviceBBlob = null; },
+      async close() {},
+    },
+    now: () => fakeNow,
+  });
+  await deviceBStore.unlockEncryptedVault("device-b-pass-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const impSingle = await deviceBStore.importClusterBackup(backupBlob, "backup-secret-1234", {
+    requireEncryptedVault: true,
+    mintFreshNodeId: true,
+  });
+  const importedSingle = await deviceBStore.getCluster(permForExport.clusterId);
+  assert.equal(
+    Object.keys(importedSingle.knownNodes || {}).length,
+    1,
+    "Single-node cross-device import must prune replaced local nodeId from knownNodes"
+  );
+  assert.ok(importedSingle.knownNodes[impSingle.mintedNodeIds[permForExport.clusterId]]);
+
+  // 4. Stale tab updateCluster CANNOT resurrect a cluster deleted in Tab 1 (Opus-H1) and merges NEVER stamp Date.now()
+  fakeNow = 1_780_000_100_000;
+  const tab2 = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await tab2.unlockEncryptedVault("audit-vault-pass-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  const tab2Before = await tab2.getCluster(permForExport.clusterId);
+  assert.ok(tab2Before);
+  assert.ok(
+    tab2Before.updatedAt <= fakeNow,
+    "Monotonic merge during unlock must NEVER stamp real Date.now() ahead of fake clock"
+  );
+
+  // Also test explicit boundProjectSlug null clear propagating across tabs
+  const slugClearCluster = await mgr1.createCluster({ name: "Slug Test", boundProjectSlug: "proj_alpha" });
+  await tab2.updateCluster(permForExport.clusterId, (cur) => ({ ...cur, name: "Sync Tab2" }));
+  assert.equal((await tab2.getCluster(slugClearCluster.clusterId))?.boundProjectSlug, "proj_alpha");
+  fakeNow += 1000;
+  await tab1.updateCluster(slugClearCluster.clusterId, (cur) => ({ ...cur, boundProjectSlug: null }));
+  fakeNow += 1000;
+  await tab2.updateCluster(permForExport.clusterId, (cur) => ({ ...cur, name: "Sync Tab2 Again" }));
+  assert.equal(
+    (await tab2.getCluster(slugClearCluster.clusterId))?.boundProjectSlug,
+    null,
+    "Explicit boundProjectSlug null clear must propagate across tabs"
+  );
+
+  // Tab 1 deletes permForExport at T+5000, then stale Tab 2 calls updateCluster on permForExport at T+10000
+  fakeNow += 5000;
+  await tab1.deleteCluster(permForExport.clusterId);
+  assert.equal(await tab1.getCluster(permForExport.clusterId), null);
+
+  fakeNow += 5000;
+  const staleRes = await tab2.updateCluster(permForExport.clusterId, (cur) => ({
+    ...cur,
+    name: "Background Mesh Write From Stale Tab",
+  }));
+  assert.equal(staleRes, null, "Stale tab updateCluster must evict remotely tombstoned cluster");
+  assert.equal(await tab2.getCluster(permForExport.clusterId), null);
+
+  const tabVerify = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await tabVerify.unlockEncryptedVault("audit-vault-pass-2026");
+  assert.equal(
+    await tabVerify.getCluster(permForExport.clusterId),
+    null,
+    "Stale tab updateCluster must NEVER resurrect a deleted cluster in IDB"
+  );
+
+  // Explicit re-import of the deleted cluster backup DOES supersede the tombstone cleanly
+  fakeNow += 1000;
+  await tabVerify.importClusterBackup(backupBlob, "backup-secret-1234", {
+    requireEncryptedVault: true,
+    mintFreshNodeId: false,
+  });
+  assert.ok(await tabVerify.getCluster(permForExport.clusterId), "Explicit importClusterBackup must supersede prior tombstone");
+
+  // 5. Re-unlocking after vaultChangedInAnotherTab clears stale non-ephemeral RAM clusters
+  const keepInOldTab = await mgr1.createCluster({ name: "Old Vault Secret" });
+  const staleTab = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await staleTab.unlockEncryptedVault("audit-vault-pass-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  assert.ok(await staleTab.getCluster(keepInOldTab.clusterId));
+
+  // Tab 1 replaces the vault with a brand-new passphrase
+  await tab1.resetEncryptedVault("brand-new-vault-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  await assert.rejects(
+    () => staleTab.updateCluster(keepInOldTab.clusterId, (cur) => ({ ...cur, name: "Trigger Mismatch" })),
+    /Vault changed in another tab/i
+  );
+  assert.equal(staleTab.getVaultStatus().vaultChangedInAnotherTab, true);
+
+  // Stale tab re-unlocks with the new passphrase -> old clusters MUST NOT resurrect into the new vault!
+  await staleTab.unlockEncryptedVault("brand-new-vault-2026", { scryptParams: { N: 1024, r: 8, p: 1 } });
+  assert.equal(
+    await staleTab.getCluster(keepInOldTab.clusterId),
+    null,
+    "Re-unlock after vaultChangedInAnotherTab must wipe stale non-ephemeral RAM"
+  );
+  const freshCheck = createClusterStore({ blobDriver: makeDriver(), now: () => fakeNow });
+  await freshCheck.unlockEncryptedVault("brand-new-vault-2026");
+  assert.equal((await freshCheck.listClusters()).length, 0, "Newly reset vault must stay empty after stale tab re-unlocks");
+
+  mgr1.destroy();
+  lockedMgr.destroy();
+});
+
+await runTest("21.11 Audit remediation manager and console invariants (stale pin rejection, lock cancel, in-band cert refresh, certRenewTimer cleanup and backoff, resumeSignaling guard, getNodeTrafficStatus and canary banner)", async () => {
+  // 1. Stale sessionStorage pin rejected without taking another tab's lock, plus lock-to-record match assertion
+  const heldLocks = new Set();
+  const mockLocks = {
+    request(name, opts, cb) {
+      if (opts?.ifAvailable && heldLocks.has(name)) return Promise.resolve(cb(null));
+      heldLocks.add(name);
+      return Promise.resolve(cb({ name })).finally(() => heldLocks.delete(name));
+    },
+  };
+  const wsSent = [];
+  const wsCreated = [];
+  class AuditMockWs {
+    constructor(url) {
+      wsCreated.push(this);
+      this.url = url;
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        if (this.readyState === 3) return;
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "auditnonce1234567890" });
+      });
+    }
+    _recv(o) { queueMicrotask(() => { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) }); }); }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      wsSent.push({ ws: this, msg: m });
+      if (m.type === "cluster-node-auth") {
+        this._recv({
+          type: "cluster-node-ready",
+          clusterId: this.cid,
+          nodeId: m.cert.payload.nodeId,
+          iceServers: [],
+          nodes: [{ nodeId: m.cert.payload.nodeId, role: "control", variant: "blue", serveWeb: m.serveWeb !== false, draining: false }],
+        });
+      } else if (m.type === "cluster-node-cert-update") {
+        this._recv({
+          type: "cluster-node-cert-updated",
+          expiresAt: m.nodeCert?.payload?.expiresAt || 0,
+        });
+      }
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({});
+    }
+  }
+
+  const pinStorage = (() => {
+    const m = new Map();
+    return {
+      getItem: (k) => (m.has(k) ? m.get(k) : null),
+      setItem: (k, v) => m.set(k, String(v)),
+      removeItem: (k) => m.delete(k),
+    };
+  })();
+
+  const store = createClusterStore({ memoryOnly: true, tabPinStorage: pinStorage });
+  const mgr = createClusterManager({
+    store,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: AuditMockWs,
+    locksImpl: mockLocks,
+  });
+  await mgr.init();
+  const rec = await mgr.createCluster({ name: "Pin Validation", ephemeral: true });
+  // Plant a stale non-existent nodeId pin in sessionStorage
+  const bogusNodeId = cryptoCore.generateNodeIdentity().nodeId;
+  store.setTabNodePin(rec.clusterId, bogusNodeId);
+
+  // Hold the legitimate node-1 lock as if Tab 1 is connected -> Tab 2 must clear stale pin, try node-1, and fail cleanly
+  const node1LockName = `phx_cluster_node_${rec.clusterId}_${rec.nodeIdentity.nodeId}`;
+  heldLocks.add(node1LockName);
+  await assert.rejects(
+    () => mgr.connectCluster(rec.clusterId, { serveWeb: true }),
+    /already connected in another tab/i
+  );
+  assert.equal(store.getTabNodePin(rec.clusterId), null, "Stale sessionStorage pin must be cleared when absent from store");
+  heldLocks.delete(node1LockName);
+
+  // Now connect cleanly -> ephemeral true sent on cluster-node-auth
+  await mgr.connectCluster(rec.clusterId, { serveWeb: true });
+  const authMsg = wsSent.find((e) => e.msg.type === "cluster-node-auth")?.msg;
+  assert.equal(authMsg?.ephemeral, true, "Ephemeral cluster must pass ephemeral true on cluster-node-auth");
+  mgr.disconnectCluster();
+
+  // Lock-to-record match assertion throws and releases lock if store returns mismatched nodeId
+  const mismatchedStore = {
+    ...store,
+    listClusterNodes: async () => [rec],
+    getCluster: async () => ({
+      ...rec,
+      nodeIdentity: { ...rec.nodeIdentity, nodeId: bogusNodeId },
+    }),
+  };
+  const mgrMismatch = createClusterManager({
+    store: mismatchedStore,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: AuditMockWs,
+    locksImpl: mockLocks,
+  });
+  await assert.rejects(
+    () => mgrMismatch.connectCluster(rec.clusterId, { serveWeb: true }),
+    /Cluster node lock mismatch/i
+  );
+  assert.equal(heldLocks.size, 0, "Mismatched record must release acquired node Web Lock immediately");
+  mgrMismatch.destroy();
+
+  // 2. Cancelled acquireFirstAvailableNodeLock releases lock immediately without touching heldNodeLock
+  let allowLockResolve;
+  let cancelledFlag = false;
+  const asyncLocks = {
+    request(name, opts, cb) {
+      return new Promise((resolve) => {
+        allowLockResolve = () => {
+          heldLocks.add(name);
+          Promise.resolve(cb({ name })).finally(() => {
+            heldLocks.delete(name);
+            resolve();
+          });
+        };
+      });
+    },
+  };
+  const mgrCancel = createClusterManager({
+    store,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: AuditMockWs,
+    locksImpl: asyncLocks,
+  });
+  const lockPromise = mgrCancel.acquireFirstAvailableNodeLock(
+    rec.clusterId,
+    [rec.nodeIdentity.nodeId],
+    { isCancelled: () => cancelledFlag }
+  );
+  cancelledFlag = true;
+  allowLockResolve();
+  const cancelRes = await lockPromise;
+  assert.equal(cancelRes.acquired, false);
+  assert.equal(cancelRes.cancelled, true);
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(heldLocks.size, 0, "Cancelled lock acquisition must release lock handle immediately");
+  mgrCancel.destroy();
+
+  // 3. In-band cluster-node-cert-update renews cert over open WS without closing socket + retry backoff on transient error
+  wsSent.length = 0;
+  wsCreated.length = 0;
+  let failUpdateOnce = false;
+  const origUpdateCluster = store.updateCluster;
+  const flakyStore = {
+    ...store,
+    updateCluster: async (cid, fn, opts) => {
+      if (failUpdateOnce) {
+        failUpdateOnce = false;
+        throw new Error("Transient cert persist error");
+      }
+      return await origUpdateCluster(cid, fn, opts);
+    },
+  };
+  const mgrCert = createClusterManager({
+    store: flakyStore,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: AuditMockWs,
+    locksImpl: mockLocks,
+    controlCertTtlMs: 380,
+    controlCertRenewWindowMs: 180,
+    certRenewRetryDelayMs: 60,
+  });
+  await mgrCert.init();
+  const cCert = await mgrCert.createCluster({ name: "InBand Cert", ephemeral: true });
+  await mgrCert.connectCluster(cCert.clusterId, { serveWeb: false });
+  failUpdateOnce = true;
+  const wsCountAfterConnect = wsCreated.length;
+  const gotCertUpdate = await waitUntil(
+    () => wsSent.some((e) => e.msg.type === "cluster-node-cert-update"),
+    2500,
+    15
+  );
+  assert.equal(failUpdateOnce, false, "Transient cert persist failure must have been exercised on renewal");
+  assert.equal(gotCertUpdate, true, "Cert renewal must retry after transient error and send in-band cluster-node-cert-update");
+  assert.equal(wsCreated.length, wsCountAfterConnect, "In-band cert renewal must NOT open a replacement WebSocket");
+  mgrCert.destroy();
+
+  // 3b. certRenewTimer is cleared on BOTH reconnect-exhausted teardown (0 viewers) AND last-viewer-leaves teardown
+  let postTeardownRenewCalls = 0;
+  let countRenewUpdates = false;
+  const spyCertStore = {
+    ...store,
+    updateCluster: async (cid, fn, opts) => {
+      if (countRenewUpdates) postTeardownRenewCalls += 1;
+      return await origUpdateCluster(cid, fn, opts);
+    },
+  };
+  let dropCertWs = null;
+  class DropCertMockWs {
+    constructor(url) {
+      dropCertWs = this;
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        if (this.readyState === 3) return;
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "dropcertnonce123456" });
+      });
+    }
+    _recv(o) { queueMicrotask(() => { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) }); }); }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      if (m.type === "cluster-node-auth") {
+        this._recv({ type: "cluster-node-ready", clusterId: this.cid, nodeId: m.cert.payload.nodeId, iceServers: [], nodes: [] });
+      }
+    }
+    close() { if (this.readyState === 3) return; this.readyState = 3; this.onclose?.({}); }
+  }
+  let dropHostCb = null;
+  const mgrDropTimer = createClusterManager({
+    store: spyCertStore,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: DropCertMockWs,
+    locksImpl: mockLocks,
+    reconnectDelaysMs: [],
+    controlCertTtlMs: 180,
+    controlCertRenewWindowMs: 100,
+    createP2pHost: (opts) => {
+      dropHostCb = opts.onStateChange;
+      return {
+        setVm() {},
+        startClusterNodeMode() {},
+        stop() {},
+        stopWithBye: async () => {},
+        stopWithByeSync() {},
+        setApprovalMode() {},
+        handleClusterPeerJoined() {},
+        handleClusterPeerLeft() {},
+        handleClusterSignal() {},
+      };
+    },
+  });
+  await mgrDropTimer.init();
+  const cDrop0 = await mgrDropTimer.createCluster({ name: "Timer Teardown Zero", ephemeral: true });
+  await mgrDropTimer.connectCluster(cDrop0.clusterId, { serveWeb: true });
+  // Exhaust reconnect with 0 viewers -> certRenewTimer must be cleared immediately
+  countRenewUpdates = true;
+  dropCertWs.close();
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(postTeardownRenewCalls, 0, "certRenewTimer must be cleared on reconnect-exhausted 0-viewer teardown");
+
+  // Reconnect with 1 viewer -> drop signaling -> last viewer leaves -> certRenewTimer must be cleared
+  countRenewUpdates = false;
+  const cDrop1 = await mgrDropTimer.createCluster({ name: "Timer Teardown Last Viewer", ephemeral: true });
+  await mgrDropTimer.connectCluster(cDrop1.clusterId, { serveWeb: true });
+  dropHostCb({ viewerCount: 1, activePeers: [{ peerId: "v1", shortId: "V1", connectedAt: 1 }], pendingPeers: [] });
+  dropCertWs.close();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mgrDropTimer.getState().signalingOffline, true);
+  countRenewUpdates = true;
+  dropHostCb({ viewerCount: 0, activePeers: [], pendingPeers: [] });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(postTeardownRenewCalls, 0, "certRenewTimer must be cleared when last viewer leaves after signaling exhaustion");
+  mgrDropTimer.destroy();
+
+  // 4. resumeSignaling coalesces concurrent calls while connecting (only 1 socket opened)
+  let resumeWsOpens = 0;
+  let resumeHold = true;
+  let lastResumeWs = null;
+  class SlowResumeWs {
+    constructor(url) {
+      resumeWsOpens += 1;
+      lastResumeWs = this;
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      if (!resumeHold) {
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.({});
+          this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "resumenonce123456789" });
+        });
+      }
+    }
+    _recv(o) { queueMicrotask(() => { if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) }); }); }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      if (m.type === "cluster-node-auth") {
+        this._recv({ type: "cluster-node-ready", clusterId: this.cid, nodeId: m.cert.payload.nodeId, iceServers: [], nodes: [] });
+      }
+    }
+    close() { if (this.readyState === 3) return; this.readyState = 3; this.onclose?.({}); }
+  }
+  let resumeHostCb = null;
+  const mgrResume = createClusterManager({
+    store,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: SlowResumeWs,
+    locksImpl: mockLocks,
+    reconnectDelaysMs: [],
+    createP2pHost: (opts) => {
+      resumeHostCb = opts.onStateChange;
+      return {
+        setVm() {},
+        startClusterNodeMode() {},
+        stop() {},
+        stopWithBye: async () => {},
+        stopWithByeSync() {},
+        setApprovalMode() {},
+        handleClusterPeerJoined() {},
+        handleClusterPeerLeft() {},
+        handleClusterSignal() {},
+      };
+    },
+  });
+  await mgrResume.init();
+  const cRes = await mgrResume.createCluster({ name: "Resume Guard", ephemeral: true });
+  resumeHold = false;
+  await mgrResume.connectCluster(cRes.clusterId, { serveWeb: true });
+  resumeHostCb({ viewerCount: 1, activePeers: [{ peerId: "v1", shortId: "V1", connectedAt: 1 }], pendingPeers: [] });
+  // Drop signaling with 0 retries -> signalingOffline true
+  resumeHold = true;
+  lastResumeWs.close();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(mgrResume.getState().signalingOffline, true);
+
+  const opensBefore = resumeWsOpens;
+  const p1 = mgrResume.resumeSignaling(cRes.clusterId);
+  const p2 = mgrResume.resumeSignaling(cRes.clusterId);
+  assert.equal(resumeWsOpens, opensBefore + 1, "Concurrent resumeSignaling calls must coalesce onto a single socket");
+  // Now finish handshake on that single socket
+  lastResumeWs.readyState = 1;
+  lastResumeWs.onopen?.({});
+  lastResumeWs._recv({ type: "cluster-challenge", clusterId: cRes.clusterId, nonce: "resumenonce123456789" });
+  const [r1, r2] = await Promise.all([p1, p2]);
+  assert.equal(r1.connectionState, "connected");
+  assert.equal(r2.connectionState, "connected");
+  // Test synchronous stopSharing({ sync true }) for pagehide
+  mgrResume.stopSharing({ sync: true });
+  assert.equal(mgrResume.getState().connectionState, "offline");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(heldLocks.size, 0, "Synchronous pagehide stopSharing must immediately release node Web Lock");
+  mgrResume.destroy();
+
+  // 5. getNodeTrafficStatus handles offlineLocal & serveWeb false, and canary fallback hides Blue/Green switch button
+  const offlineNode = { nodeId: "aaaaaaaaaaaaaaaa", role: "control", variant: "blue", offlineLocal: true };
+  assert.deepEqual(getNodeTrafficStatus(offlineNode, { payload: { mode: "blue-green", activeVariant: "blue" } }, [offlineNode]), {
+    state: "standby",
+    label: "Offline",
+    percent: 0,
+    isFallback: false,
+  });
+  const notServingNode = { nodeId: "bbbbbbbbbbbbbbbb", role: "web", variant: "blue", serveWeb: false };
+  assert.deepEqual(getNodeTrafficStatus(notServingNode, { payload: { mode: "blue-green", activeVariant: "blue" } }, [notServingNode]), {
+    state: "standby",
+    label: "Not serving",
+    percent: 0,
+    isFallback: false,
+  });
+
+  // Canary fallback banner renders honest text and hides the Blue/Green switch button
+  function makeMiniDoc() {
+    function mk(tag, ns = null) {
+      const classes = new Set();
+      const listeners = new Map();
+      const children = [];
+      return {
+        tagName: String(tag).toUpperCase(),
+        namespaceURI: ns,
+        children,
+        dataset: {},
+        style: {},
+        value: "",
+        checked: false,
+        disabled: false,
+        readOnly: false,
+        href: "",
+        title: "",
+        id: "",
+        placeholder: "",
+        autocomplete: "",
+        textContent: "",
+        get firstChild() { return children[0] || null; },
+        get className() { return Array.from(classes).join(" "); },
+        set className(val) {
+          classes.clear();
+          for (const c of String(val || "").split(/\s+/).filter(Boolean)) classes.add(c);
+        },
+        classList: {
+          add(...cs) { cs.forEach((c) => classes.add(c)); },
+          remove(...cs) { cs.forEach((c) => classes.delete(c)); },
+          toggle(c, force) {
+            if (force === undefined) { if (classes.has(c)) classes.delete(c); else classes.add(c); }
+            else if (force) classes.add(c);
+            else classes.delete(c);
+          },
+          contains(c) { return classes.has(c); },
+        },
+        setAttribute() {},
+        getAttribute() { return null; },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        appendChild(ch) { children.push(ch); return ch; },
+        removeChild(ch) { const i = children.indexOf(ch); if (i >= 0) children.splice(i, 1); return ch; },
+        focus() {},
+        select() {},
+        click() { for (const fn of listeners.get("click") || []) fn({ target: this, stopPropagation() {} }); },
+      };
+    }
+    return { activeElement: null, createElement: (t) => mk(t), createElementNS: (ns, t) => mk(t, ns) };
+  }
+  function findNodes(node, pred, out = []) {
+    if (pred(node)) out.push(node);
+    for (const ch of node.children || []) findNodes(ch, pred, out);
+    return out;
+  }
+  const canaryDoc = makeMiniDoc();
+  const canaryModal = canaryDoc.createElement("div");
+  canaryModal.classList.add("hidden");
+  const canaryRoot = canaryDoc.createElement("div");
+  const canaryCtrl = { nodeId: "cccccccccccccccc", label: "canary-1", role: "control", variant: "canary", viewerCount: 0 };
+  const canarySt = {
+    clusters: [{ clusterId: "aaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Canary App", isController: true, isEphemeral: false, role: "control", variant: "canary", nodeId: canaryCtrl.nodeId, label: "canary-1", shareUrl: "https://aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct/#k=testkey1234567890", knownNodes: {} }],
+    activeClusterId: "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+    activeCluster: { clusterId: "aaaaaaaaaaaaaaaaaaaaaaaaaa", name: "Canary App", isController: true, isEphemeral: false, role: "control", variant: "canary", nodeId: canaryCtrl.nodeId, label: "canary-1", shareUrl: "https://aaaaaaaaaaaaaaaaaaaaaaaaaa.phx.direct/#k=testkey1234567890", knownNodes: {} },
+    connectionState: "connected",
+    approvalMode: "open",
+    nodes: [canaryCtrl],
+    routingPolicy: { payload: { mode: "blue-green", activeVariant: "blue", weights: { blue: 100, green: 0 } } },
+    pendingEnrollments: [],
+    activeInvite: null,
+    mesh: null,
+    vaultStatus: { mode: "ram", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: false, vaultProbeState: "known" },
+  };
+  const canaryUi = createClusterConsole({
+    modalEl: canaryModal,
+    rootEl: canaryRoot,
+    manager: { getState: () => canarySt },
+    doc: canaryDoc,
+  });
+  canaryUi.open();
+  const fbBanner = findNodes(canaryRoot, (n) => n.classList?.contains("cc-fallback-banner"))[0];
+  const fbText = findNodes(canaryRoot, (n) => n.classList?.contains("cc-fallback-text"))[0];
+  const fbSwitchBtn = findNodes(canaryRoot, (n) => n.classList?.contains("cc-fallback-switch-btn"))[0];
+  assert.equal(fbBanner.classList.contains("hidden"), false, "Canary fallback banner must be visible");
+  assert.ok(fbText.textContent.includes("Canary"), "Canary fallback banner must display honest Canary label");
+  assert.equal(fbSwitchBtn.classList.contains("hidden"), true, "Canary fallback banner must hide Blue/Green switch button");
+  canaryUi.destroy();
+  mgr.destroy();
+});
+
+await runTest("21.12 Rapid stopSharing/stopWithBye race guards, cert-update ack tracking, unhealthy manual-pin status, and initial-connect resumeSignaling flush", async () => {
+  const DTLS_FP =
+    "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+  const FAKE_SDP = `v=0\r\na=fingerprint:sha-256 ${DTLS_FP}\r\n`;
+
+  class DrainMockDc {
+    constructor(label) {
+      this.label = label;
+      this.readyState = "connecting";
+      this.bufferedAmount = 0;
+      this.bufferedAmountLowThreshold = 0;
+      this.sent = [];
+      this.closed = false;
+      this.listeners = new Map();
+    }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, new Set());
+      this.listeners.get(ev).add(fn);
+    }
+    removeEventListener(ev, fn) {
+      this.listeners.get(ev)?.delete(fn);
+    }
+    emit(ev) {
+      for (const fn of Array.from(this.listeners.get(ev) || [])) fn();
+    }
+    send(bytes) {
+      this.sent.push(bytes);
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.readyState = "closed";
+      this.onclose?.();
+    }
+  }
+
+  const racePcs = [];
+  class DrainMockPc {
+    constructor() {
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.channels = new Map();
+      this.closed = false;
+      racePcs.push(this);
+    }
+    createDataChannel(label) {
+      const dc = new DrainMockDc(label);
+      this.channels.set(label, dc);
+      return dc;
+    }
+    async createOffer() {
+      return { type: "offer", sdp: FAKE_SDP };
+    }
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+    }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+    }
+    async addIceCandidate() {}
+    close() {
+      this.closed = true;
+    }
+  }
+
+  async function authClusterPeer(hostInst, clusterId, viewerKey, peerId) {
+    const beforeLen = racePcs.length;
+    hostInst.handleClusterPeerJoined(peerId);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(racePcs.length, beforeLen + 1);
+    const pc = racePcs.at(-1);
+    hostInst.handleClusterSignal(peerId, { type: "answer", sdp: FAKE_SDP });
+    await new Promise((r) => setTimeout(r, 10));
+    const ctrlDc = pc.channels.get("ctrl");
+    ctrlDc.readyState = "open";
+    ctrlDc.onopen?.();
+    await new Promise((r) => setTimeout(r, 10));
+    const chal = decodeP2pJsonPayload(decodeP2pFrame(ctrlDc.sent.at(-1)).payload);
+    const viewerNonce = "c".repeat(64);
+    const proof = await computeP2pAuthProof(viewerKey, {
+      roomId: clusterId,
+      hostNonce: chal.hostNonce,
+      viewerNonce,
+      hostDtlsFp: DTLS_FP,
+      viewerDtlsFp: DTLS_FP,
+      role: "viewer",
+    });
+    for (const f of encodeP2pJsonFrames(P2P_MSG.AUTH_RESPONSE, 0, {
+      type: "auth-response",
+      viewerNonce,
+      proof,
+    })) {
+      ctrlDc.onmessage({ data: f });
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    return { pc, ctrlDc };
+  }
+
+  const heldLocks = new Set();
+  const mockLocks = {
+    request(name, opts, cb) {
+      if (opts?.ifAvailable && heldLocks.has(name)) return Promise.resolve(cb(null));
+      heldLocks.add(name);
+      return Promise.resolve(cb({ name })).finally(() => heldLocks.delete(name));
+    },
+  };
+
+  let topologyMode = "2node";
+  const peerNodeId = cryptoCore.generateNodeIdentity().nodeId;
+  class RaceMockWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        if (this.readyState === 3) return;
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "racenonce1234567890" });
+      });
+    }
+    _recv(o) {
+      queueMicrotask(() => {
+        if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) });
+      });
+    }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      if (m.type === "cluster-node-auth") {
+        const selfNode = {
+          nodeId: m.cert.payload.nodeId,
+          role: "control",
+          variant: "blue",
+          serveWeb: m.serveWeb !== false,
+          draining: false,
+        };
+        const nodes =
+          topologyMode === "2node"
+            ? [selfNode, { nodeId: peerNodeId, role: "web", variant: "green", serveWeb: true, draining: false }]
+            : [selfNode];
+        this._recv({
+          type: "cluster-node-ready",
+          clusterId: this.cid,
+          nodeId: m.cert.payload.nodeId,
+          iceServers: [],
+          nodes,
+        });
+      }
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({});
+    }
+  }
+
+  // 1. 2-node rapid stopSharing -> connectCluster within 250ms BYE drain preserves new p2pHost and peers
+  let hostRef = null;
+  const storeRace = createClusterStore({ memoryOnly: true });
+  const mgrRace = createClusterManager({
+    store: storeRace,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: RaceMockWs,
+    locksImpl: mockLocks,
+    approvalMode: "open",
+    createP2pHost: (opts) => {
+      hostRef = createP2pHost({ ...opts, RTCPeerConnectionImpl: DrainMockPc });
+      return hostRef;
+    },
+  });
+  await mgrRace.init();
+  const cRace = await mgrRace.createCluster({ name: "Rapid Toggle", ephemeral: true });
+  await mgrRace.connectCluster(cRace.clusterId, { serveWeb: true });
+  const oldPeer2 = await authClusterPeer(hostRef, cRace.clusterId, cRace.viewerKey, "v_old_2node");
+  assert.equal(mgrRace.getState().localViewerCount, 1);
+
+  // Hold backpressure on old peer so stopWithBye stays inside the 250ms drain window
+  oldPeer2.ctrlDc.bufferedAmount = 4096;
+  const stop2P = mgrRace.stopSharing();
+  await new Promise((r) => setTimeout(r, 20));
+  await mgrRace.connectCluster(cRace.clusterId, { serveWeb: true });
+  const newPeer2 = await authClusterPeer(hostRef, cRace.clusterId, cRace.viewerKey, "v_new_2node");
+  assert.equal(mgrRace.getState().localViewerCount, 1);
+
+  // Wait for the stale stopSharing drain to finish and assert new session stays live untouched
+  await stop2P;
+  assert.equal(hostRef.getState().state, "live", "Stale stopWithBye drain must NOT stop newly restarted p2pHost");
+  assert.equal(mgrRace.getState().serveWeb, true, "Rapid restart must remain serving web traffic");
+  assert.equal(mgrRace.getState().localViewerCount, 1, "Stale stopSharing must NOT clobber new localViewerCount");
+  assert.equal(
+    mgrRace.getActivePeers().some((p) => p.peerId === "v_new_2node"),
+    true,
+    "New viewer admitted during drain window must remain active"
+  );
+  assert.equal(newPeer2.pc.closed, false, "New viewer peer connection must stay open");
+  mgrRace.disconnectCluster();
+
+  // 2. 1-node rapid stopSharing -> connectCluster within 250ms BYE drain never cancels new connection
+  topologyMode = "1node";
+  await mgrRace.connectCluster(cRace.clusterId, { serveWeb: true });
+  const oldPeer1 = await authClusterPeer(hostRef, cRace.clusterId, cRace.viewerKey, "v_old_1node");
+  assert.equal(mgrRace.getState().localViewerCount, 1);
+
+  oldPeer1.ctrlDc.bufferedAmount = 4096;
+  const stop1P = mgrRace.stopSharing();
+  await new Promise((r) => setTimeout(r, 20));
+  await mgrRace.connectCluster(cRace.clusterId, { serveWeb: true });
+  await stop1P;
+  assert.equal(mgrRace.getState().connectionState, "connected", "Stale 1-node stopSharing must NOT disconnect new connection");
+  assert.equal(mgrRace.getState().shareState, "live", "New 1-node p2pHost must stay live after stale drain");
+  assert.equal(hostRef.getState().state, "live");
+  assert.equal(heldLocks.size, 1, "New 1-node connection must retain its Web Lock");
+  mgrRace.destroy();
+
+  // 3. Opus L-a cert-update ack tracking retries on rejection, reconnects on timeout, and clears on teardown
+  const certSent = [];
+  let certWsCount = 0;
+  let certMode = "reject_once";
+  let certRejectsLeft = 1;
+  class CertAckMockWs {
+    constructor(url) {
+      certWsCount += 1;
+      this.readyState = 0;
+      const u = new URL(url);
+      this.cid = u.searchParams.get("cluster");
+      queueMicrotask(() => {
+        if (this.readyState === 3) return;
+        this.readyState = 1;
+        this.onopen?.({});
+        this._recv({ type: "cluster-challenge", clusterId: this.cid, nonce: "certacknonce123456" });
+      });
+    }
+    _recv(o) {
+      queueMicrotask(() => {
+        if (this.readyState === 1) this.onmessage?.({ data: JSON.stringify(o) });
+      });
+    }
+    send(raw) {
+      const m = JSON.parse(String(raw));
+      if (m.type === "cluster-node-auth") {
+        this._recv({
+          type: "cluster-node-ready",
+          clusterId: this.cid,
+          nodeId: m.cert.payload.nodeId,
+          iceServers: [],
+          nodes: [{ nodeId: m.cert.payload.nodeId, role: "control", variant: "blue", serveWeb: false, draining: false }],
+        });
+      } else if (m.type === "cluster-node-cert-update") {
+        certSent.push(m);
+        if (certMode === "reject_once") {
+          if (certRejectsLeft > 0) {
+            certRejectsLeft -= 1;
+            this._recv({ type: "error", code: "cert_update_rejected", message: "transient reject" });
+          } else {
+            this._recv({
+              type: "cluster-node-cert-updated",
+              expiresAt: m.nodeCert?.payload?.expiresAt || 0,
+            });
+          }
+        }
+        // In "silent" mode, withhold ack to test ack timeout fallback and teardown timer cleanup
+      }
+    }
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({});
+    }
+  }
+
+  const storeCert = createClusterStore({ memoryOnly: true });
+  const mgrCertAck = createClusterManager({
+    store: storeCert,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: CertAckMockWs,
+    locksImpl: mockLocks,
+    controlCertTtlMs: 260,
+    controlCertRenewWindowMs: 140,
+    certRenewRetryDelayMs: 50,
+    certUpdateAckTimeoutMs: 90,
+  });
+  await mgrCertAck.init();
+  const cAck = await mgrCertAck.createCluster({ name: "Cert Ack Retry", ephemeral: true });
+  await mgrCertAck.connectCluster(cAck.clusterId, { serveWeb: false });
+  const gotRetry = await waitUntil(() => certSent.length >= 2, 2000, 15);
+  assert.equal(gotRetry, true, "Rejected cluster-node-cert-update must retry after backoff instead of confirming");
+  mgrCertAck.disconnectCluster();
+
+  // Silent ack timeout falls back to socket reconnect
+  certSent.length = 0;
+  certWsCount = 0;
+  certMode = "silent";
+  const cTimeout = await mgrCertAck.createCluster({ name: "Cert Ack Timeout", ephemeral: true });
+  await mgrCertAck.connectCluster(cTimeout.clusterId, { serveWeb: false });
+  const wsAfterInitial = certWsCount;
+  const gotFallbackReconnect = await waitUntil(() => certWsCount > wsAfterInitial, 2000, 15);
+  assert.equal(gotFallbackReconnect, true, "Unacked cluster-node-cert-update must trigger fallback reconnect after timeout");
+  // Disconnect immediately while another ack may be pending and verify zero post-teardown socket opens
+  mgrCertAck.disconnectCluster();
+  const wsAfterDisconnect = certWsCount;
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(certWsCount, wsAfterDisconnect, "certUpdateAckTimer must be cleared on teardown");
+  mgrCertAck.destroy();
+
+  // 4. Opus L-b getNodeTrafficStatus returns Unhealthy for unhealthy manual-pin node and fallback for healthy sibling
+  const pinnedBad = { nodeId: "dddddddddddddddd", role: "web", variant: "blue", serveWeb: true, healthy: false };
+  const siblingOk = { nodeId: "eeeeeeeeeeeeeeee", role: "web", variant: "green", serveWeb: true, healthy: true };
+  const pinPol = { payload: { mode: "manual-pin", pinnedNodeId: pinnedBad.nodeId } };
+  assert.deepEqual(getNodeTrafficStatus(pinnedBad, pinPol, [pinnedBad, siblingOk]), {
+    state: "standby",
+    label: "Unhealthy",
+    percent: 0,
+    isFallback: false,
+  });
+  assert.deepEqual(getNodeTrafficStatus(siblingOk, pinPol, [pinnedBad, siblingOk]), {
+    state: "fallback",
+    label: "Accepting traffic (fallback)",
+    percent: 100,
+    isFallback: true,
+  });
+
+  // 5. RT Delta-L2 resumeSignaling waiters flush cleanly on initial-connect timeout and early close
+  let failMode = "timeout";
+  class FailInitWs {
+    constructor() {
+      this.readyState = 0;
+      if (failMode === "early_close") {
+        setTimeout(() => {
+          this.readyState = 3;
+          this.onclose?.({});
+        }, 25);
+      }
+    }
+    send() {}
+    close() {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this.onclose?.({});
+    }
+  }
+  const storeFail = createClusterStore({ memoryOnly: true });
+  const mgrFail = createClusterManager({
+    store: storeFail,
+    signalUrl: "wss://signal.example.test/__signal",
+    WebSocketImpl: FailInitWs,
+    locksImpl: mockLocks,
+    connectTimeoutMs: 60,
+  });
+  await mgrFail.init();
+  const cFail = await mgrFail.createCluster({ name: "Resume Flush", ephemeral: true });
+
+  // Timeout path
+  failMode = "timeout";
+  const initTimeoutP = mgrFail.connectCluster(cFail.clusterId, { serveWeb: false });
+  await waitUntil(() => mgrFail.getState().connectionState === "connecting", 500, 5);
+  const waiterTimeoutP = mgrFail.resumeSignaling(cFail.clusterId);
+  await assert.rejects(() => initTimeoutP, /Timed out connecting to cluster signaling/i);
+  await assert.rejects(() => waiterTimeoutP, /Timed out connecting to cluster signaling/i);
+
+  // Early-close path
+  failMode = "early_close";
+  const initCloseP = mgrFail.connectCluster(cFail.clusterId, { serveWeb: false });
+  await waitUntil(() => mgrFail.getState().connectionState === "connecting", 500, 5);
+  const waiterCloseP = mgrFail.resumeSignaling(cFail.clusterId);
+  await assert.rejects(() => initCloseP, /closed before node authenticated/i);
+  await assert.rejects(() => waiterCloseP, /closed before node authenticated/i);
+  mgrFail.destroy();
 });
 
 console.log(`\nCluster test summary (${passed} passed, ${failed} failed)\n`);

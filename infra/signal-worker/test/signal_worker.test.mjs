@@ -665,11 +665,24 @@ test("enforces HOST_ALLOWED_ORIGINS on ?role=host and host-open without allocati
 });
 
 test("HOST_ALLOWED_ORIGINS fails closed when blank or omitted with custom ALLOWED_ORIGINS, and wrangler.jsonc excludes localhost", async () => {
-  // 1. wrangler.jsonc staging config allows only https://staging.phx.page for hosting (no loopback origins)
+  // 1. wrangler.jsonc staging config allows staging.phx.page and sandbox-staging.phx.page for hosting (no loopback origins)
   const wranglerRaw = fs.readFileSync(path.join(__dirname, "..", "wrangler.jsonc"), "utf8");
   assert.ok(
-    wranglerRaw.includes('"HOST_ALLOWED_ORIGINS": "https://staging.phx.page"'),
-    "Staging wrangler.jsonc must restrict HOST_ALLOWED_ORIGINS strictly to https://staging.phx.page"
+    wranglerRaw.includes('"HOST_ALLOWED_ORIGINS": "https://staging.phx.page,https://sandbox-staging.phx.page"'),
+    "Staging wrangler.jsonc must restrict HOST_ALLOWED_ORIGINS strictly to staging.phx.page and sandbox-staging.phx.page"
+  );
+  assert.ok(
+    wranglerRaw.includes("https://sandbox-staging.phx.page"),
+    "Staging wrangler.jsonc must allow sandbox-staging.phx.page"
+  );
+  const prodWranglerRaw = fs.readFileSync(path.join(__dirname, "..", "wrangler.prod.jsonc"), "utf8");
+  assert.ok(
+    prodWranglerRaw.includes('"HOST_ALLOWED_ORIGINS": "https://phx.page,https://sandbox.phx.page"'),
+    "Prod wrangler.prod.jsonc must restrict HOST_ALLOWED_ORIGINS to phx.page and sandbox.phx.page"
+  );
+  assert.ok(
+    prodWranglerRaw.includes("https://sandbox.phx.page"),
+    "Prod wrangler.prod.jsonc must allow sandbox.phx.page"
   );
   assert.equal(wranglerRaw.includes("127.0.0.1"), false, "Staging wrangler.jsonc must not allow 127.0.0.1");
   assert.equal(wranglerRaw.includes("localhost"), false, "Staging wrangler.jsonc must not allow localhost");
@@ -1043,6 +1056,7 @@ async function authClusterNode(
   {
     serveWeb = false,
     readyForWeb,
+    ephemeral,
     viewerKnockHash,
     viewerKeyPolicy,
     viewerKeyEpoch,
@@ -1074,6 +1088,7 @@ async function authClusterNode(
     ts,
     serveWeb,
     ...(readyForWeb !== undefined ? { readyForWeb } : {}),
+    ...(ephemeral !== undefined ? { ephemeral } : {}),
     ...(viewerKnockHash !== undefined ? { viewerKnockHash } : {}),
     ...(viewerKeyPolicy !== undefined ? { viewerKeyPolicy } : {}),
     ...(viewerKeyEpoch !== undefined ? { viewerKeyEpoch } : {}),
@@ -1396,18 +1411,16 @@ test("monotonic routing policy updates, viewer ZK knock, A/B sticky routing, ?va
   assert.equal(vOverrideJoined.targetNodeId, webGreen.nodeId);
   assert.equal(vOverrideJoined.variant, "green");
 
-  // 3. Strict viewer target isolation & node-to-node / node-to-viewer signaling relay
-  // Viewer -> assigned node answer works
+  // 3. Strict viewer target isolation, cluster admitted gate, & node-to-node / node-to-viewer signaling relay
+  // Viewer -> assigned node answer before host offer is rejected (awaiting_approval)
+  const blueMsgsBeforePreAdmit = blueConn.serverWs.sent.length;
   await h.send(vBlue.serverWs, {
     type: "signal",
     target: webBlue.nodeId,
-    payload: { type: "answer", sdp: "v=0-cluster-answer", extra: "stripped" },
+    payload: { type: "answer", sdp: "v=0-pre-admit" },
   });
-  assert.deepEqual(blueConn.serverWs.sent.at(-1), {
-    type: "signal",
-    from: vBlueJoined.peerId,
-    payload: { type: "answer", sdp: "v=0-cluster-answer" },
-  });
+  assert.equal(vBlue.serverWs.sent.at(-1).code, "awaiting_approval");
+  assert.equal(blueConn.serverWs.sent.length, blueMsgsBeforePreAdmit);
 
   // Viewer -> another viewer blocked (forbidden_target)
   const overrideMsgsBefore = vOverride.serverWs.sent.length;
@@ -1429,7 +1442,7 @@ test("monotonic routing policy updates, viewer ZK knock, A/B sticky routing, ?va
   assert.equal(vBlue.serverWs.sent.at(-1).code, "forbidden_target");
   assert.equal(greenConn.serverWs.sent.length, greenMsgsBefore);
 
-  // Node -> assigned viewer offer works
+  // Node -> assigned viewer offer admits viewer and relays offer
   await h.send(blueConn.serverWs, {
     type: "signal",
     target: vBlueJoined.peerId,
@@ -1439,6 +1452,18 @@ test("monotonic routing policy updates, viewer ZK knock, A/B sticky routing, ?va
     type: "signal",
     from: webBlue.nodeId,
     payload: { type: "offer", sdp: "v=0-blue-offer" },
+  });
+
+  // Viewer -> assigned node answer works after admission
+  await h.send(vBlue.serverWs, {
+    type: "signal",
+    target: webBlue.nodeId,
+    payload: { type: "answer", sdp: "v=0-cluster-answer", extra: "stripped" },
+  });
+  assert.deepEqual(blueConn.serverWs.sent.at(-1), {
+    type: "signal",
+    from: vBlueJoined.peerId,
+    payload: { type: "answer", sdp: "v=0-cluster-answer" },
   });
 
   // Node -> non-assigned viewer blocked (forbidden_target)
@@ -1544,13 +1569,21 @@ test("monotonic routing policy updates, viewer ZK knock, A/B sticky routing, ?va
   });
   await h.send(ctrlConn.serverWs, { type: "cluster-policy-update", routingPolicy: policy4 });
 
-  // Close webGreen -> vOverride gets cluster-host-failover (remainingWebNodes = 1), then reconnect routes to webBlue!
+  // Admit vOverride with a host offer so unexpected node WS drop keeps it open for liveness probe
+  await h.send(greenConn.serverWs, {
+    type: "signal",
+    target: vOverrideJoined.peerId,
+    payload: { type: "offer", sdp: "v=0-override-admit-offer" },
+  });
+
+  // Unexpected webGreen drop emits advisory node-signal-lost for admitted viewer without closing WS
   h.disconnect(greenConn.serverWs);
   const failFrame = vOverride.serverWs.sent.at(-1);
   assert.equal(failFrame.type, "cluster-host-failover");
   assert.equal(failFrame.failedNodeId, webGreen.nodeId);
-  assert.equal(failFrame.reason, "node-offline");
+  assert.equal(failFrame.reason, "node-signal-lost");
   assert.equal(failFrame.remainingWebNodes, 1);
+  assert.equal(vOverride.serverWs.closed, false, "Unexpected node WS drop must keep admitted viewer WS open for P2P liveness probe");
 
   const vFailover = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
   await h.send(vFailover.serverWs, {
@@ -3168,4 +3201,465 @@ test("POST /__admin/revoke enforces strict auth, origin block, size cap, spoof r
     assert.equal(ws.closeReason, ABUSE_SUSPENDED_MESSAGE);
   }
   assert.equal(await hRoom.ctx.storage.get("hostAuthHash"), undefined);
+});
+
+test("Stage 1 cluster admitted gate, TURN-on-offer post-await guard, reattach control-only, and compact attachment", async () => {
+  const T0 = 1_781_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  let turnCalls = 0;
+  const mockTurnFetch = async () => {
+    turnCalls += 1;
+    return new Response(
+      JSON.stringify({
+        iceServers: {
+          urls: ["turn:turn.cloudflare.com:3478?transport=udp"],
+          username: `u-cluster-${turnCalls}`,
+          credential: `c-cluster-${turnCalls}`,
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } }
+    );
+  };
+
+  const h = createHarness(
+    { TURN_TOKEN_ID: "tok_cluster", TURN_API_TOKEN: "sec_cluster" },
+    mockTurnFetch,
+    { startTime: T0 }
+  );
+  const webNode = fx.createNode({ label: "web-1", role: "web", variant: "blue" });
+  const ctrlNode = fx.createNode({ label: "ctrl-1", role: "control", variant: "blue" });
+  await authClusterNode(h, clusterId, ctrlNode, { serveWeb: false, viewerKnockHash });
+  const webConn = await authClusterNode(h, clusterId, webNode, { serveWeb: true });
+  assert.equal(turnCalls, 1, "Node auth warms room TURN cache");
+
+  // 1. Fresh viewer join omits TURN creds, sets admitted=false, and keeps attachment compact (< 1 KiB)
+  const v1 = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(v1.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: "11".repeat(32) });
+  const v1Joined = v1.serverWs.sent.at(-1);
+  assert.equal(v1Joined.type, "cluster-joined");
+  assert.deepEqual(v1Joined.iceServers, DEFAULT_ICE_SERVERS);
+  const v1Att = v1.serverWs.deserializeAttachment();
+  assert.equal(v1Att.admitted, false);
+  assert.ok(JSON.stringify(v1Att).length < 1024, "Viewer DO attachment must stay well below 2 KiB limit");
+
+  // Pre-admission viewer signals are rejected with awaiting_approval
+  const webSentBefore = webConn.serverWs.sent.length;
+  await h.send(v1.serverWs, {
+    type: "signal",
+    target: webNode.nodeId,
+    payload: { type: "candidate", candidate: { candidate: "cand-early" } },
+  });
+  assert.equal(v1.serverWs.sent.at(-1).code, "awaiting_approval");
+  assert.equal(webConn.serverWs.sent.length, webSentBefore);
+
+  // 2. Host offer sets admitted=true and delivers TURN iceServers on offer
+  await h.send(webConn.serverWs, {
+    type: "signal",
+    target: v1Joined.peerId,
+    payload: { type: "offer", sdp: "v=0-admit-offer" },
+  });
+  const offerMsg = v1.serverWs.sent.at(-1);
+  assert.equal(offerMsg.type, "signal");
+  assert.equal(offerMsg.from, webNode.nodeId);
+  assert.equal(offerMsg.payload.type, "offer");
+  assert.ok(Array.isArray(offerMsg.iceServers) && offerMsg.iceServers.length > DEFAULT_ICE_SERVERS.length);
+  assert.equal(v1.serverWs.deserializeAttachment().admitted, true);
+
+  // Post-admission viewer signal succeeds
+  await h.send(v1.serverWs, {
+    type: "signal",
+    target: webNode.nodeId,
+    payload: { type: "answer", sdp: "v=0-admit-answer" },
+  });
+  assert.deepEqual(webConn.serverWs.sent.at(-1), {
+    type: "signal",
+    from: v1Joined.peerId,
+    payload: { type: "answer", sdp: "v=0-admit-answer" },
+  });
+
+  // 3. Reattached viewer socket is control-only (admitted=false) and cannot inject signaling
+  const vReattach = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vReattach.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken,
+    reattach: true,
+    currentTargetNodeId: webNode.nodeId,
+  });
+  assert.equal(vReattach.serverWs.sent.at(-1).type, "cluster-reattached");
+  assert.equal(vReattach.serverWs.deserializeAttachment().admitted, false);
+  const webSentBeforeReattachSig = webConn.serverWs.sent.length;
+  await h.send(vReattach.serverWs, {
+    type: "signal",
+    target: webNode.nodeId,
+    payload: { type: "answer", sdp: "v=0-reattach-spoof" },
+  });
+  assert.equal(vReattach.serverWs.sent.at(-1).code, "awaiting_approval");
+  assert.equal(webConn.serverWs.sent.length, webSentBeforeReattachSig);
+
+  // 4. Post-await race guard when node drops while TURN fetch is in flight during offer
+  let resolveDeferredTurn;
+  const deferredTurnPromise = new Promise((resolve) => {
+    resolveDeferredTurn = resolve;
+  });
+  let resolveTurnFetchStarted;
+  const turnFetchStarted = new Promise((resolve) => {
+    resolveTurnFetchStarted = resolve;
+  });
+  // Auth node first, then expire cached TURN TTL so offer triggers a fresh deferred fetch
+  const hRaceWarm = createHarness(
+    { TURN_TOKEN_ID: "tok_race", TURN_API_TOKEN: "sec_race" },
+    async () => {
+      if (hRaceWarm.getNow() > T0) {
+        resolveTurnFetchStarted();
+        await deferredTurnPromise;
+      }
+      return new Response(
+        JSON.stringify({
+          iceServers: {
+            urls: ["turn:turn.cloudflare.com:3478?transport=udp"],
+            username: "u-race",
+            credential: "c-race",
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    },
+    { startTime: T0 }
+  );
+  const raceNode = fx.createNode({ label: "race-web", role: "control", variant: "blue", ttlMs: 3_600_000 });
+  const raceConn = await authClusterNode(hRaceWarm, clusterId, raceNode, {
+    serveWeb: true,
+    viewerKnockHash,
+  });
+  // Expire cached TURN TTL (15m) so offer hits deferred fetch
+  hRaceWarm.advanceTime(16 * 60 * 1000);
+  const vRace = await hRaceWarm.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await hRaceWarm.send(vRace.serverWs, { type: "cluster-viewer-join", knockToken });
+  const vRaceJoined = vRace.serverWs.sent.at(-1);
+  assert.equal(vRaceJoined.type, "cluster-joined");
+
+  const offerInFlight = hRaceWarm.send(raceConn.serverWs, {
+    type: "signal",
+    target: vRaceJoined.peerId,
+    payload: { type: "offer", sdp: "v=0-race-offer" },
+  });
+  await turnFetchStarted;
+  // admitted is marked synchronously BEFORE awaiting TURN fetch
+  assert.equal(vRace.serverWs.deserializeAttachment().admitted, true);
+  // Node disconnects before TURN fetch resolves
+  hRaceWarm.disconnect(raceConn.serverWs);
+  resolveDeferredTurn();
+  await offerInFlight;
+  assert.equal(
+    vRace.serverWs.sent.some((m) => m.type === "signal" && m.payload?.type === "offer"),
+    false,
+    "Stale offer with TURN credentials must not be sent after node closed during await"
+  );
+});
+
+test("Stage 1 approval-denied allowlisted reasons, cluster-node-stop, host-offline reasons, and node-signal-lost reconnect", async () => {
+  const T0 = 1_782_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+  const h = createHarness({}, null, { startTime: T0 });
+
+  const ctrl = fx.createNode({ label: "ctrl", role: "control", variant: "blue" });
+  const web1 = fx.createNode({ label: "web-1", role: "web", variant: "blue" });
+  const ctrlConn = await authClusterNode(h, clusterId, ctrl, { serveWeb: false, viewerKnockHash });
+
+  // 1. Zero healthy web nodes emits host-offline with reason "no-nodes"
+  const vNoNodes = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vNoNodes.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.deepEqual(vNoNodes.serverWs.sent.at(-1), {
+    type: "host-offline",
+    clusterId,
+    reason: "no-nodes",
+  });
+  assert.equal(vNoNodes.serverWs.closeCode, 1000);
+
+  // 2. Allowlisted approval-denied reasons (declined, timeout, capacity, reroute) pass while arbitrary reasons strip
+  const web1Conn = await authClusterNode(h, clusterId, web1, { serveWeb: true });
+  for (const [inputReason, expectedReason] of [
+    ["declined", "declined"],
+    ["timeout", "timeout"],
+    ["capacity", "capacity"],
+    ["reroute", "reroute"],
+    ["arbitrary-spoof", undefined],
+  ]) {
+    const v = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+    await h.send(v.serverWs, { type: "cluster-viewer-join", knockToken });
+    const joined = v.serverWs.sent.at(-1);
+    await h.send(web1Conn.serverWs, {
+      type: "signal",
+      target: joined.peerId,
+      payload: { type: "approval-denied", reason: inputReason, extra: "drop" },
+    });
+    const delivered = v.serverWs.sent.at(-1);
+    assert.equal(delivered.type, "signal");
+    assert.equal(delivered.from, web1.nodeId);
+    assert.deepEqual(
+      delivered.payload,
+      expectedReason ? { type: "approval-denied", reason: expectedReason } : { type: "approval-denied" }
+    );
+    assert.equal(v.serverWs.closed, true);
+  }
+
+  // 3. Capacity overflow emits host-offline with reason "capacity"
+  const capViewers = [];
+  for (let i = 0; i < MAX_VIEWERS_PER_NODE; i++) {
+    const vc = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+    await h.send(vc.serverWs, { type: "cluster-viewer-join", knockToken });
+    assert.equal(vc.serverWs.sent.at(-1).type, "cluster-joined");
+    capViewers.push(vc);
+  }
+  const vCap = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vCap.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.deepEqual(vCap.serverWs.sent.at(-1), {
+    type: "host-offline",
+    clusterId,
+    reason: "capacity",
+  });
+  assert.equal(vCap.serverWs.closeCode, 1000);
+
+  // Viewer trying cluster-node-stop is rejected as unauthorized
+  await h.send(capViewers[0].serverWs, { type: "cluster-node-stop" });
+  assert.equal(capViewers[0].serverWs.sent.at(-1).code, "unauthorized");
+
+  for (const vc of capViewers) {
+    h.disconnect(vc.serverWs);
+  }
+
+  // 4. cluster-node-stop notifies pending viewer with host-stopped, broadcasts topology ONCE, and is idempotent
+  const vPending = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vPending.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.equal(vPending.serverWs.sent.at(-1).type, "cluster-joined");
+
+  const ctrlTopoBeforeStop = ctrlConn.serverWs.sent.filter((m) => m.type === "cluster-topology").length;
+  await h.send(web1Conn.serverWs, { type: "cluster-node-stop" });
+  assert.equal(web1Conn.serverWs.closed, true);
+  assert.equal(web1Conn.serverWs.closeCode, 1000);
+  assert.deepEqual(vPending.serverWs.sent.at(-1), {
+    type: "cluster-host-failover",
+    clusterId,
+    failedNodeId: web1.nodeId,
+    reason: "host-stopped",
+    remainingWebNodes: 0,
+  });
+  assert.equal(vPending.serverWs.closed, true);
+  const ctrlToposAfterStop = ctrlConn.serverWs.sent.filter((m) => m.type === "cluster-topology");
+  assert.equal(ctrlToposAfterStop.length, ctrlTopoBeforeStop + 1, "cluster-node-stop must broadcast topology once");
+  assert.equal(ctrlToposAfterStop.at(-1).nodes.some((n) => n.nodeId === web1.nodeId), false);
+
+  // Subsequent handleRoomClose on stopped socket is idempotent (zero extra topology broadcast)
+  h.disconnect(web1Conn.serverWs);
+  assert.equal(
+    ctrlConn.serverWs.sent.filter((m) => m.type === "cluster-topology").length,
+    ctrlTopoBeforeStop + 1
+  );
+
+  // 5. Control-plane rate limit applies to cluster-node-stop
+  const webRate = fx.createNode({ label: "web-rate", role: "control", variant: "green" });
+  const rateConn = await authClusterNode(h, clusterId, webRate, { serveWeb: true });
+  for (let i = 1; i <= 10; i++) {
+    const pol = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+      policyEpoch: i,
+      mode: "blue-green",
+      activeVariant: i % 2 === 0 ? "blue" : "green",
+      updatedAt: T0 + i,
+    });
+    await h.send(rateConn.serverWs, { type: "cluster-policy-update", routingPolicy: pol });
+  }
+  await h.send(rateConn.serverWs, { type: "cluster-node-stop" });
+  assert.equal(rateConn.serverWs.sent.at(-1).code, "rate_limited");
+  assert.equal(rateConn.serverWs.closeCode, 1008);
+
+  // 6. Unexpected drop keeps admitted viewer WS open with node-signal-lost while hard-closing unadmitted viewers
+  const webBlip = fx.createNode({ label: "web-blip", role: "web", variant: "blue" });
+  const blipConn1 = await authClusterNode(h, clusterId, webBlip, { serveWeb: true });
+  const vStay = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vStay.serverWs, { type: "cluster-viewer-join", knockToken });
+  const vStayJoined = vStay.serverWs.sent.at(-1);
+  assert.equal(vStayJoined.targetNodeId, webBlip.nodeId);
+  await h.send(blipConn1.serverWs, {
+    type: "signal",
+    target: vStayJoined.peerId,
+    payload: { type: "offer", sdp: "v=0-admit-stay" },
+  });
+  assert.equal(vStay.serverWs.deserializeAttachment().admitted, true);
+
+  const vUnadmitted = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vUnadmitted.serverWs, { type: "cluster-viewer-join", knockToken });
+  assert.equal(vUnadmitted.serverWs.deserializeAttachment().admitted, false);
+
+  h.disconnect(blipConn1.serverWs);
+  assert.equal(vStay.serverWs.sent.at(-1).reason, "node-signal-lost");
+  assert.equal(vStay.serverWs.closed, false, "Admitted viewer WS must stay open on unexpected node drop");
+  assert.equal(vUnadmitted.serverWs.sent.at(-1).reason, "node-signal-lost");
+  assert.equal(vUnadmitted.serverWs.closed, true, "Unadmitted viewer WS must hard-close on unexpected node drop");
+  const unadmAtt = vUnadmitted.serverWs.deserializeAttachment();
+  assert.equal(unadmAtt.closed, true);
+  assert.equal(unadmAtt.role, null);
+  assert.equal(unadmAtt.peerId, null);
+  assert.equal(unadmAtt.targetNodeId, null);
+
+  await authClusterNode(h, clusterId, webBlip, { serveWeb: true });
+  const reconTopo = ctrlConn.serverWs.sent.at(-1);
+  assert.equal(reconTopo.type, "cluster-topology");
+  assert.equal(
+    reconTopo.nodes.find((n) => n.nodeId === webBlip.nodeId).viewerCount,
+    1,
+    "Only admitted viewer must remain counted after unadmitted viewer eviction"
+  );
+});
+
+test("Audit remediation in-band cluster-node-cert-update refreshes DO cert with zero viewer eviction and ephemeral idle cleanup", async () => {
+  const T0 = 1_783_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  // Part A checks in-band cluster-node-cert-update
+  const h = createHarness({}, null, { startTime: T0 });
+  const ctrl = fx.createNode({ label: "ctrl-1", role: "control", variant: "blue", ttlMs: 60_000 });
+  const ctrlConn = await authClusterNode(h, clusterId, ctrl, { serveWeb: true, viewerKnockHash });
+
+  const vLive = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vLive.serverWs, { type: "cluster-viewer-join", knockToken });
+  const vJoined = vLive.serverWs.sent.at(-1);
+  await h.send(ctrlConn.serverWs, {
+    type: "signal",
+    target: vJoined.peerId,
+    payload: { type: "offer", sdp: "v=0-live-offer" },
+  });
+  const viewerMsgsBeforeCertUpdate = vLive.serverWs.sent.length;
+
+  // Viewer cannot invoke cluster-node-cert-update
+  await h.send(vLive.serverWs, { type: "cluster-node-cert-update", nodeCert: ctrl.cert });
+  assert.equal(vLive.serverWs.sent.at(-1).code, "unauthorized");
+
+  // Reject cert belonging to a different nodeId or role
+  const otherNode = fx.createNode({ label: "web-other", role: "web", variant: "green", ttlMs: 120_000 });
+  await h.send(ctrlConn.serverWs, { type: "cluster-node-cert-update", nodeCert: otherNode.cert });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "cert_update_rejected");
+
+  // Sign refreshed cert for the SAME nodeId & role with extended expiry
+  const extendedExpiresAt = T0 + 600_000;
+  const refreshedCert = signNodeCertificate(fx.rootSec, fx.rootPub, {
+    clusterId,
+    nodePubKeyBytes: ctrl.pub,
+    label: "ctrl-1",
+    role: "control",
+    variant: "blue",
+    meshIp: "10.42.0.1",
+    allowedPorts: [4000, 5432],
+    issuedAt: T0 + 10_000,
+    notBefore: T0,
+    expiresAt: extendedExpiresAt,
+    revocationEpoch: 1,
+  });
+
+  h.advanceTime(15_000);
+  await h.send(ctrlConn.serverWs, {
+    type: "cluster-node-cert-update",
+    nodeCert: refreshedCert,
+  });
+  const updatedReply = ctrlConn.serverWs.sent.at(-1);
+  assert.equal(updatedReply.type, "cluster-node-cert-updated");
+  assert.equal(updatedReply.expiresAt, extendedExpiresAt);
+  assert.equal(ctrlConn.serverWs.deserializeAttachment().certExpiresAt, extendedExpiresAt);
+  // Zero viewer eviction or failover frames emitted during in-band cert refresh
+  assert.equal(vLive.serverWs.closed, false);
+  assert.equal(
+    vLive.serverWs.sent.slice(viewerMsgsBeforeCertUpdate).some((m) => m.type === "cluster-host-failover"),
+    false,
+    "In-band cert update must emit zero failover frames to live viewers"
+  );
+
+  // Advancing past original 60s expiry keeps node alive because DO attachment updated to 600s
+  h.advanceTime(100_000);
+  await handleRoomAlarm(h.ctx, h.getNow());
+  assert.equal(ctrlConn.serverWs.closed, false, "Node with refreshed cert must survive past old expiry");
+  assert.equal(vLive.serverWs.closed, false);
+
+  // Reject backward expiry downgrade
+  await h.send(ctrlConn.serverWs, { type: "cluster-node-cert-update", nodeCert: ctrl.cert });
+  assert.equal(ctrlConn.serverWs.sent.at(-1).code, "cert_update_rejected");
+
+  // Part B checks ephemeral DO idle cleanup alarm (wipes on 0 sockets, cleared if promoted to permanent)
+  const hEph = createHarness({ EPHEMERAL_IDLE_CLEANUP_MS: "5000" }, null, { startTime: T0 });
+  const fxEph = makeTestClusterFixture(T0);
+  const cidEph = fxEph.root.clusterId;
+  const ephKnock = computeClusterKnockPair(cidEph, fxEph.root.viewerKey).viewerKnockHash;
+  const ephCtrl = fxEph.createNode({ label: "eph-1", role: "control", variant: "blue", ttlMs: 300_000 });
+  const ephPolicy = signRoutingPolicy(fxEph.rootSec, fxEph.rootPub, {
+    policyEpoch: 1,
+    mode: "blue-green",
+    activeVariant: "blue",
+    updatedAt: T0,
+  });
+  const ephConn = await authClusterNode(hEph, cidEph, ephCtrl, {
+    serveWeb: true,
+    ephemeral: true,
+    viewerKnockHash: ephKnock,
+    routingPolicy: ephPolicy,
+  });
+  assert.equal(await hEph.ctx.storage.get("clusterEphemeral"), true);
+  assert.ok(await hEph.ctx.storage.get("clusterRoutingPolicy"));
+  assert.ok(await hEph.ctx.storage.get("clusterViewerKnockHash"));
+
+  // Node stops -> zero active sockets -> idle cleanup alarm scheduled at T0 + 5000
+  await hEph.send(ephConn.serverWs, { type: "cluster-node-stop" });
+  const scheduledIdleAt = await hEph.ctx.storage.get("clusterEphemeralIdleAt");
+  assert.equal(scheduledIdleAt, T0 + 5000);
+
+  // Alarm before deadline preserves ephemeral state
+  hEph.advanceTime(2000);
+  await handleRoomAlarm(hEph.ctx, hEph.getNow());
+  assert.ok(await hEph.ctx.storage.get("clusterRoutingPolicy"));
+
+  // Alarm at deadline with 0 sockets wipes all ephemeral cluster fields
+  hEph.advanceTime(4000);
+  await handleRoomAlarm(hEph.ctx, hEph.getNow());
+  assert.equal(await hEph.ctx.storage.get("clusterRoutingPolicy"), undefined);
+  assert.equal(await hEph.ctx.storage.get("clusterViewerKeyPolicy"), undefined);
+  assert.equal(await hEph.ctx.storage.get("clusterViewerKnockHash"), undefined);
+  assert.equal(await hEph.ctx.storage.get("clusterRevocationList"), undefined);
+  assert.equal(await hEph.ctx.storage.get("clusterEphemeral"), undefined);
+  assert.equal(await hEph.ctx.storage.get("clusterEphemeralIdleAt"), undefined);
+
+  // Part C checks promoted permanent cluster clears clusterEphemeral and survives idle alarms
+  const hProm = createHarness({ EPHEMERAL_IDLE_CLEANUP_MS: "5000" }, null, { startTime: T0 });
+  const fxProm = makeTestClusterFixture(T0);
+  const cidProm = fxProm.root.clusterId;
+  const promKnock = computeClusterKnockPair(cidProm, fxProm.root.viewerKey).viewerKnockHash;
+  const promCtrl = fxProm.createNode({ label: "prom-1", role: "control", variant: "blue", ttlMs: 300_000 });
+  const promPolicy = signRoutingPolicy(fxProm.rootSec, fxProm.rootPub, {
+    policyEpoch: 1,
+    mode: "blue-green",
+    activeVariant: "blue",
+    updatedAt: T0,
+  });
+  const promConn = await authClusterNode(hProm, cidProm, promCtrl, {
+    serveWeb: true,
+    ephemeral: true,
+    viewerKnockHash: promKnock,
+    routingPolicy: promPolicy,
+  });
+  assert.equal(await hProm.ctx.storage.get("clusterEphemeral"), true);
+
+  // Promote in-place via cluster-node-state { ephemeral false }
+  await hProm.send(promConn.serverWs, { type: "cluster-node-state", ephemeral: false, serveWeb: true });
+  assert.equal(await hProm.ctx.storage.get("clusterEphemeral"), false);
+  await hProm.send(promConn.serverWs, { type: "cluster-node-stop" });
+  hProm.advanceTime(60_000);
+  await handleRoomAlarm(hProm.ctx, hProm.getNow());
+  assert.ok(
+    await hProm.ctx.storage.get("clusterRoutingPolicy"),
+    "Promoted permanent cluster fields must never be wiped by idle cleanup alarm"
+  );
+  assert.equal(await hProm.ctx.storage.get("clusterViewerKnockHash"), promKnock);
 });

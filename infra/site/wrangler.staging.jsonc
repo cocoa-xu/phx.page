@@ -1,18 +1,26 @@
 {
-  // phx.page staging IDE static site (staging.phx.page)
+  // phx.page staging IDE static site (staging.phx.page and sandbox-staging.phx.page)
   // Built into ./.dist-staging via `node build_staging_dist.mjs`
   "name": "phx-page-staging",
   "main": "staging-worker.js",
   "compatibility_date": "2026-12-01",
   "routes": [
-    { "pattern": "staging.phx.page", "custom_domain": true }
+    { "pattern": "staging.phx.page", "custom_domain": true },
+    { "pattern": "sandbox-staging.phx.page", "custom_domain": true }
   ],
+  "vars": {
+    "SANDBOX_HOSTS": "sandbox-staging.phx.page",
+    "SANDBOX_ORIGIN": "https://sandbox-staging.phx.page",
+    "PRIMARY_ORIGIN": "https://staging.phx.page"
+  },
   "assets": {
     "directory": "./.dist-staging",
     "binding": "ASSETS",
     "run_worker_first": [
       "/",
       "/index.html",
+      "/ide.html",
+      "/runtime_config.js",
       "/terms",
       "/terms/",
       "/terms.html",

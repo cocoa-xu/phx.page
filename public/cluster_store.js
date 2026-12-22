@@ -31,6 +31,8 @@ import {
   jcsStringify,
   deriveClusterId,
   deriveNodeId,
+  generateNodeIdentity,
+  signNodeCertificate,
   sha512Hex,
   verifyNodeCertificate,
   verifyRoutingPolicy,
@@ -262,9 +264,38 @@ function mergeVerifiedRebaseCmds(existing, incoming) {
   return out;
 }
 
-const DEFAULT_VAULT_SCRYPT_PARAMS = Object.freeze({ N: 1 << 14, r: 8, p: 1 });
+const DEFAULT_VAULT_SCRYPT_PARAMS = Object.freeze({ N: 1 << 15, r: 8, p: 1 });
 const MIN_SCRYPT_N = 1 << 10;
 const MAX_SCRYPT_N = 1 << 18;
+const MIN_NEW_VAULT_PASSPHRASE_LENGTH = 10;
+const MAX_PERSISTED_TOMBSTONES = 256;
+const TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const IMPORTED_CONTROL_CERT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const IMPORTED_CERT_NOT_BEFORE_BACKDATE_MS = 5 * 60 * 1000;
+const PROJECT_SLUG_RE = /^[a-z][a-z0-9_-]{0,40}$/;
+
+function sanitizeBoundProjectSlug(raw, { strict = false } = {}) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim().toLowerCase();
+    if (PROJECT_SLUG_RE.test(trimmed)) return trimmed;
+  }
+  if (strict) {
+    throw new Error("Invalid boundProjectSlug in cluster record");
+  }
+  return null;
+}
+
+function kdfMetaMatches(a, b) {
+  if (!isPlainObject(a) || !isPlainObject(b)) return false;
+  return (
+    a.alg === b.alg &&
+    a.N === b.N &&
+    a.r === b.r &&
+    a.p === b.p &&
+    a.saltB64 === b.saltB64
+  );
+}
 
 const utf8Enc = new TextEncoder();
 const utf8Dec = new TextDecoder("utf-8", { fatal: true });
@@ -457,6 +488,10 @@ function validateClusterRecord(record, { verifyCrypto = false } = {}) {
 
   const now = Date.now();
   const createdAt = Number.isSafeInteger(record.createdAt) && record.createdAt > 0 ? record.createdAt : now;
+  const originatedAt =
+    Number.isSafeInteger(record.originatedAt) && record.originatedAt > 0
+      ? record.originatedAt
+      : createdAt;
   const updatedAt = Number.isSafeInteger(record.updatedAt) && record.updatedAt > 0 ? record.updatedAt : now;
   const knownNodes = isPlainObject(record.knownNodes) ? cloneRecord(record.knownNodes) : {};
   const explicitKeyEpoch =
@@ -482,12 +517,19 @@ function validateClusterRecord(record, { verifyCrypto = false } = {}) {
       : 0;
   const persistedTagCodeState = sanitizePersistedTagCodeState(record.persistedTagCodeState);
   const verifiedRebaseCmds = sanitizeVerifiedRebaseCmds(record.verifiedRebaseCmds);
+  const boundProjectSlug = sanitizeBoundProjectSlug(record.boundProjectSlug, { strict: true });
+  const approvalMode =
+    record.approvalMode === "approval" || record.approvalMode === "open"
+      ? record.approvalMode
+      : null;
 
   return {
     clusterId,
     name: sanitizeClusterName(record.name, clusterId),
     isController: Boolean(rootKeypair && isController),
     rootKeypair,
+    boundProjectSlug: rootKeypair ? boundProjectSlug : null,
+    approvalMode: rootKeypair ? approvalMode : null,
     viewerKey: canRoleHaveViewerKey(certRole) ? viewerKey : null,
     viewerKeyEpoch,
     viewerKeyPolicy: cloneRecord(viewerKeyPolicy),
@@ -500,6 +542,7 @@ function validateClusterRecord(record, { verifyCrypto = false } = {}) {
     verifiedRebaseCmds,
     knownNodes,
     createdAt,
+    originatedAt,
     updatedAt,
   };
 }
@@ -596,6 +639,10 @@ function pickMonotonicViewerKey(existing, incoming) {
 function mergeNodeRecordMonotonic(existing, incoming) {
   if (!existing) return cloneRecord(incoming);
   const merged = cloneRecord(incoming);
+  const existingIsNewer = (existing.updatedAt || 0) > (incoming.updatedAt || 0);
+  if (existingIsNewer && existing.name) {
+    merged.name = existing.name;
+  }
   const role = merged.nodeCert?.payload?.role || existing.nodeCert?.payload?.role || "web";
 
   merged.revocationList = pickMonotonicRevocation(existing.revocationList, incoming.revocationList);
@@ -646,8 +693,14 @@ function mergeNodeRecordMonotonic(existing, incoming) {
     ...(isPlainObject(existing.knownNodes) ? cloneRecord(existing.knownNodes) : {}),
     ...(isPlainObject(incoming.knownNodes) ? cloneRecord(incoming.knownNodes) : {}),
   };
-  merged.createdAt = Math.min(existing.createdAt || merged.createdAt, merged.createdAt);
-  merged.updatedAt = Math.max(Date.now(), existing.updatedAt || 0, incoming.updatedAt || 0);
+  const exCreated = existing.createdAt || 0;
+  const inCreated = merged.createdAt || 0;
+  merged.createdAt = exCreated && inCreated ? Math.min(exCreated, inCreated) : (exCreated || inCreated || 0);
+  merged.originatedAt = Math.max(
+    existing.originatedAt || existing.createdAt || 0,
+    incoming.originatedAt || incoming.createdAt || 0
+  );
+  merged.updatedAt = Math.max(existing.updatedAt || 0, incoming.updatedAt || 0);
   // Node records never store rootKeypair directly (roots live in rootsByClusterId)
   merged.rootKeypair = null;
   return merged;
@@ -663,10 +716,56 @@ function mergeRootRecordMonotonic(existingRoot, incoming) {
   if (!finalRootKp) return existingRoot ? cloneRecord(existingRoot) : null;
 
   const vk = pickMonotonicViewerKey(existingRoot, incoming);
+  const existingUpdated = existingRoot?.updatedAt || 0;
+  const incomingUpdated = incoming.updatedAt || 0;
+  const existingIsNewer = existingUpdated > incomingUpdated;
+  const incomingSlug = sanitizeBoundProjectSlug(incoming.boundProjectSlug);
+  const existingSlug = sanitizeBoundProjectSlug(existingRoot?.boundProjectSlug);
+  const incomingHasBoundProp = Object.prototype.hasOwnProperty.call(incoming, "boundProjectSlug");
+  const incomingIsRootAuthoritative =
+    Boolean(incomingRootKp) && (incomingHasBoundProp || incoming._clearBoundProjectSlug === true);
+  let boundProjectSlug;
+  if (!incomingIsRootAuthoritative) {
+    boundProjectSlug = existingSlug;
+  } else if (existingIsNewer) {
+    boundProjectSlug = existingSlug;
+  } else if (incomingUpdated > existingUpdated) {
+    boundProjectSlug = incoming._clearBoundProjectSlug === true ? null : incomingSlug;
+  } else {
+    boundProjectSlug = incoming._clearBoundProjectSlug === true
+      ? null
+      : incomingSlug ?? existingSlug;
+  }
+
+  const incomingApproval =
+    incoming.approvalMode === "approval" || incoming.approvalMode === "open"
+      ? incoming.approvalMode
+      : null;
+  const existingApproval =
+    existingRoot?.approvalMode === "approval" || existingRoot?.approvalMode === "open"
+      ? existingRoot.approvalMode
+      : null;
+  const approvalMode = !incomingRootKp
+    ? existingApproval
+    : existingIsNewer
+      ? (existingApproval || incomingApproval)
+      : (incomingApproval || existingApproval);
+
+  const exCreated = existingRoot?.createdAt || 0;
+  const inCreated = incoming.createdAt || 0;
+  const createdAt = exCreated && inCreated ? Math.min(exCreated, inCreated) : (exCreated || inCreated || 0);
+  const exOrig = existingRoot?.originatedAt || existingRoot?.createdAt || 0;
+  const inOrig = incoming.originatedAt || incoming.createdAt || 0;
+  const originatedAt = incomingRootKp || !existingRoot ? Math.max(exOrig, inOrig) : exOrig;
+
   return {
     clusterId: incoming.clusterId,
-    name: incoming.name || existingRoot?.name || `Cluster ${incoming.clusterId.slice(0, 8)}`,
+    name: existingIsNewer
+      ? (existingRoot?.name || incoming.name || `Cluster ${incoming.clusterId.slice(0, 8)}`)
+      : (incoming.name || existingRoot?.name || `Cluster ${incoming.clusterId.slice(0, 8)}`),
     rootKeypair: finalRootKp,
+    boundProjectSlug,
+    approvalMode,
     viewerKey: vk.viewerKey,
     viewerKeyEpoch: vk.viewerKeyEpoch,
     viewerKeyPolicy: vk.viewerKeyPolicy,
@@ -692,8 +791,9 @@ function mergeRootRecordMonotonic(existingRoot, incoming) {
       ...(isPlainObject(existingRoot?.knownNodes) ? cloneRecord(existingRoot.knownNodes) : {}),
       ...(isPlainObject(incoming.knownNodes) ? cloneRecord(incoming.knownNodes) : {}),
     },
-    createdAt: Math.min(existingRoot?.createdAt || incoming.createdAt || Date.now(), incoming.createdAt || Date.now()),
-    updatedAt: Math.max(Date.now(), existingRoot?.updatedAt || 0, incoming.updatedAt || 0),
+    createdAt,
+    originatedAt,
+    updatedAt: Math.max(existingUpdated, incomingUpdated),
   };
 }
 
@@ -913,6 +1013,16 @@ function createEncryptedIdbBlobDriver(idbFactory, dbName) {
 
   return {
     async readPrimaryBlob() {
+      if (!dbPromise && typeof idbFactory.databases === "function") {
+        try {
+          const dbs = await idbFactory.databases();
+          if (Array.isArray(dbs) && !dbs.some((d) => d && d.name === dbName)) {
+            return null;
+          }
+        } catch {
+          // Fall through to openDb when databases() is unavailable or blocked
+        }
+      }
       const row = await runTxWithRetry("readonly", (s) => s.get(BLOB_PRIMARY_KEY));
       return row?.blob ? cloneRecord(row.blob) : null;
     },
@@ -960,7 +1070,10 @@ export function createClusterStore({
   indexedDBImpl = null,
   blobDriver = null,
   tabPinStorage = null,
+  locksImpl = null,
+  now = null,
 } = {}) {
+  const currentTimeMs = () => (typeof now === "function" ? now() : Date.now());
   const idb = memoryOnly ? null : indexedDBImpl || globalThis.indexedDB || null;
   const encryptedBlobDriver =
     blobDriver ||
@@ -980,6 +1093,7 @@ export function createClusterStore({
   const nodesByKey = new Map(); // `${clusterId}:${nodeId}` -> NodeRecord
   const pendingCsrs = new Map(); // nodeId -> PendingCsrEntry
   const tabNodePins = new Map(); // clusterId -> public nodeId owned by this tab
+  const ephemeralClusterIds = new Set(); // Closure-only set of RAM-only temporary cluster IDs
   let activeClusterId = null;
 
   // Encrypted persistence state (opt-in via unlockEncryptedVault)
@@ -987,7 +1101,9 @@ export function createClusterStore({
   let vaultDek = null; // Uint8Array(32) held strictly in RAM closure while unlocked
   let vaultKdfMeta = null;
   let vaultLocked = false;
+  let vaultChangedInAnotherTab = false;
   let knownHasEncryptedBlob = false;
+  let vaultProbeState = "unknown"; // "unknown" | "known"
   let lastPersistenceError = null;
 
   // Serialized atomic mutation queue
@@ -1032,11 +1148,127 @@ export function createClusterStore({
     }
   }
 
-  const deletedClusterIds = new Set();
-  const deletedNodeKeys = new Set();
+  const deletedClusterTombstones = new Map(); // clusterId -> timestamp ms
+  const deletedNodeTombstones = new Map(); // `${clusterId}:${nodeId}` -> timestamp ms
+
+  function pruneAndSerializeTombstones(nowMs = currentTimeMs()) {
+    const cutoff = nowMs - TOMBSTONE_TTL_MS;
+    const entries = [];
+    for (const [cid, at] of deletedClusterTombstones.entries()) {
+      if (CLUSTER_ID_RE.test(cid) && Number.isSafeInteger(at) && at > 0 && at >= cutoff) {
+        entries.push({ clusterId: cid, at });
+      }
+    }
+    for (const [nodeKey, at] of deletedNodeTombstones.entries()) {
+      const sep = nodeKey.indexOf(":");
+      if (sep <= 0) continue;
+      const cid = nodeKey.slice(0, sep);
+      const nid = nodeKey.slice(sep + 1);
+      if (
+        CLUSTER_ID_RE.test(cid) &&
+        NODE_ID_RE.test(nid) &&
+        Number.isSafeInteger(at) &&
+        at > 0 &&
+        at >= cutoff
+      ) {
+        entries.push({ clusterId: cid, nodeKey, at });
+      }
+    }
+    entries.sort((a, b) => b.at - a.at);
+    const bounded = entries.slice(0, MAX_PERSISTED_TOMBSTONES);
+    deletedClusterTombstones.clear();
+    deletedNodeTombstones.clear();
+    for (const item of bounded) {
+      if (item.nodeKey) {
+        deletedNodeTombstones.set(item.nodeKey, item.at);
+      } else {
+        deletedClusterTombstones.set(item.clusterId, item.at);
+      }
+    }
+    return bounded;
+  }
+
+  function recordOriginatedAt(rec) {
+    if (!rec || typeof rec !== "object") return 0;
+    if (Number.isSafeInteger(rec.originatedAt) && rec.originatedAt > 0) return rec.originatedAt;
+    if (Number.isSafeInteger(rec.createdAt) && rec.createdAt > 0) return rec.createdAt;
+    return 0;
+  }
+
+  function recordMaxTimestamp(rec) {
+    if (!rec || typeof rec !== "object") return 0;
+    return Math.max(
+      Number.isSafeInteger(rec.updatedAt) && rec.updatedAt > 0 ? rec.updatedAt : 0,
+      Number.isSafeInteger(rec.originatedAt) && rec.originatedAt > 0 ? rec.originatedAt : 0,
+      Number.isSafeInteger(rec.createdAt) && rec.createdAt > 0 ? rec.createdAt : 0
+    );
+  }
+
+  function clearNonEphemeralRamState() {
+    for (const cid of Array.from(rootsByClusterId.keys())) {
+      if (!ephemeralClusterIds.has(cid)) {
+        rootsByClusterId.delete(cid);
+      }
+    }
+    for (const [k, nodeRec] of Array.from(nodesByKey.entries())) {
+      if (!ephemeralClusterIds.has(nodeRec.clusterId)) {
+        nodesByKey.delete(k);
+      }
+    }
+    pendingCsrs.clear();
+    deletedClusterTombstones.clear();
+    deletedNodeTombstones.clear();
+    if (activeClusterId && !ephemeralClusterIds.has(activeClusterId)) {
+      activeClusterId = null;
+    }
+  }
+
+  function applyRemoteTombstones(deletedList, nowMs = currentTimeMs()) {
+    if (!Array.isArray(deletedList) || deletedList.length === 0) return;
+    const cutoff = nowMs - TOMBSTONE_TTL_MS;
+    for (const item of deletedList) {
+      if (!isPlainObject(item)) continue;
+      const cid = item.clusterId;
+      const at = item.at;
+      if (typeof cid !== "string" || !CLUSTER_ID_RE.test(cid)) continue;
+      if (!Number.isSafeInteger(at) || at <= 0 || at < cutoff) continue;
+      if (typeof item.nodeKey === "string") {
+        const sep = item.nodeKey.indexOf(":");
+        if (sep <= 0) continue;
+        const keyCid = item.nodeKey.slice(0, sep);
+        const keyNid = item.nodeKey.slice(sep + 1);
+        if (keyCid !== cid || !NODE_ID_RE.test(keyNid)) continue;
+        const prevAt = deletedNodeTombstones.get(item.nodeKey) || 0;
+        if (at > prevAt) deletedNodeTombstones.set(item.nodeKey, at);
+        const existingNode = nodesByKey.get(item.nodeKey);
+        if (existingNode && !ephemeralClusterIds.has(cid) && recordOriginatedAt(existingNode) <= at) {
+          nodesByKey.delete(item.nodeKey);
+        }
+      } else {
+        const prevAt = deletedClusterTombstones.get(cid) || 0;
+        if (at > prevAt) deletedClusterTombstones.set(cid, at);
+        if (!ephemeralClusterIds.has(cid)) {
+          const existingRoot = rootsByClusterId.get(cid);
+          if (existingRoot && recordOriginatedAt(existingRoot) <= at) {
+            rootsByClusterId.delete(cid);
+          }
+          for (const [k, n] of Array.from(nodesByKey.entries())) {
+            if (n.clusterId === cid && recordOriginatedAt(n) <= at) {
+              nodesByKey.delete(k);
+            }
+          }
+          if (activeClusterId === cid && !rootsByClusterId.has(cid)) {
+            const hasRemainingNode = Array.from(nodesByKey.values()).some((n) => n.clusterId === cid);
+            if (!hasRemainingNode) activeClusterId = null;
+          }
+        }
+      }
+    }
+    pruneAndSerializeTombstones(nowMs);
+  }
 
   function runWithCrossTabVaultLock(fn) {
-    const locksApi = typeof navigator !== "undefined" ? navigator.locks : null;
+    const locksApi = locksImpl || (typeof navigator !== "undefined" ? navigator.locks : null);
     if (locksApi && typeof locksApi.request === "function") {
       return locksApi.request(`phx_cluster_vault_write_${dbName}`, fn);
     }
@@ -1045,10 +1277,14 @@ export function createClusterStore({
 
   function mergeRemoteDecryptedVaultState(remoteData) {
     if (!isPlainObject(remoteData)) return;
+    const nowMs = currentTimeMs();
+    applyRemoteTombstones(remoteData.deleted, nowMs);
     if (Array.isArray(remoteData.roots)) {
       for (const r of remoteData.roots) {
         if (!isPlainObject(r) || typeof r.clusterId !== "string" || !CLUSTER_ID_RE.test(r.clusterId)) continue;
-        if (deletedClusterIds.has(r.clusterId)) continue;
+        if (ephemeralClusterIds.has(r.clusterId)) continue;
+        const tombAt = deletedClusterTombstones.get(r.clusterId) || 0;
+        if (tombAt > 0 && recordOriginatedAt(r) <= tombAt) continue;
         const curRoot = rootsByClusterId.get(r.clusterId) || null;
         const mergedRoot = mergeRootRecordMonotonic(curRoot, r);
         if (mergedRoot) rootsByClusterId.set(r.clusterId, mergedRoot);
@@ -1057,10 +1293,15 @@ export function createClusterStore({
     if (Array.isArray(remoteData.nodes)) {
       for (const n of remoteData.nodes) {
         if (!isPlainObject(n) || typeof n.clusterId !== "string" || !CLUSTER_ID_RE.test(n.clusterId)) continue;
+        if (ephemeralClusterIds.has(n.clusterId)) continue;
         const nid = n.nodeIdentity?.nodeId;
         if (typeof nid !== "string" || !NODE_ID_RE.test(nid)) continue;
         const k = compositeNodeKey(n.clusterId, nid);
-        if (deletedClusterIds.has(n.clusterId) || deletedNodeKeys.has(k)) continue;
+        const effTombAt = Math.max(
+          deletedClusterTombstones.get(n.clusterId) || 0,
+          deletedNodeTombstones.get(k) || 0
+        );
+        if (effTombAt > 0 && recordOriginatedAt(n) <= effTombAt) continue;
         const curNode = nodesByKey.get(k) || null;
         const mergedNode = mergeNodeRecordMonotonic(curNode, n);
         nodesByKey.set(k, mergedNode);
@@ -1077,36 +1318,149 @@ export function createClusterStore({
   }
 
   function serializeVaultState() {
+    const persistedRoots = [];
+    for (const r of rootsByClusterId.values()) {
+      if (!ephemeralClusterIds.has(r.clusterId)) {
+        persistedRoots.push(cloneRecord(r));
+      }
+    }
+    const persistedNodes = [];
+    for (const n of nodesByKey.values()) {
+      if (!ephemeralClusterIds.has(n.clusterId)) {
+        persistedNodes.push(cloneRecord(n));
+      }
+    }
+    const persistedActive =
+      activeClusterId && !ephemeralClusterIds.has(activeClusterId) ? activeClusterId : null;
     return {
       v: 2,
-      roots: Array.from(rootsByClusterId.values()).map(cloneRecord),
-      nodes: Array.from(nodesByKey.values()).map(cloneRecord),
+      roots: persistedRoots,
+      nodes: persistedNodes,
       pendingCsrs: Array.from(pendingCsrs.values()).map(cloneRecord),
-      activeClusterId,
+      deleted: pruneAndSerializeTombstones(),
+      activeClusterId: persistedActive,
     };
   }
 
-  async function persistIfEncryptedEnabled() {
+  function failClosedVaultChangedInAnotherTab() {
+    if (vaultDek) {
+      vaultDek.fill(0);
+      vaultDek = null;
+    }
+    vaultKdfMeta = null;
+    vaultLocked = true;
+    vaultChangedInAnotherTab = true;
+    knownHasEncryptedBlob = true;
+    vaultProbeState = "known";
+    const msg = "Vault changed in another tab. Re-unlock the vault to continue saving.";
+    lastPersistenceError = msg;
+    throw new Error(msg);
+  }
+
+  async function persistIfEncryptedEnabled({
+    pendingDelete = null,
+    overrideTombstoneClusterIds = null,
+  } = {}) {
     if (vaultMode !== "encrypted_idb" || !vaultDek || !vaultKdfMeta || vaultLocked) {
       return;
     }
     try {
       await runWithCrossTabVaultLock(async () => {
-        // Read-merge-write under cross-tab Web Lock so two tabs
-        // with the encrypted vault unlocked never drop each other's newly created roots/nodes.
+        // Read-merge-write under cross-tab Web Lock. Fail closed on salt/KDF mismatch or decrypt error.
         const existingBlob = await encryptedBlobDriver.readPrimaryBlob();
-        if (existingBlob && existingBlob.format === CLUSTER_VAULT_BLOB_FORMAT) {
+        if (existingBlob) {
+          if (
+            existingBlob.format !== CLUSTER_VAULT_BLOB_FORMAT ||
+            !kdfMetaMatches(existingBlob.kdf, vaultKdfMeta)
+          ) {
+            failClosedVaultChangedInAnotherTab();
+          }
+          let remoteData;
           try {
-            const remoteData = decryptVaultBlobWithKey(existingBlob, vaultDek);
-            mergeRemoteDecryptedVaultState(remoteData);
+            remoteData = decryptVaultBlobWithKey(existingBlob, vaultDek);
           } catch {
-            // Different passphrase/salt from an overwritten vault; proceed with local state
+            failClosedVaultChangedInAnotherTab();
+          }
+          if (pendingDelete && CLUSTER_ID_RE.test(pendingDelete.clusterId || "")) {
+            const delCid = pendingDelete.clusterId;
+            const delNodeKey = pendingDelete.nodeKey || null;
+            let maxSeenTs = pendingDelete.localMaxTs || 0;
+            if (delNodeKey) {
+              if (Array.isArray(remoteData?.nodes)) {
+                for (const n of remoteData.nodes) {
+                  if (n?.clusterId === delCid && compositeNodeKey(delCid, n?.nodeIdentity?.nodeId || "") === delNodeKey) {
+                    maxSeenTs = Math.max(maxSeenTs, recordMaxTimestamp(n));
+                  }
+                }
+              }
+              const prevAt = deletedNodeTombstones.get(delNodeKey) || 0;
+              const monotonicAt = Math.max(currentTimeMs(), prevAt, maxSeenTs + 1);
+              deletedNodeTombstones.set(delNodeKey, monotonicAt);
+            } else {
+              if (Array.isArray(remoteData?.roots)) {
+                for (const r of remoteData.roots) {
+                  if (r?.clusterId === delCid) {
+                    maxSeenTs = Math.max(maxSeenTs, recordMaxTimestamp(r));
+                  }
+                }
+              }
+              if (Array.isArray(remoteData?.nodes)) {
+                for (const n of remoteData.nodes) {
+                  if (n?.clusterId === delCid) {
+                    maxSeenTs = Math.max(maxSeenTs, recordMaxTimestamp(n));
+                  }
+                }
+              }
+              const prevAt = deletedClusterTombstones.get(delCid) || 0;
+              const monotonicAt = Math.max(currentTimeMs(), prevAt, maxSeenTs + 1);
+              deletedClusterTombstones.set(delCid, monotonicAt);
+            }
+          }
+          if (overrideTombstoneClusterIds && overrideTombstoneClusterIds.size > 0 && Array.isArray(remoteData?.deleted)) {
+            for (const cid of overrideTombstoneClusterIds) {
+              let maxRemoteTomb = 0;
+              for (const item of remoteData.deleted) {
+                if (item?.clusterId === cid && Number.isSafeInteger(item.at) && item.at > maxRemoteTomb) {
+                  maxRemoteTomb = item.at;
+                }
+              }
+              if (maxRemoteTomb > 0) {
+                const nextTs = Math.max(currentTimeMs(), maxRemoteTomb + 1);
+                const curRoot = rootsByClusterId.get(cid);
+                if (curRoot) {
+                  rootsByClusterId.set(cid, {
+                    ...curRoot,
+                    originatedAt: Math.max(recordOriginatedAt(curRoot), nextTs),
+                    updatedAt: Math.max(curRoot.updatedAt || 0, nextTs),
+                  });
+                }
+                for (const [k, n] of Array.from(nodesByKey.entries())) {
+                  if (n.clusterId === cid) {
+                    nodesByKey.set(k, {
+                      ...n,
+                      originatedAt: Math.max(recordOriginatedAt(n), nextTs),
+                      updatedAt: Math.max(n.updatedAt || 0, nextTs),
+                    });
+                  }
+                }
+              }
+            }
+          }
+          mergeRemoteDecryptedVaultState(remoteData);
+          if (overrideTombstoneClusterIds && overrideTombstoneClusterIds.size > 0) {
+            for (const cid of overrideTombstoneClusterIds) {
+              deletedClusterTombstones.delete(cid);
+              for (const k of Array.from(deletedNodeTombstones.keys())) {
+                if (k.startsWith(`${cid}:`)) deletedNodeTombstones.delete(k);
+              }
+            }
           }
         }
         const blob = encryptVaultBlobWithKey(serializeVaultState(), vaultDek, vaultKdfMeta);
         await encryptedBlobDriver.writePrimaryBlob(blob);
       });
       knownHasEncryptedBlob = true;
+      vaultProbeState = "known";
       lastPersistenceError = null;
     } catch (err) {
       lastPersistenceError = err?.message || "Failed to persist encrypted cluster vault";
@@ -1152,6 +1506,11 @@ export function createClusterStore({
       name: nodeRec.name || rootRec?.name || `Cluster ${clusterId.slice(0, 8)}`,
       isController: hasControllerAccess,
       rootKeypair: hasControllerAccess ? rootRec.rootKeypair : null,
+      boundProjectSlug: sanitizeBoundProjectSlug(rootRec?.boundProjectSlug),
+      approvalMode:
+        rootRec?.approvalMode === "approval" || rootRec?.approvalMode === "open"
+          ? rootRec.approvalMode
+          : null,
       viewerKey: vk.viewerKey,
       viewerKeyEpoch: vk.viewerKeyEpoch,
       viewerKeyPolicy: vk.viewerKeyPolicy,
@@ -1178,16 +1537,31 @@ export function createClusterStore({
         ...(nodeRec.knownNodes || {}),
       },
       createdAt: Math.min(rootRec?.createdAt || nodeRec.createdAt, nodeRec.createdAt),
+      originatedAt: Math.max(recordOriginatedAt(rootRec), recordOriginatedAt(nodeRec)),
       updatedAt: Math.max(rootRec?.updatedAt || 0, nodeRec.updatedAt || 0),
     });
   }
 
-  function upsertValidatedRecordInMemory(validated, { pinTab = true } = {}) {
+  function upsertValidatedRecordInMemory(
+    validated,
+    { pinTab = true, allowTombstoneOverride = false } = {}
+  ) {
     const cid = validated.clusterId;
     const nid = validated.nodeIdentity.nodeId;
     const key = compositeNodeKey(cid, nid);
-    deletedClusterIds.delete(cid);
-    deletedNodeKeys.delete(key);
+    const incomingOrigAt = recordOriginatedAt(validated);
+    const clusterTombAt = deletedClusterTombstones.get(cid) || 0;
+    const nodeTombAt = deletedNodeTombstones.get(key) || 0;
+    const effectiveTombAt = Math.max(clusterTombAt, nodeTombAt);
+    if (!allowTombstoneOverride && effectiveTombAt > 0 && incomingOrigAt <= effectiveTombAt) {
+      return null;
+    }
+    if (allowTombstoneOverride || incomingOrigAt > clusterTombAt) {
+      deletedClusterTombstones.delete(cid);
+    }
+    if (allowTombstoneOverride || incomingOrigAt > nodeTombAt) {
+      deletedNodeTombstones.delete(key);
+    }
 
     // Update Cluster Root store ONLY if controller/rootKeypair present OR root already exists
     const existingRoot = rootsByClusterId.get(cid) || null;
@@ -1209,6 +1583,60 @@ export function createClusterStore({
     return assembleClusterView(cid, nid);
   }
 
+  function hydrateDecryptedVaultData(data) {
+    const nowMs = currentTimeMs();
+    applyRemoteTombstones(data?.deleted, nowMs);
+
+    // Monotonically hydrate roots, nodes, and pending CSRs from decrypted vault
+    if (Array.isArray(data?.roots)) {
+      for (const rawRoot of data.roots) {
+        if (!isPlainObject(rawRoot) || !CLUSTER_ID_RE.test(rawRoot.clusterId || "")) continue;
+        const tombAt = deletedClusterTombstones.get(rawRoot.clusterId) || 0;
+        if (tombAt > 0 && recordOriginatedAt(rawRoot) <= tombAt) continue;
+        const validRootKp = validateRootKeypair(rawRoot.rootKeypair, rawRoot.clusterId);
+        if (!validRootKp) continue;
+        const existingRoot = rootsByClusterId.get(rawRoot.clusterId) || null;
+        const mergedRoot = mergeRootRecordMonotonic(existingRoot, { ...rawRoot, rootKeypair: validRootKp });
+        if (mergedRoot) rootsByClusterId.set(rawRoot.clusterId, mergedRoot);
+      }
+    }
+    if (Array.isArray(data?.nodes)) {
+      for (const rawNode of data.nodes) {
+        if (!isPlainObject(rawNode) || !CLUSTER_ID_RE.test(rawNode.clusterId || "")) continue;
+        const rootForNode = rootsByClusterId.get(rawNode.clusterId) || null;
+        const validated = validateClusterRecord(
+          {
+            ...rawNode,
+            rootKeypair: rawNode.isController && rootForNode ? rootForNode.rootKeypair : null,
+            boundProjectSlug: rootForNode?.boundProjectSlug || null,
+            approvalMode: rootForNode?.approvalMode || null,
+          },
+          { verifyCrypto: false }
+        );
+        upsertValidatedRecordInMemory(validated, { pinTab: false });
+      }
+    }
+    if (Array.isArray(data?.pendingCsrs)) {
+      for (const rawCsr of data.pendingCsrs) {
+        if (isPlainObject(rawCsr) && isPlainObject(rawCsr.nodeIdentity)) {
+          const id = validateNodeIdentity(rawCsr.nodeIdentity);
+          if (!pendingCsrs.has(id.nodeId)) {
+            pendingCsrs.set(id.nodeId, cloneRecord({ ...rawCsr, nodeIdentity: id }));
+          }
+        }
+      }
+    }
+    if (
+      !activeClusterId &&
+      typeof data?.activeClusterId === "string" &&
+      CLUSTER_ID_RE.test(data.activeClusterId) &&
+      !ephemeralClusterIds.has(data.activeClusterId) &&
+      Array.from(nodesByKey.values()).some((n) => n.clusterId === data.activeClusterId)
+    ) {
+      activeClusterId = data.activeClusterId;
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Public Vault Security API (RAM-only default + Opt-in Encrypted IDB)
   // --------------------------------------------------------------------------
@@ -1217,8 +1645,10 @@ export function createClusterStore({
     try {
       const blob = await encryptedBlobDriver.readPrimaryBlob();
       knownHasEncryptedBlob = Boolean(blob && blob.format === CLUSTER_VAULT_BLOB_FORMAT);
+      vaultProbeState = "known";
       return knownHasEncryptedBlob;
     } catch {
+      vaultProbeState = "unknown";
       return knownHasEncryptedBlob;
     }
   }
@@ -1226,14 +1656,24 @@ export function createClusterStore({
   function getVaultStatus() {
     const clusterIds = new Set();
     for (const n of nodesByKey.values()) clusterIds.add(n.clusterId);
+    const needsUnlock = Boolean(
+      vaultLocked || (knownHasEncryptedBlob && vaultMode !== "encrypted_idb")
+    );
     return {
       mode: vaultMode,
       locked: vaultLocked,
+      needsUnlock,
+      vaultChangedInAnotherTab,
       hasEncryptedVault: knownHasEncryptedBlob,
+      vaultProbeState,
       clusterCount: clusterIds.size,
       nodeCount: nodesByKey.size,
       lastPersistenceError,
     };
+  }
+
+  function isEphemeralCluster(clusterId) {
+    return typeof clusterId === "string" && ephemeralClusterIds.has(clusterId);
   }
 
   async function unlockEncryptedVault(passphrase, { scryptParams = DEFAULT_VAULT_SCRYPT_PARAMS } = {}) {
@@ -1241,65 +1681,104 @@ export function createClusterStore({
       if (typeof passphrase !== "string" || passphrase.length < 4) {
         throw new Error("Vault passphrase must be at least 4 characters");
       }
-      const existingBlob = await encryptedBlobDriver.readPrimaryBlob();
-      if (existingBlob) {
-        const { data, dek, kdf } = decryptVaultBlob(existingBlob, passphrase);
-        if (vaultDek) vaultDek.fill(0);
-        vaultDek = dek;
-        vaultKdfMeta = kdf;
-        vaultMode = "encrypted_idb";
-        vaultLocked = false;
-        knownHasEncryptedBlob = true;
-
-        // Monotonically hydrate roots, nodes, and pending CSRs from decrypted vault
-        if (Array.isArray(data?.roots)) {
-          for (const rawRoot of data.roots) {
-            if (!isPlainObject(rawRoot) || !CLUSTER_ID_RE.test(rawRoot.clusterId || "")) continue;
-            const validRootKp = validateRootKeypair(rawRoot.rootKeypair, rawRoot.clusterId);
-            if (!validRootKp) continue;
-            const existingRoot = rootsByClusterId.get(rawRoot.clusterId) || null;
-            const mergedRoot = mergeRootRecordMonotonic(existingRoot, { ...rawRoot, rootKeypair: validRootKp });
-            if (mergedRoot) rootsByClusterId.set(rawRoot.clusterId, mergedRoot);
-          }
+      await runWithCrossTabVaultLock(async () => {
+        const existingBlob = await encryptedBlobDriver.readPrimaryBlob();
+        if (existingBlob && existingBlob.format === CLUSTER_VAULT_BLOB_FORMAT) {
+          knownHasEncryptedBlob = true;
+          vaultProbeState = "known";
         }
-        if (Array.isArray(data?.nodes)) {
-          for (const rawNode of data.nodes) {
-            if (!isPlainObject(rawNode) || !CLUSTER_ID_RE.test(rawNode.clusterId || "")) continue;
-            const rootForNode = rootsByClusterId.get(rawNode.clusterId) || null;
-            const validated = validateClusterRecord(
-              {
-                ...rawNode,
-                rootKeypair: rawNode.isController && rootForNode ? rootForNode.rootKeypair : null,
-              },
-              { verifyCrypto: false }
+        if (existingBlob) {
+          const { data, dek, kdf } = decryptVaultBlob(existingBlob, passphrase);
+          const wasChangedInAnotherTab = vaultChangedInAnotherTab;
+          if (vaultDek) vaultDek.fill(0);
+          vaultDek = dek;
+          vaultKdfMeta = kdf;
+          vaultMode = "encrypted_idb";
+          vaultLocked = false;
+          vaultChangedInAnotherTab = false;
+          knownHasEncryptedBlob = true;
+          vaultProbeState = "known";
+          if (wasChangedInAnotherTab) {
+            // Clear stale non-ephemeral RAM so old clusters cannot resurrect into a newly reset vault
+            clearNonEphemeralRamState();
+          }
+          hydrateDecryptedVaultData(data);
+          try {
+            const blob = encryptVaultBlobWithKey(serializeVaultState(), vaultDek, vaultKdfMeta);
+            await encryptedBlobDriver.writePrimaryBlob(blob);
+            lastPersistenceError = null;
+          } catch (err) {
+            lastPersistenceError = err?.message || "Failed to persist encrypted cluster vault";
+            throw err;
+          }
+        } else {
+          if (passphrase.length < MIN_NEW_VAULT_PASSPHRASE_LENGTH) {
+            throw new Error(
+              `New vault passphrase must be at least ${MIN_NEW_VAULT_PASSPHRASE_LENGTH} characters`
             );
-            upsertValidatedRecordInMemory(validated, { pinTab: false });
+          }
+          const salt = randomBytes(16);
+          const { key, kdf } = deriveVaultKey(passphrase, salt, scryptParams);
+          const wasChangedInAnotherTab = vaultChangedInAnotherTab;
+          if (vaultDek) vaultDek.fill(0);
+          vaultDek = key;
+          vaultKdfMeta = kdf;
+          vaultMode = "encrypted_idb";
+          vaultLocked = false;
+          vaultChangedInAnotherTab = false;
+          if (wasChangedInAnotherTab) {
+            clearNonEphemeralRamState();
+          }
+          try {
+            const blob = encryptVaultBlobWithKey(serializeVaultState(), vaultDek, vaultKdfMeta);
+            await encryptedBlobDriver.writePrimaryBlob(blob);
+            knownHasEncryptedBlob = true;
+            vaultProbeState = "known";
+            lastPersistenceError = null;
+          } catch (err) {
+            lastPersistenceError = err?.message || "Failed to persist encrypted cluster vault";
+            throw err;
           }
         }
-        if (Array.isArray(data?.pendingCsrs)) {
-          for (const rawCsr of data.pendingCsrs) {
-            if (isPlainObject(rawCsr) && isPlainObject(rawCsr.nodeIdentity)) {
-              const id = validateNodeIdentity(rawCsr.nodeIdentity);
-              if (!pendingCsrs.has(id.nodeId)) {
-                pendingCsrs.set(id.nodeId, cloneRecord({ ...rawCsr, nodeIdentity: id }));
-              }
-            }
-          }
-        }
-        if (!activeClusterId && typeof data?.activeClusterId === "string" && CLUSTER_ID_RE.test(data.activeClusterId)) {
-          activeClusterId = data.activeClusterId;
-        }
-        await persistIfEncryptedEnabled();
-      } else {
+      });
+      return getVaultStatus();
+    });
+  }
+
+  async function resetEncryptedVault(newPassphrase, { scryptParams = DEFAULT_VAULT_SCRYPT_PARAMS } = {}) {
+    return await enqueueMutation(async () => {
+      if (
+        typeof newPassphrase !== "string" ||
+        newPassphrase.length < MIN_NEW_VAULT_PASSPHRASE_LENGTH
+      ) {
+        throw new Error(
+          `New vault passphrase must be at least ${MIN_NEW_VAULT_PASSPHRASE_LENGTH} characters`
+        );
+      }
+      await runWithCrossTabVaultLock(async () => {
         const salt = randomBytes(16);
-        const { key, kdf } = deriveVaultKey(passphrase, salt, scryptParams);
+        const { key, kdf } = deriveVaultKey(newPassphrase, salt, scryptParams);
         if (vaultDek) vaultDek.fill(0);
         vaultDek = key;
         vaultKdfMeta = kdf;
         vaultMode = "encrypted_idb";
         vaultLocked = false;
-        await persistIfEncryptedEnabled();
-      }
+        vaultChangedInAnotherTab = false;
+
+        // Clear previously persisted non-ephemeral state while preserving live temporary clusters in RAM
+        clearNonEphemeralRamState();
+
+        try {
+          const blob = encryptVaultBlobWithKey(serializeVaultState(), vaultDek, vaultKdfMeta);
+          await encryptedBlobDriver.writePrimaryBlob(blob);
+          knownHasEncryptedBlob = true;
+          vaultProbeState = "known";
+          lastPersistenceError = null;
+        } catch (err) {
+          lastPersistenceError = err?.message || "Failed to replace encrypted cluster vault";
+          throw err;
+        }
+      });
       return getVaultStatus();
     });
   }
@@ -1314,7 +1793,11 @@ export function createClusterStore({
       rootsByClusterId.clear();
       nodesByKey.clear();
       pendingCsrs.clear();
+      ephemeralClusterIds.clear();
+      deletedClusterTombstones.clear();
+      deletedNodeTombstones.clear();
       activeClusterId = null;
+      vaultChangedInAnotherTab = false;
       const hasBlob = await hasEncryptedVault();
       vaultLocked = hasBlob;
       if (!hasBlob) {
@@ -1366,17 +1849,136 @@ export function createClusterStore({
     return assembleClusterView(clusterId, nodeId);
   }
 
-  async function saveCluster(record, { pinTab = true } = {}) {
+  async function saveCluster(record, { pinTab = true, ephemeral = false } = {}) {
     return await enqueueMutation(async () => {
       const validated = validateClusterRecord(record, { verifyCrypto: false });
-      validated.updatedAt = Date.now();
+      const cid = validated.clusterId;
+      const key = compositeNodeKey(cid, validated.nodeIdentity.nodeId);
+      const effTombAt = Math.max(
+        deletedClusterTombstones.get(cid) || 0,
+        deletedNodeTombstones.get(key) || 0
+      );
+      const nowMs = currentTimeMs();
+      const existingNode = nodesByKey.get(key) || null;
+      const existingRoot = rootsByClusterId.get(cid) || null;
+      const isFreshIdentity = !existingNode;
+      if (isFreshIdentity) {
+        const freshTs = Math.max(nowMs, effTombAt + 1);
+        validated.originatedAt = freshTs;
+        validated.updatedAt = freshTs;
+      } else {
+        validated.originatedAt = recordOriginatedAt(existingNode);
+        validated.updatedAt = Math.max(nowMs, (existingNode.updatedAt || 0) + 1);
+      }
+      if (ephemeral === true) {
+        ephemeralClusterIds.add(cid);
+      }
       const view = upsertValidatedRecordInMemory(validated, { pinTab });
-      await persistIfEncryptedEnabled();
-      return view;
+      if (!ephemeralClusterIds.has(cid)) {
+        const overrideIds =
+          !existingRoot && validated.rootKeypair ? new Set([cid]) : null;
+        await persistIfEncryptedEnabled({ overrideTombstoneClusterIds: overrideIds });
+      }
+      return assembleClusterView(cid, validated.nodeIdentity.nodeId) || view;
     });
   }
 
-  async function updateCluster(clusterId, mutatorFn, { nodeId = null } = {}) {
+  async function promoteClusterToPermanent(clusterId, nameOrOpts = {}, maybeOpts = {}) {
+    const opts =
+      typeof nameOrOpts === "string"
+        ? { ...(isPlainObject(maybeOpts) ? maybeOpts : {}), name: nameOrOpts }
+        : isPlainObject(nameOrOpts)
+          ? nameOrOpts
+          : {};
+    return await enqueueMutation(async () => {
+      if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
+        throw new Error("Invalid clusterId for promoteClusterToPermanent");
+      }
+      if (vaultProbeState === "unknown" && vaultMode !== "encrypted_idb") {
+        try {
+          const blob = await encryptedBlobDriver.readPrimaryBlob();
+          knownHasEncryptedBlob = Boolean(blob && blob.format === CLUSTER_VAULT_BLOB_FORMAT);
+          vaultProbeState = "known";
+        } catch {
+          throw new Error("Unable to verify browser vault state before saving a permanent link");
+        }
+      }
+      if (vaultLocked || (knownHasEncryptedBlob && vaultMode !== "encrypted_idb")) {
+        throw new Error("Unlock the encrypted vault before promoting a temporary cluster");
+      }
+      const current = assembleClusterView(clusterId);
+      if (!current) {
+        throw new Error("Cluster not found in vault");
+      }
+      const hasBoundSlug = Object.prototype.hasOwnProperty.call(opts, "boundProjectSlug");
+      const nextBoundSlug = hasBoundSlug
+        ? sanitizeBoundProjectSlug(opts.boundProjectSlug, { strict: true })
+        : current.boundProjectSlug || null;
+      const nextName =
+        typeof opts.name === "string" && opts.name.trim()
+          ? sanitizeClusterName(opts.name, clusterId)
+          : current.name;
+      const effTombAt = deletedClusterTombstones.get(clusterId) || 0;
+      const nowMs = Math.max(currentTimeMs(), (current.updatedAt || 0) + 1, effTombAt + 1);
+
+      // Snapshot full RAM vault state before mutating so persist errors roll back atomically
+      const prevEphemeral = new Set(ephemeralClusterIds);
+      const prevRoots = new Map(
+        Array.from(rootsByClusterId.entries(), ([k, v]) => [k, cloneRecord(v)])
+      );
+      const prevNodes = new Map(
+        Array.from(nodesByKey.entries(), ([k, v]) => [k, cloneRecord(v)])
+      );
+      const prevClusterTombstones = new Map(deletedClusterTombstones);
+      const prevNodeTombstones = new Map(deletedNodeTombstones);
+      const prevActiveClusterId = activeClusterId;
+
+      ephemeralClusterIds.delete(clusterId);
+      deletedClusterTombstones.delete(clusterId);
+
+      const curRoot = rootsByClusterId.get(clusterId) || null;
+      if (curRoot) {
+        rootsByClusterId.set(clusterId, {
+          ...curRoot,
+          name: nextName,
+          boundProjectSlug: nextBoundSlug,
+          originatedAt: nowMs,
+          updatedAt: nowMs,
+        });
+      }
+      for (const [k, nodeRec] of Array.from(nodesByKey.entries())) {
+        if (nodeRec.clusterId === clusterId) {
+          deletedNodeTombstones.delete(k);
+          nodesByKey.set(k, {
+            ...nodeRec,
+            name: nextName,
+            originatedAt: nowMs,
+            updatedAt: nowMs,
+          });
+        }
+      }
+      activeClusterId = clusterId;
+      try {
+        await persistIfEncryptedEnabled({ overrideTombstoneClusterIds: new Set([clusterId]) });
+      } catch (err) {
+        ephemeralClusterIds.clear();
+        for (const id of prevEphemeral) ephemeralClusterIds.add(id);
+        rootsByClusterId.clear();
+        for (const [k, v] of prevRoots.entries()) rootsByClusterId.set(k, v);
+        nodesByKey.clear();
+        for (const [k, v] of prevNodes.entries()) nodesByKey.set(k, v);
+        deletedClusterTombstones.clear();
+        for (const [k, v] of prevClusterTombstones.entries()) deletedClusterTombstones.set(k, v);
+        deletedNodeTombstones.clear();
+        for (const [k, v] of prevNodeTombstones.entries()) deletedNodeTombstones.set(k, v);
+        activeClusterId = prevActiveClusterId;
+        throw err;
+      }
+      return assembleClusterView(clusterId);
+    });
+  }
+
+  async function updateCluster(clusterId, mutatorFn, { nodeId = null, pinTab = true } = {}) {
     if (typeof mutatorFn !== "function") {
       throw new TypeError("updateCluster requires a mutator function");
     }
@@ -1393,10 +1995,27 @@ export function createClusterStore({
         return current;
       }
       const validated = validateClusterRecord(next, { verifyCrypto: false });
-      validated.updatedAt = Date.now();
-      const view = upsertValidatedRecordInMemory(validated, { pinTab: true });
-      await persistIfEncryptedEnabled();
-      return view;
+      const key = compositeNodeKey(clusterId, validated.nodeIdentity.nodeId);
+      const existingNode = nodesByKey.get(key) || null;
+      const existingRoot = rootsByClusterId.get(clusterId) || null;
+      // Routine updates NEVER bump originatedAt so stale tabs cannot resurrect tombstoned clusters
+      validated.originatedAt = Math.max(
+        recordOriginatedAt(existingNode),
+        validated.rootKeypair ? recordOriginatedAt(existingRoot) : 0,
+        recordOriginatedAt(current)
+      );
+      validated.updatedAt = Math.max(currentTimeMs(), (current.updatedAt || 0) + 1);
+      if (
+        Object.prototype.hasOwnProperty.call(next, "boundProjectSlug") &&
+        next.boundProjectSlug === null
+      ) {
+        validated._clearBoundProjectSlug = true;
+      }
+      upsertValidatedRecordInMemory(validated, { pinTab });
+      if (!ephemeralClusterIds.has(clusterId)) {
+        await persistIfEncryptedEnabled();
+      }
+      return assembleClusterView(clusterId, validated.nodeIdentity.nodeId);
     });
   }
 
@@ -1405,26 +2024,49 @@ export function createClusterStore({
       if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
         return false;
       }
+      const wasEphemeral = ephemeralClusterIds.has(clusterId);
+      const nowMs = currentTimeMs();
+      let localMaxTs = 0;
+      let pendingDelete = null;
       if (nodeId && !deleteAllNodes) {
         const k = compositeNodeKey(clusterId, nodeId);
+        const existingNode = nodesByKey.get(k);
+        if (existingNode) localMaxTs = Math.max(localMaxTs, recordMaxTimestamp(existingNode));
         nodesByKey.delete(k);
-        deletedNodeKeys.add(k);
+        if (!wasEphemeral) {
+          const prevAt = deletedNodeTombstones.get(k) || 0;
+          deletedNodeTombstones.set(k, Math.max(nowMs, prevAt, localMaxTs + 1));
+          pendingDelete = { clusterId, nodeKey: k, localMaxTs };
+        }
         if (readTabNodePin(clusterId) === nodeId) {
           writeTabNodePin(clusterId, null);
         }
       } else {
+        const existingRoot = rootsByClusterId.get(clusterId);
+        if (existingRoot) localMaxTs = Math.max(localMaxTs, recordMaxTimestamp(existingRoot));
         for (const [k, v] of Array.from(nodesByKey.entries())) {
-          if (v.clusterId === clusterId) nodesByKey.delete(k);
+          if (v.clusterId === clusterId) {
+            localMaxTs = Math.max(localMaxTs, recordMaxTimestamp(v));
+            nodesByKey.delete(k);
+          }
         }
         rootsByClusterId.delete(clusterId);
-        deletedClusterIds.add(clusterId);
+        ephemeralClusterIds.delete(clusterId);
+        if (!wasEphemeral) {
+          const prevAt = deletedClusterTombstones.get(clusterId) || 0;
+          deletedClusterTombstones.set(clusterId, Math.max(nowMs, prevAt, localMaxTs + 1));
+          pendingDelete = { clusterId, nodeKey: null, localMaxTs };
+        }
         writeTabNodePin(clusterId, null);
       }
       if (activeClusterId === clusterId) {
         const remaining = await listClusters();
-        activeClusterId = remaining.length > 0 ? remaining[0].clusterId : null;
+        const nextPermanent = remaining.find((c) => !ephemeralClusterIds.has(c.clusterId));
+        activeClusterId = nextPermanent ? nextPermanent.clusterId : null;
       }
-      await persistIfEncryptedEnabled();
+      if (!wasEphemeral) {
+        await persistIfEncryptedEnabled({ pendingDelete });
+      }
       return true;
     });
   }
@@ -1444,6 +2086,9 @@ export function createClusterStore({
       }
       if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
         throw new Error("Invalid active clusterId");
+      }
+      if (ephemeralClusterIds.has(clusterId)) {
+        return activeClusterId;
       }
       activeClusterId = clusterId;
       await persistIfEncryptedEnabled();
@@ -1504,6 +2149,7 @@ export function createClusterStore({
     if (clusterIdOrAll === null || clusterIdOrAll === undefined || clusterIdOrAll === "all" || clusterIdOrAll === "") {
       records = [];
       for (const nodeRec of nodesByKey.values()) {
+        if (ephemeralClusterIds.has(nodeRec.clusterId)) continue;
         const view = assembleClusterView(nodeRec.clusterId, nodeRec.nodeIdentity.nodeId);
         if (view) records.push(view);
       }
@@ -1511,6 +2157,9 @@ export function createClusterStore({
         throw new Error("No clusters stored in vault to export");
       }
     } else {
+      if (ephemeralClusterIds.has(clusterIdOrAll)) {
+        throw new Error("Temporary clusters cannot be exported until saved as permanent");
+      }
       const rec = await getCluster(clusterIdOrAll);
       if (!rec) {
         throw new Error("Cluster not found in vault");
@@ -1520,14 +2169,34 @@ export function createClusterStore({
 
     const payload = {
       schema: CLUSTER_VAULT_BACKUP_SCHEMA,
-      exportedAt: Date.now(),
+      exportedAt: currentTimeMs(),
       clusters: records,
     };
     return encryptClusterBackup(payload, passphrase, opts);
   }
 
-  async function importClusterBackup(blobText, passphrase) {
+  async function importClusterBackup(
+    blobText,
+    passphrase,
+    { pinTab = false, requireEncryptedVault = false, mintFreshNodeId = true } = {}
+  ) {
     return await enqueueMutation(async () => {
+      if (vaultProbeState === "unknown" && vaultMode !== "encrypted_idb") {
+        try {
+          const blob = await encryptedBlobDriver.readPrimaryBlob();
+          knownHasEncryptedBlob = Boolean(blob && blob.format === CLUSTER_VAULT_BLOB_FORMAT);
+          vaultProbeState = "known";
+        } catch {
+          throw new Error("Unable to verify browser vault state before importing a backup");
+        }
+      }
+      if (vaultLocked || (knownHasEncryptedBlob && vaultMode !== "encrypted_idb")) {
+        throw new Error("Unlock the encrypted vault before importing a backup");
+      }
+      if (requireEncryptedVault && vaultMode !== "encrypted_idb") {
+        throw new Error("Create or unlock an encrypted vault before importing a backup");
+      }
+
       const decrypted = decryptClusterBackup(blobText, passphrase);
       let rawList;
       if (
@@ -1549,22 +2218,110 @@ export function createClusterStore({
       // Validate all records cryptographically before mutating state (atomic fail-closed)
       const validatedList = rawList.map((raw) => validateClusterRecord(raw, { verifyCrypto: true }));
 
+      const existingLocalClusterIds = new Set();
+      for (const cid of rootsByClusterId.keys()) existingLocalClusterIds.add(cid);
+      for (const n of nodesByKey.values()) existingLocalClusterIds.add(n.clusterId);
+
       const importedIds = [];
+      const mintedNodeIds = {};
+      const nowMs = currentTimeMs();
+
       for (const incoming of validatedList) {
-        upsertValidatedRecordInMemory(incoming, { pinTab: true });
-        if (!importedIds.includes(incoming.clusterId)) {
-          importedIds.push(incoming.clusterId);
+        let recordToStore = incoming;
+        if (
+          mintFreshNodeId &&
+          incoming.isController &&
+          incoming.rootKeypair &&
+          !existingLocalClusterIds.has(incoming.clusterId)
+        ) {
+          const freshId = generateNodeIdentity(nowMs);
+          const rootPubBytes = base64UrlToBytes(incoming.rootKeypair.rootPubKeyB64);
+          const rootSecBytes = base64UrlToBytes(incoming.rootKeypair.rootSecretKeyB64);
+          const origPayload = incoming.nodeCert?.payload || {};
+          const freshCert = signNodeCertificate(rootSecBytes, rootPubBytes, {
+            clusterId: incoming.clusterId,
+            nodePubKeyBytes: base64UrlToBytes(freshId.nodePubKeyB64),
+            label: origPayload.label || "node-1",
+            role: "control",
+            variant: origPayload.variant || "blue",
+            meshIp: origPayload.meshIp || "10.42.0.1",
+            allowedPorts: Array.isArray(origPayload.allowedPorts) ? origPayload.allowedPorts : [4000, 5432],
+            issuedAt: nowMs,
+            notBefore: nowMs - IMPORTED_CERT_NOT_BEFORE_BACKDATE_MS,
+            expiresAt: nowMs + IMPORTED_CONTROL_CERT_TTL_MS,
+            revocationEpoch: Math.max(
+              Number.isSafeInteger(incoming.revocationList?.payload?.epoch)
+                ? incoming.revocationList.payload.epoch
+                : 1,
+              Number.isSafeInteger(origPayload.revocationEpoch) ? origPayload.revocationEpoch : 1
+            ),
+          });
+          const origNodeId = incoming.nodeIdentity?.nodeId || null;
+          const nextKnown = { ...(incoming.knownNodes || {}) };
+          if (
+            origNodeId &&
+            Object.prototype.hasOwnProperty.call(nextKnown, origNodeId) &&
+            Object.keys(nextKnown).length <= 1
+          ) {
+            delete nextKnown[origNodeId];
+          }
+          nextKnown[freshId.nodeId] = {
+            nodeId: freshId.nodeId,
+            label: freshCert.payload.label,
+            role: "control",
+            variant: freshCert.payload.variant,
+            expiresAt: freshCert.payload.expiresAt,
+          };
+          recordToStore = {
+            ...incoming,
+            nodeIdentity: {
+              nodeId: freshId.nodeId,
+              nodePubKeyB64: freshId.nodePubKeyB64,
+              nodeSecretKeyB64: freshId.nodeSecretKeyB64,
+            },
+            nodeCert: freshCert,
+            knownNodes: nextKnown,
+            originatedAt: nowMs,
+            updatedAt: Math.max(incoming.updatedAt || 0, nowMs),
+          };
+          mintedNodeIds[incoming.clusterId] = freshId.nodeId;
+          existingLocalClusterIds.add(incoming.clusterId);
+        }
+
+        const cid = recordToStore.clusterId;
+        const key = compositeNodeKey(cid, recordToStore.nodeIdentity.nodeId);
+        const effTombAt = Math.max(
+          deletedClusterTombstones.get(cid) || 0,
+          deletedNodeTombstones.get(key) || 0
+        );
+        const importTs = Math.max(nowMs, effTombAt + 1);
+        recordToStore = {
+          ...recordToStore,
+          originatedAt: Math.max(recordOriginatedAt(recordToStore), importTs),
+          updatedAt: Math.max(recordToStore.updatedAt || 0, importTs),
+        };
+        ephemeralClusterIds.delete(cid);
+        upsertValidatedRecordInMemory(recordToStore, {
+          pinTab: Boolean(pinTab),
+          allowTombstoneOverride: true,
+        });
+        if (!importedIds.includes(cid)) {
+          importedIds.push(cid);
         }
       }
 
       if (!activeClusterId && importedIds.length > 0) {
         activeClusterId = importedIds[0];
       }
-      await persistIfEncryptedEnabled();
+      await persistIfEncryptedEnabled({
+        overrideTombstoneClusterIds: importedIds.length > 0 ? new Set(importedIds) : null,
+      });
 
       return {
         imported: importedIds,
         count: importedIds.length,
+        persisted: vaultMode === "encrypted_idb",
+        mintedNodeIds,
       };
     });
   }
@@ -1576,8 +2333,11 @@ export function createClusterStore({
     getVaultStatus,
     hasEncryptedVault,
     unlockEncryptedVault,
+    resetEncryptedVault,
     lockEncryptedVault,
     clearRamSecrets: lockEncryptedVault,
+    isEphemeralCluster,
+    promoteClusterToPermanent,
     listClusters,
     listClusterNodes,
     getClusterRoot,
@@ -1640,14 +2400,26 @@ export function exportClusterBackup(clusterIdOrAll, passphrase, opts) {
   return getDefaultClusterStore().exportClusterBackup(clusterIdOrAll, passphrase, opts);
 }
 
-export function importClusterBackup(blobText, passphrase) {
-  return getDefaultClusterStore().importClusterBackup(blobText, passphrase);
+export function importClusterBackup(blobText, passphrase, opts) {
+  return getDefaultClusterStore().importClusterBackup(blobText, passphrase, opts);
 }
 
 export function unlockEncryptedVault(passphrase, opts) {
   return getDefaultClusterStore().unlockEncryptedVault(passphrase, opts);
 }
 
+export function resetEncryptedVault(newPassphrase, opts) {
+  return getDefaultClusterStore().resetEncryptedVault(newPassphrase, opts);
+}
+
 export function lockEncryptedVault() {
   return getDefaultClusterStore().lockEncryptedVault();
+}
+
+export function isEphemeralCluster(clusterId) {
+  return getDefaultClusterStore().isEphemeralCluster(clusterId);
+}
+
+export function promoteClusterToPermanent(clusterId, nameOrOpts, maybeOpts) {
+  return getDefaultClusterStore().promoteClusterToPermanent(clusterId, nameOrOpts, maybeOpts);
 }

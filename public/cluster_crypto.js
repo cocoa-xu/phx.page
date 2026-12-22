@@ -69,7 +69,7 @@ const MAX_ALLOWED_PORTS = 64;
 const MAX_REVOKED_NODE_IDS = 10_000;
 const MAX_NODE_SLOTS = 32;
 
-const DEFAULT_SCRYPT_PARAMS = Object.freeze({ N: 1 << 14, r: 8, p: 1 });
+const DEFAULT_SCRYPT_PARAMS = Object.freeze({ N: 1 << 15, r: 8, p: 1 });
 const MIN_SCRYPT_N = 1 << 10;
 const MAX_SCRYPT_N = 1 << 18;
 const MAX_U64 = (1n << 64n) - 1n;
@@ -2688,9 +2688,22 @@ function isPowerOfTwo(n) {
   return Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
 }
 
-export function encryptClusterBackup(obj, passphrase, { scryptParams = DEFAULT_SCRYPT_PARAMS } = {}) {
-  if (typeof passphrase !== "string" || passphrase.length < 4) {
-    throw new Error("Backup passphrase must be at least 4 characters");
+export function generateRecoveryKey() {
+  const raw = base32LowerEncode(randomBytes(16)).slice(0, 26);
+  return `${raw.slice(0, 5)}-${raw.slice(5, 10)}-${raw.slice(10, 15)}-${raw.slice(15, 20)}-${raw.slice(20, 26)}`;
+}
+
+export function encryptClusterBackup(
+  obj,
+  passphrase,
+  { scryptParams = DEFAULT_SCRYPT_PARAMS, minPassphraseLength = 10 } = {}
+) {
+  const minLen =
+    Number.isInteger(minPassphraseLength) && minPassphraseLength >= 4
+      ? minPassphraseLength
+      : 10;
+  if (typeof passphrase !== "string" || passphrase.length < minLen) {
+    throw new Error(`Backup passphrase must be at least ${minLen} characters`);
   }
   const N = scryptParams?.N ?? DEFAULT_SCRYPT_PARAMS.N;
   const r = scryptParams?.r ?? DEFAULT_SCRYPT_PARAMS.r;

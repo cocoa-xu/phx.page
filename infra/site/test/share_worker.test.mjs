@@ -13,8 +13,10 @@ import {
   sanitizeGuestTitle,
 } from "../../../public/share_viewer.js";
 import { sha512Hex } from "../../../public/cluster_crypto.js";
+import { createP2pHost } from "../../../public/p2p_host.js";
 import {
   MSG,
+  MAX_VIEWERS_PER_ROOM,
   computeAuthProof,
   decodeFrame,
   decodeJsonPayload,
@@ -841,16 +843,19 @@ test("share_viewer.js supports host-offline backoff recovery, approval-denied fa
     signalReconnectDelayMs: 15,
   });
 
-  const connPromise = client.connect();
+  const connPromise1 = client.connect().catch(() => {});
   await new Promise((r) => setTimeout(r, 10));
 
-  // Attempt 1 receives host-offline -> MUST trigger exponential backoff failover instead of dying immediately!
+  // Attempt 1 receives host-offline (no-nodes) while !everLive -> settles immediately to offline
   assert.equal(wsList.length, 1);
-  wsList[0].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "No healthy web nodes" }) });
-  assert.equal(client.getState().state, "reconnecting");
+  wsList[0].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "no-nodes" }) });
+  await connPromise1;
+  assert.equal(client.getState().state, "offline");
+  assert.equal(client.getState().reason, "no-nodes");
 
-  // Attempt 2 connects -> NODE_A sends approval-denied -> MUST fail over once to try NODE_B!
-  await new Promise((r) => setTimeout(r, 30));
+  // Reconnect fresh -> Attempt 1 joins NODE_A -> NODE_A sends approval-denied (capacity) -> fails over once to NODE_B
+  const connPromise = client.connect();
+  await new Promise((r) => setTimeout(r, 10));
   assert.equal(wsList.length, 2);
   wsList[1].onmessage({
     data: JSON.stringify({
@@ -863,11 +868,15 @@ test("share_viewer.js supports host-offline backoff recovery, approval-denied fa
     }),
   });
   wsList[1].onmessage({
-    data: JSON.stringify({ type: "signal", from: NODE_A, payload: { type: "approval-denied" } }),
+    data: JSON.stringify({
+      type: "signal",
+      from: NODE_A,
+      payload: { type: "approval-denied", reason: "capacity" },
+    }),
   });
   assert.equal(client.getState().state, "reconnecting");
 
-  // Attempt 3 connects to NODE_B and completes full DTLS-bound P2P auth -> becomes LIVE!
+  // Attempt 2 connects to NODE_B and completes full DTLS-bound P2P auth -> becomes LIVE!
   await new Promise((r) => setTimeout(r, 35));
   assert.equal(wsList.length, 3);
   wsList[2].onmessage({
@@ -2273,4 +2282,942 @@ test("share-worker.js serves RFC 9116 security.txt redirects, per-host robots.tx
     assert.ok(securityMd.includes(requiredText), `SECURITY.md missing ${requiredText}`);
   }
   assert.equal(/[—–·：]/.test(securityMd), false, "SECURITY.md must not contain banned punctuation");
+});
+
+test("Stage 1 MSG.BYE drain flush, activePeers, approval-denied reasons, node-signal-lost PING probe, and viewer lookup table", async () => {
+  assert.equal(MSG.BYE, 0x07, "MSG.BYE must be 0x07");
+
+  const CLUSTER_ID = "abcde23456fghij23456klmnop";
+  const VIEWER_KEY = "stage1-viewer-secret-key-0123456789";
+  const NODE_A = "aaaaaaaaaaaaaaaa";
+  const NODE_B = "bbbbbbbbbbbbbbbb";
+  const DTLS_FP =
+    "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
+  const FAKE_SDP = `v=0\r\na=fingerprint:sha-256 ${DTLS_FP}\r\n`;
+
+  // --- Part 1 (p2p_host.js activePeers, approval-denied reasons, kickPeer & stopWithBye drain flush) ---
+  class HostMockDc {
+    constructor(label) {
+      this.label = label;
+      this.readyState = "connecting";
+      this.bufferedAmount = 0;
+      this.bufferedAmountLowThreshold = 0;
+      this.sent = [];
+      this.closed = false;
+      this.listeners = new Map();
+    }
+    addEventListener(ev, fn) {
+      if (!this.listeners.has(ev)) this.listeners.set(ev, new Set());
+      this.listeners.get(ev).add(fn);
+    }
+    removeEventListener(ev, fn) {
+      this.listeners.get(ev)?.delete(fn);
+    }
+    emit(ev) {
+      for (const fn of Array.from(this.listeners.get(ev) || [])) fn();
+    }
+    send(bytes) {
+      this.sent.push(bytes);
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      this.readyState = "closed";
+      this.onclose?.();
+    }
+  }
+
+  const hostPcs = [];
+  class HostMockPc {
+    constructor() {
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.channels = new Map();
+      this.closed = false;
+      hostPcs.push(this);
+    }
+    createDataChannel(label) {
+      const dc = new HostMockDc(label);
+      this.channels.set(label, dc);
+      return dc;
+    }
+    async createOffer() {
+      return { type: "offer", sdp: FAKE_SDP };
+    }
+    async setLocalDescription(desc) {
+      this.localDescription = desc;
+    }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+    }
+    async addIceCandidate() {}
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const hostSignals = [];
+  const host = createP2pHost({
+    RTCPeerConnectionImpl: HostMockPc,
+    approvalWaitTimeoutMs: 40,
+  });
+
+  // startClusterNodeMode respects approvalMode and preserves it on non-destructive rebind
+  host.startClusterNodeMode({
+    clusterId: CLUSTER_ID,
+    secret: VIEWER_KEY,
+    approvalMode: "approval",
+    sendSignal: (peerId, payload) => hostSignals.push({ peerId, payload }),
+  });
+  assert.equal(host.getState().approvalMode, "approval");
+  host.startClusterNodeMode({
+    clusterId: CLUSTER_ID,
+    secret: VIEWER_KEY,
+    sendSignal: (peerId, payload) => hostSignals.push({ peerId, payload }),
+  });
+  assert.equal(host.getState().approvalMode, "approval", "Rebind without explicit approvalMode must preserve mode");
+
+  // Approval timeout tags reason "timeout"
+  host.handleClusterPeerJoined("p_timeout1");
+  assert.equal(host.getState().pendingPeers.length, 1);
+  await new Promise((r) => setTimeout(r, 65));
+  assert.equal(host.getState().pendingPeers.length, 0);
+  assert.deepEqual(hostSignals.at(-1), {
+    peerId: "p_timeout1",
+    payload: { type: "approval-denied", reason: "timeout" },
+  });
+
+  // Explicit deny tags reason "declined"
+  host.handleClusterPeerJoined("p_deny1");
+  assert.equal(host.denyPeer("p_deny1"), true);
+  assert.deepEqual(hostSignals.at(-1), {
+    peerId: "p_deny1",
+    payload: { type: "approval-denied", reason: "declined" },
+  });
+
+  // Authenticate peer p_live1 and verify activePeers tracking
+  async function authHostPeer(peerId) {
+    const beforeLen = hostPcs.length;
+    host.handleClusterPeerJoined(peerId);
+    assert.equal(host.admitPeer(peerId), true);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hostPcs.length, beforeLen + 1);
+    const pc = hostPcs.at(-1);
+    host.handleClusterSignal(peerId, { type: "answer", sdp: FAKE_SDP });
+    await new Promise((r) => setTimeout(r, 10));
+    const ctrlDc = pc.channels.get("ctrl");
+    ctrlDc.readyState = "open";
+    ctrlDc.onopen?.();
+    await new Promise((r) => setTimeout(r, 10));
+    const chal = decodeJsonPayload(decodeFrame(ctrlDc.sent.at(-1)).payload);
+    const viewerNonce = "b".repeat(64);
+    const proof = await computeAuthProof(VIEWER_KEY, {
+      roomId: CLUSTER_ID,
+      hostNonce: chal.hostNonce,
+      viewerNonce,
+      hostDtlsFp: DTLS_FP,
+      viewerDtlsFp: DTLS_FP,
+      role: "viewer",
+    });
+    for (const f of encodeJsonFrames(MSG.AUTH_RESPONSE, 0, {
+      type: "auth-response",
+      viewerNonce,
+      proof,
+    })) {
+      ctrlDc.onmessage({ data: f });
+    }
+    await new Promise((r) => setTimeout(r, 15));
+    return { pc, ctrlDc };
+  }
+
+  const live1 = await authHostPeer("p_live1");
+  assert.equal(host.getState().viewerCount, 1);
+  assert.equal(host.getState().activePeers.length, 1);
+  assert.equal(host.getState().activePeers[0].peerId, "p_live1");
+  assert.equal(host.getState().activePeers[0].shortId, "LIVE1");
+  assert.ok(host.getState().activePeers[0].connectedAt > 0);
+
+  // kickPeer flushes MSG.BYE (kicked) and waits for bufferedAmount drain before closing pc
+  live1.ctrlDc.bufferedAmount = 512;
+  const kickPromise = host.kickPeer("p_live1");
+  await new Promise((r) => setTimeout(r, 15));
+  const kickFrame = decodeFrame(live1.ctrlDc.sent.at(-1));
+  assert.equal(kickFrame.type, MSG.BYE);
+  assert.deepEqual(decodeJsonPayload(kickFrame.payload), { type: "bye", reason: "kicked" });
+  assert.equal(live1.pc.closed, false, "kickPeer must wait for ctrlDc drain before closing PC");
+  live1.ctrlDc.bufferedAmount = 0;
+  live1.ctrlDc.emit("bufferedamountlow");
+  assert.equal(await kickPromise, true);
+  assert.equal(live1.pc.closed, true);
+  assert.equal(host.getState().activePeers.length, 0);
+
+  // stopWithBye("host-stopped") sends MSG.BYE (host-stopped), caps drain at 250ms, and does NOT decline pending peers
+  const live2 = await authHostPeer("p_live2");
+  host.handleClusterPeerJoined("p_wait_stop");
+  const signalsBeforeStop = hostSignals.length;
+  live2.ctrlDc.bufferedAmount = 1024; // stuck buffer tests 250ms cap
+  const tStop0 = Date.now();
+  await host.stopWithBye("host-stopped");
+  const stopElapsed = Date.now() - tStop0;
+  assert.ok(stopElapsed >= 200 && stopElapsed < 1000, `Drain cap should bound stop wait (got ${stopElapsed}ms)`);
+  const stopByeFrame = decodeFrame(live2.ctrlDc.sent.at(-1));
+  assert.equal(stopByeFrame.type, MSG.BYE);
+  assert.deepEqual(decodeJsonPayload(stopByeFrame.payload), { type: "bye", reason: "host-stopped" });
+  assert.equal(live2.pc.closed, true);
+  assert.equal(host.getState().state, "off");
+  assert.equal(
+    hostSignals.slice(signalsBeforeStop).some((s) => s.payload?.type === "approval-denied"),
+    false,
+    "stopWithBye(host-stopped) must leave pending viewers for cluster-node-stop host-stopped notice"
+  );
+
+  // stopWithBye("reroute") sends MSG.BYE (reroute) to active peers and approval-denied (reroute) to pending peers
+  host.startClusterNodeMode({
+    clusterId: CLUSTER_ID,
+    secret: VIEWER_KEY,
+    approvalMode: "approval",
+    sendSignal: (peerId, payload) => hostSignals.push({ peerId, payload }),
+  });
+  const live3 = await authHostPeer("p_live3");
+  host.handleClusterPeerJoined("p_wait_reroute");
+  await host.stopWithBye("reroute");
+  const rerouteByeFrame = decodeFrame(live3.ctrlDc.sent.at(-1));
+  assert.equal(rerouteByeFrame.type, MSG.BYE);
+  assert.deepEqual(decodeJsonPayload(rerouteByeFrame.payload), { type: "bye", reason: "reroute" });
+  assert.deepEqual(hostSignals.at(-1), {
+    peerId: "p_wait_reroute",
+    payload: { type: "approval-denied", reason: "reroute" },
+  });
+
+  // Capacity overflow tags reason "capacity" (both direct join and admitPeer overflow)
+  host.startClusterNodeMode({
+    clusterId: CLUSTER_ID,
+    secret: VIEWER_KEY,
+    approvalMode: "open",
+    sendSignal: (peerId, payload) => hostSignals.push({ peerId, payload }),
+  });
+  for (let i = 0; i < MAX_VIEWERS_PER_ROOM; i++) {
+    host.handleClusterPeerJoined(`p_full_${i}`);
+  }
+  host.handleClusterPeerJoined("p_over_cap");
+  assert.deepEqual(hostSignals.at(-1), {
+    peerId: "p_over_cap",
+    payload: { type: "approval-denied", reason: "capacity" },
+  });
+  host.stop();
+
+  // admitPeer capacity check when peers fill up before admission
+  host.startClusterNodeMode({
+    clusterId: CLUSTER_ID,
+    secret: VIEWER_KEY,
+    approvalMode: "approval",
+    sendSignal: (peerId, payload) => hostSignals.push({ peerId, payload }),
+  });
+  host.handleClusterPeerJoined("p_wait_last");
+  host.setApprovalMode("open");
+  // p_wait_last was auto-admitted by switching to open; verify fresh approval + fill scenario
+  host.stop();
+  host.startClusterNodeMode({
+    clusterId: CLUSTER_ID,
+    secret: VIEWER_KEY,
+    approvalMode: "approval",
+    sendSignal: (peerId, payload) => hostSignals.push({ peerId, payload }),
+  });
+  for (let i = 0; i < MAX_VIEWERS_PER_ROOM; i++) {
+    host.handleClusterPeerJoined(`p_cap_wait_${i}`);
+  }
+  for (let i = 0; i < MAX_VIEWERS_PER_ROOM - 1; i++) {
+    assert.equal(host.admitPeer(`p_cap_wait_${i}`), true);
+  }
+  assert.equal(host.admitPeer(`p_cap_wait_${MAX_VIEWERS_PER_ROOM - 1}`), true);
+  host.stop();
+
+  // --- Part 2 (share_viewer.js MSG.BYE, node-signal-lost PING probe, and lookup table) ---
+  function makeViewerHarness(extraOpts = {}) {
+    const wsList = [];
+    const pcList = [];
+    class VMockWs {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this.sent = [];
+        this.closed = false;
+        wsList.push(this);
+        queueMicrotask(() => {
+          if (!this.closed) this.onopen?.();
+        });
+      }
+      send(raw) {
+        this.sent.push(JSON.parse(String(raw)));
+      }
+      close(code = 1000, reason = "") {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+      simulateDrop(code = 1006, reason = "") {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+    }
+    class VMockDc {
+      constructor(label) {
+        this.label = label;
+        this.readyState = "open";
+        this.sent = [];
+        this.closed = false;
+      }
+      send(bytes) {
+        this.sent.push(bytes);
+      }
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = "closed";
+        this.onclose?.();
+      }
+    }
+    class VMockPc {
+      constructor() {
+        this.localDescription = null;
+        this.remoteDescription = null;
+        this.closed = false;
+        this.ctrlDc = null;
+        this.httpDc = null;
+        pcList.push(this);
+      }
+      async setRemoteDescription(desc) {
+        this.remoteDescription = desc;
+      }
+      async createAnswer() {
+        return { type: "answer", sdp: FAKE_SDP };
+      }
+      async setLocalDescription(desc) {
+        this.localDescription = desc;
+      }
+      async addIceCandidate() {}
+      close() {
+        this.closed = true;
+      }
+      openChannels() {
+        this.ctrlDc = new VMockDc("ctrl");
+        this.httpDc = new VMockDc("http");
+        this.ondatachannel?.({ channel: this.ctrlDc });
+        this.ondatachannel?.({ channel: this.httpDc });
+      }
+    }
+    const states = [];
+    const client = createP2pViewerClient({
+      mode: "cluster",
+      clusterId: CLUSTER_ID,
+      secret: VIEWER_KEY,
+      signalUrl: "wss://signal-staging.phx.page/__signal",
+      WebSocketImpl: VMockWs,
+      RTCPeerConnectionImpl: VMockPc,
+      failoverReconnectDelayMs: 10,
+      failoverZeroNodesDelaysMs: [12, 16, 20],
+      livenessProbeTimeoutMs: 40,
+      signalReconnectDelayMs: 12,
+      onStateChange: (st) => states.push(st),
+      ...extraOpts,
+    });
+    async function bringLive(ws, targetNodeId = NODE_A) {
+      ws.onmessage({
+        data: JSON.stringify({
+          type: "cluster-joined",
+          peerId: "p_v1",
+          clusterId: CLUSTER_ID,
+          targetNodeId,
+          variant: "blue",
+          label: "node-1",
+        }),
+      });
+      ws.onmessage({
+        data: JSON.stringify({
+          type: "signal",
+          from: targetNodeId,
+          payload: { type: "offer", sdp: FAKE_SDP },
+        }),
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      const pc = pcList.at(-1);
+      pc.openChannels();
+      const hostNonce = "a".repeat(64);
+      for (const f of encodeJsonFrames(MSG.AUTH_CHALLENGE, 0, { type: "auth-challenge", hostNonce })) {
+        pc.ctrlDc.onmessage({ data: f });
+      }
+      await new Promise((r) => setTimeout(r, 10));
+      const resp = decodeJsonPayload(decodeFrame(pc.ctrlDc.sent.at(-1)).payload);
+      const hostProof = await computeAuthProof(VIEWER_KEY, {
+        roomId: CLUSTER_ID,
+        hostNonce,
+        viewerNonce: resp.viewerNonce,
+        hostDtlsFp: DTLS_FP,
+        viewerDtlsFp: DTLS_FP,
+        role: "host",
+      });
+      for (const f of encodeJsonFrames(MSG.AUTH_OK, 0, { type: "auth-ok", hostProof })) {
+        pc.ctrlDc.onmessage({ data: f });
+      }
+      await new Promise((r) => setTimeout(r, 5));
+      return pc;
+    }
+    return { client, wsList, pcList, states, bringLive };
+  }
+
+  // 2a. node-signal-lost PING/PONG survival (primary AND reattached WS) + dead P2P failover
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect();
+    await new Promise((r) => setTimeout(r, 10));
+    const pc = await h.bringLive(h.wsList[0], NODE_A);
+    await p;
+    assert.equal(h.client.getState().state, "live");
+
+    // Primary WS gets node-signal-lost -> viewer sends MSG.PING -> PONG keeps it live silently
+    const sentBeforeProbe = pc.ctrlDc.sent.length;
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "cluster-host-failover",
+        clusterId: CLUSTER_ID,
+        failedNodeId: NODE_A,
+        reason: "node-signal-lost",
+        remainingWebNodes: 0,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(pc.ctrlDc.sent.length > sentBeforeProbe, "Must send ctrl PING liveness probe");
+    const pingFrame = decodeFrame(pc.ctrlDc.sent.at(-1));
+    assert.equal(pingFrame.type, MSG.PING);
+    for (const f of encodeJsonFrames(MSG.PONG, 0, { ts: Date.now() })) {
+      pc.ctrlDc.onmessage({ data: f });
+    }
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.client.getState().state, "live", "PONG must keep live P2P intact silently");
+    assert.equal(h.wsList.length, 1, "Surviving liveness probe must not re-knock");
+
+    // Drop WS to trigger background reattach, then test node-signal-lost survival on reattached WS
+    h.wsList[0].simulateDrop(1006, "blip");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.wsList.length, 2);
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "cluster-reattached",
+        peerId: "p_r1",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_A,
+        variant: "blue",
+        label: "node-1",
+      }),
+    });
+    const sentBeforeReattachProbe = pc.ctrlDc.sent.length;
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "cluster-host-failover",
+        clusterId: CLUSTER_ID,
+        failedNodeId: NODE_A,
+        reason: "node-signal-lost",
+        remainingWebNodes: 1,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(pc.ctrlDc.sent.length > sentBeforeReattachProbe);
+    for (const f of encodeJsonFrames(MSG.PONG, 0, { ts: Date.now() })) {
+      pc.ctrlDc.onmessage({ data: f });
+    }
+    await new Promise((r) => setTimeout(r, 55));
+    assert.equal(h.client.getState().state, "live");
+
+    // Withhold PONG on next node-signal-lost -> probe expires and triggers failover
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "cluster-host-failover",
+        clusterId: CLUSTER_ID,
+        failedNodeId: NODE_A,
+        reason: "node-signal-lost",
+        remainingWebNodes: 1,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(h.client.getState().state, "reconnecting");
+    assert.equal(pc.closed, true);
+    h.client.disconnect("done");
+  }
+
+  // 2b. MSG.BYE (host-stopped & kicked -> terminal non-failover; reroute -> failover) + host-stopped on reattach
+  for (const byeReason of ["host-stopped", "kicked"]) {
+    const h = makeViewerHarness();
+    const p = h.client.connect();
+    await new Promise((r) => setTimeout(r, 10));
+    const pc = await h.bringLive(h.wsList[0], NODE_A);
+    await p;
+    for (const f of encodeJsonFrames(MSG.BYE, 0, { type: "bye", reason: byeReason })) {
+      pc.ctrlDc.onmessage({ data: f });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, byeReason);
+    assert.equal(h.wsList.length, 1, `MSG.BYE ${byeReason} must not failover`);
+  }
+
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect();
+    await new Promise((r) => setTimeout(r, 10));
+    const pc = await h.bringLive(h.wsList[0], NODE_A);
+    await p;
+    for (const f of encodeJsonFrames(MSG.BYE, 0, { type: "bye", reason: "reroute" })) {
+      pc.ctrlDc.onmessage({ data: f });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.client.getState().state, "reconnecting");
+    assert.equal(h.client.getState().reason, "reroute");
+    assert.equal(h.wsList.length, 2, "MSG.BYE reroute must fail over cleanly");
+    h.client.disconnect("done");
+  }
+
+  // host-stopped on reattached WS settles immediately without failover
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect();
+    await new Promise((r) => setTimeout(r, 10));
+    await h.bringLive(h.wsList[0], NODE_A);
+    await p;
+    h.wsList[0].simulateDrop(1006, "blip");
+    await new Promise((r) => setTimeout(r, 30));
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "cluster-reattached",
+        peerId: "p_r2",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_A,
+        variant: "blue",
+        label: "node-1",
+      }),
+    });
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "cluster-host-failover",
+        clusterId: CLUSTER_ID,
+        failedNodeId: NODE_A,
+        reason: "host-stopped",
+        remainingWebNodes: 0,
+      }),
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, "host-stopped");
+    assert.equal(h.wsList.length, 2, "host-stopped on reattached WS must not failover");
+  }
+
+  // 2c. Lookup table (declined/timeout no double-knock; capacity retry -> no-nodes; everLive 3 retries)
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "cluster-joined",
+        peerId: "p_d",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_A,
+        variant: "blue",
+        label: "node-1",
+      }),
+    });
+    h.wsList[0].onmessage({
+      data: JSON.stringify({ type: "signal", from: NODE_A, payload: { type: "approval-pending" } }),
+    });
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "signal",
+        from: NODE_A,
+        payload: { type: "approval-denied", reason: "declined" },
+      }),
+    });
+    await p;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.client.getState().state, "denied");
+    assert.equal(h.client.getState().reason, "declined");
+    assert.equal(h.wsList.length, 1, "declined must never double-knock");
+  }
+
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "cluster-joined",
+        peerId: "p_t",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_A,
+        variant: "blue",
+        label: "node-1",
+      }),
+    });
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "signal",
+        from: NODE_A,
+        payload: { type: "approval-denied", reason: "timeout" },
+      }),
+    });
+    await p;
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, "timeout");
+    assert.equal(h.wsList.length, 1, "timeout must never double-knock");
+  }
+
+  // !everLive && failoverAttempts === 0 capacity retries 1x; Attempt 2 capacity settles to offline (capacity)
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    h.wsList[0].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "capacity" }) });
+    assert.equal(h.client.getState().state, "reconnecting");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.wsList.length, 2);
+    h.wsList[1].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "capacity" }) });
+    await p;
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, "capacity");
+    assert.equal(h.wsList.length, 2);
+  }
+
+  // !everLive && failoverAttempts === 0 capacity retries 1x; Attempt 2 no-nodes (!everLive && failoverAttempts > 0) settles immediately
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    h.wsList[0].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "capacity" }) });
+    assert.equal(h.client.getState().state, "reconnecting");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.wsList.length, 2);
+    h.wsList[1].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "no-nodes" }) });
+    await p;
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, "no-nodes");
+    assert.equal(h.wsList.length, 2);
+  }
+
+  // approval-denied (capacity) retries once when failoverAttempts === 0, then settles on second capacity denial
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "cluster-joined",
+        peerId: "p_c1",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_A,
+        variant: "blue",
+        label: "node-1",
+      }),
+    });
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "signal",
+        from: NODE_A,
+        payload: { type: "approval-denied", reason: "capacity" },
+      }),
+    });
+    assert.equal(h.client.getState().state, "reconnecting");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.wsList.length, 2);
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "cluster-joined",
+        peerId: "p_c2",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_B,
+        variant: "green",
+        label: "node-2",
+      }),
+    });
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "signal",
+        from: NODE_B,
+        payload: { type: "approval-denied", reason: "capacity" },
+      }),
+    });
+    await p;
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, "capacity");
+    assert.equal(h.wsList.length, 2);
+  }
+
+  // everLive === true retries 3 times on zero-node host-offline then settles to offline
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect();
+    await new Promise((r) => setTimeout(r, 10));
+    await h.bringLive(h.wsList[0], NODE_A);
+    await p;
+
+    // Force node-offline with remainingWebNodes=0 -> triggers retry 1 (wsList[1])
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "cluster-host-failover",
+        clusterId: CLUSTER_ID,
+        failedNodeId: NODE_A,
+        reason: "node-offline",
+        remainingWebNodes: 0,
+      }),
+    });
+    assert.equal(h.client.getState().state, "reconnecting");
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(h.wsList.length, 2);
+    // Retry 1 -> host-offline (no-nodes) -> triggers retry 2 (wsList[2])
+    h.wsList[1].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "no-nodes" }) });
+    assert.equal(h.client.getState().state, "reconnecting");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.wsList.length, 3);
+    // Retry 2 -> host-offline (no-nodes) -> triggers retry 3 (wsList[3])
+    h.wsList[2].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "no-nodes" }) });
+    assert.equal(h.client.getState().state, "reconnecting");
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(h.wsList.length, 4);
+    // Retry 3 -> host-offline (no-nodes) -> exhausted, settles to terminal offline
+    h.wsList[3].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "no-nodes" }) });
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, "no-nodes");
+    assert.equal(h.wsList.length, 4);
+  }
+
+  // Audit remediation checks unknown MSG.BYE reason normalized to kicked, duplicate BYE guard, reroute pending failover when failoverAttempts > 0, and !everLive node-signal-lost failover
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect();
+    await new Promise((r) => setTimeout(r, 10));
+    const pc = await h.bringLive(h.wsList[0], NODE_A);
+    await p;
+    const savedOnMsg = pc.ctrlDc.onmessage;
+    for (const f of encodeJsonFrames(MSG.BYE, 0, { type: "bye", reason: "arbitrary-untrusted-reason" })) {
+      savedOnMsg({ data: f });
+    }
+    // Duplicate BYE frame is ignored cleanly
+    for (const f of encodeJsonFrames(MSG.BYE, 0, { type: "bye", reason: "host-stopped" })) {
+      savedOnMsg({ data: f });
+    }
+    assert.equal(h.client.getState().state, "offline");
+    assert.equal(h.client.getState().reason, "kicked", "Unknown MSG.BYE reason must normalize strictly to kicked");
+  }
+
+  // Pending viewer receiving approval-denied (reroute) fails over unconditionally even after prior failoverAttempts > 0
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    // Attempt 1 hits capacity -> bumps failoverAttempts to 1
+    h.wsList[0].onmessage({ data: JSON.stringify({ type: "host-offline", reason: "capacity" }) });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.wsList.length, 2);
+    // Attempt 2 lands on NODE_A, enters waiting_approval, then NODE_A stops serving with approval-denied (reroute)
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "cluster-joined",
+        peerId: "p_rr1",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_A,
+        variant: "blue",
+        label: "node-1",
+      }),
+    });
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "signal",
+        from: NODE_A,
+        payload: { type: "approval-pending" },
+      }),
+    });
+    assert.equal(h.client.getState().state, "waiting_approval");
+    h.wsList[1].onmessage({
+      data: JSON.stringify({
+        type: "signal",
+        from: NODE_A,
+        payload: { type: "approval-denied", reason: "reroute" },
+      }),
+    });
+    assert.equal(h.client.getState().state, "reconnecting", "approval-denied reroute must failover even when failoverAttempts > 0");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(h.wsList.length, 3, "Must open Attempt 3 signaling socket to failover onto healthy node");
+    h.client.disconnect();
+    await p;
+  }
+
+  // !everLive viewer receiving node-signal-lost with remainingWebNodes 0 triggers failover retry instead of immediate terminal offline
+  {
+    const h = makeViewerHarness();
+    const p = h.client.connect().catch(() => {});
+    await new Promise((r) => setTimeout(r, 10));
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "cluster-joined",
+        peerId: "p_blip1",
+        clusterId: CLUSTER_ID,
+        targetNodeId: NODE_A,
+        variant: "blue",
+        label: "node-1",
+      }),
+    });
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: "cluster-host-failover",
+        clusterId: CLUSTER_ID,
+        failedNodeId: NODE_A,
+        reason: "node-signal-lost",
+        remainingWebNodes: 0,
+      }),
+    });
+    assert.equal(h.client.getState().state, "reconnecting", "node-signal-lost before everLive must trigger failover retry instead of immediate terminal offline");
+    await new Promise((r) => setTimeout(r, 35));
+    assert.equal(h.wsList.length, 2, "Must open retry signaling socket after node-signal-lost");
+    h.client.disconnect();
+    await p;
+  }
+});
+
+test("staging-worker.js enforces noindex, /robots.txt disallow, and /runtime_config.js isSandboxOrigin on sandbox.phx.page and sandbox-staging.phx.page while keeping phx.page indexable", async () => {
+  const makeSiteAssets = () =>
+    createMockAssets({
+      "/": {
+        body: "<!doctype html><title>phx.page</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/index.html": {
+        body: "<!doctype html><title>phx.page</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/terms": {
+        body: "<!doctype html><title>Terms</title>",
+        contentType: "text/html; charset=utf-8",
+      },
+      "/app.js": {
+        body: "console.log('ide');",
+        contentType: "application/javascript; charset=utf-8",
+      },
+      "/runtime_config.js": {
+        body: 'window.__PHX_CONFIG__ = {\n  manifestUrl: "https://images.phx.page/v1/manifest.json",\n  sandboxOrigin: "https://sandbox.phx.page",\n  primaryOrigin: "https://phx.page",\n};\n',
+        contentType: "application/javascript; charset=utf-8",
+      },
+    });
+
+  // 1. Production env (ALLOW_INDEXING=1) on sandbox.phx.page MUST stay noindex + Disallow / + isSandboxOrigin true
+  const prodEnv = {
+    ALLOW_INDEXING: "1",
+    SANDBOX_HOSTS: "sandbox.phx.page",
+    SANDBOX_ORIGIN: "https://sandbox.phx.page",
+    PRIMARY_ORIGIN: "https://phx.page",
+    ASSETS: makeSiteAssets(),
+  };
+
+  const sandboxHome = await stagingWorker.fetch(new Request("https://sandbox.phx.page/"), prodEnv);
+  assert.equal(sandboxHome.status, 200);
+  assert.equal(sandboxHome.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.equal(sandboxHome.headers.get("Cross-Origin-Opener-Policy"), "same-origin");
+  assert.equal(sandboxHome.headers.get("Cross-Origin-Embedder-Policy"), "require-corp");
+  assert.equal(sandboxHome.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
+
+  const sandboxTerms = await stagingWorker.fetch(new Request("https://sandbox.phx.page/terms"), prodEnv);
+  assert.equal(sandboxTerms.status, 200);
+  assert.equal(sandboxTerms.headers.get("X-Robots-Tag"), "noindex, nofollow");
+
+  const sandboxRobots = await stagingWorker.fetch(new Request("https://sandbox.phx.page/robots.txt"), prodEnv);
+  assert.equal(sandboxRobots.status, 200);
+  assert.equal(sandboxRobots.headers.get("Content-Type"), "text/plain; charset=utf-8");
+  assert.equal(sandboxRobots.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.equal(await sandboxRobots.text(), "User-agent: *\nDisallow: /\n");
+
+  const sandboxCfgRes = await stagingWorker.fetch(new Request("https://sandbox.phx.page/runtime_config.js"), prodEnv);
+  assert.equal(sandboxCfgRes.status, 200);
+  assert.equal(sandboxCfgRes.headers.get("Content-Type"), "application/javascript; charset=utf-8");
+  assert.equal(sandboxCfgRes.headers.get("Cache-Control"), "no-cache");
+  assert.equal(sandboxCfgRes.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.equal(sandboxCfgRes.headers.get("Cross-Origin-Opener-Policy"), "same-origin");
+  assert.equal(sandboxCfgRes.headers.get("Cross-Origin-Embedder-Policy"), "require-corp");
+  const sandboxCfgJs = await sandboxCfgRes.text();
+  const cfgBox = { window: {} };
+  vm.runInNewContext(sandboxCfgJs, cfgBox);
+  assert.equal(cfgBox.window.__PHX_CONFIG__.isSandboxOrigin, true);
+  assert.equal(cfgBox.window.__PHX_CONFIG__.primaryOrigin, "https://phx.page");
+  assert.equal(cfgBox.window.__PHX_CONFIG__.sandboxOrigin, "https://sandbox.phx.page");
+  assert.equal(cfgBox.window.__PHX_CONFIG__.manifestUrl, "https://images.phx.page/v1/manifest.json");
+
+  const sandboxCfgHead = await stagingWorker.fetch(
+    new Request("https://sandbox.phx.page/runtime_config.js", { method: "HEAD" }),
+    prodEnv
+  );
+  assert.equal(sandboxCfgHead.status, 200);
+  assert.equal(sandboxCfgHead.headers.get("Cache-Control"), "no-cache");
+  assert.equal(await sandboxCfgHead.text(), "");
+
+  const sandboxCfgPost = await stagingWorker.fetch(
+    new Request("https://sandbox.phx.page/runtime_config.js", { method: "POST" }),
+    prodEnv
+  );
+  assert.equal(sandboxCfgPost.status, 405);
+  assert.equal(sandboxCfgPost.headers.get("Allow"), "GET, HEAD");
+
+  // 2. Primary production origin phx.page MUST remain ALLOW_INDEXING=1 indexable and NOT set isSandboxOrigin
+  const prodHome = await stagingWorker.fetch(new Request("https://phx.page/"), prodEnv);
+  assert.equal(prodHome.status, 200);
+  assert.equal(prodHome.headers.get("X-Robots-Tag"), null);
+
+  const prodRobots = await stagingWorker.fetch(new Request("https://phx.page/robots.txt"), prodEnv);
+  assert.equal(prodRobots.status, 200);
+  assert.equal(prodRobots.headers.get("X-Robots-Tag"), null);
+  assert.equal(await prodRobots.text(), "User-agent: *\nAllow: /\nDisallow: /__vm/\n");
+
+  const prodCfgRes = await stagingWorker.fetch(new Request("https://phx.page/runtime_config.js"), prodEnv);
+  assert.equal(prodCfgRes.status, 200);
+  assert.equal(prodCfgRes.headers.get("X-Robots-Tag"), null);
+  const prodCfgBox = { window: {} };
+  vm.runInNewContext(await prodCfgRes.text(), prodCfgBox);
+  assert.equal(prodCfgBox.window.__PHX_CONFIG__.isSandboxOrigin, undefined);
+  assert.equal(prodCfgBox.window.__PHX_CONFIG__.sandboxOrigin, "https://sandbox.phx.page");
+
+  // 3. Staging sandbox-staging.phx.page (including fallback when SANDBOX_HOSTS is omitted)
+  const stagingEnv = {
+    ASSETS: makeSiteAssets(),
+  };
+  const stagingSandboxRobots = await stagingWorker.fetch(
+    new Request("https://sandbox-staging.phx.page/robots.txt"),
+    stagingEnv
+  );
+  assert.equal(stagingSandboxRobots.status, 200);
+  assert.equal(stagingSandboxRobots.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  assert.equal(await stagingSandboxRobots.text(), "User-agent: *\nDisallow: /\n");
+
+  const stagingSandboxCfg = await stagingWorker.fetch(
+    new Request("https://sandbox-staging.phx.page/runtime_config.js"),
+    stagingEnv
+  );
+  assert.equal(stagingSandboxCfg.status, 200);
+  assert.equal(stagingSandboxCfg.headers.get("X-Robots-Tag"), "noindex, nofollow");
+  const stagingCfgBox = { window: {} };
+  vm.runInNewContext(await stagingSandboxCfg.text(), stagingCfgBox);
+  assert.equal(stagingCfgBox.window.__PHX_CONFIG__.isSandboxOrigin, true);
+  assert.equal(stagingCfgBox.window.__PHX_CONFIG__.primaryOrigin, "https://staging.phx.page");
+  assert.equal(stagingCfgBox.window.__PHX_CONFIG__.sandboxOrigin, "https://sandbox-staging.phx.page");
+
+  // 4. Static Wrangler config checks for sandbox custom domains, vars, and run_worker_first
+  const stagingWrangler = fs.readFileSync(path.join(__dirname, "..", "wrangler.staging.jsonc"), "utf8");
+  const prodWrangler = fs.readFileSync(path.join(__dirname, "..", "wrangler.prod.jsonc"), "utf8");
+  assert.ok(stagingWrangler.includes('"pattern": "sandbox-staging.phx.page"'));
+  assert.ok(stagingWrangler.includes('"SANDBOX_HOSTS": "sandbox-staging.phx.page"'));
+  assert.ok(stagingWrangler.includes('"SANDBOX_ORIGIN": "https://sandbox-staging.phx.page"'));
+  assert.ok(stagingWrangler.includes('"PRIMARY_ORIGIN": "https://staging.phx.page"'));
+  assert.ok(stagingWrangler.includes('"/runtime_config.js"'));
+  assert.ok(prodWrangler.includes('"pattern": "sandbox.phx.page"'));
+  assert.ok(prodWrangler.includes('"SANDBOX_HOSTS": "sandbox.phx.page"'));
+  assert.ok(prodWrangler.includes('"SANDBOX_ORIGIN": "https://sandbox.phx.page"'));
+  assert.ok(prodWrangler.includes('"PRIMARY_ORIGIN": "https://phx.page"'));
+  assert.ok(prodWrangler.includes('"/runtime_config.js"'));
 });

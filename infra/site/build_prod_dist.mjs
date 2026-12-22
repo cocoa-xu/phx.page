@@ -24,6 +24,8 @@ const shareOutDir = path.join(siteDir, ".dist-live-prod");
 const PROD_MANIFEST_URL = "https://images.phx.page/v1/manifest.json";
 const PROD_SIGNAL_URL = "wss://signal.phx.page/__signal";
 const PROD_SHARE_ORIGIN = "https://live.phx.page";
+const PROD_SANDBOX_ORIGIN = "https://sandbox.phx.page";
+const PROD_PRIMARY_ORIGIN = "https://phx.page";
 const PROD_CLUSTER_SHARE_BASE_HOST = "phx.direct";
 const PROD_PKG_MIRROR_BASE = "https://images.phx.page/__pkg";
 const PROD_GIT_MIRROR_BASE = "https://images.phx.page/__git";
@@ -130,6 +132,8 @@ const PROD_RUNTIME_CONFIG = `window.__PHX_CONFIG__ = {
   manifestUrl: ${JSON.stringify(PROD_MANIFEST_URL)},
   signalUrl: ${JSON.stringify(PROD_SIGNAL_URL)},
   shareOrigin: ${JSON.stringify(PROD_SHARE_ORIGIN)},
+  sandboxOrigin: ${JSON.stringify(PROD_SANDBOX_ORIGIN)},
+  primaryOrigin: ${JSON.stringify(PROD_PRIMARY_ORIGIN)},
   clusterShareBaseHost: ${JSON.stringify(PROD_CLUSTER_SHARE_BASE_HOST)},
   pkgMirrorBase: ${JSON.stringify(PROD_PKG_MIRROR_BASE)},
   gitMirrorBase: ${JSON.stringify(PROD_GIT_MIRROR_BASE)},

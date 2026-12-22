@@ -15,6 +15,6 @@
     }
   ],
   "vars": {
-    "ALLOWED_ORIGINS": "https://staging.phx.page,https://live-staging.phx.page"
+    "ALLOWED_ORIGINS": "https://staging.phx.page,https://sandbox-staging.phx.page,https://live-staging.phx.page"
   }
 }

@@ -102,6 +102,66 @@ const GIT_MIRROR_BASE =
       ? PKG_MIRROR_BASE.replace(/\/__pkg$/, "/__git")
       : "/__git";
 
+function normalizeHttpsOrigin(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw.trim());
+    if (parsed.protocol !== "https:") return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+const CURRENT_HOST = String(window.location?.hostname || "").trim().toLowerCase();
+const IS_LOCAL_DEV_HOST =
+  CURRENT_HOST === "localhost" || CURRENT_HOST === "127.0.0.1" || CURRENT_HOST === "[::1]";
+const IS_DEDICATED_SANDBOX_ORIGIN = Boolean(
+  RUNTIME_CFG.isSandboxOrigin === true || /^sandbox(?:-staging)?\.phx\.page$/i.test(CURRENT_HOST)
+);
+const CONFIGURED_SANDBOX_ORIGIN = IS_LOCAL_DEV_HOST
+  ? null
+  : normalizeHttpsOrigin(RUNTIME_CFG.sandboxOrigin) ||
+    (CURRENT_HOST === "staging.phx.page"
+      ? "https://sandbox-staging.phx.page"
+      : CURRENT_HOST === "phx.page"
+        ? "https://sandbox.phx.page"
+        : null);
+const CONFIGURED_PRIMARY_ORIGIN =
+  normalizeHttpsOrigin(RUNTIME_CFG.primaryOrigin) ||
+  (CURRENT_HOST === "sandbox-staging.phx.page" || CURRENT_HOST === "staging.phx.page"
+    ? "https://staging.phx.page"
+    : "https://phx.page");
+
+function getCrossOriginSandboxBase() {
+  if (IS_DEDICATED_SANDBOX_ORIGIN) return null;
+  if (!CONFIGURED_SANDBOX_ORIGIN) return null;
+  if (CONFIGURED_SANDBOX_ORIGIN === window.location.origin) return null;
+  return CONFIGURED_SANDBOX_ORIGIN;
+}
+
+function getOriginHostLabel(origin, fallback = "phx.page") {
+  try {
+    return new URL(origin).hostname || fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+// Scrub residual browser storage on dedicated sandbox origin boot so sequential tabs share zero state
+if (IS_DEDICATED_SANDBOX_ORIGIN) {
+  try {
+    window.localStorage.clear();
+  } catch {}
+  try {
+    const swReloadGuard = window.sessionStorage.getItem("phx_sw_claim_reload_ts");
+    window.sessionStorage.clear();
+    if (swReloadGuard !== null) {
+      window.sessionStorage.setItem("phx_sw_claim_reload_ts", swReloadGuard);
+    }
+  } catch {}
+}
+
 function resolveManifestAssetUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== "string") return rawUrl;
   try {
@@ -168,6 +228,7 @@ function normalizeManifestUrls(raw) {
 }
 
 function readPref(key) {
+  if (IS_DEDICATED_SANDBOX_ORIGIN) return null;
   try {
     return window.localStorage.getItem(key);
   } catch {
@@ -176,6 +237,7 @@ function readPref(key) {
 }
 
 function writePref(key, val) {
+  if (IS_DEDICATED_SANDBOX_ORIGIN) return false;
   try {
     window.localStorage.setItem(key, String(val));
     return true;
@@ -185,6 +247,7 @@ function writePref(key, val) {
 }
 
 function removePref(key) {
+  if (IS_DEDICATED_SANDBOX_ORIGIN) return false;
   try {
     window.localStorage.removeItem(key);
     return true;
@@ -260,6 +323,7 @@ const btnResetLayout = $("btn-reset-layout");
 const mpPanelsGrid = $("mp-panels-grid");
 const btnMpTerminalChip = $("btn-mp-terminal-chip");
 const mpPortsRowEl = $("mp-ports-row");
+const storageBadgeEl = $("storage-badge");
 const storagePill = $("storage-pill");
 const storageLabel = $("storage-label");
 const storageSub = $("storage-sub");
@@ -455,6 +519,7 @@ const previewShareCopyLabel = $("preview-share-copy-label");
 const btnPreviewSharePending = $("btn-preview-share-pending");
 const previewSharePendingLabel = $("preview-share-pending-label");
 const btnPreviewShareStop = $("btn-preview-share-stop");
+const btnPreviewShareNodeRole = $("btn-preview-share-node-role");
 const previewBootOverlayEl = $("preview-boot-overlay");
 const previewBootSpinnerEl = previewBootOverlayEl?.querySelector(".preview-boot-spinner") || null;
 const previewBootErrorIconEl = previewBootOverlayEl?.querySelector(".preview-boot-error-icon") || null;
@@ -494,6 +559,7 @@ const btnCdpConfirm = $("btn-cdp-confirm");
 
 const importModal = $("import-modal");
 const inpImportUrl = $("inp-import-url");
+const importModalError = $("import-modal-error");
 const btnImportCancel = $("btn-import-cancel");
 const btnImportConfirm = $("btn-import-confirm");
 
@@ -508,27 +574,103 @@ const btnUntrustedImportConfirm = $("btn-untrusted-import-confirm");
 const btnP2pLivePill = $("btn-p2p-live-pill");
 const p2pLivePillLabel = $("p2p-live-pill-label");
 const p2pShareModal = $("p2p-share-modal");
+const p2pModalCard = $("p2p-modal-card");
+const p2pHeaderMain = $("p2p-header-main");
+const p2pHeaderSub = $("p2p-header-sub");
+const btnP2pSubBack = $("btn-p2p-sub-back");
+const p2pSubTitle = $("p2p-sub-title");
+const p2pLinkKindBadge = $("p2p-link-kind-badge");
 const p2pStatusBadge = $("p2p-status-badge");
 const p2pStatusDot = $("p2p-status-dot");
 const p2pStatusText = $("p2p-status-text");
 const p2pViewerCount = $("p2p-viewer-count");
 const btnP2pModalClose = $("btn-p2p-modal-close");
+const p2pViewMain = $("p2p-view-main");
+const p2pViewPromote = $("p2p-view-promote");
+const p2pViewUnlock = $("p2p-view-unlock");
+const p2pViewBackup = $("p2p-view-backup");
 const p2pShareError = $("p2p-share-error");
+const p2pSignalingOfflineRow = $("p2p-signaling-offline-row");
+const btnP2pResumeSignal = $("btn-p2p-resume-signal");
+const p2pNonwebPanel = $("p2p-nonweb-panel");
+const p2pNonwebCopy = $("p2p-nonweb-copy");
+const btnP2pNonwebCluster = $("btn-p2p-nonweb-cluster");
+const p2pUrlSection = $("p2p-url-section");
 const p2pShareUrlEl = $("p2p-share-url");
 const btnP2pCopy = $("btn-p2p-copy");
 const linkP2pOpen = $("link-p2p-open");
+const p2pMainGrid = $("p2p-main-grid");
+const p2pPermanenceSection = $("p2p-permanence-section");
+const p2pEphemeralStrip = $("p2p-ephemeral-strip");
+const p2pEphemeralCopy = $("p2p-ephemeral-copy");
+const btnP2pPromoteToggle = $("btn-p2p-promote-toggle");
+const p2pPermanentStrip = $("p2p-permanent-strip");
+const p2pPermanentCopy = $("p2p-permanent-copy");
+const btnP2pBackupOpen = $("btn-p2p-backup-open");
+const btnP2pOpenKeys = $("btn-p2p-open-keys");
+const p2pAccessBox = $("p2p-access-box");
 const p2pAccessHint = $("p2p-access-hint");
 const p2pAccessSegmented = $("p2p-access-segmented");
+const p2pAccessMultinodeNote = $("p2p-access-multinode-note");
 const p2pPendingSection = $("p2p-pending-section");
 const p2pPendingTitle = $("p2p-pending-title");
 const btnP2pAdmitAll = $("btn-p2p-admit-all");
 const p2pPendingList = $("p2p-pending-list");
-const p2pTermsCopy = $("p2p-terms-copy");
-const p2pKnockToast = $("p2p-knock-toast");
+const p2pViewersSection = $("p2p-viewers-section");
+const p2pViewersTitle = $("p2p-viewers-title");
+const p2pViewersList = $("p2p-viewers-list");
+const p2pScaleRow = $("p2p-scale-row");
+const btnP2pScaleUp = $("btn-p2p-scale-up");
+const p2pQrWrap = $("p2p-qr-wrap");
 const p2pQrBox = $("p2p-qr-box");
+const p2pRotateWarn = $("p2p-rotate-warn");
+const p2pMainFooter = $("p2p-main-footer");
 const btnP2pStop = $("btn-p2p-stop");
 const btnP2pRotate = $("btn-p2p-rotate");
 const btnP2pDone = $("btn-p2p-done");
+const p2pPromoteForm = $("p2p-promote-form");
+const p2pPromoteName = $("p2p-promote-name");
+const p2pPromoteUnlockedNote = $("p2p-promote-unlocked-note");
+const p2pPromotePassWrap = $("p2p-promote-pass-wrap");
+const p2pPromotePassLabel = $("p2p-promote-pass-label");
+const p2pPromotePassHint = $("p2p-promote-pass-hint");
+const p2pPromotePass = $("p2p-promote-pass");
+const btnP2pPromoteGenKey = $("btn-p2p-promote-gen-key");
+const p2pPromoteRecoveryBox = $("p2p-promote-recovery-box");
+const p2pPromoteRecoveryCode = $("p2p-promote-recovery-code");
+const btnP2pPromoteCopyKey = $("btn-p2p-promote-copy-key");
+const p2pPromoteError = $("p2p-promote-error");
+const btnP2pPromoteCancel = $("btn-p2p-promote-cancel");
+const btnP2pPromoteSubmit = $("btn-p2p-promote-submit");
+const p2pUnlockCopy = $("p2p-unlock-copy");
+const p2pUnlockError = $("p2p-unlock-error");
+const p2pUnlockForm = $("p2p-unlock-form");
+const p2pUnlockPass = $("p2p-unlock-pass");
+const btnP2pUnlockSubmit = $("btn-p2p-unlock-submit");
+const btnP2pUseTemp = $("btn-p2p-use-temp");
+const btnP2pReplaceVaultToggle = $("btn-p2p-replace-vault-toggle");
+const p2pReplaceVaultBox = $("p2p-replace-vault-box");
+const p2pReplaceVaultPass = $("p2p-replace-vault-pass");
+const btnP2pReplaceGenKey = $("btn-p2p-replace-gen-key");
+const p2pReplaceRecoveryBox = $("p2p-replace-recovery-box");
+const p2pReplaceRecoveryCode = $("p2p-replace-recovery-code");
+const btnP2pReplaceCopyKey = $("btn-p2p-replace-copy-key");
+const btnP2pReplaceCancel = $("btn-p2p-replace-cancel");
+const btnP2pReplaceConfirm = $("btn-p2p-replace-confirm");
+const p2pBackupTabs = $("p2p-backup-tabs");
+const p2pBackupExportPane = $("p2p-backup-export-pane");
+const p2pExportPass = $("p2p-export-pass");
+const btnP2pExportGenKey = $("btn-p2p-export-gen-key");
+const p2pExportRecoveryBox = $("p2p-export-recovery-box");
+const p2pExportRecoveryCode = $("p2p-export-recovery-code");
+const btnP2pExportCopyKey = $("btn-p2p-export-copy-key");
+const btnP2pExportDownload = $("btn-p2p-export-download");
+const p2pBackupImportPane = $("p2p-backup-import-pane");
+const p2pImportFileInput = $("p2p-import-file");
+const p2pImportPass = $("p2p-import-pass");
+const btnP2pImportSubmit = $("btn-p2p-import-submit");
+const p2pBackupMsg = $("p2p-backup-msg");
+const p2pKnockToast = $("p2p-knock-toast");
 
 const flyGraduateModal = $("fly-graduate-modal");
 const btnFlyModalClose = $("btn-fly-modal-close");
@@ -628,9 +770,14 @@ let opfsHeldByOtherTab = false;
 let opfsUnavailableInSession = false;
 let vmDataDiskPersistent = false;
 let opfsMountedInVm = false;
+let sandboxStorageLocked = IS_DEDICATED_SANDBOX_ORIGIN;
+let sessionTaintedByUntrustedImport = IS_DEDICATED_SANDBOX_ORIGIN;
+let apiKeysLockedByUntrusted = IS_DEDICATED_SANDBOX_ORIGIN;
+let pendingColdExternalUrlBoot = false;
+let lastSuccessfulBootGen = 0;
 let storageLostToOtherTab = false;
 let tempBannerDismissed = false;
-let tempBannerMode = null; // "other-tab" | "handoff-lost" | "busy" | "unavailable" | "retry"
+let tempBannerMode = null; // "other-tab" | "handoff-lost" | "busy" | "unavailable" | "retry" | "sandbox"
 let opfsHandoffInProgress = false;
 let opfsClaimInFlight = false;
 let opfsSwListenerAttached = false;
@@ -638,8 +785,64 @@ let opfsReleasedOnPagehide = false;
 let pagehideTeardownPromise = null;
 const opfsHandoffWaiters = new Set();
 
+function isApiKeysLocked() {
+  return Boolean(IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked || apiKeysLockedByUntrusted);
+}
+
+function isLlmProxyDisabled() {
+  return isApiKeysLocked();
+}
+
+function detachLlmProxy() {
+  if (llmProxy) {
+    try {
+      llmProxy.close();
+    } catch {}
+    llmProxy = null;
+  }
+}
+
+function getApiKeysLockedErrorMessage() {
+  if (IS_DEDICATED_SANDBOX_ORIGIN) {
+    const primaryHost = getOriginHostLabel(CONFIGURED_PRIMARY_ORIGIN, "phx.page");
+    return `API keys are disabled in the isolated sandbox origin. Open your workspace on ${primaryHost} to use AI keys.`;
+  }
+  return "API keys are locked after an untrusted import. Reload this tab before entering AI API keys.";
+}
+
+function getSandboxUiCopy() {
+  if (IS_DEDICATED_SANDBOX_ORIGIN) {
+    const primaryHost = getOriginHostLabel(CONFIGURED_PRIMARY_ORIGIN, "phx.page");
+    const text = `Isolated sandbox origin. Your saved projects, databases, API keys, and browser vault on ${primaryHost} cannot be accessed.`;
+    return {
+      bannerText: text,
+      buttonText: "Open my workspace",
+      badgeTooltip: text,
+      storageSub: "Isolated sandbox origin",
+      mountLockedTitle: "Local folder mounting is disabled in the isolated sandbox origin",
+    };
+  }
+  const lockedItems = ["saved projects", "databases"];
+  if (isApiKeysLocked()) lockedItems.push("API keys");
+  if (sessionTaintedByUntrustedImport) lockedItems.push("browser vault");
+  const joined =
+    lockedItems.length <= 2
+      ? lockedItems.join(" and ")
+      : `${lockedItems.slice(0, -1).join(", ")}, and ${lockedItems[lockedItems.length - 1]}`;
+  const text = `Isolated sandbox mode. External code cannot access your ${joined} in this tab.`;
+  return {
+    bannerText: text,
+    buttonText: "Reload into my workspace",
+    badgeTooltip: text,
+    storageSub: "Isolated temporary VM",
+    mountLockedTitle: "Reload this tab to leave isolated sandbox mode before mounting a local folder",
+  };
+}
+
 function isPersistentOpfsActive() {
-  if (opfsHeldByOtherTab || storageLostToOtherTab) return false;
+  if (IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked || opfsHeldByOtherTab || storageLostToOtherTab) {
+    return false;
+  }
   return Boolean(vmDataDiskPersistent && opfsMountedInVm && (opfsLockOwned || !opfsLockSupported));
 }
 
@@ -808,7 +1011,21 @@ function showTempStorageBanner(mode = "other-tab") {
   tempBannerMode = mode;
   opfsUnavailableInSession = mode === "unavailable";
   if (!tempStorageBannerEl) return;
-  if (mode === "handoff-lost") {
+  tempStorageBannerEl.classList.toggle("is-sandbox", mode === "sandbox");
+  if (mode === "sandbox") {
+    const copy = getSandboxUiCopy();
+    if (tempStorageBannerTextEl) {
+      tempStorageBannerTextEl.textContent = copy.bannerText;
+    }
+    if (btnClaimOpfs) {
+      btnClaimOpfs.textContent = copy.buttonText;
+      btnClaimOpfs.disabled = false;
+      btnClaimOpfs.classList.remove("hidden");
+    }
+    if (btnDismissTempBanner) {
+      btnDismissTempBanner.classList.add("hidden");
+    }
+  } else if (mode === "handoff-lost") {
     if (tempStorageBannerTextEl) {
       tempStorageBannerTextEl.textContent =
         "Storage moved to another tab. Reload to reconnect or keep this tab in temporary mode.";
@@ -821,6 +1038,7 @@ function showTempStorageBanner(mode = "other-tab") {
     if (btnDismissTempBanner) {
       btnDismissTempBanner.textContent = "Keep temporary";
       btnDismissTempBanner.disabled = false;
+      btnDismissTempBanner.classList.remove("hidden");
     }
   } else if (mode === "busy") {
     if (tempStorageBannerTextEl) {
@@ -835,6 +1053,7 @@ function showTempStorageBanner(mode = "other-tab") {
     if (btnDismissTempBanner) {
       btnDismissTempBanner.textContent = "Keep temporary";
       btnDismissTempBanner.disabled = false;
+      btnDismissTempBanner.classList.remove("hidden");
     }
   } else if (mode === "retry") {
     if (tempStorageBannerTextEl) {
@@ -848,6 +1067,7 @@ function showTempStorageBanner(mode = "other-tab") {
     if (btnDismissTempBanner) {
       btnDismissTempBanner.textContent = "Keep temporary";
       btnDismissTempBanner.disabled = false;
+      btnDismissTempBanner.classList.remove("hidden");
     }
   } else if (mode === "unavailable") {
     if (tempStorageBannerTextEl) {
@@ -860,6 +1080,7 @@ function showTempStorageBanner(mode = "other-tab") {
     if (btnDismissTempBanner) {
       btnDismissTempBanner.textContent = "Dismiss";
       btnDismissTempBanner.disabled = false;
+      btnDismissTempBanner.classList.remove("hidden");
     }
   } else {
     if (tempStorageBannerTextEl) {
@@ -874,6 +1095,7 @@ function showTempStorageBanner(mode = "other-tab") {
     if (btnDismissTempBanner) {
       btnDismissTempBanner.textContent = "Keep temporary";
       btnDismissTempBanner.disabled = false;
+      btnDismissTempBanner.classList.remove("hidden");
     }
   }
   tempStorageBannerEl.classList.remove("hidden");
@@ -885,8 +1107,10 @@ function showTempStorageBanner(mode = "other-tab") {
 }
 
 function hideTempStorageBanner() {
+  if (sandboxStorageLocked && tempBannerMode === "sandbox") return;
   tempBannerMode = null;
   if (!tempStorageBannerEl) return;
+  tempStorageBannerEl.classList.remove("is-sandbox");
   tempStorageBannerEl.classList.add("hidden");
   requestAnimationFrame(() => {
     dock?.syncPortals();
@@ -1889,10 +2113,8 @@ let cdpManagerPromise = null;
 let exportImportPromise = null;
 let browserFsPromise = null;
 
-// Strictly on-demand P2P Live Share + SVG QR modules (NEVER preloaded at boot!)
-let p2pHostInstance = null;
+// Strictly on-demand SVG QR renderer and unified Live Preview cancellation state
 let p2pRenderQrSvg = null;
-let p2pSuitePromise = null;
 let p2pCancelGen = 0;
 
 // Lazy workstation module singletons (Database Explorer, OPFS/DB controller, Terminal, Hex.pm)
@@ -2656,6 +2878,9 @@ function resolveEffectiveCustomProfileId() {
 }
 
 function getProviderConfig(provider) {
+  if (isLlmProxyDisabled()) {
+    return { apiKey: null, baseUrl: null, apiFormat: "openai_chat" };
+  }
   const p = String(provider || "").trim().toLowerCase();
   const targetId = p === "custom" ? resolveEffectiveCustomProfileId() : p;
   if (!targetId) {
@@ -5799,11 +6024,41 @@ function formatByteSize(bytes) {
 }
 
 function syncStorageBadge() {
+  const isSandboxed = Boolean(IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked);
+  const copy = getSandboxUiCopy();
+  if (storageBadgeEl) {
+    storageBadgeEl.classList.toggle("hidden", !isSandboxed);
+    storageBadgeEl.title = copy.badgeTooltip;
+  }
+  if (typeof refreshProjectMenuOptions === "function" && projectMenuDropdown) {
+    refreshProjectMenuOptions();
+  }
   if (!storagePill || !storageLabel) return;
+  if (isSandboxed) {
+    storagePill.className = "mp-tile mp-storage-tile storage-temp storage-sandbox";
+    storagePill.title = copy.badgeTooltip;
+    storageLabel.textContent = "Sandbox";
+    if (storageSub) storageSub.textContent = copy.storageSub;
+    if (machineMountDotEl) {
+      machineMountDotEl.className = "mc-mount-dot temp";
+      machineMountDotEl.title = copy.badgeTooltip;
+    }
+    if (btnStorageClaim) {
+      btnStorageClaim.classList.add("hidden");
+      btnStorageClaim.disabled = true;
+    }
+    btnMountLocal.classList.remove("hidden");
+    btnUnmountLocal.classList.add("hidden");
+    btnMountLocal.textContent = "Mount";
+    btnMountLocal.disabled = true;
+    btnMountLocal.title = copy.mountLockedTitle;
+    return;
+  }
   if (!activeMountInfo) {
     const isTemporary =
       opfsHeldByOtherTab ||
       storageLostToOtherTab ||
+      pendingColdExternalUrlBoot ||
       (vm && !isPersistentOpfsActive());
     if (isTemporary) {
       storagePill.className = "mp-tile mp-storage-tile storage-temp";
@@ -5825,7 +6080,9 @@ function syncStorageBadge() {
       }
     }
     if (btnStorageClaim) {
-      const showClaim = Boolean(isTemporary && !opfsUnavailableInSession);
+      const showClaim = Boolean(
+        isTemporary && !opfsUnavailableInSession && !pendingColdExternalUrlBoot && !sandboxStorageLocked
+      );
       btnStorageClaim.classList.toggle("hidden", !showClaim);
       btnStorageClaim.disabled = Boolean(opfsClaimInFlight);
     }
@@ -5867,6 +6124,12 @@ function syncStorageBadge() {
   }
 }
 
+storageBadgeEl?.addEventListener("click", () => {
+  if (!sandboxStorageLocked) return;
+  showTempStorageBanner("sandbox");
+  btnClaimOpfs?.focus();
+});
+
 function updateStoragePill() {
   syncStorageBadge();
 }
@@ -5884,7 +6147,8 @@ let lastSyncStorageCheckAtMs = 0;
 let storagePressureSweepInFlight = null;
 let storageFreeCacheInFlight = false;
 let safariStorageTipShownThisSession = false;
-let knownClusterRecordCount = -1;
+let knownPermanentClusterCount = -1;
+let knownVaultWasEncryptedIdb = false;
 
 function hideSafariStorageBanner() {
   safariStorageBannerEl?.classList.add("hidden");
@@ -7234,7 +7498,6 @@ async function teardownActiveVm({ skipOpfsFlush = false } = {}) {
     currentOpfsInitOnlyPromise = Promise.resolve();
     dbViewerInstance?.setVisible(false);
     dbViewerDeferredRefreshGen = 0;
-    p2pHostInstance?.setVm(null);
     clusterManagerInstance?.setLocalPgProvider?.({ active: false });
     clusterManagerInstance?.setVm(null);
     clusterDbAutoStartAttemptedKey = "";
@@ -7644,6 +7907,7 @@ function handleSwOpfsHandoffMessage(ev) {
       !handledByWaiter &&
       !opfsClaimInFlight &&
       !opfsLockOwned &&
+      !sandboxStorageLocked &&
       tempBannerMode === "retry"
     ) {
       void claimOpfsStorageHere();
@@ -7665,6 +7929,16 @@ function initOpfsHandoffListener() {
 }
 
 async function claimOpfsStorageHere() {
+  if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+    addAgentLog(
+      "status",
+      IS_DEDICATED_SANDBOX_ORIGIN
+        ? "Persistent workspace storage is disabled in the isolated sandbox origin."
+        : "Reload this tab to leave isolated sandbox mode and return to your saved workspace."
+    );
+    logVm("[storage] Blocked persistent storage claim while isolated sandbox mode is active.");
+    return;
+  }
   if (opfsClaimInFlight) return;
   if (tempBannerMode === "handoff-lost") {
     window.location.reload();
@@ -7678,6 +7952,10 @@ async function claimOpfsStorageHere() {
   }
 
   const runClaim = async () => {
+    if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+      logVm("[storage] Aborted persistent storage claim because isolated sandbox mode became active.");
+      return;
+    }
     if (opfsClaimInFlight) return;
     opfsClaimInFlight = true;
     tempBannerDismissed = false;
@@ -7690,6 +7968,9 @@ async function claimOpfsStorageHere() {
     }
     syncStorageBadge();
     try {
+      if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+        return;
+      }
       if (!opfsLockSupported && wasRetryMode) {
         opfsHeldByOtherTab = false;
         storageLostToOtherTab = false;
@@ -7702,6 +7983,10 @@ async function claimOpfsStorageHere() {
       }
 
       let lockRes = await tryAcquireOpfsLock();
+      if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+        if (lockRes.acquired) releaseOpfsLock();
+        return;
+      }
       if (!lockRes.supported) {
         opfsLockSupported = false;
         showTempStorageBanner("retry");
@@ -7736,7 +8021,7 @@ async function claimOpfsStorageHere() {
             if (!ackReceived) {
               ackReceived = true;
               deadline = Math.max(deadline, Date.now() + 40000);
-              if (btnClaimOpfs) {
+              if (btnClaimOpfs && !sandboxStorageLocked && !IS_DEDICATED_SANDBOX_ORIGIN) {
                 btnClaimOpfs.textContent = "Transferring...";
               }
             }
@@ -7764,8 +8049,16 @@ async function claimOpfsStorageHere() {
           }
 
           while (!lockRes.acquired && !peerBusy && Date.now() < deadline) {
+            if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+              break;
+            }
             if (noPeer) {
+              if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) break;
               lockRes = await tryAcquireOpfsLock();
+              if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+                if (lockRes.acquired) releaseOpfsLock();
+                break;
+              }
               if (!lockRes.supported) {
                 opfsLockSupported = false;
               }
@@ -7780,8 +8073,12 @@ async function claimOpfsStorageHere() {
                 r();
               }, waitMs);
             });
-            if (peerBusy) break;
+            if (peerBusy || sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) break;
             lockRes = await tryAcquireOpfsLock();
+            if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+              if (lockRes.acquired) releaseOpfsLock();
+              break;
+            }
             if (!lockRes.supported) {
               opfsLockSupported = false;
               break;
@@ -7795,6 +8092,11 @@ async function claimOpfsStorageHere() {
           resolveSignal = null;
           opfsHandoffWaiters.delete(onHandoffEvent);
         }
+      }
+
+      if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+        if (lockRes.acquired) releaseOpfsLock();
+        return;
       }
 
       if (lockRes.acquired) {
@@ -7813,7 +8115,14 @@ async function claimOpfsStorageHere() {
       }
     } finally {
       opfsClaimInFlight = false;
-      if (btnClaimOpfs && tempStorageBannerEl && !tempStorageBannerEl.classList.contains("hidden")) {
+      if (
+        btnClaimOpfs &&
+        tempStorageBannerEl &&
+        !tempStorageBannerEl.classList.contains("hidden") &&
+        !sandboxStorageLocked &&
+        !IS_DEDICATED_SANDBOX_ORIGIN &&
+        tempBannerMode !== "sandbox"
+      ) {
         btnClaimOpfs.disabled = false;
         if (tempBannerMode === "retry" || tempBannerMode === "busy") btnClaimOpfs.textContent = "Retry";
         else if (tempBannerMode === "handoff-lost") btnClaimOpfs.textContent = "Reload";
@@ -7840,6 +8149,14 @@ async function claimOpfsStorageHere() {
 }
 
 btnClaimOpfs?.addEventListener("click", () => {
+  if (IS_DEDICATED_SANDBOX_ORIGIN) {
+    window.location.assign(`${CONFIGURED_PRIMARY_ORIGIN}/`);
+    return;
+  }
+  if (tempBannerMode === "sandbox" || sandboxStorageLocked) {
+    window.location.assign(window.location.origin + window.location.pathname);
+    return;
+  }
   void claimOpfsStorageHere();
 });
 
@@ -7851,6 +8168,7 @@ btnStorageClaim?.addEventListener("click", (ev) => {
 });
 
 btnDismissTempBanner?.addEventListener("click", () => {
+  if (sandboxStorageLocked || tempBannerMode === "sandbox") return;
   const wasLost = tempBannerMode === "handoff-lost";
   tempBannerDismissed = true;
   hideTempStorageBanner();
@@ -7860,6 +8178,10 @@ btnDismissTempBanner?.addEventListener("click", () => {
 });
 
 async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm = false } = {}) {
+  const effectiveForceTemporary = Boolean(
+    forceTemporary || sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN
+  );
+  const shouldBootTemporary = Boolean(effectiveForceTemporary || pendingColdExternalUrlBoot);
   if (vm && !skipDirtyConfirm) {
     const dirtyFiles = getDirtyEditorFiles();
     if (
@@ -7939,8 +8261,8 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   // Dismiss any pending transient modals (CDP, mount, external import) from a superseded boot
   closeTransientWorkstationModals();
 
-  // Serialize VM teardown across rapid preset switches (A -> B -> C):
-  // await any in-flight teardown first so rapid clicks never double-stop vmA,
+  // Serialize VM teardown across rapid preset switches (A -> B -> C)
+  // Await any in-flight teardown first so rapid clicks never double-stop vmA,
   // never clobber per-VM initDone mid-flush, and never hard-kill vmA during OPFS/Postgres flush.
   await teardownActiveVm();
   if (myGen !== bootGen) return;
@@ -8032,9 +8354,14 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
   // Multi-tab OPFS ownership check before attaching persistent OPFS data disk
   initOpfsHandoffListener();
   opfsUnavailableInSession = false;
-  if (forceTemporary) {
+  if (shouldBootTemporary) {
+    await waitForVmStopBounded(15000);
+    if (myGen !== bootGen || bootSignal.aborted) {
+      releaseOpfsLock();
+      return;
+    }
     releaseOpfsLock();
-    opfsHeldByOtherTab = true;
+    opfsHeldByOtherTab = !sandboxStorageLocked && !pendingColdExternalUrlBoot;
   } else if (!opfsLockOwned) {
     let lockRes = await tryAcquireOpfsLock();
     if (myGen !== bootGen || bootSignal.aborted) {
@@ -8051,7 +8378,11 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     opfsLockSupported = lockRes.supported;
     opfsHeldByOtherTab = lockRes.supported && !lockRes.acquired;
   }
-  const usePersistentOpfsDisk = !forceTemporary && (opfsLockOwned || !opfsLockSupported);
+  const usePersistentOpfsDisk =
+    !shouldBootTemporary &&
+    !sandboxStorageLocked &&
+    !IS_DEDICATED_SANDBOX_ORIGIN &&
+    (opfsLockOwned || !opfsLockSupported);
   vmDataDiskPersistent = usePersistentOpfsDisk;
   opfsMountedInVm = usePersistentOpfsDisk;
   syncStorageBadge();
@@ -8062,6 +8393,8 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     /^[a-f0-9]{64}$/i.test(preset.postgres.rawSha256.trim());
   const usePgPreboot = Boolean(
     usePersistentOpfsDisk &&
+      !effectiveForceTemporary &&
+      !sandboxStorageLocked &&
       lastDbPref === "postgres" &&
       pgCfg?.url &&
       preset.postgres &&
@@ -8116,7 +8449,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
         backend: "idb",
         mode: "snapshot",
         snapshotLimit: -1,
-        name: dataDiskName,
+        name: "phx_poc_sandbox_ephemeral",
         size: dataDiskBytes,
       };
 
@@ -8523,6 +8856,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     }
 
     vm = nextVm;
+    lastSuccessfulBootGen = myGen;
     activeVmState = { vm: nextVm, initDone: false };
     const opfsInitOnlyPromise = new Promise((resolve) => {
       resolveOpfsInitOnly = resolve;
@@ -8532,36 +8866,58 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
     previewPendingNavKind = null;
     previewHistory.reset("/");
     syncPreviewAddressBarUi({ forceInput: true });
-    p2pHostInstance?.setVm(vm);
     clusterManagerInstance?.setVm(vm);
     const dataDiskState = Array.isArray(nextVm.disks)
       ? nextVm.disks.find((d) => d && d.index === 2) || null
       : null;
     vmDataDiskPersistent = Boolean(
       usePersistentOpfsDisk &&
+        !sandboxStorageLocked &&
         (dataDiskState
           ? Boolean(dataDiskState.persistent)
           : !(Array.isArray(nextVm.disks) && nextVm.disks.length > 0))
     );
     if (!vmDataDiskPersistent) {
       opfsMountedInVm = false;
-      const noticeStr = String(dataDiskState?.notice || "");
-      const looksLikeOtherTab = opfsHeldByOtherTab || /in use|another tab|DiskInUse/i.test(noticeStr);
-      opfsUnavailableInSession = !looksLikeOtherTab;
-      syncStorageBadge();
-      if (!tempBannerDismissed) {
-        showTempStorageBanner(looksLikeOtherTab ? "other-tab" : "unavailable");
+      if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+        opfsHeldByOtherTab = false;
+        opfsUnavailableInSession = false;
+        syncStorageBadge();
+        showTempStorageBanner("sandbox");
+        logVm(
+          IS_DEDICATED_SANDBOX_ORIGIN
+            ? "[storage] Running on isolated sandbox origin, persistent OPFS disk is detached"
+            : "[storage] Running in isolated sandbox mode, persistent OPFS disk is detached"
+        );
+      } else if (pendingColdExternalUrlBoot && shouldBootTemporary) {
+        opfsHeldByOtherTab = false;
+        opfsUnavailableInSession = false;
+        syncStorageBadge();
+        hideTempStorageBanner();
+        logVm("[storage] Staging external URL import in sterile temporary VM pending trust decision");
+      } else {
+        const noticeStr = String(dataDiskState?.notice || "");
+        const looksLikeOtherTab = opfsHeldByOtherTab || /in use|another tab|DiskInUse/i.test(noticeStr);
+        opfsUnavailableInSession = !looksLikeOtherTab;
+        syncStorageBadge();
+        if (!tempBannerDismissed) {
+          showTempStorageBanner(looksLikeOtherTab ? "other-tab" : "unavailable");
+        }
+        logVm(
+          opfsHeldByOtherTab
+            ? "[storage] Another tab owns persistent storage, running in temporary memory"
+            : "[storage] Persistent browser storage unavailable, running in temporary memory"
+        );
       }
-      logVm(
-        opfsHeldByOtherTab
-          ? "[storage] Another tab owns persistent storage, running in temporary memory"
-          : "[storage] Persistent browser storage unavailable, running in temporary memory"
-      );
     } else {
       hideTempStorageBanner();
       syncStorageBadge();
     }
-    llmProxy = attachLlmProxy(vm, getProviderConfig, 4099);
+    if (isLlmProxyDisabled()) {
+      detachLlmProxy();
+    } else {
+      llmProxy = attachLlmProxy(vm, getProviderConfig, 4099);
+    }
     pkgProxy = attachPkgProxy(vm, {
       mirrorBase: PKG_MIRROR_BASE,
       port: 4098,
@@ -8760,7 +9116,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
             renderMachineDbStatus(initRes.db);
           }
           syncClusterPgWithCurrentState();
-          if (opfsMountedInVm && (initRes?.project?.dbEngine === "postgres" || initRes?.project?.dbEngine === "sqlite")) {
+          if (!sandboxStorageLocked && opfsMountedInVm && (initRes?.project?.dbEngine === "postgres" || initRes?.project?.dbEngine === "sqlite")) {
             writePref("phx_poc_last_db_engine", initRes.project.dbEngine);
           }
         }
@@ -8785,6 +9141,10 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       }
 
       if (myGen !== bootGen || vm !== nextVm) return;
+
+      if (initRes?.mode === "seeded" && typeof nextVm.sync === "function") {
+        await nextVm.sync({ timeout: 2000 }).catch(() => false);
+      }
 
       // Refresh stale Plug.Debugger 503 page if secret_key_base rotated after the preboot 800ms cap
       if (
@@ -8967,7 +9327,7 @@ async function bootPreset(presetKey, { forceTemporary = false, skipDirtyConfirm 
       }
     });
 
-    // Zero-config baseline: auto-start Expert LSP on 8c-2g (unless user opted out), Off by default on 4c-1g
+    // Zero-config baseline, auto-start Expert LSP on 8c-2g unless opted out, Off by default on 4c-1g
     const prefKey = `phx_poc_lsp_pref_${presetKey}`;
     const savedPref = readPref(prefKey);
     const shouldAutoStartLsp = savedPref !== null ? savedPref === "1" : presetKey === "8c-2g";
@@ -9156,6 +9516,8 @@ async function applyProjectTemplate(templateId) {
   try {
     await waitForOpfsWorkspaceReady(myGen);
     if (myGen !== bootGen) return;
+    await stopP2pShare({ closeModal: true });
+    clearTabShareClusterIds();
     maybeCheckStoragePressureBeforeSync();
     const wdb = await getWorkspaceDb(myGen, vm);
     if (myGen !== bootGen) return;
@@ -9163,6 +9525,7 @@ async function applyProjectTemplate(templateId) {
       onOutput: (chunk) => appendStreamingVmLog(chunk),
     });
     if (myGen !== bootGen) return;
+    clearTabShareClusterIds(res?.project?.slug);
     void onRealUserPersistAction();
     hideMixDepsBanner();
     workbenchInstance?.clearCache();
@@ -9202,6 +9565,7 @@ async function applyProjectTemplate(templateId) {
 }
 
 function buildProjectMenuOptions() {
+  const isSandboxed = Boolean(sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN);
   const preferPostgres = readPref("phx_pg_pref") === "1";
   const blankSqliteOpt = {
     value: "tpl-blank-sqlite",
@@ -9216,13 +9580,20 @@ function buildProjectMenuOptions() {
       : "Minimal LiveView app with PostgreSQL 17",
   };
   const blankOptions = preferPostgres ? [blankPgOpt, blankSqliteOpt] : [blankSqliteOpt, blankPgOpt];
-  return [
+  const opts = [
     { value: "tpl-example", label: "Reset Example Project (Task Board)", sub: "Restore Task Board with SQLite" },
     ...blankOptions,
     { divider: true },
-    { value: "upload-folder", label: "Upload Folder...", sub: "Copy local folder into browser OPFS" },
-    { value: "mount-local", label: "Mount Local Folder...", sub: "Attach host directory at /mnt/local" },
+    {
+      value: "upload-folder",
+      label: "Upload Folder...",
+      sub: isSandboxed ? "Copy local folder into temporary VM" : "Copy local folder into browser OPFS",
+    },
   ];
+  if (!isSandboxed) {
+    opts.push({ value: "mount-local", label: "Mount Local Folder...", sub: "Attach host directory at /mnt/local" });
+  }
+  return opts;
 }
 
 let projectMenuDropdown = null;
@@ -9251,6 +9622,16 @@ if (projectMenuDropdownEl) {
       else if (act === "tpl-blank-pg") void applyProjectTemplate("blank-postgres");
       else if (act === "upload-folder") triggerUploadPicker("", { directory: true });
       else if (act === "mount-local") {
+        if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+          logVm("[mount] Blocked local folder mount from Project menu in isolated sandbox mode.");
+          addAgentLog(
+            "status",
+            IS_DEDICATED_SANDBOX_ORIGIN
+              ? "Local folder mounting is disabled in the isolated sandbox origin."
+              : "Reload this tab to leave isolated sandbox mode before mounting a local folder."
+          );
+          return;
+        }
         if (typeof window.showDirectoryPicker === "function") {
           setMachinePopoverOpen(false);
           hideLiveQrHoverPopover();
@@ -10312,6 +10693,7 @@ function renderMachineDbStatus(info = lastDbInfo) {
       syncStorageBadge();
     }
     if (
+      !sandboxStorageLocked &&
       opfsWorkspaceInitDone &&
       opfsMountedInVm &&
       !info.remoteClusterPg &&
@@ -11445,20 +11827,29 @@ function syncModalModelChipSelection() {
 }
 
 function syncModalKeyField(isLoopback) {
+  const keysLocked = isApiKeysLocked();
   const hasStoredKey =
-    modalEditingProvider !== NEW_PROFILE_ID && apiKeysByProvider.has(modalEditingProvider);
-  const hasDraftKey = Boolean(modalDraftKey);
+    !keysLocked && modalEditingProvider !== NEW_PROFILE_ID && apiKeysByProvider.has(modalEditingProvider);
+  const hasDraftKey = !keysLocked && Boolean(modalDraftKey);
   const hasAnyKey = hasStoredKey || hasDraftKey;
   const isInputEmpty = !llmKeyEl || llmKeyEl.value.length === 0;
   const showSavedBadge = hasStoredKey && !hasDraftKey && isInputEmpty;
   if (llmKeyEl) {
-    llmKeyEl.placeholder = hasDraftKey
-      ? KEY_PLACEHOLDER_STAGED
-      : hasStoredKey
-        ? KEY_PLACEHOLDER_SAVED
-        : isLoopback
-          ? KEY_PLACEHOLDER_LOOPBACK
-          : KEY_PLACEHOLDER_DEFAULT;
+    llmKeyEl.disabled = keysLocked;
+    if (keysLocked) {
+      llmKeyEl.value = "";
+      llmKeyEl.placeholder = IS_DEDICATED_SANDBOX_ORIGIN
+        ? "Disabled in isolated sandbox origin"
+        : "Locked after untrusted import (reload tab)";
+    } else {
+      llmKeyEl.placeholder = hasDraftKey
+        ? KEY_PLACEHOLDER_STAGED
+        : hasStoredKey
+          ? KEY_PLACEHOLDER_SAVED
+          : isLoopback
+            ? KEY_PLACEHOLDER_LOOPBACK
+            : KEY_PLACEHOLDER_DEFAULT;
+    }
   }
   if (aiKeyInputWrapEl) {
     aiKeyInputWrapEl.classList.toggle("has-saved-key", showSavedBadge);
@@ -11636,7 +12027,11 @@ function openAiSettingsModal(provider = currentProvider, { focusField = null, er
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
   loadProviderIntoModal(provider);
-  if (errorMsg) setAiFormError(errorMsg);
+  if (errorMsg) {
+    setAiFormError(errorMsg);
+  } else if (isApiKeysLocked()) {
+    setAiFormError(getApiKeysLockedErrorMessage());
+  }
   aiSettingsModal.classList.remove("hidden");
 
   requestAnimationFrame(() => {
@@ -11699,6 +12094,15 @@ function deleteCustomProfile(profileId) {
 function saveAiSettingsModal() {
   // Wipe DOM key value immediately into module-private RAM draft before validation
   captureKeyDraftFromInput();
+
+  if (modalDraftKey && isApiKeysLocked()) {
+    modalDraftKey = null;
+    if (llmKeyEl) llmKeyEl.value = "";
+    const draftUrlCheck = validateEndpointUrl(aiBaseUrlEl?.value?.trim() || "");
+    syncModalKeyField(Boolean(draftUrlCheck.ok && draftUrlCheck.isLoopback));
+    setAiFormError(getApiKeysLockedErrorMessage());
+    return;
+  }
 
   if (modalDraftKey && /[\u0000-\u001f\u007f]/.test(modalDraftKey)) {
     modalDraftKey = null;
@@ -11781,7 +12185,7 @@ function saveAiSettingsModal() {
     reasoningEffort: normalizedEffort,
   });
 
-  if (modalDraftKey) {
+  if (modalDraftKey && !isApiKeysLocked()) {
     apiKeysByProvider.set(targetProviderId, modalDraftKey);
   }
   modalDraftKey = null;
@@ -12282,7 +12686,7 @@ window.addEventListener("keydown", (ev) => {
     }
     if (isP2pShareModalOpen()) {
       ev.preventDefault();
-      closeP2pShareModal();
+      handleP2pModalEscape();
       return;
     }
     if (isAiSettingsModalOpen()) {
@@ -12307,6 +12711,7 @@ window.addEventListener("keydown", (ev) => {
     }
     if (importModal && !importModal.classList.contains("hidden")) {
       ev.preventDefault();
+      setImportModalError("");
       importModal.classList.add("hidden");
       return;
     }
@@ -12346,6 +12751,15 @@ window.addEventListener("keydown", (ev) => {
 
 // Local Folder Mount Modal
 btnMountLocal.addEventListener("click", () => {
+  if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+    addAgentLog(
+      "status",
+      IS_DEDICATED_SANDBOX_ORIGIN
+        ? "Local folder mounting is disabled in the isolated sandbox origin."
+        : "Reload this tab to leave isolated sandbox mode before mounting a local folder."
+    );
+    return;
+  }
   if (typeof window.showDirectoryPicker !== "function") return;
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
@@ -12354,6 +12768,17 @@ btnMountLocal.addEventListener("click", () => {
 btnMountCancel.addEventListener("click", () => mountModal.classList.add("hidden"));
 btnMountConfirm.addEventListener("click", async () => {
   if (!vm || btnMountConfirm.disabled) return;
+  if (sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
+    mountModal.classList.add("hidden");
+    logVm("[mount] Blocked local folder mount confirmation in isolated sandbox mode.");
+    addAgentLog(
+      "status",
+      IS_DEDICATED_SANDBOX_ORIGIN
+        ? "Local folder mounting is disabled in the isolated sandbox origin."
+        : "Reload this tab to leave isolated sandbox mode before mounting a local folder."
+    );
+    return;
+  }
   const myGen = bootGen;
   const modeVal = document.querySelector('input[name="mount-mode"]:checked')?.value || "ro";
   const readOnly = modeVal !== "rw";
@@ -12364,15 +12789,15 @@ btnMountConfirm.addEventListener("click", async () => {
       window.showDirectoryPicker({ mode: readOnly ? "read" : "readwrite" }),
       getBrowserFs(),
     ]);
-    if (myGen !== bootGen || !vm) return;
+    if (myGen !== bootGen || !vm || sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) return;
     if (activeMount) {
       await activeMount.unmount().catch(() => {});
       activeMount = null;
     }
-    if (myGen !== bootGen || !vm) return;
+    if (myGen !== bootGen || !vm || sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) return;
     logVm(`Mounting local folder "${handle.name}" at /mnt/local (${readOnly ? "RO" : "RW"})...`);
     const mounted = await vm.mount("/mnt/local", browserFs(handle, { readOnly }), { readOnly });
-    if (myGen !== bootGen || !vm) {
+    if (myGen !== bootGen || !vm || sandboxStorageLocked || IS_DEDICATED_SANDBOX_ORIGIN) {
       await mounted?.unmount?.().catch(() => {});
       return;
     }
@@ -12501,7 +12926,13 @@ async function sendAgentPrompt() {
     addAgentLog("error", urlCheck.error);
     return;
   }
-  const activeKey = (apiKeysByProvider.get(activeProvider) || "").trim();
+  const activeKey = isApiKeysLocked() ? "" : (apiKeysByProvider.get(activeProvider) || "").trim();
+  if (isApiKeysLocked()) {
+    const lockMsg = getApiKeysLockedErrorMessage();
+    openAiSettingsModal(activeProvider, { errorMsg: lockMsg });
+    addAgentLog("error", lockMsg);
+    return;
+  }
   if (!activeKey && !urlCheck.isLoopback) {
     openAiSettingsModal(activeProvider, { focusField: "key" });
     addAgentLog(
@@ -13261,92 +13692,585 @@ async function lockAndClearClusterVault() {
   return hadVault;
 }
 
-function showUntrustedImportConfirmation({ title, desc, summaryLines, onConfirm, myGen }) {
-  pendingExternalImport = { onConfirm, myGen };
+const TRUST_STORAGE_DEFAULT_HELP =
+  "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).";
+const TRUST_STORAGE_LOCKED_HELP = "Reload this tab to leave isolated sandbox mode.";
+const TRUST_STORAGE_SANDBOX_ORIGIN_HELP = "Disabled in the isolated sandbox origin.";
+const TRUST_APIKEYS_DEFAULT_HELP = "Keep your in-memory AI provider keys active in this tab.";
+const TRUST_APIKEYS_LOCKED_HELP = "Reload this tab before entering or using AI API keys.";
+const TRUST_APIKEYS_SANDBOX_ORIGIN_HELP = "Disabled in the isolated sandbox origin.";
+const TRUST_VAULT_DEFAULT_HELP = "Allow unlocking your encrypted browser vault in this tab.";
+const TRUST_VAULT_LOCKED_HELP = "Reload this tab to unlock your vault.";
+const TRUST_VAULT_NEEDS_STORAGE_HELP = "Enable workspace storage above to allow browser vault access.";
+const TRUST_VAULT_SANDBOX_ORIGIN_HELP = "Disabled in the isolated sandbox origin.";
+
+let externalImportFlowInFlight = false;
+let activeExternalImportPolicy = null;
+
+function buildDedicatedSandboxUrlFromModalInput({ isRepo, spec, safeUrl }) {
+  const base = getCrossOriginSandboxBase();
+  if (!base) return null;
+  const target = new URL("/", base);
+  if (isRepo && spec) {
+    const repoArg = spec.provider === "gitlab" ? `https://gitlab.com/${spec.projectPath}` : spec.projectPath;
+    target.searchParams.set("repo", repoArg);
+    if (spec.ref) target.searchParams.set("ref", spec.ref);
+    if (spec.subdir) target.searchParams.set("subdir", spec.subdir);
+  } else if (safeUrl) {
+    target.searchParams.set("url", safeUrl);
+  } else {
+    return null;
+  }
+  return target.toString();
+}
+
+function buildDedicatedSandboxUrlFromCurrentLocation(loc = window.location) {
+  const base = getCrossOriginSandboxBase();
+  if (!base) return null;
+  const target = new URL("/", base);
+  try {
+    const incomingParams = new URLSearchParams(String(loc?.search || ""));
+    for (const key of ["repo", "ref", "subdir", "url"]) {
+      const val = incomingParams.get(key);
+      if (typeof val === "string" && val.trim()) {
+        target.searchParams.set(key, val);
+      }
+    }
+  } catch {}
+  const rawHash = String(loc?.hash || "");
+  if (rawHash.startsWith("#repro=") && rawHash.length > "#repro=".length) {
+    target.hash = rawHash;
+  }
+  return target.toString();
+}
+
+function openDedicatedSandboxTab(sandboxUrl, sourceLabel) {
+  const sandboxHost = getOriginHostLabel(sandboxUrl, "sandbox.phx.page");
+  // Open about:blank without noopener so popup blocking is detectable (window.open with
+  // noopener always returns null per HTML spec), sever opener immediately, then replace URL.
+  const win = window.open("", "_blank");
+  if (win) {
+    try {
+      win.opener = null;
+    } catch {}
+    win.location.replace(sandboxUrl);
+    addAgentLog("status", `Opened ${sourceLabel} in isolated sandbox tab (${sandboxHost}).`);
+    setSaveMetric(`Opened in sandbox (${sandboxHost})`, "ok");
+    return true;
+  }
+  addAgentLog(
+    "status",
+    `Popup blocked while opening isolated sandbox (${sandboxHost}). Click the fallback link in the import modal to open it.`
+  );
+  setSaveMetric(`Popup blocked for sandbox (${sandboxHost})`, "warn");
+  return false;
+}
+
+function detectPendingExternalUrlImport(loc = window.location) {
+  if (externalImportHandled) return { hasPending: false, kind: null };
+  const hash = String(loc?.hash || "");
+  if (hash.startsWith("#repro=") && hash.length > "#repro=".length) {
+    return { hasPending: true, kind: "repro" };
+  }
+  let searchParams;
+  try {
+    searchParams = new URLSearchParams(String(loc?.search || ""));
+  } catch {
+    return { hasPending: false, kind: null };
+  }
+  if ((searchParams.get("repo") || "").trim()) {
+    return { hasPending: true, kind: "repo" };
+  }
+  if ((searchParams.get("url") || "").trim()) {
+    return { hasPending: true, kind: "url" };
+  }
+  return { hasPending: false, kind: null };
+}
+
+function stripExternalImportUrlParams() {
+  try {
+    const clean = new URL(window.location.href);
+    clean.searchParams.delete("url");
+    clean.searchParams.delete("repo");
+    clean.searchParams.delete("ref");
+    clean.searchParams.delete("subdir");
+    clean.searchParams.delete("join");
+    clean.searchParams.delete("role");
+    clean.searchParams.delete("variant");
+    clean.searchParams.delete("label");
+    if (clean.hash && (clean.hash.startsWith("#repro=") || clean.hash.startsWith("#ek="))) {
+      clean.hash = "";
+    }
+    const nextUrl = `${clean.pathname}${clean.search}${clean.hash}`;
+    window.history.replaceState(null, "", nextUrl);
+  } catch {}
+}
+
+function recoverFromRejectedColdExternalUrlImport() {
+  const wasCold = pendingColdExternalUrlBoot;
+  externalImportHandled = true;
+  pendingColdExternalUrlBoot = false;
+  stripExternalImportUrlParams();
+  if (wasCold && !sandboxStorageLocked && !IS_DEDICATED_SANDBOX_ORIGIN && manifest) {
+    void bootPreset(currentPresetKey || "4c-1g", {
+      forceTemporary: false,
+      skipDirtyConfirm: true,
+    });
+  }
+}
+
+function getTrustControlRefs(prefix) {
+  const sandboxRadio = $(`${prefix}-trust-sandbox`);
+  const trustRadio = $(`${prefix}-trust-project`);
+  const sandboxDesc = $(`${prefix}-trust-sandbox-desc`);
+  const trustDesc = $(`${prefix}-trust-project-desc`);
+  const permsPanel = $(`${prefix}-trust-perms-panel`);
+  const storageRow = $(`${prefix}-perm-row-storage`);
+  const storageCheckbox = $(`${prefix}-perm-storage`);
+  const storageHelp = $(`${prefix}-perm-storage-help`);
+  const apiKeysRow = $(`${prefix}-perm-row-apikeys`);
+  const apiKeysCheckbox = $(`${prefix}-perm-apikeys`);
+  const apiKeysHelp = $(`${prefix}-perm-apikeys-help`);
+  const vaultRow = $(`${prefix}-perm-row-vault`);
+  const vaultCheckbox = $(`${prefix}-perm-vault`);
+  const vaultHelp = $(`${prefix}-perm-vault-help`);
+  const confirmBtn =
+    prefix === "import" ? btnImportConfirm : btnUntrustedImportConfirm;
+  const modalRoot = prefix === "import" ? importModal : untrustedImportModal;
+  const sandboxCard = modalRoot?.querySelector('[data-trust-card="sandbox"]') || null;
+  const trustCard = modalRoot?.querySelector('[data-trust-card="trust"]') || null;
+  return {
+    sandboxRadio,
+    trustRadio,
+    sandboxDesc,
+    trustDesc,
+    permsPanel,
+    storageRow,
+    storageCheckbox,
+    storageHelp,
+    apiKeysRow,
+    apiKeysCheckbox,
+    apiKeysHelp,
+    vaultRow,
+    vaultCheckbox,
+    vaultHelp,
+    confirmBtn,
+    sandboxCard,
+    trustCard,
+  };
+}
+
+function syncTrustControlsUi(prefix) {
+  const refs = getTrustControlRefs(prefix);
+  const isTrust = Boolean(refs.trustRadio?.checked);
+  const crossOriginSandbox = getCrossOriginSandboxBase();
+  const primaryHost = getOriginHostLabel(CONFIGURED_PRIMARY_ORIGIN, "phx.page");
+  const currentHostLabel = CURRENT_HOST || primaryHost;
+
+  refs.sandboxCard?.classList.toggle("is-selected", !isTrust);
+  refs.trustCard?.classList.toggle("is-selected", isTrust);
+  refs.trustRadio?.setAttribute("aria-expanded", isTrust ? "true" : "false");
+
+  if (refs.sandboxDesc) {
+    if (IS_DEDICATED_SANDBOX_ORIGIN) {
+      refs.sandboxDesc.textContent =
+        `Runs in this isolated sandbox origin (${currentHostLabel}) with a temporary VM. Your saved projects, databases, API keys, and browser vault on ${primaryHost} cannot be accessed.`;
+    } else if (crossOriginSandbox) {
+      const sandboxHost = getOriginHostLabel(crossOriginSandbox, "sandbox.phx.page");
+      refs.sandboxDesc.textContent =
+        `Opens in an isolated sandbox origin (${sandboxHost}) with a temporary VM. Your saved projects, databases, API keys, and browser vault on ${primaryHost} cannot be accessed.`;
+    } else {
+      refs.sandboxDesc.textContent =
+        "Local dev mode runs the temporary VM in this origin. Saved projects, databases, API keys, and browser vault are detached.";
+    }
+  }
+  if (refs.trustDesc) {
+    if (IS_DEDICATED_SANDBOX_ORIGIN) {
+      refs.trustDesc.textContent =
+        `Open ${primaryHost} to trust a project with persistent storage, API keys, or browser vault.`;
+    } else if (crossOriginSandbox) {
+      refs.trustDesc.textContent =
+        `Runs directly on this origin (${currentHostLabel}) where your workspace and browser storage live. Only trust code you wrote or audited.`;
+    } else {
+      refs.trustDesc.textContent =
+        "Runs directly on this origin where your workspace and browser storage live. Only trust code you wrote or audited.";
+    }
+  }
+
+  if (refs.permsPanel) {
+    const collapsed = !isTrust;
+    refs.permsPanel.classList.toggle("is-collapsed", collapsed);
+    refs.permsPanel.setAttribute("aria-hidden", collapsed ? "true" : "false");
+    if ("inert" in refs.permsPanel) {
+      refs.permsPanel.inert = collapsed;
+    }
+  }
+
+  // Enforce non-escalation rules when tab is already sandboxed or tainted
+  const storageLocked = Boolean(IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked);
+  if (refs.storageCheckbox) {
+    if (storageLocked) {
+      refs.storageCheckbox.checked = false;
+      refs.storageCheckbox.disabled = true;
+    } else {
+      refs.storageCheckbox.disabled = false;
+    }
+  }
+  refs.storageRow?.classList.toggle("is-locked", storageLocked);
+  if (refs.storageHelp) {
+    refs.storageHelp.textContent = IS_DEDICATED_SANDBOX_ORIGIN
+      ? TRUST_STORAGE_SANDBOX_ORIGIN_HELP
+      : sandboxStorageLocked
+        ? TRUST_STORAGE_LOCKED_HELP
+        : TRUST_STORAGE_DEFAULT_HELP;
+  }
+
+  const storageEnabled = Boolean(!storageLocked && refs.storageCheckbox?.checked);
+
+  const apiKeysLocked = Boolean(
+    IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked || apiKeysLockedByUntrusted || !storageEnabled
+  );
+  if (refs.apiKeysCheckbox) {
+    if (apiKeysLocked) {
+      refs.apiKeysCheckbox.checked = false;
+      refs.apiKeysCheckbox.disabled = true;
+    } else {
+      refs.apiKeysCheckbox.disabled = false;
+    }
+  }
+  refs.apiKeysRow?.classList.toggle("is-locked", apiKeysLocked);
+  if (refs.apiKeysHelp) {
+    refs.apiKeysHelp.textContent = IS_DEDICATED_SANDBOX_ORIGIN
+      ? TRUST_APIKEYS_SANDBOX_ORIGIN_HELP
+      : apiKeysLockedByUntrusted || sandboxStorageLocked
+        ? TRUST_APIKEYS_LOCKED_HELP
+        : !storageEnabled
+          ? "Enable workspace storage above to keep AI API keys in this tab."
+          : TRUST_APIKEYS_DEFAULT_HELP;
+  }
+
+  const vaultLocked = Boolean(
+    IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked || sessionTaintedByUntrustedImport || !storageEnabled
+  );
+  if (refs.vaultCheckbox) {
+    if (vaultLocked) {
+      refs.vaultCheckbox.checked = false;
+      refs.vaultCheckbox.disabled = true;
+    } else {
+      refs.vaultCheckbox.disabled = false;
+    }
+  }
+  refs.vaultRow?.classList.toggle("is-locked", vaultLocked);
+  if (refs.vaultHelp) {
+    refs.vaultHelp.textContent = IS_DEDICATED_SANDBOX_ORIGIN
+      ? TRUST_VAULT_SANDBOX_ORIGIN_HELP
+      : sessionTaintedByUntrustedImport
+        ? TRUST_VAULT_LOCKED_HELP
+        : !storageEnabled
+          ? TRUST_VAULT_NEEDS_STORAGE_HELP
+          : TRUST_VAULT_DEFAULT_HELP;
+  }
+
+  if (refs.confirmBtn) {
+    refs.confirmBtn.textContent = isTrust ? "Trust and import" : "Run in sandbox";
+  }
+}
+
+function resetTrustControls(prefix) {
+  const refs = getTrustControlRefs(prefix);
+  if (refs.sandboxRadio) refs.sandboxRadio.checked = true;
+  if (refs.trustRadio) refs.trustRadio.checked = false;
+  if (refs.storageCheckbox) refs.storageCheckbox.checked = !(IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked);
+  if (refs.apiKeysCheckbox) refs.apiKeysCheckbox.checked = false;
+  if (refs.vaultCheckbox) refs.vaultCheckbox.checked = false;
+  syncTrustControlsUi(prefix);
+}
+
+function readTrustPolicyFromControls(prefix) {
+  const refs = getTrustControlRefs(prefix);
+  const isTrust = Boolean(refs.trustRadio?.checked);
+  if (!isTrust) {
+    return {
+      mode: "sandbox",
+      allowStorage: false,
+      allowApiKeys: false,
+      allowVault: false,
+    };
+  }
+  const allowStorage = Boolean(!IS_DEDICATED_SANDBOX_ORIGIN && !sandboxStorageLocked && refs.storageCheckbox?.checked);
+  const allowApiKeys = Boolean(
+    allowStorage &&
+      !apiKeysLockedByUntrusted &&
+      refs.apiKeysCheckbox?.checked
+  );
+  const allowVault = Boolean(allowStorage && !sessionTaintedByUntrustedImport && refs.vaultCheckbox?.checked);
+  return {
+    mode: "trust",
+    allowStorage,
+    allowApiKeys,
+    allowVault,
+  };
+}
+
+function bindTrustControls(prefix) {
+  const refs = getTrustControlRefs(prefix);
+  refs.sandboxRadio?.addEventListener("change", () => syncTrustControlsUi(prefix));
+  refs.trustRadio?.addEventListener("change", () => syncTrustControlsUi(prefix));
+  refs.storageCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
+  refs.apiKeysCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
+  refs.vaultCheckbox?.addEventListener("change", () => syncTrustControlsUi(prefix));
+  resetTrustControls(prefix);
+}
+
+bindTrustControls("import");
+bindTrustControls("untrusted");
+
+function setImportModalError(msg) {
+  if (!importModalError) return;
+  if (msg) {
+    importModalError.textContent = msg;
+    importModalError.classList.remove("hidden");
+  } else {
+    importModalError.textContent = "";
+    importModalError.classList.add("hidden");
+  }
+}
+
+function openImportModal() {
+  setImportModalError("");
+  resetTrustControls("import");
+  void getExportImport().catch(() => {});
+  hideLiveQrHoverPopover();
+  importModal.classList.remove("hidden");
+  inpImportUrl?.focus();
+}
+
+async function applyImportTrustPolicy({
+  allowStorage = false,
+  allowApiKeys = false,
+  allowVault = false,
+  sourceLabel = "external code",
+  needsPersistentReboot = false,
+} = {}) {
+  const effectiveAllowStorage = Boolean(allowStorage && !sandboxStorageLocked && !IS_DEDICATED_SANDBOX_ORIGIN);
+  const effectiveAllowApiKeys = Boolean(
+    effectiveAllowStorage && allowApiKeys && !apiKeysLockedByUntrusted
+  );
+  const effectiveAllowVault = Boolean(effectiveAllowStorage && allowVault && !sessionTaintedByUntrustedImport);
+  const effectivePolicy = {
+    allowStorage: effectiveAllowStorage,
+    allowApiKeys: effectiveAllowApiKeys,
+    allowVault: effectiveAllowVault,
+  };
+
+  // 1. Always unmount any local File System Access folder so host files are never silently exposed
+  if (activeMount || activeMountInfo || unmountInFlightPromise) {
+    const mountLabel = activeMountInfo?.name || "/mnt/local";
+    await unmountLocalFolder({ refreshTree: false, throwOnError: true });
+    addAgentLog("status", `Unmounted local folder "${mountLabel}" before importing ${sourceLabel}.`);
+  }
+
+  // 2. Enforce Vault isolation whenever allowVault is false (or storage is detached)
+  if (!effectiveAllowVault) {
+    sessionTaintedByUntrustedImport = true;
+    await stopP2pShare({ closeModal: true });
+    clearTabShareClusterIds();
+    const hadClusterVault = await lockAndClearClusterVault();
+    setP2pApprovalMode("approval");
+    if (hadClusterVault) {
+      addAgentLog(
+        "status",
+        "Locked cluster vault and cleared in-memory cluster keys before applying external import."
+      );
+    }
+  }
+
+  // 3. Enforce monotonic AI API key isolation and detach llmProxy whenever allowApiKeys is false
+  if (!effectiveAllowApiKeys) {
+    apiKeysLockedByUntrusted = true;
+    detachLlmProxy();
+    const hadKeys = hasInMemoryApiKeys();
+    clearAllInMemoryApiKeys();
+    if (hadKeys) {
+      addAgentLog(
+        "status",
+        "Cleared in-memory AI API keys before applying external import. Reload this tab before re-entering API keys."
+      );
+    }
+  }
+
+  // 4. Enforce hard block-device sandbox isolation whenever allowStorage is false
+  if (!effectiveAllowStorage) {
+    sandboxStorageLocked = true;
+    detachLlmProxy();
+    closeDbConfirmModal({ restoreFocus: false });
+    closeDbResetModal({ restoreFocus: false });
+    mountModal?.classList.add("hidden");
+    opfsHeldByOtherTab = false;
+    opfsUnavailableInSession = false;
+    tempBannerDismissed = false;
+
+    const needsSandboxReboot = Boolean(vmDataDiskPersistent || opfsMountedInVm || !vm);
+    if (needsSandboxReboot) {
+      addAgentLog(
+        "status",
+        `Restarting into an isolated temporary VM before importing ${sourceLabel}...`
+      );
+      const beforeGen = bootGen;
+      await bootPreset(currentPresetKey || "4c-1g", {
+        forceTemporary: true,
+        skipDirtyConfirm: true,
+      });
+      if (!vm || lastSuccessfulBootGen !== bootGen || bootGen <= beforeGen) {
+        releaseOpfsLock();
+        syncStorageBadge();
+        showTempStorageBanner("sandbox");
+        return { ok: false, aborted: true, activeGen: bootGen, policy: effectivePolicy };
+      }
+    } else {
+      releaseOpfsLock();
+    }
+
+    syncStorageBadge();
+    showTempStorageBanner("sandbox");
+
+    // Verify persistent OPFS is detached before writing or executing any imported file
+    if (!vm || vmDataDiskPersistent || opfsMountedInVm) {
+      throw new Error("Isolated sandbox verification failed because persistent storage remained attached");
+    }
+    return { ok: true, activeGen: bootGen, policy: effectivePolicy };
+  }
+
+  // 5. Trusted storage path, reboot cleanly into persistent OPFS when cold URL boot started sterile
+  let persistentFallbackWarning = null;
+  if (needsPersistentReboot && (!vm || !vmDataDiskPersistent)) {
+    addAgentLog(
+      "status",
+      `Mounting persistent workspace before importing ${sourceLabel}...`
+    );
+    const beforeGen = bootGen;
+    await bootPreset(currentPresetKey || "4c-1g", {
+      forceTemporary: false,
+      skipDirtyConfirm: true,
+    });
+    if (!vm || lastSuccessfulBootGen !== bootGen || bootGen <= beforeGen) {
+      return { ok: false, aborted: true, activeGen: bootGen, policy: effectivePolicy };
+    }
+  }
+
+  if (effectiveAllowStorage && !vmDataDiskPersistent) {
+    persistentFallbackWarning = opfsHeldByOtherTab
+      ? "Workspace storage is in use by another tab. Imported into temporary memory instead."
+      : "Persistent browser storage is unavailable in this session. Imported into temporary memory instead.";
+    addAgentLog("status", persistentFallbackWarning);
+    setSaveMetric(persistentFallbackWarning, "pending");
+  }
+
+  return { ok: true, activeGen: bootGen, policy: effectivePolicy, warning: persistentFallbackWarning };
+}
+
+function showUntrustedImportConfirmation({
+  title,
+  desc,
+  summaryLines,
+  onConfirm,
+  myGen,
+  sourceLabel = "external code",
+  isColdUrlBoot = false,
+}) {
+  pendingExternalImport = {
+    onConfirm,
+    myGen,
+    sourceLabel,
+    isColdUrlBoot: Boolean(isColdUrlBoot || pendingColdExternalUrlBoot),
+  };
   untrustedImportTitle.textContent = title;
   untrustedImportDesc.textContent = desc;
   untrustedImportList.textContent = summaryLines.join("\n");
   if (untrustedImportKeyNote) {
-    const notes = [];
-    if (hasInMemoryApiKeys()) {
-      const count = apiKeysByProvider.size;
-      notes.push(
-        count > 0
-          ? `${count} in-memory AI API key${count === 1 ? " is" : "s are"} currently loaded in this tab and will be cleared before applying this import.`
-          : "An unsaved AI API key draft is currently in this tab and will be cleared before applying this import."
-      );
-    }
-    if (hasUnlockedClusterVault()) {
-      notes.push(
-        "Unlocked in-memory cluster keys in this tab will be locked and cleared before applying this import."
-      );
-    }
     if (activeMountInfo) {
-      notes.push(
-        `Mounted local folder "${activeMountInfo.name}" (${activeMountInfo.readOnly ? "RO" : "RW"}) at /mnt/local will be automatically unmounted before applying this import.`
-      );
-    }
-    if (notes.length > 0) {
-      notes.push("Reload this tab before re-entering API keys or unlocking your cluster vault.");
-      untrustedImportKeyNote.textContent = notes.join(" ");
+      untrustedImportKeyNote.textContent = `Mounted local folder "${activeMountInfo.name}" (${activeMountInfo.readOnly ? "RO" : "RW"}) at /mnt/local will be unmounted before applying this import.`;
       untrustedImportKeyNote.classList.remove("hidden");
     } else {
       untrustedImportKeyNote.textContent = "";
       untrustedImportKeyNote.classList.add("hidden");
     }
   }
+  resetTrustControls("untrusted");
   hideLiveQrHoverPopover();
   untrustedImportModal.classList.remove("hidden");
+  requestAnimationFrame(() => {
+    const refs = getTrustControlRefs("untrusted");
+    (refs.sandboxRadio || btnUntrustedImportConfirm)?.focus();
+  });
 }
 
 function cancelUntrustedImport() {
+  const wasColdUrlBoot = Boolean(pendingExternalImport?.isColdUrlBoot || pendingColdExternalUrlBoot);
   externalImportHandled = true;
   pendingExternalImport = null;
+  pendingColdExternalUrlBoot = false;
   untrustedImportModal?.classList.add("hidden");
   if (untrustedImportKeyNote) {
     untrustedImportKeyNote.textContent = "";
     untrustedImportKeyNote.classList.add("hidden");
   }
+  stripExternalImportUrlParams();
   addAgentLog("status", "Cancelled external code import.");
+  if (wasColdUrlBoot && !sandboxStorageLocked && !IS_DEDICATED_SANDBOX_ORIGIN && manifest) {
+    void bootPreset(currentPresetKey || "4c-1g", {
+      forceTemporary: false,
+      skipDirtyConfirm: true,
+    });
+  }
 }
 
 async function confirmUntrustedImport() {
+  if (externalImportFlowInFlight) return;
   const pending = pendingExternalImport;
+  const policy = readTrustPolicyFromControls("untrusted");
+  const wasColdUrlBoot = Boolean(pending?.isColdUrlBoot || pendingColdExternalUrlBoot);
+
+  if (policy.mode === "sandbox" || !policy.allowStorage) {
+    const sandboxUrl = buildDedicatedSandboxUrlFromCurrentLocation(window.location);
+    if (sandboxUrl) {
+      externalImportHandled = true;
+      pendingExternalImport = null;
+      pendingColdExternalUrlBoot = false;
+      untrustedImportModal?.classList.add("hidden");
+      window.location.replace(sandboxUrl);
+      return;
+    }
+  }
+
   externalImportHandled = true;
   pendingExternalImport = null;
+  pendingColdExternalUrlBoot = false;
   untrustedImportModal?.classList.add("hidden");
   if (untrustedImportKeyNote) {
     untrustedImportKeyNote.textContent = "";
     untrustedImportKeyNote.classList.add("hidden");
   }
   if (!pending || pending.myGen !== bootGen) return;
-  const hadKeys = hasInMemoryApiKeys();
-  clearAllInMemoryApiKeys();
-  const hadClusterVault = await lockAndClearClusterVault();
-  stopP2pShare({ closeModal: true });
-  setP2pApprovalMode("approval");
-  if (hadKeys) {
-    addAgentLog(
-      "status",
-      "Cleared in-memory AI API keys before applying untrusted import. Reload this tab before re-entering API keys."
-    );
-  }
-  if (hadClusterVault) {
-    addAgentLog(
-      "status",
-      "Locked cluster vault and cleared in-memory cluster keys before applying untrusted import."
-    );
-  }
+
+  externalImportFlowInFlight = true;
   try {
-    if (activeMount || activeMountInfo || unmountInFlightPromise) {
-      const mountLabel = activeMountInfo?.name || "/mnt/local";
-      await unmountLocalFolder({ refreshTree: false, throwOnError: true });
-      if (pending.myGen !== bootGen) return;
-      addAgentLog("status", `Unmounted local folder "${mountLabel}" before applying untrusted import.`);
+    const policyRes = await applyImportTrustPolicy({
+      ...policy,
+      sourceLabel: pending.sourceLabel || "external code",
+      needsPersistentReboot: Boolean(
+        wasColdUrlBoot && policy.allowStorage && !vmDataDiskPersistent && !sandboxStorageLocked
+      ),
+    });
+    if (!policyRes.ok) {
+      addAgentLog("status", "External import cancelled during workspace switch.");
+      return;
     }
-    await pending.onConfirm();
+    await pending.onConfirm(policyRes.activeGen, policyRes.policy);
   } catch (err) {
     addAgentLog("error", `External import failed (${err.message})`);
+  } finally {
+    externalImportFlowInFlight = false;
   }
 }
 
@@ -13367,25 +14291,34 @@ function buildRepoImportSummaryLines(spec) {
   return lines;
 }
 
-function requestRepoImportConfirmation(spec, { title, desc, myGen }) {
+function requestRepoImportConfirmation(spec, { title, desc, myGen, isColdUrlBoot = false }) {
   showUntrustedImportConfirmation({
     title,
     desc,
     summaryLines: buildRepoImportSummaryLines(spec),
+    sourceLabel: spec.displayLabel,
     myGen,
-    onConfirm: async () => {
-      await waitForOpfsWorkspaceReady(myGen);
-      if (currentOpfsWorkspaceGen === myGen && currentOpfsWorkspaceTask) {
+    isColdUrlBoot,
+    onConfirm: async (activeGen, policy) => {
+      await waitForOpfsWorkspaceReady(activeGen);
+      if (currentOpfsWorkspaceGen === activeGen && currentOpfsWorkspaceTask) {
         await currentOpfsWorkspaceTask.catch(() => {});
       }
-      if (myGen !== bootGen || !vm) return;
-      await importGitRepository(spec, myGen);
+      if (activeGen !== bootGen || !vm) return;
+      await importGitRepository(spec, activeGen, policy);
     },
   });
 }
 
-async function importGitRepository(spec, expectedGen = bootGen) {
+async function importGitRepository(spec, expectedGen = bootGen, trustPolicy = null) {
   if (!vm || expectedGen !== bootGen) return;
+  if (
+    (sandboxStorageLocked || (trustPolicy && !trustPolicy.allowStorage)) &&
+    (vmDataDiskPersistent || opfsMountedInVm)
+  ) {
+    addAgentLog("error", "Blocked repository import because isolated sandbox mode was not active.");
+    return;
+  }
   if (repoImportInFlightGen === expectedGen || templateSwitchInFlightGen === expectedGen) {
     addAgentLog("status", "Another workspace import or template switch is already in progress.");
     return;
@@ -13413,6 +14346,13 @@ async function importGitRepository(spec, expectedGen = bootGen) {
     });
     if (myGen !== bootGen || !vm) return;
 
+    if (
+      (sandboxStorageLocked || (trustPolicy && !trustPolicy.allowStorage)) &&
+      (vmDataDiskPersistent || opfsMountedInVm)
+    ) {
+      throw new Error("Refusing sandboxed repository write while persistent storage is attached");
+    }
+
     setSaveMetric(`Writing ${extracted.files.length} files to project ${spec.projectSlug}...`, "pending");
     maybeCheckStoragePressureBeforeSync();
     const wdb = await getWorkspaceDb(myGen, vm);
@@ -13426,7 +14366,12 @@ async function importGitRepository(spec, expectedGen = bootGen) {
       isPhoenix: extracted.isPhoenix,
     });
     if (myGen !== bootGen || !vm) return;
-    void onRealUserPersistAction();
+    await stopP2pShare({ closeModal: true });
+    clearTabShareClusterIds(importRes?.project?.slug || spec.projectSlug);
+    if (myGen !== bootGen || !vm) return;
+    if (!sandboxStorageLocked && isPersistentOpfsActive()) {
+      void onRealUserPersistAction();
+    }
 
     workbenchInstance?.clearCache();
     clearCachedDbConfigSnippet();
@@ -13505,6 +14450,26 @@ async function importGitRepository(spec, expectedGen = bootGen) {
 }
 
 async function maybeImportFromUrlOrHash(myGen) {
+  const isColdUrlBoot = Boolean(pendingColdExternalUrlBoot);
+  const sterileSandboxPolicy = {
+    allowStorage: false,
+    allowApiKeys: false,
+    allowVault: false,
+  };
+  const runDirectDedicatedSandboxImport = async (onRun) => {
+    externalImportHandled = true;
+    pendingColdExternalUrlBoot = false;
+    sandboxStorageLocked = true;
+    sessionTaintedByUntrustedImport = true;
+    apiKeysLockedByUntrusted = true;
+    detachLlmProxy();
+    clearAllInMemoryApiKeys();
+    if (!vm || vmDataDiskPersistent || opfsMountedInVm) {
+      throw new Error("Isolated sandbox verification failed because persistent storage remained attached");
+    }
+    await onRun(myGen, sterileSandboxPolicy);
+  };
+
   const hash = location.hash || "";
   if (hash.startsWith("#repro=")) {
     try {
@@ -13513,35 +14478,45 @@ async function maybeImportFromUrlOrHash(myGen) {
       const { files, totalBytes } = validateReproFiles(rawFiles);
       if (myGen !== bootGen) return;
 
+      const applyReproFiles = async (activeGen) => {
+        await waitForOpfsWorkspaceReady(activeGen);
+        if (currentOpfsWorkspaceGen === activeGen && currentOpfsWorkspaceTask) {
+          await currentOpfsWorkspaceTask.catch(() => {});
+        }
+        if (activeGen !== bootGen || !vm) return;
+        await workspaceDbInstance?.setPreferredClusterId?.(null).catch(() => {});
+        const written = [];
+        for (const f of files) {
+          await vmFileOps.writeFile(f.path, f.content, { allowLocalMount: false });
+          written.push({ path: f.path, content: f.content });
+        }
+        if (written.length > 0) {
+          expertLspInstance?.syncExternalWrites(written);
+        }
+        await refreshFileTree().catch(() => {});
+        addAgentLog("status", `Imported ${files.length} file(s) from shareable Repro URL.`);
+      };
+
+      if (IS_DEDICATED_SANDBOX_ORIGIN) {
+        await runDirectDedicatedSandboxImport(applyReproFiles);
+        return;
+      }
+
       const summaryLines = files.map(
-        (f) => `• ${f.path} (${(f.bytes / 1024).toFixed(1)} KiB)`
+        (f) => `- ${f.path} (${(f.bytes / 1024).toFixed(1)} KiB)`
       );
       showUntrustedImportConfirmation({
         title: "Confirm Shareable Repro Import (#repro=)",
         desc: `This link wants to write ${files.length} file(s) (${(totalBytes / 1024).toFixed(1)} KiB total) inside lib/`,
         summaryLines,
+        sourceLabel: "shareable repro link",
         myGen,
-        onConfirm: async () => {
-          await waitForOpfsWorkspaceReady(myGen);
-          if (currentOpfsWorkspaceGen === myGen && currentOpfsWorkspaceTask) {
-            await currentOpfsWorkspaceTask.catch(() => {});
-          }
-          if (myGen !== bootGen || !vm) return;
-          const written = [];
-          for (const f of files) {
-            await vmFileOps.writeFile(f.path, f.content, { allowLocalMount: false });
-            written.push({ path: f.path, content: f.content });
-          }
-          if (written.length > 0) {
-            expertLspInstance?.syncExternalWrites(written);
-          }
-          await refreshFileTree().catch(() => {});
-          addAgentLog("status", `Imported ${files.length} file(s) from shareable Repro URL.`);
-        },
+        isColdUrlBoot,
+        onConfirm: applyReproFiles,
       });
     } catch (err) {
-      externalImportHandled = true;
       addAgentLog("error", `Repro URL import rejected (${err.message})`);
+      recoverFromRejectedColdExternalUrlImport();
     }
     return;
   }
@@ -13555,15 +14530,29 @@ async function maybeImportFromUrlOrHash(myGen) {
       const subdirParam = searchParams.get("subdir") || undefined;
       const spec = exp.parseRepoImportSpec(repoParam, { ref: refParam, subdir: subdirParam });
       if (myGen !== bootGen) return;
+
+      if (IS_DEDICATED_SANDBOX_ORIGIN) {
+        await runDirectDedicatedSandboxImport(async (activeGen, policy) => {
+          await waitForOpfsWorkspaceReady(activeGen);
+          if (currentOpfsWorkspaceGen === activeGen && currentOpfsWorkspaceTask) {
+            await currentOpfsWorkspaceTask.catch(() => {});
+          }
+          if (activeGen !== bootGen || !vm) return;
+          await importGitRepository(spec, activeGen, policy);
+        });
+        return;
+      }
+
       requestRepoImportConfirmation(spec, {
         title: "Confirm Repository Import (?repo=)",
         desc: "This link wants to download a public repository archive into an isolated workspace project.",
         myGen,
+        isColdUrlBoot,
       });
     } catch (err) {
-      externalImportHandled = true;
       addAgentLog("error", `Repository import rejected (${err.message})`);
       setSaveMetric(`Repository import rejected (${err.message})`, "err");
+      recoverFromRejectedColdExternalUrlImport();
     }
     return;
   }
@@ -13573,23 +14562,39 @@ async function maybeImportFromUrlOrHash(myGen) {
     try {
       const safeUrl = validateExternalHttpsUrl(urlParam);
       if (myGen !== bootGen) return;
+
+      const applyUrlImport = async (activeGen, policy) => {
+        await waitForOpfsWorkspaceReady(activeGen);
+        if (currentOpfsWorkspaceGen === activeGen && currentOpfsWorkspaceTask) {
+          await currentOpfsWorkspaceTask.catch(() => {});
+        }
+        if (activeGen !== bootGen || !vm) return;
+        activeExternalImportPolicy = policy;
+        try {
+          const myGen = activeGen;
+          await importExsUrl(safeUrl, myGen);
+        } finally {
+          activeExternalImportPolicy = null;
+        }
+      };
+
+      if (IS_DEDICATED_SANDBOX_ORIGIN) {
+        await runDirectDedicatedSandboxImport(applyUrlImport);
+        return;
+      }
+
       showUntrustedImportConfirmation({
         title: "Confirm External .exs URL Import (?url=)",
         desc: "This link wants to fetch remote code and overwrite lib/demo_web/live/home_live.ex",
         summaryLines: [`URL ${safeUrl}`, "Target lib/demo_web/live/home_live.ex"],
+        sourceLabel: safeUrl,
         myGen,
-        onConfirm: async () => {
-          await waitForOpfsWorkspaceReady(myGen);
-          if (currentOpfsWorkspaceGen === myGen && currentOpfsWorkspaceTask) {
-            await currentOpfsWorkspaceTask.catch(() => {});
-          }
-          if (myGen !== bootGen || !vm) return;
-          await importExsUrl(safeUrl, myGen);
-        },
+        isColdUrlBoot,
+        onConfirm: applyUrlImport,
       });
     } catch (err) {
-      externalImportHandled = true;
       addAgentLog("error", `URL import rejected (${err.message})`);
+      recoverFromRejectedColdExternalUrlImport();
     }
   }
 }
@@ -13641,22 +14646,41 @@ async function importExsUrl(rawUrl, expectedGen = bootGen) {
     }
     const text = new TextDecoder().decode(buf);
     if (expectedGen !== bootGen) return;
-    const hadKeys = hasInMemoryApiKeys();
-    const hadClusterVault = await lockAndClearClusterVault();
-    stopP2pShare({ closeModal: true });
-    setP2pApprovalMode("approval");
-    if (hadKeys) {
-      clearAllInMemoryApiKeys();
-      addAgentLog(
-        "status",
-        "Cleared in-memory AI API keys before applying remote .exs import. Reload this tab before re-entering API keys."
-      );
+    const policy = activeExternalImportPolicy || {
+      allowStorage: false,
+      allowApiKeys: false,
+      allowVault: false,
+    };
+    if ((sandboxStorageLocked || !policy.allowStorage) && (vmDataDiskPersistent || opfsMountedInVm)) {
+      throw new Error("Refusing sandboxed .exs import while persistent storage is attached");
     }
-    if (hadClusterVault) {
-      addAgentLog(
-        "status",
-        "Locked cluster vault and cleared in-memory cluster keys before applying remote .exs import."
-      );
+    if (!policy.allowVault) {
+      sessionTaintedByUntrustedImport = true;
+      await stopP2pShare({ closeModal: true });
+      clearTabShareClusterIds();
+      await workspaceDbInstance?.setPreferredClusterId?.(null).catch(() => {});
+      const hadClusterVault = await lockAndClearClusterVault();
+      setP2pApprovalMode("approval");
+      if (hadClusterVault) {
+        addAgentLog(
+          "status",
+          "Locked cluster vault and cleared in-memory cluster keys before applying remote .exs import."
+        );
+      }
+    } else {
+      await workspaceDbInstance?.setPreferredClusterId?.(null).catch(() => {});
+    }
+    if (!policy.allowApiKeys) {
+      apiKeysLockedByUntrusted = true;
+      detachLlmProxy();
+      const hadKeys = hasInMemoryApiKeys();
+      clearAllInMemoryApiKeys();
+      if (hadKeys) {
+        addAgentLog(
+          "status",
+          "Cleared in-memory AI API keys before applying remote .exs import. Reload this tab before re-entering API keys."
+        );
+      }
     }
     if (activeMount || activeMountInfo || unmountInFlightPromise) {
       await unmountLocalFolder({ refreshTree: false, throwOnError: true });
@@ -13676,8 +14700,11 @@ async function importExsUrl(rawUrl, expectedGen = bootGen) {
   }
 }
 
-// ---- Live Share (P2P) Modal, 1-Click Controls & Guest Approval Waiting Room ----
+// ---- Unified Live Preview (1-Node Cluster), Persistence & Guest Waiting Room ----
 const P2P_ACCESS_MODE_STORAGE_KEY = "phx_poc_p2p_access_mode";
+const PHX_SHARE_CLUSTER_ID_PREFIX = "phx_share_cluster_id_";
+const MIN_NEW_VAULT_PASSPHRASE_LENGTH = 10;
+const MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH = 4;
 
 function loadSavedP2pAccessMode() {
   try {
@@ -13685,6 +14712,113 @@ function loadSavedP2pAccessMode() {
   } catch {
     return "approval";
   }
+}
+
+function getActiveProjectSlug() {
+  try {
+    const slug = workspaceDbInstance?.getActiveProject?.()?.slug;
+    return typeof slug === "string" && slug.trim() ? slug.trim() : "default";
+  } catch {
+    return "default";
+  }
+}
+
+function getActiveProjectName() {
+  try {
+    const name = workspaceDbInstance?.getActiveProject?.()?.name;
+    return typeof name === "string" && name.trim() ? name.trim() : "Live Preview";
+  } catch {
+    return "Live Preview";
+  }
+}
+
+function readTabShareClusterId(slug = getActiveProjectSlug()) {
+  try {
+    const raw = sessionStorage.getItem(`${PHX_SHARE_CLUSTER_ID_PREFIX}${slug}`);
+    return typeof raw === "string" && /^[a-z2-7]{26}$/.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTabShareClusterId(clusterId, slug = getActiveProjectSlug()) {
+  try {
+    if (typeof clusterId === "string" && /^[a-z2-7]{26}$/.test(clusterId)) {
+      sessionStorage.setItem(`${PHX_SHARE_CLUSTER_ID_PREFIX}${slug}`, clusterId);
+    } else {
+      sessionStorage.removeItem(`${PHX_SHARE_CLUSTER_ID_PREFIX}${slug}`);
+    }
+  } catch {}
+}
+
+function clearTabShareClusterIds(extraSlug = null) {
+  const oldIds = new Set();
+  try {
+    const curKey = `${PHX_SHARE_CLUSTER_ID_PREFIX}${getActiveProjectSlug()}`;
+    const curVal = sessionStorage.getItem(curKey);
+    if (typeof curVal === "string" && /^[a-z2-7]{26}$/.test(curVal)) oldIds.add(curVal);
+    sessionStorage.removeItem(curKey);
+    if (typeof extraSlug === "string" && extraSlug.trim()) {
+      const exKey = `${PHX_SHARE_CLUSTER_ID_PREFIX}${extraSlug.trim()}`;
+      const exVal = sessionStorage.getItem(exKey);
+      if (typeof exVal === "string" && /^[a-z2-7]{26}$/.test(exVal)) oldIds.add(exVal);
+      sessionStorage.removeItem(exKey);
+    }
+    for (let i = sessionStorage.length - 1; i >= 0; i--) {
+      const k = sessionStorage.key(i);
+      if (typeof k === "string" && k.startsWith(PHX_SHARE_CLUSTER_ID_PREFIX)) {
+        const v = sessionStorage.getItem(k);
+        if (typeof v === "string" && /^[a-z2-7]{26}$/.test(v)) oldIds.add(v);
+        sessionStorage.removeItem(k);
+      }
+    }
+  } catch {}
+  if (clusterManagerInstance) {
+    const curSt = clusterManagerInstance.getState?.();
+    if (
+      curSt?.activeClusterId &&
+      clusterManagerInstance.isEphemeralCluster?.(curSt.activeClusterId)
+    ) {
+      oldIds.add(curSt.activeClusterId);
+    }
+    for (const oldCid of oldIds) {
+      if (clusterManagerInstance.isEphemeralCluster?.(oldCid)) {
+        void clusterManagerInstance.deleteCluster(oldCid).catch(() => {});
+      }
+    }
+  }
+}
+
+function yieldBeforeHeavyCrypto() {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => setTimeout(resolve, 0));
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+function sanitizeVaultFilenameSlug(name, fallbackId = "") {
+  const raw = String(name || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return raw || (fallbackId ? `cluster-${fallbackId.slice(0, 8)}` : "project");
+}
+
+function triggerVaultJsonDownload(filename, jsonText) {
+  const blob = new Blob([jsonText], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.rel = "noopener";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 async function copyTextToClipboard(text, fallbackInput = null) {
@@ -13713,18 +14847,109 @@ let p2pLastQrUrl = null;
 let p2pLastPendingRenderKey = "";
 let p2pLastPendingIdsKey = "";
 let p2pDisplayedPendingIds = [];
+let p2pLastViewersRenderKey = "";
 let p2pPendingArmUntil = 0;
 let p2pPendingArmTimer = null;
+let p2pModalView = "main"; // "main" | "promote" | "unlock" | "backup"
+let p2pBackupTab = "export"; // "export" | "import"
+let p2pUnlockPromptPending = false;
+let p2pUnlockUserBack = false;
+let p2pLastVaultChanged = false;
+let p2pShowReplaceVaultBox = false;
+let p2pImportFileText = "";
+let p2pPromoteBindingNote = "";
+let p2pRotateConfirmPending = false;
+let p2pModalTransientError = "";
 const P2P_PENDING_ARM_DELAY_MS = 450;
 let p2pLastState = {
   state: "off",
   shareUrl: null,
-  roomId: null,
   viewerCount: 0,
   approvalMode: p2pApprovalMode,
+  activePeers: [],
   pendingPeers: [],
   error: null,
 };
+
+function deriveShareProjection(rawSt) {
+  const st = rawSt || p2pLastState || {};
+  const isClusterShape =
+    Object.prototype.hasOwnProperty.call(st, "shareState") ||
+    Object.prototype.hasOwnProperty.call(st, "activeCluster") ||
+    Object.prototype.hasOwnProperty.call(st, "connectionState");
+  const activeCluster = isClusterShape ? st.activeCluster || null : null;
+  const state = isClusterShape ? st.shareState || "off" : st.state || "off";
+  const signalingOffline = Boolean(st.signalingOffline);
+  const liveNodes = Array.isArray(st.nodes) ? st.nodes : [];
+  const isMultiNode = liveNodes.length >= 2;
+  const isController = activeCluster ? Boolean(activeCluster.isController) : true;
+  const isMember = Boolean(activeCluster && !activeCluster.isController);
+  const role = activeCluster?.role || "control";
+  const isNonWebMember = Boolean(
+    activeCluster &&
+      (role === "db" || role === "worker") &&
+      (st.connectionState === "connected" || st.connectionState === "connecting")
+  );
+  const isEphemeral = Boolean(
+    isClusterShape ? (st.isEphemeral ?? activeCluster?.isEphemeral) : st.isEphemeral
+  );
+  const isPinnedPermanent = Boolean(st.isPinnedPermanent);
+  const shareUrl = isClusterShape
+    ? typeof activeCluster?.shareUrl === "string"
+      ? activeCluster.shareUrl
+      : ""
+    : typeof st.shareUrl === "string"
+      ? st.shareUrl
+      : "";
+  const viewerCount = Number.isFinite(st.clusterViewerCount)
+    ? st.clusterViewerCount
+    : Number.isFinite(st.localViewerCount)
+      ? st.localViewerCount
+      : Number.isFinite(st.viewerCount)
+        ? st.viewerCount
+        : 0;
+  const activePeers = Array.isArray(st.activePeers) ? st.activePeers : [];
+  const pendingPeers = Array.isArray(st.pendingPeers) ? st.pendingPeers : [];
+  const approvalMode =
+    st.approvalMode === "open" || st.approvalMode === "approval"
+      ? st.approvalMode
+      : p2pApprovalMode;
+  const error = st.lastError || st.error || null;
+  const vaultStatus = st.vaultStatus || {
+    mode: "ram",
+    locked: false,
+    needsUnlock: false,
+    vaultChangedInAnotherTab: false,
+    hasEncryptedVault: false,
+    vaultProbeState: "unknown",
+  };
+  return {
+    state,
+    signalingOffline,
+    activeCluster,
+    activeClusterId: st.activeClusterId || activeCluster?.clusterId || null,
+    connectionState: st.connectionState || "offline",
+    liveNodes,
+    isMultiNode,
+    isController,
+    isMember,
+    role,
+    isNonWebMember,
+    isEphemeral,
+    isPinnedPermanent,
+    shareUrl,
+    viewerCount,
+    activePeers,
+    pendingPeers,
+    approvalMode,
+    error,
+    vaultStatus,
+  };
+}
+
+function getCurrentShareStateSnapshot() {
+  return clusterManagerInstance ? clusterManagerInstance.getState() : p2pLastState;
+}
 
 function isP2pPendingActionArmed() {
   return Date.now() >= p2pPendingArmUntil;
@@ -13751,7 +14976,7 @@ function resetP2pCopyButton() {
     clearTimeout(p2pCopyTimer);
     p2pCopyTimer = null;
   }
-  if (btnP2pCopy) btnP2pCopy.textContent = "Copy Link";
+  if (btnP2pCopy) btnP2pCopy.textContent = "Copy link";
 }
 
 function resetPreviewShareCopyFeedback() {
@@ -13766,7 +14991,7 @@ function flashPreviewShareCopied() {
   if (previewShareCopyLabel) previewShareCopyLabel.textContent = "Copied";
   p2pPreviewCopyTimer = setTimeout(() => {
     p2pPreviewCopyTimer = null;
-    renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+    renderP2pShareUi(getCurrentShareStateSnapshot());
   }, 1800);
 }
 
@@ -13778,6 +15003,30 @@ function setP2pQrPlaceholder(label) {
   span.className = "p2p-qr-placeholder";
   span.textContent = label;
   p2pQrBox.replaceChildren(span);
+}
+
+function setP2pBackupMessage(msg, isError = false) {
+  if (!p2pBackupMsg) return;
+  if (!msg) {
+    p2pBackupMsg.textContent = "";
+    p2pBackupMsg.classList.add("hidden");
+    p2pBackupMsg.classList.remove("is-ok", "is-error");
+    return;
+  }
+  p2pBackupMsg.textContent = msg;
+  p2pBackupMsg.classList.remove("hidden", "is-ok", "is-error");
+  p2pBackupMsg.classList.add(isError ? "is-error" : "is-ok");
+}
+
+function setP2pPromoteError(msg) {
+  if (!p2pPromoteError) return;
+  if (msg) {
+    p2pPromoteError.textContent = msg;
+    p2pPromoteError.classList.remove("hidden");
+  } else {
+    p2pPromoteError.textContent = "";
+    p2pPromoteError.classList.add("hidden");
+  }
 }
 
 const LIVE_QR_HOVER_CLOSE_DELAY_MS = 160;
@@ -13805,9 +15054,9 @@ function supportsDesktopLiveQrHover() {
 }
 
 function getActiveP2pLiveUrl() {
-  const cur = p2pHostInstance ? p2pHostInstance.getState() : p2pLastState;
-  if (cur?.state === "live" && typeof cur.shareUrl === "string" && cur.shareUrl) {
-    return cur.shareUrl;
+  const proj = deriveShareProjection(getCurrentShareStateSnapshot());
+  if (proj.state === "live" && typeof proj.shareUrl === "string" && proj.shareUrl) {
+    return proj.shareUrl;
   }
   return "";
 }
@@ -14142,8 +15391,8 @@ function setP2pApprovalMode(nextMode) {
   try {
     localStorage.setItem(P2P_ACCESS_MODE_STORAGE_KEY, normalized);
   } catch {}
-  if (p2pHostInstance) {
-    p2pHostInstance.setApprovalMode(normalized);
+  if (clusterManagerInstance) {
+    clusterManagerInstance.setApprovalMode(normalized);
   } else {
     renderP2pShareUi({ ...p2pLastState, approvalMode: normalized });
   }
@@ -14166,7 +15415,7 @@ function makePendingGuestRow(guest) {
   denyBtn.textContent = "Deny";
   denyBtn.addEventListener("click", () => {
     if (!isP2pPendingActionArmed()) return;
-    p2pHostInstance?.denyPeer(guest.peerId);
+    clusterManagerInstance?.denyPeer(guest.peerId, "declined");
   });
 
   const admitBtn = document.createElement("button");
@@ -14175,12 +15424,78 @@ function makePendingGuestRow(guest) {
   admitBtn.textContent = "Admit";
   admitBtn.addEventListener("click", () => {
     if (!isP2pPendingActionArmed()) return;
-    p2pHostInstance?.admitPeer(guest.peerId);
+    clusterManagerInstance?.admitPeer(guest.peerId);
   });
 
   actions.append(denyBtn, admitBtn);
   row.append(nameEl, actions);
   return row;
+}
+
+function makeConnectedViewerRow(peer, approvalMode, isController) {
+  const shortId = peer.shortId || "GUEST";
+  const row = document.createElement("div");
+  row.className = "p2p-viewer-row";
+
+  const nameEl = document.createElement("span");
+  nameEl.className = "p2p-viewer-name";
+  nameEl.textContent = `Guest ${shortId}`;
+
+  const actions = document.createElement("div");
+  actions.className = "p2p-viewer-actions";
+
+  const removeBtn = document.createElement("button");
+  removeBtn.type = "button";
+  removeBtn.className = "btn sm";
+  const isOpenMode = approvalMode === "open";
+  const shouldRotate = isOpenMode && isController;
+  removeBtn.textContent = shouldRotate ? "Remove & reset link" : "Remove";
+  removeBtn.setAttribute(
+    "aria-label",
+    shouldRotate ? `Remove Guest ${shortId} and reset link` : `Remove Guest ${shortId}`
+  );
+  removeBtn.addEventListener("click", async () => {
+    removeBtn.disabled = true;
+    try {
+      await clusterManagerInstance?.kickPeer(peer.peerId);
+      if (shouldRotate) {
+        await clusterManagerInstance?.rotateViewerKey();
+      }
+    } catch (err) {
+      p2pModalTransientError = err?.message || "Failed to remove viewer";
+      renderP2pShareUi(getCurrentShareStateSnapshot());
+    } finally {
+      removeBtn.disabled = false;
+    }
+  });
+
+  actions.append(removeBtn);
+  row.append(nameEl, actions);
+  return row;
+}
+
+function renderP2pConnectedViewers(state, activePeers, approvalMode, isController) {
+  if (!p2pViewersSection || !p2pViewersList) return;
+  const list = state === "live" && Array.isArray(activePeers) ? activePeers : [];
+  const key = `${state}|${approvalMode}|${isController ? 1 : 0}|${list.map((p) => p.peerId).join(",")}`;
+  if (key === p2pLastViewersRenderKey) return;
+  p2pLastViewersRenderKey = key;
+
+  if (list.length === 0) {
+    p2pViewersSection.classList.add("hidden");
+    p2pViewersList.replaceChildren();
+    return;
+  }
+  p2pViewersSection.classList.remove("hidden");
+  if (p2pViewersTitle) {
+    p2pViewersTitle.textContent =
+      list.length === 1 ? "Connected viewers (1)" : `Connected viewers (${list.length})`;
+  }
+  const frag = document.createDocumentFragment();
+  for (const peer of list) {
+    frag.appendChild(makeConnectedViewerRow(peer, approvalMode, isController));
+  }
+  p2pViewersList.replaceChildren(frag);
 }
 
 function renderP2pPendingAndToast(state, pendingPeers) {
@@ -14299,7 +15614,7 @@ function renderP2pPendingAndToast(state, pendingPeers) {
       admitAllBtn.textContent = `Admit all (${snapshotIds.length})`;
       admitAllBtn.addEventListener("click", () => {
         if (!isP2pPendingActionArmed()) return;
-        p2pHostInstance?.admitAllPending(snapshotIds);
+        clusterManagerInstance?.admitAllPending(snapshotIds);
       });
 
       footer.appendChild(admitAllBtn);
@@ -14310,70 +15625,382 @@ function renderP2pPendingAndToast(state, pendingPeers) {
   }
 }
 
-function renderP2pShareUi(st = p2pLastState) {
-  const mode = st?.approvalMode === "open" || st?.approvalMode === "approval" ? st.approvalMode : p2pApprovalMode;
-  const pendingPeers = Array.isArray(st?.pendingPeers) ? st.pendingPeers : [];
-  p2pLastState = { ...st, approvalMode: mode, pendingPeers };
-  const state = st?.state || "off";
-  const viewerCount = Number.isFinite(st?.viewerCount) ? st.viewerCount : 0;
+function clearP2pSubViewInputs(scope = "all") {
+  if (scope === "all" || scope === "promote") {
+    if (p2pPromotePass) p2pPromotePass.value = "";
+    if (p2pPromoteRecoveryCode) p2pPromoteRecoveryCode.textContent = "";
+    p2pPromoteRecoveryBox?.classList.add("hidden");
+  }
+  if (scope === "all" || scope === "unlock") {
+    p2pShowReplaceVaultBox = false;
+    if (p2pReplaceVaultPass) p2pReplaceVaultPass.value = "";
+    if (p2pReplaceRecoveryCode) p2pReplaceRecoveryCode.textContent = "";
+    p2pReplaceRecoveryBox?.classList.add("hidden");
+  }
+  if (scope === "all" || scope === "backup") {
+    if (p2pExportPass) p2pExportPass.value = "";
+    if (p2pExportRecoveryCode) p2pExportRecoveryCode.textContent = "";
+    p2pExportRecoveryBox?.classList.add("hidden");
+    if (p2pImportPass) p2pImportPass.value = "";
+    if (p2pImportFileInput) p2pImportFileInput.value = "";
+    p2pImportFileText = "";
+  }
+}
+
+function setP2pModalView(nextView, { backupTab = null, focusPrimary = true } = {}) {
+  const prevView = p2pModalView;
+  p2pModalView = nextView;
+  if (backupTab === "export" || backupTab === "import") {
+    p2pBackupTab = backupTab;
+  }
+  p2pModalTransientError = "";
+  p2pRotateConfirmPending = false;
+  setP2pPromoteError("");
+  setP2pBackupMessage("");
+  if (prevView !== nextView) {
+    if (prevView === "promote") clearP2pSubViewInputs("promote");
+    if (prevView === "unlock") clearP2pSubViewInputs("unlock");
+    if (prevView === "backup") clearP2pSubViewInputs("backup");
+  }
+  if (nextView === "promote" && p2pPromoteName && !p2pPromoteName.value.trim()) {
+    p2pPromoteName.value = getActiveProjectName();
+  }
+  if (p2pModalCard) {
+    p2pModalCard.scrollTop = 0;
+  }
+  renderP2pShareUi(getCurrentShareStateSnapshot());
+  if (!focusPrimary) return;
+  setTimeout(() => {
+    const activeView = p2pModalCard?.dataset?.view || p2pModalView;
+    if (activeView === "promote") {
+      p2pPromoteName?.focus();
+    } else if (activeView === "unlock") {
+      p2pUnlockPass?.focus();
+    } else if (activeView === "backup") {
+      if (p2pBackupTab === "export") {
+        p2pExportPass?.focus();
+      } else {
+        p2pImportFileInput?.focus();
+      }
+    }
+  }, 0);
+}
+
+function handleP2pModalEscape() {
+  const activeView = p2pModalCard?.dataset?.view || p2pModalView;
+  if (activeView === "promote" || activeView === "backup") {
+    setP2pModalView("main", { focusPrimary: false });
+    return;
+  }
+  closeP2pShareModal();
+}
+
+function renderP2pModalViews(proj, errMsg) {
+  const vs = proj.vaultStatus || {
+    mode: "ram",
+    locked: false,
+    needsUnlock: false,
+    vaultChangedInAnotherTab: false,
+    hasEncryptedVault: false,
+    vaultProbeState: "unknown",
+  };
+  const vaultChanged = Boolean(vs.vaultChangedInAnotherTab);
+  if (vaultChanged && !p2pLastVaultChanged) {
+    p2pUnlockUserBack = false;
+  }
+  p2pLastVaultChanged = vaultChanged;
+
+  const preferredCid = !sessionTaintedByUntrustedImport
+    ? workspaceDbInstance?.getPreferredClusterId?.() || null
+    : null;
+  const unlockRequired = Boolean(
+    !sessionTaintedByUntrustedImport &&
+      !proj.isNonWebMember &&
+      (p2pUnlockPromptPending ||
+        vaultChanged ||
+        (proj.state === "off" && preferredCid && vs.needsUnlock))
+  );
+  const canPromoteNow = Boolean(
+    !sessionTaintedByUntrustedImport &&
+      !proj.isNonWebMember &&
+      proj.activeCluster &&
+      proj.state !== "off" &&
+      !proj.isPinnedPermanent &&
+      proj.isController
+  );
+  const canBackupNow = Boolean(
+    !proj.isNonWebMember && proj.isPinnedPermanent && proj.state !== "off"
+  );
+
+  let effectiveView = p2pModalView;
+  if (unlockRequired && !(proj.state === "live" && p2pUnlockUserBack)) {
+    effectiveView = "unlock";
+  } else if (effectiveView === "unlock" && !unlockRequired) {
+    effectiveView = "main";
+  } else if (effectiveView === "promote" && !canPromoteNow) {
+    effectiveView = "main";
+  } else if (effectiveView === "backup" && !canBackupNow) {
+    effectiveView = "main";
+  }
+  p2pModalView = effectiveView;
+
+  if (p2pModalCard) {
+    p2pModalCard.dataset.view = effectiveView;
+  }
+  if (p2pShareModal) {
+    p2pShareModal.setAttribute(
+      "aria-labelledby",
+      effectiveView === "main" ? "p2p-share-title" : "p2p-sub-title"
+    );
+  }
+
+  const isMain = effectiveView === "main";
+  p2pHeaderMain?.classList.toggle("hidden", !isMain);
+  p2pHeaderSub?.classList.toggle("hidden", isMain);
+  p2pViewMain?.classList.toggle("hidden", effectiveView !== "main");
+  p2pViewPromote?.classList.toggle("hidden", effectiveView !== "promote");
+  p2pViewUnlock?.classList.toggle("hidden", effectiveView !== "unlock");
+  p2pViewBackup?.classList.toggle("hidden", effectiveView !== "backup");
+
+  if (!isMain) {
+    const showBack = effectiveView !== "unlock" || proj.state === "live";
+    btnP2pSubBack?.classList.toggle("hidden", !showBack);
+    if (p2pSubTitle) {
+      if (effectiveView === "promote") {
+        p2pSubTitle.textContent = "Save as permanent link";
+      } else if (effectiveView === "unlock") {
+        p2pSubTitle.textContent = vaultChanged ? "Vault changed" : "Unlock saved link";
+      } else if (effectiveView === "backup") {
+        p2pSubTitle.textContent = "Backup and restore";
+      }
+    }
+  }
+
+  if (p2pShareError) {
+    const showMainErr = effectiveView === "main" && Boolean(errMsg);
+    p2pShareError.textContent = showMainErr ? errMsg : "";
+    p2pShareError.classList.toggle("hidden", !showMainErr);
+  }
+  if (p2pUnlockError) {
+    const showUnlockErr = effectiveView === "unlock" && Boolean(errMsg);
+    p2pUnlockError.textContent = showUnlockErr ? errMsg : "";
+    p2pUnlockError.classList.toggle("hidden", !showUnlockErr);
+  }
+
+  if (effectiveView === "main") {
+    const isNonWeb = Boolean(proj.isNonWebMember);
+    p2pNonwebPanel?.classList.toggle("hidden", !isNonWeb);
+    p2pUrlSection?.classList.toggle("hidden", isNonWeb);
+    p2pMainGrid?.classList.toggle("hidden", isNonWeb);
+    if (isNonWeb) {
+      if (p2pNonwebCopy) {
+        p2pNonwebCopy.textContent =
+          proj.role === "db"
+            ? "This tab is connected as a Database node and does not serve web previews."
+            : "This tab is connected as a Worker node and does not serve web previews.";
+      }
+      return;
+    }
+
+    const showPermanentStrip = Boolean(proj.isPinnedPermanent && proj.state !== "off");
+    const showEphemeralStrip = Boolean(
+      !showPermanentStrip && proj.activeCluster && proj.state !== "off"
+    );
+    p2pPermanenceSection?.classList.toggle("hidden", !showPermanentStrip && !showEphemeralStrip);
+
+    if (p2pEphemeralStrip) {
+      p2pEphemeralStrip.classList.toggle("hidden", !showEphemeralStrip);
+      if (showEphemeralStrip) {
+        if (sessionTaintedByUntrustedImport) {
+          if (p2pEphemeralCopy) {
+            p2pEphemeralCopy.textContent =
+              "Temporary link only for imported code. Reload to save permanent links.";
+          }
+          btnP2pPromoteToggle?.classList.add("hidden");
+        } else {
+          if (p2pEphemeralCopy) {
+            p2pEphemeralCopy.textContent = "Temporary link for this tab";
+          }
+          btnP2pPromoteToggle?.classList.toggle("hidden", !proj.isController);
+        }
+      }
+    }
+
+    if (p2pPermanentStrip) {
+      p2pPermanentStrip.classList.toggle("hidden", !showPermanentStrip);
+      if (showPermanentStrip && p2pPermanentCopy) {
+        p2pPermanentCopy.textContent =
+          p2pPromoteBindingNote || "Permanent link saved on this device";
+      }
+    }
+    return;
+  }
+
+  if (effectiveView === "promote") {
+    const isVaultUnlocked = vs.mode === "encrypted_idb" && !vs.locked;
+    p2pPromoteUnlockedNote?.classList.toggle("hidden", !isVaultUnlocked);
+    p2pPromotePassWrap?.classList.toggle("hidden", isVaultUnlocked);
+    if (!isVaultUnlocked) {
+      const hasExisting = Boolean(vs.hasEncryptedVault);
+      if (p2pPromotePassLabel) {
+        p2pPromotePassLabel.textContent = hasExisting
+          ? "Unlock your browser vault"
+          : "Vault passphrase";
+      }
+      if (p2pPromotePassHint) {
+        p2pPromotePassHint.textContent = hasExisting
+          ? "Enter your existing browser vault passphrase to save this permanent link."
+          : "Protects this link's key in your browser. You can export an encrypted backup file anytime to move it to another device.";
+      }
+      if (p2pPromotePass) {
+        p2pPromotePass.placeholder = hasExisting
+          ? "Enter your vault passphrase"
+          : "At least 10 characters";
+        p2pPromotePass.autocomplete = hasExisting ? "current-password" : "new-password";
+      }
+      btnP2pPromoteGenKey?.classList.toggle("hidden", hasExisting);
+    }
+    return;
+  }
+
+  if (effectiveView === "unlock") {
+    if (p2pUnlockCopy) {
+      p2pUnlockCopy.textContent = vaultChanged
+        ? "Your browser vault changed in another tab. Enter the current passphrase to unlock."
+        : "This project is linked to a saved permanent address. Enter your browser vault passphrase to restore the same link.";
+    }
+    p2pReplaceVaultBox?.classList.toggle("hidden", !p2pShowReplaceVaultBox);
+    return;
+  }
+
+  if (effectiveView === "backup") {
+    const activeTab = p2pBackupTab === "import" ? "import" : "export";
+    p2pBackupTabs?.querySelectorAll("[data-backup-tab]").forEach((btn) => {
+      const isAct = btn.getAttribute("data-backup-tab") === activeTab;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    });
+    p2pBackupExportPane?.classList.toggle("hidden", activeTab !== "export");
+    p2pBackupImportPane?.classList.toggle("hidden", activeTab !== "import");
+  }
+}
+
+function renderP2pShareUi(rawSt = getCurrentShareStateSnapshot()) {
+  const proj = deriveShareProjection(rawSt);
+  p2pLastState = {
+    state: proj.state,
+    shareUrl: proj.shareUrl || null,
+    viewerCount: proj.viewerCount,
+    approvalMode: proj.approvalMode,
+    activePeers: proj.activePeers,
+    pendingPeers: proj.pendingPeers,
+    error: proj.error,
+  };
+  const {
+    state,
+    signalingOffline,
+    activeCluster,
+    isMultiNode,
+    isController,
+    isMember,
+    role,
+    isNonWebMember,
+    isEphemeral,
+    isPinnedPermanent,
+    viewerCount,
+    activePeers,
+    pendingPeers,
+    approvalMode: mode,
+  } = proj;
   const pendingCount = state === "live" ? pendingPeers.length : 0;
-  const liveUrl = state === "live" && typeof st?.shareUrl === "string" && st.shareUrl ? st.shareUrl : "";
-  const errMsg = state === "error" && st?.error ? String(st.error) : "";
+  const liveUrl = state === "live" && proj.shareUrl ? proj.shareUrl : "";
+  const errMsg = p2pModalTransientError || (state === "error" && proj.error ? String(proj.error) : "");
 
   if (btnP2pLivePill) {
-    const hidden = state === "off";
+    const hidden = state === "off" || isNonWebMember;
     const pendingClass = pendingCount > 0 ? " has-pending" : "";
-    btnP2pLivePill.className = `p2p-live-pill state-${state}${pendingClass}${hidden ? " hidden" : ""}`;
+    const sigClass = state === "live" && signalingOffline ? " is-signaling-offline" : "";
+    btnP2pLivePill.className = `p2p-live-pill state-${state}${pendingClass}${sigClass}${hidden ? " hidden" : ""}`;
     if (p2pLivePillLabel) {
       if (state === "live") {
-        if (pendingCount > 0) {
+        if (signalingOffline) {
+          p2pLivePillLabel.textContent = "Signaling offline";
+        } else if (pendingCount > 0) {
           p2pLivePillLabel.textContent =
             viewerCount > 0
               ? `Live (${viewerCount}, ${pendingCount} waiting)`
               : `Live (${pendingCount} waiting)`;
+        } else if (isMember) {
+          p2pLivePillLabel.textContent =
+            viewerCount > 0 ? `Live (member, ${viewerCount})` : "Live (member)";
         } else {
           p2pLivePillLabel.textContent = viewerCount > 0 ? `Live (${viewerCount})` : "Live";
         }
       } else if (state === "starting") {
         p2pLivePillLabel.textContent = "Starting...";
       } else if (state === "error") {
-        p2pLivePillLabel.textContent = "Share Error";
+        p2pLivePillLabel.textContent = "Share error";
       } else {
         p2pLivePillLabel.textContent = "Live";
       }
     }
     const livePillTitle =
       state === "live"
-        ? pendingCount > 0
-          ? `${pendingCount} ${pendingCount === 1 ? "guest" : "guests"} waiting for approval, click to manage`
-          : `Live Preview sharing active (${viewerCount} ${viewerCount === 1 ? "viewer" : "viewers"}), click to manage`
+        ? signalingOffline
+          ? "Signaling offline, connected viewers stay live, click to reconnect"
+          : pendingCount > 0
+            ? `${pendingCount} ${pendingCount === 1 ? "guest" : "guests"} waiting for approval, click to manage`
+            : `Live Preview sharing active (${viewerCount} ${viewerCount === 1 ? "viewer" : "viewers"}), click to manage`
         : state === "error"
           ? `Live Share error (${errMsg || "disconnected"}), click to retry`
           : "Starting Live Share...";
     btnP2pLivePill.setAttribute("aria-label", livePillTitle);
-    if (state === "live" && liveUrl && supportsDesktopLiveQrHover()) {
+    if (state === "live" && liveUrl && !signalingOffline && supportsDesktopLiveQrHover()) {
       btnP2pLivePill.removeAttribute("title");
     } else {
       btnP2pLivePill.title = livePillTitle;
     }
   }
 
-  // Sync compact 1-click Share / Copy / Pending / Stop controls in Live Preview address bar
+  // Sync compact 1-click Share / Live / Pending / Stop / Role controls in Live Preview address bar
   if (btnPreviewShareStart && btnPreviewShareCopy && btnPreviewShareStop) {
-    if (state === "live") {
+    if (isNonWebMember) {
+      resetPreviewShareCopyFeedback();
+      btnPreviewShareStart.classList.add("hidden");
+      btnPreviewShareCopy.classList.add("hidden");
+      btnPreviewSharePending?.classList.add("hidden");
+      btnPreviewShareStop.classList.add("hidden");
+      if (btnPreviewShareNodeRole) {
+        btnPreviewShareNodeRole.classList.remove("hidden");
+        btnPreviewShareNodeRole.textContent = role === "db" ? "Database node" : "Worker node";
+      }
+    } else if (state === "live") {
+      btnPreviewShareNodeRole?.classList.add("hidden");
       btnPreviewShareStart.classList.add("hidden");
       btnPreviewShareCopy.classList.remove("hidden");
+      btnPreviewShareCopy.classList.toggle("is-signaling-offline", signalingOffline);
       btnPreviewShareStop.classList.remove("hidden");
-      btnPreviewShareStop.textContent = "Stop";
-      btnPreviewShareStop.title = "Stop Live Share immediately";
+      btnPreviewShareStop.textContent = isMultiNode ? "Stop serving" : "Stop";
+      btnPreviewShareStop.title = isMultiNode
+        ? "Stop serving from this tab (keeps cluster mesh active)"
+        : "Stop Live Share immediately";
       if (!p2pPreviewCopyTimer && previewShareCopyLabel) {
-        previewShareCopyLabel.textContent = viewerCount > 0 ? `Live (${viewerCount})` : "Live";
+        if (signalingOffline) {
+          previewShareCopyLabel.textContent = "Signaling offline";
+        } else if (isMember) {
+          previewShareCopyLabel.textContent =
+            viewerCount > 0 ? `Live (member, ${viewerCount})` : "Live (member)";
+        } else {
+          previewShareCopyLabel.textContent = viewerCount > 0 ? `Live (${viewerCount})` : "Live";
+        }
       }
       btnPreviewShareCopy.setAttribute("aria-label", "Copy Live Share link");
-      if (liveUrl && supportsDesktopLiveQrHover()) {
+      if (liveUrl && !signalingOffline && supportsDesktopLiveQrHover()) {
         btnPreviewShareCopy.removeAttribute("title");
       } else {
-        btnPreviewShareCopy.title = "Copy Live Share link";
+        btnPreviewShareCopy.title = signalingOffline
+          ? "Signaling offline, click to reconnect"
+          : "Copy Live Share link";
       }
       if (btnPreviewSharePending) {
         if (pendingCount > 0) {
@@ -14387,9 +16014,11 @@ function renderP2pShareUi(st = p2pLastState) {
       }
     } else {
       resetPreviewShareCopyFeedback();
+      btnPreviewShareNodeRole?.classList.add("hidden");
       const starting = state === "starting" || p2pActionInFlight;
       btnPreviewShareStart.classList.remove("hidden");
       btnPreviewShareCopy.classList.add("hidden");
+      btnPreviewShareCopy.classList.remove("is-signaling-offline");
       btnPreviewSharePending?.classList.add("hidden");
       btnPreviewShareStop.classList.toggle("hidden", !starting);
       btnPreviewShareStop.textContent = "Cancel";
@@ -14407,9 +16036,31 @@ function renderP2pShareUi(st = p2pLastState) {
       }
       btnPreviewShareStart.title =
         mode === "approval"
-          ? "Start Live Share and copy link (guests wait for approval)"
-          : "Start Live Share and copy link (open access, anyone with link can join)";
+          ? "Start Live Preview and copy link (guests wait for approval)"
+          : "Start Live Preview and copy link (open access, anyone with link can join)";
     }
+  }
+
+  if (p2pLinkKindBadge) {
+    if (activeCluster && state !== "off" && !isNonWebMember) {
+      p2pLinkKindBadge.classList.remove("hidden");
+      if (isPinnedPermanent) {
+        p2pLinkKindBadge.textContent = "Permanent";
+        p2pLinkKindBadge.className = "p2p-link-kind-badge is-perm";
+      } else if (isEphemeral) {
+        p2pLinkKindBadge.textContent = "Temporary";
+        p2pLinkKindBadge.className = "p2p-link-kind-badge is-temp";
+      } else {
+        p2pLinkKindBadge.textContent = "Session";
+        p2pLinkKindBadge.className = "p2p-link-kind-badge is-temp";
+      }
+    } else {
+      p2pLinkKindBadge.classList.add("hidden");
+    }
+  }
+
+  if (p2pSignalingOfflineRow) {
+    p2pSignalingOfflineRow.classList.toggle("hidden", !(state === "live" && signalingOffline));
   }
 
   if (p2pAccessSegmented) {
@@ -14417,28 +16068,42 @@ function renderP2pShareUi(st = p2pLastState) {
       const isAct = btn.getAttribute("data-access-mode") === mode;
       btn.classList.toggle("active", isAct);
       btn.setAttribute("aria-checked", isAct ? "true" : "false");
+      btn.disabled = isMember;
     });
   }
   if (p2pAccessHint) {
-    p2pAccessHint.textContent = mode === "approval" ? "Host approves each guest" : "Open browser server";
+    p2pAccessHint.textContent = isMember
+      ? "Managed by control tab"
+      : mode === "approval"
+        ? "You approve each guest"
+        : "Anyone with link can join";
   }
-  if (p2pTermsCopy) {
-    p2pTermsCopy.textContent =
-      mode === "approval"
-        ? "You approve each guest before they connect."
-        : "Anyone with this link can interact with your preview.";
+  if (p2pAccessMultinodeNote) {
+    p2pAccessMultinodeNote.classList.toggle(
+      "hidden",
+      !(isMultiNode && mode === "approval" && isController)
+    );
   }
 
   if (p2pStatusBadge) {
-    p2pStatusBadge.className = `p2p-status-badge state-${state}`;
+    const badgeState = state === "live" && signalingOffline ? "starting" : state;
+    p2pStatusBadge.className = `p2p-status-badge state-${badgeState}`;
   }
   if (p2pStatusDot) {
-    p2pStatusDot.className = `p2p-status-dot state-${state}`;
+    const dotState = state === "live" && signalingOffline ? "starting" : state;
+    p2pStatusDot.className = `p2p-status-dot state-${dotState}`;
   }
   if (p2pStatusText) {
-    p2pStatusText.textContent =
-      state === "live"
-        ? "Live"
+    p2pStatusText.textContent = isNonWebMember
+      ? role === "db"
+        ? "Database node"
+        : "Worker node"
+      : state === "live"
+        ? signalingOffline
+          ? "Signaling offline"
+          : isMember
+            ? "Live (member)"
+            : "Live"
         : state === "starting"
           ? "Starting..."
           : state === "error"
@@ -14446,17 +16111,8 @@ function renderP2pShareUi(st = p2pLastState) {
             : "Off";
   }
   if (p2pViewerCount) {
+    p2pViewerCount.classList.toggle("hidden", isNonWebMember);
     p2pViewerCount.textContent = `${viewerCount} ${viewerCount === 1 ? "viewer" : "viewers"}`;
-  }
-
-  if (p2pShareError) {
-    if (errMsg) {
-      p2pShareError.textContent = errMsg;
-      p2pShareError.classList.remove("hidden");
-    } else {
-      p2pShareError.textContent = "";
-      p2pShareError.classList.add("hidden");
-    }
   }
 
   if (liveUrl) {
@@ -14471,15 +16127,30 @@ function renderP2pShareUi(st = p2pLastState) {
       linkP2pOpen.removeAttribute("aria-disabled");
       linkP2pOpen.tabIndex = 0;
     }
-    if (p2pQrBox && p2pRenderQrSvg && p2pLastQrUrl !== liveUrl) {
-      try {
-        const svg = p2pRenderQrSvg(liveUrl, { size: 168, fg: "#09090b", bg: "#ffffff" });
-        p2pQrBox.classList.remove("is-empty");
-        p2pQrBox.replaceChildren(svg);
-        p2pLastQrUrl = liveUrl;
-      } catch (err) {
-        setP2pQrPlaceholder("QR unavailable");
-        logVm(`[p2p-qr] Render error (${err?.message || err})`);
+    if (p2pQrBox && p2pLastQrUrl !== liveUrl) {
+      const renderModalQr = (renderFn) => {
+        if (!p2pQrBox || getActiveP2pLiveUrl() !== liveUrl) return;
+        try {
+          const svg = renderFn(liveUrl, { size: 140, fg: "#09090b", bg: "#ffffff" });
+          p2pQrBox.classList.remove("is-empty");
+          p2pQrBox.replaceChildren(svg);
+          p2pLastQrUrl = liveUrl;
+        } catch (err) {
+          setP2pQrPlaceholder("QR unavailable");
+          logVm(`[p2p-qr] Render error (${err?.message || err})`);
+        }
+      };
+      if (p2pRenderQrSvg) {
+        renderModalQr(p2pRenderQrSvg);
+      } else {
+        setP2pQrPlaceholder("Generating QR...");
+        void ensureQrSvgRenderer()
+          .then((renderFn) => {
+            if (renderFn) renderModalQr(renderFn);
+          })
+          .catch(() => {
+            setP2pQrPlaceholder("QR unavailable");
+          });
       }
     }
   } else {
@@ -14498,12 +16169,31 @@ function renderP2pShareUi(st = p2pLastState) {
   }
 
   if (btnP2pStop) {
-    btnP2pStop.disabled = state === "off";
+    btnP2pStop.classList.toggle("hidden", isNonWebMember);
+    btnP2pStop.disabled = isNonWebMember || (state === "off" && !p2pActionInFlight);
+    btnP2pStop.textContent =
+      state === "starting"
+        ? "Cancel"
+        : isMultiNode && state === "live"
+          ? "Stop serving from this tab"
+          : "Stop";
   }
   if (btnP2pRotate) {
-    btnP2pRotate.disabled = state === "starting" || p2pActionInFlight;
-    btnP2pRotate.textContent = state === "error" ? "Retry" : "New Link";
+    const hideRotate = isMember || p2pUnlockPromptPending || isNonWebMember;
+    btnP2pRotate.classList.toggle("hidden", hideRotate);
+    btnP2pRotate.disabled = state === "starting" || state === "off" || p2pActionInFlight;
+    btnP2pRotate.textContent =
+      state === "error"
+        ? "Retry"
+        : p2pRotateConfirmPending && isMultiNode
+          ? "Confirm reset"
+          : "Reset link";
   }
+  if (p2pRotateWarn) {
+    p2pRotateWarn.classList.toggle("hidden", !(p2pRotateConfirmPending && isMultiNode));
+  }
+
+  renderP2pModalViews(proj, errMsg);
 
   if (state !== "live" || !liveUrl) {
     hideLiveQrHoverPopover({ clearContent: true });
@@ -14515,30 +16205,7 @@ function renderP2pShareUi(st = p2pLastState) {
   }
 
   renderP2pPendingAndToast(state, pendingPeers);
-}
-
-function getP2pSuite() {
-  if (!p2pSuitePromise) {
-    p2pSuitePromise = Promise.all([import("/p2p_host.js"), import("/qr_svg.js")])
-      .then(([hostMod, qrMod]) => {
-        p2pRenderQrSvg = qrMod.renderQrSvg;
-        p2pHostInstance = hostMod.createP2pHost({
-          vm,
-          getVm: () => vm,
-          signalUrl: P2P_SIGNAL_URL,
-          shareOrigin: P2P_SHARE_ORIGIN,
-          approvalMode: p2pApprovalMode,
-          onStateChange: (st) => renderP2pShareUi(st),
-          onLog: (line) => logVm(line),
-        });
-        return { host: p2pHostInstance, renderQrSvg: p2pRenderQrSvg };
-      })
-      .catch((err) => {
-        p2pSuitePromise = null;
-        throw err;
-      });
-  }
-  return p2pSuitePromise;
+  renderP2pConnectedViewers(state, activePeers, mode, isController);
 }
 
 function stopP2pShare({ closeModal = false } = {}) {
@@ -14546,31 +16213,194 @@ function stopP2pShare({ closeModal = false } = {}) {
   p2pActionGen++;
   p2pActionInFlight = false;
   hideLiveQrHoverPopover({ clearContent: true });
+  p2pUnlockPromptPending = false;
+  p2pRotateConfirmPending = false;
+  p2pModalTransientError = "";
   resetP2pCopyButton();
   resetPreviewShareCopyFeedback();
-  p2pHostInstance?.stop();
-  if (!p2pHostInstance) {
-    renderP2pShareUi({
-      state: "off",
-      shareUrl: null,
-      roomId: null,
-      viewerCount: 0,
-      approvalMode: p2pApprovalMode,
-      pendingPeers: [],
-      error: null,
-    });
-  }
   if (closeModal) {
     p2pShareModal?.classList.add("hidden");
   }
-  renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+  const stopPromise = clusterManagerInstance
+    ? Promise.resolve(clusterManagerInstance.stopSharing()).catch(() => {})
+    : Promise.resolve();
+  renderP2pShareUi(
+    clusterManagerInstance
+      ? clusterManagerInstance.getState()
+      : {
+          state: "off",
+          shareUrl: null,
+          viewerCount: 0,
+          approvalMode: p2pApprovalMode,
+          activePeers: [],
+          pendingPeers: [],
+          error: null,
+        }
+  );
+  return stopPromise;
+}
+
+async function startUnifiedLiveShare({
+  forceEphemeral = false,
+  resolveClipboardUrl = null,
+  rejectClipboardUrl = null,
+  myCancelGen = p2pCancelGen,
+} = {}) {
+  p2pModalTransientError = "";
+  p2pRotateConfirmPending = false;
+  const { manager } = await getClusterSuite();
+  manager.setVm(vm);
+  if (myCancelGen !== p2pCancelGen) {
+    rejectClipboardUrl?.(new Error("Cancelled"));
+    return { cancelled: true };
+  }
+
+  const cur = manager.getState();
+
+  // 0. Never disconnect or replace a connected or connecting DB/Worker cluster member tab
+  const activeRole = cur.activeCluster?.role || "";
+  if (
+    (cur.connectionState === "connected" || cur.connectionState === "connecting") &&
+    (activeRole === "db" || activeRole === "worker")
+  ) {
+    rejectClipboardUrl?.(new Error("Non-web cluster node"));
+    return { nonWebMember: true, role: activeRole, clusterId: cur.activeClusterId };
+  }
+
+  // 1. Non-destructive signaling recovery while live viewers stay connected
+  if (cur.signalingOffline && cur.activeClusterId) {
+    const existingUrl = cur.activeCluster?.shareUrl || manager.getClusterShareUrl(cur.activeClusterId);
+    if (existingUrl) resolveClipboardUrl?.(existingUrl);
+    await manager.resumeSignaling(cur.activeClusterId);
+    return { shareUrl: existingUrl, clusterId: cur.activeClusterId };
+  }
+
+  // 2. Already live and serving web traffic
+  if (cur.shareState === "live" && cur.activeCluster?.shareUrl) {
+    resolveClipboardUrl?.(cur.activeCluster.shareUrl);
+    return { shareUrl: cur.activeCluster.shareUrl, clusterId: cur.activeClusterId };
+  }
+
+  // 3. Re-enable web serving in-place on a connected 2+ node tab
+  if (
+    cur.connectionState === "connected" &&
+    !cur.serveWeb &&
+    cur.activeClusterId &&
+    cur.activeCluster &&
+    (cur.activeCluster.role === "control" || cur.activeCluster.role === "web")
+  ) {
+    const url = cur.activeCluster.shareUrl || manager.getClusterShareUrl(cur.activeClusterId);
+    if (url) resolveClipboardUrl?.(url);
+    await manager.connectCluster(cur.activeClusterId, {
+      serveWeb: true,
+      approvalMode: p2pApprovalMode,
+    });
+    return { shareUrl: url, clusterId: cur.activeClusterId };
+  }
+
+  const slug = getActiveProjectSlug();
+  const vs = manager.getVaultStatus();
+  const preferredCid =
+    !sessionTaintedByUntrustedImport && !forceEphemeral
+      ? workspaceDbInstance?.getPreferredClusterId?.() || null
+      : null;
+
+  // 4. Pinned project with locked encrypted Vault shows calm inline Unlock strip
+  if (preferredCid && (vs.needsUnlock || vs.vaultChangedInAnotherTab)) {
+    p2pUnlockPromptPending = true;
+    rejectClipboardUrl?.(new Error("Vault locked"));
+    renderP2pShareUi(manager.getState());
+    return { needsUnlock: true };
+  }
+
+  p2pUnlockPromptPending = false;
+  let targetCid = null;
+
+  // 5. Strict two-way workspace match on unlocked Vault (preferredClusterId + encrypted boundProjectSlug)
+  if (preferredCid) {
+    const matched = (cur.clusters || []).find(
+      (c) =>
+        c &&
+        c.clusterId === preferredCid &&
+        !c.isEphemeral &&
+        c.boundProjectSlug === slug
+    );
+    if (matched) {
+      const probe = await manager.acquireFirstAvailableNodeLock(
+        matched.clusterId,
+        [matched.nodeId],
+        { isCancelled: () => myCancelGen !== p2pCancelGen }
+      );
+      if (myCancelGen !== p2pCancelGen || probe?.cancelled) {
+        if (probe?.acquired) {
+          manager.releaseNodeLock?.();
+        }
+        rejectClipboardUrl?.(new Error("Cancelled"));
+        return { cancelled: true };
+      }
+      if (probe.acquired) {
+        targetCid = matched.clusterId;
+      }
+      // If another tab already holds this cluster's node lock, fall through silently to an independent temporary link
+    } else if (vs.vaultProbeState === "known") {
+      void workspaceDbInstance?.setPreferredClusterId?.(null).catch(() => {});
+    }
+  }
+
+  // 6. Default ephemeral RAM-only 1-node cluster (zero Vault writes, zero passphrase nags)
+  if (!targetCid) {
+    const tabCid = readTabShareClusterId(slug);
+    const existingEphem = tabCid
+      ? (cur.clusters || []).find((c) => c && c.clusterId === tabCid && c.isEphemeral)
+      : null;
+    if (existingEphem) {
+      targetCid = existingEphem.clusterId;
+    } else {
+      if (tabCid && manager.isEphemeralCluster?.(tabCid)) {
+        await manager.deleteCluster(tabCid).catch(() => {});
+      }
+      const created = await manager.createCluster({
+        name: "Live Preview",
+        variant: "blue",
+        label: "node-1",
+        ephemeral: true,
+      });
+      if (myCancelGen !== p2pCancelGen) {
+        if (manager.isEphemeralCluster?.(created.clusterId)) {
+          await manager.deleteCluster(created.clusterId).catch(() => {});
+        }
+        rejectClipboardUrl?.(new Error("Cancelled"));
+        return { cancelled: true };
+      }
+      targetCid = created.clusterId;
+      writeTabShareClusterId(targetCid, slug);
+    }
+  }
+
+  const shareUrl = manager.getClusterShareUrl(targetCid);
+  if (shareUrl) {
+    // Resolve Safari/Firefox ClipboardItem immediately once deterministic URL is minted (before WS RTT)
+    resolveClipboardUrl?.(shareUrl);
+  } else {
+    rejectClipboardUrl?.(new Error("No share URL"));
+  }
+
+  await manager.connectCluster(targetCid, {
+    serveWeb: true,
+    approvalMode: p2pApprovalMode,
+  });
+  if (myCancelGen !== p2pCancelGen) {
+    await manager.stopSharing().catch(() => {});
+    return { cancelled: true };
+  }
+  return { shareUrl, clusterId: targetCid };
 }
 
 async function quickStartP2pShareAndCopy() {
   if (p2pActionInFlight) return;
-  const curExisting = p2pHostInstance?.getState();
-  if (curExisting && curExisting.state === "live" && curExisting.shareUrl) {
-    const copied = await copyTextToClipboard(curExisting.shareUrl);
+  const proj = deriveShareProjection(getCurrentShareStateSnapshot());
+  if (proj.state === "live" && !proj.signalingOffline && proj.shareUrl) {
+    const copied = await copyTextToClipboard(proj.shareUrl);
     if (copied) {
       flashPreviewShareCopied();
     } else {
@@ -14585,9 +16415,9 @@ async function quickStartP2pShareAndCopy() {
   renderP2pShareUi({
     state: "starting",
     shareUrl: null,
-    roomId: null,
     viewerCount: 0,
     approvalMode: p2pApprovalMode,
+    activePeers: [],
     pendingPeers: [],
     error: null,
   });
@@ -14618,24 +16448,18 @@ async function quickStartP2pShareAndCopy() {
 
   let openModalFallback = false;
   try {
-    const { host } = await getP2pSuite();
-    host.setVm(vm);
-    host.setApprovalMode(p2pApprovalMode);
-    if (myCancelGen !== p2pCancelGen) {
-      rejectShareUrlForClipboard?.(new Error("Cancelled"));
-      host.stop();
-      return;
-    }
-    const res = await host.start();
-    if (myCancelGen !== p2pCancelGen) {
-      rejectShareUrlForClipboard?.(new Error("Cancelled"));
-      host.stop();
-      return;
-    }
-    if (res?.shareUrl) {
+    const res = await startUnifiedLiveShare({
+      resolveClipboardUrl: resolveShareUrlForClipboard,
+      rejectClipboardUrl: rejectShareUrlForClipboard,
+      myCancelGen,
+    });
+    if (myCancelGen !== p2pCancelGen || res?.cancelled) return;
+    if (res?.needsUnlock) {
+      rejectShareUrlForClipboard?.(new Error("Unlock required"));
+      openModalFallback = true;
+    } else if (res?.shareUrl) {
       let copied = false;
-      if (clipboardItemWritePromise && resolveShareUrlForClipboard) {
-        resolveShareUrlForClipboard(res.shareUrl);
+      if (clipboardItemWritePromise) {
         copied = await clipboardItemWritePromise;
       }
       if (!copied && myCancelGen === p2pCancelGen) {
@@ -14647,24 +16471,19 @@ async function quickStartP2pShareAndCopy() {
       } else {
         openModalFallback = true;
       }
-    } else {
-      rejectShareUrlForClipboard?.(new Error("No share URL"));
     }
   } catch (err) {
     rejectShareUrlForClipboard?.(err);
     if (myCancelGen !== p2pCancelGen) return;
     const msg = err?.message || String(err);
-    const cur = p2pHostInstance ? p2pHostInstance.getState() : p2pLastState;
-    if (cur.state !== "off") {
-      renderP2pShareUi({ ...cur, state: "error", error: cur.error || msg });
-    }
-    logVm(`[p2p-host] Start failed (${msg})`);
+    p2pModalTransientError = msg;
+    logVm(`[live-share] Start failed (${msg})`);
     openModalFallback = true;
   } finally {
     if (myActionGen === p2pActionGen) {
       p2pActionInFlight = false;
     }
-    renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+    renderP2pShareUi(getCurrentShareStateSnapshot());
   }
   if (openModalFallback && myCancelGen === p2pCancelGen) {
     void openP2pShareModal({ autoStart: false });
@@ -14677,74 +16496,76 @@ function closeP2pShareModal(opts = null) {
     return;
   }
   resetP2pCopyButton();
+  p2pModalView = "main";
+  p2pBackupTab = "export";
+  p2pUnlockPromptPending = false;
+  p2pUnlockUserBack = false;
+  p2pRotateConfirmPending = false;
+  p2pModalTransientError = "";
+  clearP2pSubViewInputs("all");
+  setP2pPromoteError("");
+  setP2pBackupMessage("");
+  if (p2pModalCard) p2pModalCard.scrollTop = 0;
   p2pShareModal?.classList.add("hidden");
-  renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+  renderP2pShareUi(getCurrentShareStateSnapshot());
 }
 
-async function openP2pShareModal({ autoStart = true } = {}) {
+async function openP2pShareModal({ autoStart = true, forceEphemeral = false } = {}) {
   closeAllDropdowns();
   closeMobileSheetsAndDrawer();
   setMachinePopoverOpen(false);
   hideLiveQrHoverPopover();
+  p2pModalView = "main";
+  p2pUnlockUserBack = false;
+  if (p2pModalCard) p2pModalCard.scrollTop = 0;
   p2pShareModal?.classList.remove("hidden");
 
-  if (!p2pHostInstance && autoStart) {
+  if (!clusterManagerInstance && autoStart) {
     renderP2pShareUi({
       state: "starting",
       shareUrl: null,
-      roomId: null,
       viewerCount: 0,
       approvalMode: p2pApprovalMode,
+      activePeers: [],
       pendingPeers: [],
       error: null,
     });
   } else {
-    renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+    renderP2pShareUi(getCurrentShareStateSnapshot());
   }
 
   if (p2pActionInFlight) return;
   const myCancelGen = p2pCancelGen;
   const myActionGen = ++p2pActionGen;
   p2pActionInFlight = true;
-  renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+  renderP2pShareUi(getCurrentShareStateSnapshot());
   try {
-    const { host } = await getP2pSuite();
-    host.setVm(vm);
-    host.setApprovalMode(p2pApprovalMode);
-    if (myCancelGen !== p2pCancelGen) {
-      host.stop();
-      return;
-    }
-    const cur = host.getState();
+    const { manager } = await getClusterSuite();
+    manager.setVm(vm);
+    if (myCancelGen !== p2pCancelGen) return;
+    const cur = manager.getState();
+    const curProj = deriveShareProjection(cur);
     renderP2pShareUi(cur);
-    if (autoStart && (cur.state === "off" || cur.state === "error")) {
-      await host.start();
+    if (
+      autoStart &&
+      !curProj.isNonWebMember &&
+      (cur.shareState === "off" || cur.shareState === "error" || cur.signalingOffline)
+    ) {
+      await startUnifiedLiveShare({ forceEphemeral, myCancelGen });
+    }
+    if (p2pModalView === "unlock") {
+      setTimeout(() => p2pUnlockPass?.focus(), 0);
     }
   } catch (err) {
     if (myCancelGen !== p2pCancelGen) return;
     const msg = err?.message || String(err);
-    if (p2pHostInstance) {
-      const cur = p2pHostInstance.getState();
-      if (cur.state !== "off") {
-        renderP2pShareUi({ ...cur, state: "error", error: cur.error || msg });
-      }
-    } else {
-      renderP2pShareUi({
-        state: "error",
-        shareUrl: null,
-        roomId: null,
-        viewerCount: 0,
-        approvalMode: p2pApprovalMode,
-        pendingPeers: [],
-        error: msg,
-      });
-    }
-    logVm(`[p2p-host] Start failed (${msg})`);
+    p2pModalTransientError = msg;
+    logVm(`[live-share] Start failed (${msg})`);
   } finally {
     if (myActionGen === p2pActionGen) {
       p2pActionInFlight = false;
     }
-    renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+    renderP2pShareUi(getCurrentShareStateSnapshot());
   }
 }
 
@@ -14756,9 +16577,21 @@ btnPreviewShareStart?.addEventListener("click", () => {
   void quickStartP2pShareAndCopy();
 });
 
+btnPreviewShareNodeRole?.addEventListener("click", () => {
+  void openClusterConsoleModal();
+});
+
 btnPreviewShareCopy?.addEventListener("click", async () => {
-  const cur = p2pHostInstance ? p2pHostInstance.getState() : p2pLastState;
-  const url = cur?.shareUrl || "";
+  const proj = deriveShareProjection(getCurrentShareStateSnapshot());
+  if (proj.signalingOffline && proj.activeClusterId) {
+    try {
+      await clusterManagerInstance?.resumeSignaling(proj.activeClusterId);
+    } catch {
+      void openP2pShareModal({ autoStart: false });
+    }
+    return;
+  }
+  const url = proj.shareUrl || "";
   if (!url) return;
   const myCancelGen = p2pCancelGen;
   const copied = await copyTextToClipboard(url);
@@ -14775,12 +16608,27 @@ btnPreviewSharePending?.addEventListener("click", () => {
 });
 
 btnPreviewShareStop?.addEventListener("click", () => {
-  stopP2pShare({ closeModal: false });
+  void stopP2pShare({ closeModal: false });
+});
+
+btnP2pResumeSignal?.addEventListener("click", async () => {
+  const cur = clusterManagerInstance?.getState();
+  if (!cur?.activeClusterId) return;
+  if (btnP2pResumeSignal) btnP2pResumeSignal.disabled = true;
+  p2pModalTransientError = "";
+  try {
+    await clusterManagerInstance.resumeSignaling(cur.activeClusterId);
+  } catch (err) {
+    p2pModalTransientError = err?.message || "Failed to reconnect signaling";
+  } finally {
+    if (btnP2pResumeSignal) btnP2pResumeSignal.disabled = false;
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+  }
 });
 
 p2pAccessSegmented?.addEventListener("click", (ev) => {
   const btn = ev.target?.closest?.("[data-access-mode]");
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const nextMode = btn.getAttribute("data-access-mode");
   if (nextMode === "approval" || nextMode === "open") {
     setP2pApprovalMode(nextMode);
@@ -14789,7 +16637,20 @@ p2pAccessSegmented?.addEventListener("click", (ev) => {
 
 btnP2pAdmitAll?.addEventListener("click", () => {
   if (!isP2pPendingActionArmed()) return;
-  p2pHostInstance?.admitAllPending(p2pDisplayedPendingIds.slice());
+  clusterManagerInstance?.admitAllPending(p2pDisplayedPendingIds.slice());
+});
+
+btnP2pSubBack?.addEventListener("click", () => {
+  const activeView = p2pModalCard?.dataset?.view || p2pModalView;
+  if (activeView === "unlock") {
+    p2pUnlockUserBack = true;
+  }
+  setP2pModalView("main", { focusPrimary: false });
+});
+
+btnP2pNonwebCluster?.addEventListener("click", () => {
+  closeP2pShareModal();
+  void openClusterConsoleModal();
 });
 
 btnP2pModalClose?.addEventListener("click", closeP2pShareModal);
@@ -14817,52 +16678,441 @@ btnP2pCopy?.addEventListener("click", async () => {
   if (btnP2pCopy) btnP2pCopy.textContent = "Copied";
   p2pCopyTimer = setTimeout(() => {
     p2pCopyTimer = null;
-    if (btnP2pCopy) btnP2pCopy.textContent = "Copy Link";
+    if (btnP2pCopy) btnP2pCopy.textContent = "Copy link";
   }, 1800);
 });
 
 btnP2pStop?.addEventListener("click", () => {
-  stopP2pShare({ closeModal: true });
+  void stopP2pShare({ closeModal: true });
 });
 
 btnP2pRotate?.addEventListener("click", async () => {
   if (p2pActionInFlight) return;
-  const myCancelGen = p2pCancelGen;
+  const proj = deriveShareProjection(getCurrentShareStateSnapshot());
+  if (proj.state === "error") {
+    await openP2pShareModal({ autoStart: true });
+    return;
+  }
+  if (!clusterManagerInstance || !proj.activeClusterId) return;
+  if (proj.isMultiNode && !p2pRotateConfirmPending) {
+    p2pRotateConfirmPending = true;
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+    return;
+  }
+  p2pRotateConfirmPending = false;
+  p2pModalTransientError = "";
   const myActionGen = ++p2pActionGen;
   p2pActionInFlight = true;
   resetP2pCopyButton();
   resetPreviewShareCopyFeedback();
-  renderP2pShareUi({
-    state: "starting",
-    shareUrl: null,
-    roomId: null,
-    viewerCount: 0,
-    approvalMode: p2pApprovalMode,
-    pendingPeers: [],
-    error: null,
-  });
+  renderP2pShareUi(getCurrentShareStateSnapshot());
   try {
-    const { host } = await getP2pSuite();
-    host.setVm(vm);
-    host.setApprovalMode(p2pApprovalMode);
-    if (myCancelGen !== p2pCancelGen) {
-      host.stop();
-      return;
-    }
-    await host.rotate();
+    await clusterManagerInstance.rotateViewerKey();
   } catch (err) {
-    if (myCancelGen !== p2pCancelGen) return;
-    const msg = err?.message || String(err);
-    const cur = p2pHostInstance ? p2pHostInstance.getState() : p2pLastState;
-    if (cur.state !== "off") {
-      renderP2pShareUi({ ...cur, state: "error", error: cur.error || msg });
-    }
-    logVm(`[p2p-host] Rotate failed (${msg})`);
+    p2pModalTransientError = err?.message || String(err);
+    logVm(`[live-share] Reset link failed (${p2pModalTransientError})`);
   } finally {
     if (myActionGen === p2pActionGen) {
       p2pActionInFlight = false;
     }
-    renderP2pShareUi(p2pHostInstance ? p2pHostInstance.getState() : p2pLastState);
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+  }
+});
+
+// Inline Unlock Saved Link / Use temporary link / Replace saved link handlers
+p2pUnlockForm?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (p2pActionInFlight) return;
+  if (sessionTaintedByUntrustedImport) {
+    p2pModalTransientError = "Reload this tab before unlocking saved links after importing external code";
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+    return;
+  }
+  const pass = p2pUnlockPass?.value || "";
+  if (pass.length < MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH) {
+    p2pModalTransientError = "Enter your vault passphrase (min 4 chars)";
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+    return;
+  }
+  p2pModalTransientError = "";
+  const myActionGen = ++p2pActionGen;
+  const myCancelGen = p2pCancelGen;
+  p2pActionInFlight = true;
+  if (btnP2pUnlockSubmit) {
+    btnP2pUnlockSubmit.disabled = true;
+    btnP2pUnlockSubmit.textContent = "Unlocking...";
+  }
+  try {
+    const { manager } = await getClusterSuite();
+    if (myCancelGen !== p2pCancelGen) return;
+    await yieldBeforeHeavyCrypto();
+    if (myCancelGen !== p2pCancelGen) return;
+    await manager.unlockEncryptedVault(pass);
+    if (p2pUnlockPass) p2pUnlockPass.value = "";
+    p2pUnlockPromptPending = false;
+    p2pUnlockUserBack = false;
+    p2pShowReplaceVaultBox = false;
+    p2pModalView = "main";
+    if (p2pModalCard) p2pModalCard.scrollTop = 0;
+    if (myCancelGen !== p2pCancelGen) return;
+    void onRealUserPersistAction();
+    await startUnifiedLiveShare({ myCancelGen });
+  } catch (err) {
+    if (myCancelGen === p2pCancelGen) {
+      p2pModalTransientError = err?.message || "Failed to unlock saved vault";
+    }
+  } finally {
+    if (btnP2pUnlockSubmit) {
+      btnP2pUnlockSubmit.disabled = false;
+      btnP2pUnlockSubmit.textContent = "Unlock";
+    }
+    if (myActionGen === p2pActionGen) {
+      p2pActionInFlight = false;
+    }
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+  }
+});
+
+btnP2pUseTemp?.addEventListener("click", async () => {
+  if (p2pActionInFlight) return;
+  p2pUnlockPromptPending = false;
+  p2pUnlockUserBack = false;
+  p2pShowReplaceVaultBox = false;
+  p2pModalView = "main";
+  p2pModalTransientError = "";
+  if (p2pModalCard) p2pModalCard.scrollTop = 0;
+  const myActionGen = ++p2pActionGen;
+  p2pActionInFlight = true;
+  renderP2pShareUi(getCurrentShareStateSnapshot());
+  try {
+    await startUnifiedLiveShare({ forceEphemeral: true });
+  } catch (err) {
+    p2pModalTransientError = err?.message || "Failed to start temporary link";
+  } finally {
+    if (myActionGen === p2pActionGen) {
+      p2pActionInFlight = false;
+    }
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+  }
+});
+
+btnP2pReplaceVaultToggle?.addEventListener("click", () => {
+  p2pShowReplaceVaultBox = !p2pShowReplaceVaultBox;
+  p2pModalTransientError = "";
+  renderP2pShareUi(getCurrentShareStateSnapshot());
+  if (p2pShowReplaceVaultBox) {
+    setTimeout(() => p2pReplaceVaultPass?.focus(), 0);
+  }
+});
+
+btnP2pReplaceCancel?.addEventListener("click", () => {
+  clearP2pSubViewInputs("unlock");
+  p2pModalTransientError = "";
+  renderP2pShareUi(getCurrentShareStateSnapshot());
+});
+
+btnP2pReplaceGenKey?.addEventListener("click", async () => {
+  const { cryptoMod } = await getClusterSuite();
+  const key = cryptoMod.generateRecoveryKey();
+  if (p2pReplaceVaultPass) p2pReplaceVaultPass.value = key;
+  if (p2pReplaceRecoveryCode) p2pReplaceRecoveryCode.textContent = key;
+  p2pReplaceRecoveryBox?.classList.remove("hidden");
+});
+
+btnP2pReplaceCopyKey?.addEventListener("click", async () => {
+  const key = p2pReplaceRecoveryCode?.textContent || "";
+  if (!key) return;
+  const ok = await copyTextToClipboard(key);
+  if (ok && btnP2pReplaceCopyKey) {
+    btnP2pReplaceCopyKey.textContent = "Copied";
+    setTimeout(() => {
+      if (btnP2pReplaceCopyKey) btnP2pReplaceCopyKey.textContent = "Copy";
+    }, 1600);
+  }
+});
+
+btnP2pReplaceConfirm?.addEventListener("click", async () => {
+  if (p2pActionInFlight) return;
+  if (sessionTaintedByUntrustedImport) {
+    p2pModalTransientError = "Reload this tab before modifying the vault after importing external code";
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+    return;
+  }
+  const newPass = p2pReplaceVaultPass?.value || "";
+  if (newPass.length < MIN_NEW_VAULT_PASSPHRASE_LENGTH) {
+    p2pModalTransientError = `Enter a new vault passphrase with at least ${MIN_NEW_VAULT_PASSPHRASE_LENGTH} characters`;
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+    return;
+  }
+  p2pModalTransientError = "";
+  const myActionGen = ++p2pActionGen;
+  const myCancelGen = p2pCancelGen;
+  p2pActionInFlight = true;
+  if (btnP2pReplaceConfirm) btnP2pReplaceConfirm.disabled = true;
+  try {
+    const { manager } = await getClusterSuite();
+    if (myCancelGen !== p2pCancelGen) return;
+    await yieldBeforeHeavyCrypto();
+    if (myCancelGen !== p2pCancelGen) return;
+    await manager.resetEncryptedVault(newPass);
+    await workspaceDbInstance?.setPreferredClusterId?.(null).catch(() => {});
+    clearP2pSubViewInputs("unlock");
+    p2pUnlockPromptPending = false;
+    p2pUnlockUserBack = false;
+    p2pModalView = "main";
+    if (p2pModalCard) p2pModalCard.scrollTop = 0;
+    if (myCancelGen !== p2pCancelGen) return;
+    void onRealUserPersistAction();
+    await startUnifiedLiveShare({ forceEphemeral: true, myCancelGen });
+  } catch (err) {
+    if (myCancelGen === p2pCancelGen) {
+      p2pModalTransientError = err?.message || "Failed to replace saved vault";
+    }
+  } finally {
+    if (btnP2pReplaceConfirm) btnP2pReplaceConfirm.disabled = false;
+    if (myActionGen === p2pActionGen) {
+      p2pActionInFlight = false;
+    }
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+  }
+});
+
+// Make permanent link (in-place promotion keeping exact same live URL)
+btnP2pPromoteToggle?.addEventListener("click", () => {
+  if (sessionTaintedByUntrustedImport) return;
+  setP2pModalView("promote");
+});
+
+btnP2pPromoteCancel?.addEventListener("click", () => {
+  setP2pModalView("main", { focusPrimary: false });
+});
+
+btnP2pPromoteGenKey?.addEventListener("click", async () => {
+  const { cryptoMod } = await getClusterSuite();
+  const key = cryptoMod.generateRecoveryKey();
+  if (p2pPromotePass) p2pPromotePass.value = key;
+  if (p2pPromoteRecoveryCode) p2pPromoteRecoveryCode.textContent = key;
+  p2pPromoteRecoveryBox?.classList.remove("hidden");
+});
+
+btnP2pPromoteCopyKey?.addEventListener("click", async () => {
+  const key = p2pPromoteRecoveryCode?.textContent || "";
+  if (!key) return;
+  const ok = await copyTextToClipboard(key);
+  if (ok && btnP2pPromoteCopyKey) {
+    btnP2pPromoteCopyKey.textContent = "Copied";
+    setTimeout(() => {
+      if (btnP2pPromoteCopyKey) btnP2pPromoteCopyKey.textContent = "Copy";
+    }, 1600);
+  }
+});
+
+p2pPromoteForm?.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  if (p2pActionInFlight) return;
+  if (sessionTaintedByUntrustedImport) {
+    setP2pPromoteError("Reload this tab before saving a permanent link after importing external code");
+    return;
+  }
+  const cur = clusterManagerInstance?.getState();
+  const cid = cur?.activeClusterId;
+  if (!clusterManagerInstance || !cid) return;
+
+  const vs = clusterManagerInstance.getVaultStatus();
+  const isVaultUnlocked = vs.mode === "encrypted_idb" && !vs.locked;
+  const hasExisting = Boolean(vs.hasEncryptedVault);
+  const pass = p2pPromotePass?.value || "";
+  if (!isVaultUnlocked) {
+    const minLen = hasExisting
+      ? MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH
+      : MIN_NEW_VAULT_PASSPHRASE_LENGTH;
+    if (pass.length < minLen) {
+      setP2pPromoteError(`Enter a passphrase with at least ${minLen} characters`);
+      return;
+    }
+  }
+
+  setP2pPromoteError("");
+  p2pPromoteBindingNote = "";
+  const myActionGen = ++p2pActionGen;
+  p2pActionInFlight = true;
+  if (btnP2pPromoteSubmit) {
+    btnP2pPromoteSubmit.disabled = true;
+    btnP2pPromoteSubmit.textContent = "Saving...";
+  }
+  try {
+    await yieldBeforeHeavyCrypto();
+    if (!isVaultUnlocked) {
+      await clusterManagerInstance.unlockEncryptedVault(pass);
+    }
+    const slug = getActiveProjectSlug();
+    const name = (p2pPromoteName?.value || "").trim() || getActiveProjectName();
+    const promoted = await clusterManagerInstance.promoteClusterToPermanent(cid, {
+      name,
+      boundProjectSlug: slug,
+    });
+    if (workspaceDbInstance && typeof workspaceDbInstance.setPreferredClusterId === "function") {
+      const bindRes = await workspaceDbInstance.setPreferredClusterId(promoted.clusterId).catch(() => ({
+        ok: false,
+        persisted: false,
+      }));
+      if (bindRes && bindRes.persisted === false) {
+        p2pPromoteBindingNote =
+          "Saved in browser vault. Project auto-match skipped in temporary storage or remote Postgres.";
+      } else if (bindRes && bindRes.persisted && typeof vm?.sync === "function") {
+        await vm.sync({ timeout: 1500 }).catch(() => false);
+      }
+    }
+    clearP2pSubViewInputs("promote");
+    p2pModalView = "main";
+    if (p2pModalCard) p2pModalCard.scrollTop = 0;
+    void onRealUserPersistAction();
+  } catch (err) {
+    setP2pPromoteError(err?.message || "Failed to save permanent link");
+  } finally {
+    if (btnP2pPromoteSubmit) {
+      btnP2pPromoteSubmit.disabled = false;
+      btnP2pPromoteSubmit.textContent = "Save permanent link";
+    }
+    if (myActionGen === p2pActionGen) {
+      p2pActionInFlight = false;
+    }
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+  }
+});
+
+// Route A Backup and restore sub-view inside #p2p-share-modal
+btnP2pBackupOpen?.addEventListener("click", () => {
+  setP2pModalView("backup", { backupTab: "export" });
+});
+
+p2pBackupTabs?.addEventListener("click", (ev) => {
+  const btn = ev.target?.closest?.("[data-backup-tab]");
+  if (!btn) return;
+  const tab = btn.getAttribute("data-backup-tab");
+  if (tab === "export" || tab === "import") {
+    p2pBackupTab = tab;
+    setP2pBackupMessage("");
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+    setTimeout(() => {
+      if (tab === "export") p2pExportPass?.focus();
+      else p2pImportFileInput?.focus();
+    }, 0);
+  }
+});
+
+btnP2pOpenKeys?.addEventListener("click", async () => {
+  closeP2pShareModal();
+  const suite = await getClusterSuite().catch(() => null);
+  if (suite?.console) {
+    suite.console.open();
+    suite.console.switchTab("keys");
+  }
+});
+
+btnP2pScaleUp?.addEventListener("click", () => {
+  closeP2pShareModal();
+  void openClusterConsoleModal();
+});
+
+btnP2pExportGenKey?.addEventListener("click", async () => {
+  const { cryptoMod } = await getClusterSuite();
+  const key = cryptoMod.generateRecoveryKey();
+  if (p2pExportPass) p2pExportPass.value = key;
+  if (p2pExportRecoveryCode) p2pExportRecoveryCode.textContent = key;
+  p2pExportRecoveryBox?.classList.remove("hidden");
+});
+
+btnP2pExportCopyKey?.addEventListener("click", async () => {
+  const key = p2pExportRecoveryCode?.textContent || "";
+  if (!key) return;
+  const ok = await copyTextToClipboard(key);
+  if (ok && btnP2pExportCopyKey) {
+    btnP2pExportCopyKey.textContent = "Copied";
+    setTimeout(() => {
+      if (btnP2pExportCopyKey) btnP2pExportCopyKey.textContent = "Copy";
+    }, 1600);
+  }
+});
+
+btnP2pExportDownload?.addEventListener("click", async () => {
+  const cur = clusterManagerInstance?.getState();
+  const active = cur?.activeCluster;
+  if (!clusterManagerInstance || !active) return;
+  const pass = p2pExportPass?.value || "";
+  if (pass.length < MIN_NEW_VAULT_PASSPHRASE_LENGTH) {
+    setP2pBackupMessage(
+      `Enter a backup passphrase with at least ${MIN_NEW_VAULT_PASSPHRASE_LENGTH} characters`,
+      true
+    );
+    return;
+  }
+  setP2pBackupMessage("");
+  if (btnP2pExportDownload) btnP2pExportDownload.disabled = true;
+  try {
+    await yieldBeforeHeavyCrypto();
+    const blob = await clusterManagerInstance.exportClusterBackup(active.clusterId, pass);
+    const fname = `${sanitizeVaultFilenameSlug(active.name || getActiveProjectSlug(), active.clusterId)}.phx-vault.json`;
+    triggerVaultJsonDownload(fname, blob);
+    setP2pBackupMessage(`Downloaded ${fname}`);
+  } catch (err) {
+    setP2pBackupMessage(err?.message || "Export failed", true);
+  } finally {
+    if (btnP2pExportDownload) btnP2pExportDownload.disabled = false;
+  }
+});
+
+p2pImportFileInput?.addEventListener("change", async () => {
+  const file = p2pImportFileInput.files?.[0];
+  if (!file) {
+    p2pImportFileText = "";
+    return;
+  }
+  try {
+    p2pImportFileText = await file.text();
+    setP2pBackupMessage("");
+  } catch {
+    p2pImportFileText = "";
+    setP2pBackupMessage("Failed to read backup file", true);
+  }
+});
+
+btnP2pImportSubmit?.addEventListener("click", async () => {
+  if (sessionTaintedByUntrustedImport) {
+    setP2pBackupMessage("Reload this tab before importing saved links after importing external code", true);
+    return;
+  }
+  if (!p2pImportFileText) {
+    setP2pBackupMessage("Choose a .phx-vault.json file first", true);
+    return;
+  }
+  const pass = p2pImportPass?.value || "";
+  if (pass.length < MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH) {
+    setP2pBackupMessage("Enter the backup passphrase", true);
+    return;
+  }
+  setP2pBackupMessage("");
+  if (btnP2pImportSubmit) btnP2pImportSubmit.disabled = true;
+  try {
+    const { manager } = await getClusterSuite();
+    await yieldBeforeHeavyCrypto();
+    const res = await manager.importClusterBackup(p2pImportFileText, pass, {
+      pinTab: false,
+      requireEncryptedVault: true,
+      mintFreshNodeId: true,
+    });
+    if (p2pImportPass) p2pImportPass.value = "";
+    if (p2pImportFileInput) p2pImportFileInput.value = "";
+    p2pImportFileText = "";
+    void onRealUserPersistAction();
+    setP2pBackupMessage(
+      `Imported ${res.count} permanent ${res.count === 1 ? "link" : "links"} into browser vault`
+    );
+  } catch (err) {
+    setP2pBackupMessage(err?.message || "Import failed", true);
+  } finally {
+    if (btnP2pImportSubmit) btnP2pImportSubmit.disabled = false;
+    renderP2pShareUi(getCurrentShareStateSnapshot());
   }
 });
 
@@ -14870,8 +17120,10 @@ renderP2pShareUi(p2pLastState);
 
 window.addEventListener("pagehide", (ev) => {
   p2pCancelGen++;
-  p2pHostInstance?.stop();
-  clusterManagerInstance?.disconnectCluster();
+  void clusterManagerInstance?.stopSharing?.({ sync: true })?.catch?.(() => {});
+  if (ev.persisted) {
+    renderP2pShareUi(getCurrentShareStateSnapshot());
+  }
   if (ev.persisted && (opfsLockOwned || isPersistentOpfsActive())) {
     opfsReleasedOnPagehide = true;
     codeSyncHashCache.clear();
@@ -14902,8 +17154,15 @@ window.addEventListener("pagehide", (ev) => {
 
 window.addEventListener("pageshow", (ev) => {
   if (!ev.persisted) return;
-  // Only recover tabs that actually released OPFS on pagehide (never tear down temporary tabs!)
-  if (!opfsReleasedOnPagehide) return;
+  if (clusterManagerInstance) {
+    const curClusterSt = clusterManagerInstance.getState();
+    renderP2pShareUi(curClusterSt);
+    clusterConsoleInstance?.updateState(curClusterSt);
+  } else {
+    renderP2pShareUi(p2pLastState);
+  }
+  // Only recover tabs that actually released OPFS on pagehide (never tear down temporary or sandboxed tabs)
+  if (!opfsReleasedOnPagehide || sandboxStorageLocked) return;
   opfsReleasedOnPagehide = false;
   void (async () => {
     if (pagehideTeardownPromise) {
@@ -15903,7 +18162,9 @@ function syncClusterPgWithCurrentState(st = clusterManagerInstance?.getState?.()
   ) {
     void workspaceDbInstance.setClusterSlot(activeSlot, { restartIfChanged: false }).catch(() => {});
   }
+  const liveNodeCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
   if (
+    liveNodeCount >= 2 &&
     st.activeCluster?.role === "control" &&
     lastDbInfo.engine === "postgres" &&
     lastDbInfo.postgresRunning &&
@@ -15957,6 +18218,8 @@ function getClusterSuite() {
           shareOrigin: P2P_SHARE_ORIGIN,
           clusterShareBaseHost: CLUSTER_SHARE_BASE_HOST,
           ideOrigin: window.location.origin,
+          approvalMode: p2pApprovalMode,
+          deferBeamBootstrap: true,
           createP2pHost: (opts = {}) =>
             hostMod.createP2pHost({
               ...opts,
@@ -15972,14 +18235,25 @@ function getClusterSuite() {
             }),
           onStateChange: (st) => {
             clusterConsoleInstance?.updateState(st);
+            renderP2pShareUi(st);
             envPanelInstance?.updateState();
             syncClusterPgWithCurrentState(st);
-            const nextCount = Array.isArray(st?.clusters) ? st.clusters.length : 0;
-            if (knownClusterRecordCount >= 0 && nextCount > knownClusterRecordCount) {
+            const permCount = Array.isArray(st?.clusters)
+              ? st.clusters.filter((c) => c && !c.isEphemeral).length
+              : 0;
+            const isEncryptedIdb = Boolean(
+              st?.vaultStatus?.mode === "encrypted_idb" && !st?.vaultStatus?.locked
+            );
+            if (
+              knownPermanentClusterCount >= 0 &&
+              isEncryptedIdb &&
+              (permCount > knownPermanentClusterCount || !knownVaultWasEncryptedIdb)
+            ) {
               void onRealUserPersistAction();
             }
-            if (knownClusterRecordCount >= 0) {
-              knownClusterRecordCount = nextCount;
+            if (knownPermanentClusterCount >= 0) {
+              knownPermanentClusterCount = permCount;
+              knownVaultWasEncryptedIdb = isEncryptedIdb;
             }
           },
           onClusterPgChange: (pgInfo) => void handleClusterPgChange(pgInfo),
@@ -15993,9 +18267,13 @@ function getClusterSuite() {
         manager.setVm(vm);
         manager.setCodeSyncVmAdapter(createCodeSyncVmAdapter());
         await manager.init();
-        knownClusterRecordCount = Array.isArray(manager.getState()?.clusters)
-          ? manager.getState().clusters.length
+        const initState = manager.getState();
+        knownPermanentClusterCount = Array.isArray(initState?.clusters)
+          ? initState.clusters.filter((c) => c && !c.isEphemeral).length
           : 0;
+        knownVaultWasEncryptedIdb = Boolean(
+          initState?.vaultStatus?.mode === "encrypted_idb" && !initState?.vaultStatus?.locked
+        );
 
         if (clusterConsoleModal && clusterConsoleRoot) {
           clusterConsoleInstance = consoleMod.createClusterConsole({
@@ -16006,13 +18284,16 @@ function getClusterSuite() {
             topbarDotEl: clusterBtnDot,
             topbarLabelEl: clusterBtnLabel,
             getDbInfo: buildClusterDbInfo,
+            isSessionTainted: () => sessionTaintedByUntrustedImport,
+            onVaultPersisted: () => void onRealUserPersistAction(),
             onSwitchToPostgres: async () => {
               closeClusterConsoleModal();
               await handleSwitchDatabaseEngine("postgres");
             },
           });
-          clusterConsoleInstance.updateState(manager.getState());
+          clusterConsoleInstance.updateState(initState);
         }
+        renderP2pShareUi(initState);
         return { manager, console: clusterConsoleInstance, consoleMod, cryptoMod };
       })
       .catch((err) => {
@@ -16062,6 +18343,10 @@ async function handleStartupClusterEnrollment() {
     clean.hash = "";
     window.history.replaceState(null, "", clean.pathname + clean.search);
   } catch {}
+
+  if (IS_DEDICATED_SANDBOX_ORIGIN || sandboxStorageLocked || sessionTaintedByUntrustedImport) {
+    return;
+  }
 
   try {
     const { manager, consoleMod, cryptoMod } = await getClusterSuite();
@@ -16124,7 +18409,7 @@ exportDropdown = createDropdown($("export-dropdown"), {
     syncMobileBackdrop();
   },
   options: [
-    { value: "p2p", label: "Share Live Preview (P2P)", sub: "Live WebRTC link & QR from this tab" },
+    { value: "p2p", label: "Live Preview", sub: "Temporary or permanent link and QR for this tab" },
     { value: "cluster", label: "Cluster Console", sub: "Multi-tab Blue/Green, A/B, and node enrollment" },
     { divider: true },
     { value: "zip", label: "Download Full Project (.zip)", sub: "Complete Mix app, DB migrations, assets & config" },
@@ -16142,46 +18427,102 @@ exportDropdown = createDropdown($("export-dropdown"), {
     else if (act === "zip") exportFullZip().catch((err) => addAgentLog("error", err.message));
     else if (act === "fly") openFlyGraduateModal();
     else if (act === "import") {
-      hideLiveQrHoverPopover();
-      importModal.classList.remove("hidden");
-      inpImportUrl.focus();
+      openImportModal();
     }
   },
 });
 
-btnImportCancel.addEventListener("click", () => importModal.classList.add("hidden"));
-btnImportConfirm.addEventListener("click", async () => {
-  const u = inpImportUrl.value.trim();
-  importModal.classList.add("hidden");
-  if (!u) return;
-  const myGen = bootGen;
-  try {
-    const exp = await getExportImport();
-    if (myGen !== bootGen) return;
-    if (!exp.isLikelyRepoImportInput(u)) {
-      const safeUrl = validateExternalHttpsUrl(u);
-      showUntrustedImportConfirmation({
-        onConfirm: async () => {
-          await waitForOpfsWorkspaceReady(myGen);
-          await importExsUrl(safeUrl, myGen);
-        },
-        title: "Confirm External .exs URL Import",
-        desc: "This will fetch remote code and overwrite lib/demo_web/live/home_live.ex",
-        summaryLines: [`URL ${safeUrl}`, "Target lib/demo_web/live/home_live.ex"],
-        myGen,
-      });
-      return;
+async function prepareModalExternalImport(rawInput, policy, startGen) {
+  const u = rawInput.trim();
+  if (!u) {
+    setImportModalError("Enter a public GitHub or GitLab repository, or a raw https:// .exs URL.");
+    inpImportUrl.focus();
+    return { aborted: true };
+  }
+  setImportModalError("");
+  const exp = await getExportImport();
+  if (startGen !== bootGen) return { aborted: true };
+  const isRepo = exp.isLikelyRepoImportInput(u);
+  const spec = isRepo ? exp.parseRepoImportSpec(u) : null;
+  const safeUrl = isRepo ? null : validateExternalHttpsUrl(u);
+  const sourceLabel = isRepo ? spec.displayLabel : safeUrl;
+
+  if (policy.mode === "sandbox" || !policy.allowStorage) {
+    const sandboxUrl = buildDedicatedSandboxUrlFromModalInput({ isRepo, spec, safeUrl });
+    if (sandboxUrl) {
+      const opened = openDedicatedSandboxTab(sandboxUrl, sourceLabel);
+      if (opened) {
+        setImportModalError("");
+        importModal.classList.add("hidden");
+      } else if (importModalError) {
+        importModalError.textContent = "";
+        importModalError.append("Popup blocked by browser. ");
+        const link = document.createElement("a");
+        link.href = sandboxUrl;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = "Open in isolated sandbox";
+        link.addEventListener("click", () => {
+          setImportModalError("");
+          importModal.classList.add("hidden");
+        });
+        importModalError.append(link);
+        importModalError.classList.remove("hidden");
+      }
+      return { aborted: false, handedOff: true };
     }
-    const spec = exp.parseRepoImportSpec(u);
-    requestRepoImportConfirmation(spec, {
-      title: "Confirm Repository Import",
-      desc: "This will download a public repository archive into an isolated workspace project.",
-      myGen,
-    });
+  }
+
+  importModal.classList.add("hidden");
+  const policyRes = await applyImportTrustPolicy({
+    ...policy,
+    sourceLabel,
+  });
+  return { aborted: false, handedOff: false, isRepo, spec, safeUrl, policyRes };
+}
+
+btnImportCancel.addEventListener("click", () => {
+  setImportModalError("");
+  importModal.classList.add("hidden");
+});
+btnImportConfirm.addEventListener("click", async () => {
+  if (externalImportFlowInFlight) return;
+  const policy = readTrustPolicyFromControls("import");
+  let activeGen = bootGen;
+  let trackBootGenForImport = false;
+  externalImportFlowInFlight = true;
+  try {
+    const prep = await prepareModalExternalImport(inpImportUrl.value, policy, activeGen);
+    if (prep.aborted || prep.handedOff || !prep.policyRes?.ok) return;
+    const myGen = prep.policyRes.activeGen;
+    activeGen = myGen;
+    trackBootGenForImport = true;
+    await waitForOpfsWorkspaceReady(myGen);
+    if (currentOpfsWorkspaceGen === myGen && currentOpfsWorkspaceTask) {
+      await currentOpfsWorkspaceTask.catch(() => {});
+    }
+    if (myGen !== bootGen || !vm) return;
+    if (prep.isRepo) {
+      await importGitRepository(prep.spec, myGen, prep.policyRes.policy);
+    } else {
+      const safeUrl = prep.safeUrl;
+      activeExternalImportPolicy = prep.policyRes.policy;
+      try {
+        await importExsUrl(safeUrl, myGen);
+      } finally {
+        activeExternalImportPolicy = null;
+      }
+    }
   } catch (err) {
-    if (myGen !== bootGen) return;
-    addAgentLog("error", `Import rejected (${err.message})`);
-    setSaveMetric(`Import rejected (${err.message})`, "err");
+    if (trackBootGenForImport && activeGen !== bootGen) return;
+    const msg = err?.message || String(err);
+    if (importModal && !importModal.classList.contains("hidden")) {
+      setImportModalError(msg);
+    }
+    addAgentLog("error", `Import rejected (${msg})`);
+    setSaveMetric(`Import rejected (${msg})`, "err");
+  } finally {
+    externalImportFlowInFlight = false;
   }
 });
 
@@ -16218,12 +18559,20 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-// ---- Startup (Q3: Parallel SW bridge + preloaded manifest.json + versioned streaming Wasm compile) ----
+// ---- Startup (Q3 Parallel SW bridge + preloaded manifest.json + versioned streaming Wasm compile) ----
 async function init() {
   initOpfsHandoffListener();
-  void handleStartupClusterEnrollment();
+  const pendingUrlImport = detectPendingExternalUrlImport(window.location);
+  const hasPendingExternalUrlImport = pendingUrlImport.hasPending;
+  pendingColdExternalUrlBoot = hasPendingExternalUrlImport && !IS_DEDICATED_SANDBOX_ORIGIN;
+  if (!hasPendingExternalUrlImport && !IS_DEDICATED_SANDBOX_ORIGIN) {
+    void handleStartupClusterEnrollment();
+  }
   renderShortcutsGrid();
   syncStorageBadge();
+  if (IS_DEDICATED_SANDBOX_ORIGIN) {
+    showTempStorageBanner("sandbox");
+  }
   void refreshStorageResilienceUi();
   syncKeyPill();
   renderMachineDbStatus();
@@ -16260,7 +18609,11 @@ async function init() {
 
     await bridgePromise;
     presetDropdown.setValue(defaultPreset, true);
-    await bootPreset(defaultPreset);
+    const bootTemp = Boolean(IS_DEDICATED_SANDBOX_ORIGIN || hasPendingExternalUrlImport);
+    await bootPreset(defaultPreset, {
+      forceTemporary: bootTemp,
+      skipDirtyConfirm: bootTemp,
+    });
   } catch (err) {
     const msg = err?.message || String(err) || "Failed to initialize IDE";
     setStatus(msg, "err", "Startup Error");

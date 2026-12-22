@@ -31,6 +31,8 @@ export const MSG = Object.freeze({
   AUTH_FAIL: 0x04,
   PING: 0x05,
   PONG: 0x06,
+  // In-band terminal or reroute notice flushed before closing peer connection
+  BYE: 0x07,
 
   // HTTP Multiplexing (streamId >= 1 on "http" DataChannel)
   HTTP_REQ_HEAD: 0x10,

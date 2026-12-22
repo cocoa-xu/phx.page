@@ -31,8 +31,15 @@ const MCP_REQUEST_TIMEOUT_MS = 4000;
 
 const SLUG_RE = /^[a-z][a-z0-9_-]{0,40}$/;
 const PG_DB_NAME_RE = /^[a-z][a-z0-9_]{0,62}$/;
+const CLUSTER_ID_RE = /^[a-z2-7]{26}$/;
 const RESERVED_PG_DBS = new Set(["postgres", "template0", "template1"]);
 const VALID_CLUSTER_SLOTS = new Set(["blue", "green", "canary"]);
+
+function sanitizePreferredClusterId(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return CLUSTER_ID_RE.test(trimmed) ? trimmed : null;
+}
 export const RESERVED_RUNTIME_ENV_PREFIXES = Object.freeze([
   "LD_",
   "ERL_",
@@ -3180,6 +3187,7 @@ export function createWorkspaceDbController({
     dbDeleted: false,
     customDbName: null,
     savedPgDbName: null,
+    preferredClusterId: null,
   };
   let workspaceInitOk = false;
   let opfsMounted = checkDataDiskPersistent();
@@ -4149,6 +4157,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
 
   async function persistActiveProjectMeta(project = activeProject) {
     assertNotDisposed("persistActiveProjectMeta");
+    const nextSlug = sanitizeSlug(project.slug);
     const dbEngine = project.dbEngine === "postgres" ? "postgres" : "sqlite";
     const customDbName =
       dbEngine === "postgres" && isAllowedPostgresDbName(project.customDbName)
@@ -4157,14 +4166,26 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     const savedPgDbName = isAllowedPostgresDbName(project.savedPgDbName)
       ? project.savedPgDbName
       : null;
+    const hasExplicitPreferredClusterId = Object.prototype.hasOwnProperty.call(
+      project,
+      "preferredClusterId"
+    );
+    const preferredClusterId = sanitizePreferredClusterId(
+      hasExplicitPreferredClusterId
+        ? project.preferredClusterId
+        : nextSlug === activeProject.slug
+          ? activeProject.preferredClusterId
+          : null
+    );
     const clean = {
-      slug: sanitizeSlug(project.slug),
+      slug: nextSlug,
       name: String(project.name || project.slug || "Project").slice(0, 80),
       template: String(project.template || "example-sqlite"),
       dbEngine,
       dbDeleted: Boolean(project.dbDeleted),
       ...(customDbName ? { customDbName } : {}),
       ...(savedPgDbName ? { savedPgDbName } : {}),
+      ...(preferredClusterId ? { preferredClusterId } : {}),
     };
     if (
       remoteClusterPg &&
@@ -4177,17 +4198,94 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       return activeProject;
     }
     if (!opfsMounted) {
-      activeProject = { ...clean, customDbName, savedPgDbName };
+      activeProject = { ...clean, customDbName, savedPgDbName, preferredClusterId };
       return activeProject;
     }
     const serialized = JSON.stringify(clean, null, 2) + "\n";
     await writeGuestTextFile(ACTIVE_PROJECT_JSON, serialized);
     assertNotDisposed("persistActiveProjectMeta");
-    activeProject = { ...clean, customDbName, savedPgDbName };
+    activeProject = { ...clean, customDbName, savedPgDbName, preferredClusterId };
     await writeGuestTextFile(`${getProjectDir(clean)}/.phx_project.json`, serialized).catch(
       () => {}
     );
+    await runExec("sync 2>/dev/null || true", "syncProjectMeta").catch(() => {});
     return activeProject;
+  }
+
+  async function _setPreferredClusterIdInternal(clusterId) {
+    assertNotDisposed("setPreferredClusterId");
+    let normalized = null;
+    if (clusterId !== null && clusterId !== undefined && clusterId !== "") {
+      if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId.trim())) {
+        return {
+          ok: false,
+          persisted: false,
+          reason: "invalid_cluster_id",
+          preferredClusterId: sanitizePreferredClusterId(activeProject.preferredClusterId),
+        };
+      }
+      normalized = clusterId.trim();
+    }
+
+    const isRemotePgWriteSkipped = Boolean(
+      remoteClusterPg &&
+        preRemotePgBackup?.prevProject &&
+        sanitizeSlug(activeProject.slug) === sanitizeSlug(preRemotePgBackup.prevProject.slug) &&
+        activeProject.dbEngine === "postgres" &&
+        preRemotePgBackup.prevProject.dbEngine !== "postgres"
+    );
+    if (isRemotePgWriteSkipped) {
+      activeProject = {
+        ...activeProject,
+        preferredClusterId: normalized,
+      };
+      if (preRemotePgBackup?.prevProject) {
+        preRemotePgBackup.prevProject = {
+          ...preRemotePgBackup.prevProject,
+          preferredClusterId: normalized,
+        };
+      }
+      return {
+        ok: true,
+        persisted: false,
+        reason: "remote_cluster_pg",
+        preferredClusterId: normalized,
+      };
+    }
+
+    if (!opfsMounted) {
+      activeProject = {
+        ...activeProject,
+        preferredClusterId: normalized,
+      };
+      return {
+        ok: true,
+        persisted: false,
+        reason: "opfs_unmounted",
+        preferredClusterId: normalized,
+      };
+    }
+
+    try {
+      await persistActiveProjectMeta({
+        ...activeProject,
+        preferredClusterId: normalized,
+      });
+      return {
+        ok: true,
+        persisted: true,
+        reason: null,
+        preferredClusterId: normalized,
+      };
+    } catch (err) {
+      if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      return {
+        ok: false,
+        persisted: false,
+        reason: err?.message || "Failed to persist project cluster binding",
+        preferredClusterId: sanitizePreferredClusterId(activeProject.preferredClusterId),
+      };
+    }
   }
 
   async function stopPhoenixProcess() {
@@ -4422,7 +4520,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       fi
       mkdir -p ${OPFS_DATA_DIR} ${PROJECTS_ROOT} ${SQLITE_DIR} /data/databases/postgres /data/hex /data/mix /data/apt/archives
       if [ -b /dev/wdd ] && ! mountpoint -q ${OPFS_DATA_DIR}; then
-        mount -t ext4 -o noatime,commit=1 /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || mount /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || true
+        mount -t ext4 -o noatime,nodelalloc,commit=1 /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || mount -t ext4 -o noatime,commit=1 /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || mount /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || true
         if [ -L ${PROJECTS_ROOT} ] || [ -L /data/databases ] || [ -L ${SQLITE_DIR} ]; then
           echo "Refusing symlinked OPFS project or database directory" >&2
           exit 1
@@ -4434,11 +4532,17 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         OPFS_MOUNTED=1
       fi
       if [ "$OPFS_MOUNTED" = "1" ]; then
+        _SEEDED_TOOL_CACHE=0
         if [ -d /opt/phx/hex_home ] && [ -z "$(ls -A /data/hex 2>/dev/null)" ]; then
           cp -a /opt/phx/hex_home/. /data/hex/ 2>/dev/null || true
+          _SEEDED_TOOL_CACHE=1
         fi
         if [ -d /opt/phx/mix_home ] && [ -z "$(ls -A /data/mix 2>/dev/null)" ]; then
           cp -a /opt/phx/mix_home/. /data/mix/ 2>/dev/null || true
+          _SEEDED_TOOL_CACHE=1
+        fi
+        if [ "$_SEEDED_TOOL_CACHE" = "1" ]; then
+          sync 2>/dev/null || true
         fi
         if [ -n "$(ls -A /data/hex 2>/dev/null)" ]; then
           rm -rf /root/.hex 2>/dev/null || true
@@ -4493,6 +4597,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     let initialSavedPgDbName = isAllowedPostgresDbName(sourceMeta?.savedPgDbName)
       ? sourceMeta.savedPgDbName
       : null;
+    const initialPreferredClusterId = sanitizePreferredClusterId(sourceMeta?.preferredClusterId);
 
     let cachedOtherClaimedDbs;
     let hasCachedOtherClaimedDbs = false;
@@ -4527,6 +4632,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       dbDeleted: Boolean(sourceMeta?.dbDeleted),
       customDbName: initialCustomDbName,
       savedPgDbName: initialSavedPgDbName,
+      preferredClusterId: initialPreferredClusterId,
     };
 
     if (!opfsMounted) {
@@ -4735,8 +4841,10 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
             copy_file_atomic_safe "$WORKSPACE_APP" "$_SEED_TMP" "$_rel"
           done < "$_list_file"
 
+          sync 2>/dev/null || true
           : > "$_SEED_TMP/.seed_complete"
           mv -- "$_SEED_TMP" "$PROJ_DIR"
+          sync 2>/dev/null || true
           rm -f -- "$_list_file"
           trap - EXIT
 
@@ -5157,6 +5265,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
             ...activeProject,
             dbEngine: "postgres",
             customDbName: nextCustomDbName,
+            preferredClusterId: sanitizePreferredClusterId(activeProject.preferredClusterId),
           };
           if (engineChanged) {
             log(`Detected PostgreSQL Ecto Repo in workspace (${detectedRepo.repoModule || "Repo"})`);
@@ -5174,6 +5283,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
           ...activeProject,
           dbEngine: "sqlite",
           customDbName: null,
+          preferredClusterId: sanitizePreferredClusterId(activeProject.preferredClusterId),
         };
         log(`Detected SQLite Ecto Repo in workspace (${detectedRepo.repoModule || "Repo"})`);
         const reconciledSqlitePath = getSqlitePath(activeProject);
@@ -7893,6 +8003,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       dbDeleted: false,
       customDbName: null,
       savedPgDbName: null,
+      preferredClusterId: null,
     };
 
     const dbName = validatePostgresDbName(getDbName(nextProject));
@@ -8553,6 +8664,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       dbDeleted: false,
       customDbName: null,
       savedPgDbName: null,
+      preferredClusterId: null,
     };
     const targetMetaPath = `${PROJECTS_ROOT}/${targetSlug}/.phx_project.json`;
     const metaRead = await runExec(
@@ -8570,6 +8682,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         const parsedSavedPgDb = isAllowedPostgresDbName(parsed.savedPgDbName)
           ? parsed.savedPgDbName
           : null;
+        const parsedPreferredClusterId = sanitizePreferredClusterId(parsed.preferredClusterId);
         targetMeta = {
           slug: targetSlug,
           name: String(parsed.name || targetMeta.name).slice(0, 80),
@@ -8578,6 +8691,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
           dbDeleted: Boolean(parsed.dbDeleted),
           customDbName: parsedCustomDb,
           savedPgDbName: parsedSavedPgDb,
+          preferredClusterId: parsedPreferredClusterId,
         };
       } catch {}
     }
@@ -9022,6 +9136,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         dbDeleted: false,
         customDbName: null,
         savedPgDbName: null,
+        preferredClusterId: null,
       };
 
       let detectedRepo = null;
@@ -9828,6 +9943,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         ...activeProject,
         dbEngine: "postgres",
         dbDeleted: false,
+        preferredClusterId: sanitizePreferredClusterId(activeProject.preferredClusterId),
       };
       try {
         emitStep("Updating DATABASE_URL to cluster PostgreSQL 17");
@@ -9982,6 +10098,7 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         ...activeProject,
         dbEngine: "postgres",
         dbDeleted: false,
+        preferredClusterId: sanitizePreferredClusterId(activeProject.preferredClusterId),
       };
       await writePhxEnvFile(activeProject, { includePostgres: false });
 
@@ -10111,7 +10228,10 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
         buildSafeClearAppBuildSh(backup.otpApp || "demo", { touchSources: true }),
         "detachRemotePgClearBuild"
       ).catch(() => {});
-      activeProject = { ...backup.prevProject };
+      activeProject = {
+        ...backup.prevProject,
+        preferredClusterId: sanitizePreferredClusterId(backup.prevProject?.preferredClusterId),
+      };
       await writePhxEnvFile(activeProject, { includePostgres: false }).catch(() => {});
       const restartRes = await _restartPhoenixInternal({
         fetchDeps: false,
@@ -10149,6 +10269,10 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
       db,
       ...(restartRes ? { restart: restartRes } : {}),
     };
+  }
+
+  function setPreferredClusterId(clusterId) {
+    return runExclusive("setPreferredClusterId", () => _setPreferredClusterIdInternal(clusterId));
   }
 
   function setClusterSlot(rawSlot, opts = {}) {
@@ -10236,6 +10360,10 @@ printf '%s' ${shellQuote(b64)} | base64 -d > ${shellQuote(tmpPath)} && mv -f -- 
     getActiveProject() {
       return { ...activeProject };
     },
+    getPreferredClusterId() {
+      return sanitizePreferredClusterId(activeProject.preferredClusterId);
+    },
+    setPreferredClusterId,
     isDisposed() {
       return isControllerDisposed();
     },

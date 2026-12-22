@@ -16,6 +16,6 @@
   ],
   "vars": {
     "ASSET_PREFIX": "v1",
-    "ALLOWED_ORIGINS": "https://phx.page,https://live.phx.page"
+    "ALLOWED_ORIGINS": "https://phx.page,https://sandbox.phx.page,https://live.phx.page"
   }
 }

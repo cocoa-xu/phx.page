@@ -13,8 +13,20 @@
 //     slot assignment, and calm progressive disclosure for Traffic & Keys.
 
 import { renderClusterQrSvg } from "./cluster_manager.js";
-import { getEffectiveNodeVariant } from "./cluster_crypto.js";
+import { getEffectiveNodeVariant, generateRecoveryKey } from "./cluster_crypto.js";
 import { createDropdown, closeAllDropdowns } from "./ui_dropdown.js";
+
+const MIN_NEW_VAULT_PASSPHRASE_LENGTH = 10;
+const MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH = 4;
+
+function sanitizeBackupFileSlug(name, fallbackId = "") {
+  const raw = String(name || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+  return raw || (fallbackId ? `cluster-${fallbackId.slice(0, 8)}` : "cluster");
+}
 
 function el(doc, tag, className = "", text = null) {
   const node = doc.createElement(tag);
@@ -155,29 +167,108 @@ function createCodeSyncPill(doc, relStatus, tagState) {
   return pill;
 }
 
-function getNodeTrafficStatus(node, policy) {
-  if (node?.draining) {
-    return { state: "draining", label: "Draining", percent: 0 };
+function isHealthyOnlineWebNode(n) {
+  if (!n || typeof n !== "object") return false;
+  if (n.offlineLocal || n.healthy === false || n.draining) return false;
+  if (n.serveWeb === false) return false;
+  const r = n.role || "web";
+  return r === "web" || r === "control";
+}
+
+export function getNodeTrafficStatus(node, policy, allWebNodes = null) {
+  if (node?.offlineLocal) {
+    return { state: "standby", label: "Offline", percent: 0, isFallback: false };
   }
-  const pol = policy?.payload || { mode: "blue-green", activeVariant: "blue" };
+  if (node?.serveWeb === false) {
+    return { state: "standby", label: "Not serving", percent: 0, isFallback: false };
+  }
+  if (node?.draining) {
+    return { state: "draining", label: "Draining", percent: 0, isFallback: false };
+  }
+  if (node?.healthy === false) {
+    return { state: "standby", label: "Unhealthy", percent: 0, isFallback: false };
+  }
+  const pol = policy?.payload || policy || { mode: "blue-green", activeVariant: "blue" };
   const mode = pol.mode || "blue-green";
+  const healthyPool = Array.isArray(allWebNodes)
+    ? allWebNodes.filter((n) => isHealthyOnlineWebNode(n))
+    : null;
+  const nodeIsHealthy = isHealthyOnlineWebNode(node);
+
   if (mode === "manual-pin") {
     const pinned = Boolean(pol.pinnedNodeId && pol.pinnedNodeId === node?.nodeId);
-    return pinned
-      ? { state: "accepting", label: "Accepting traffic", percent: 100 }
-      : { state: "standby", label: "Standby", percent: 0 };
+    if (pinned) {
+      return { state: "accepting", label: "Accepting traffic", percent: 100, isFallback: false };
+    }
+    if (healthyPool && nodeIsHealthy) {
+      const pinnedHealthy = Boolean(
+        pol.pinnedNodeId && healthyPool.some((n) => n.nodeId === pol.pinnedNodeId)
+      );
+      if (!pinnedHealthy) {
+        return {
+          state: "fallback",
+          label: "Accepting traffic (fallback)",
+          percent: 100,
+          isFallback: true,
+        };
+      }
+    }
+    return { state: "standby", label: "Standby", percent: 0, isFallback: false };
   }
+
   const slot = getEffectiveNodeVariant(node, policy);
+
   if (mode === "ab-weighted") {
-    const weight = Number(pol.weights?.[slot]) || 0;
+    const weights = pol.weights && typeof pol.weights === "object" ? pol.weights : {};
+    const weight = Number(weights[slot]) || 0;
+    if (healthyPool) {
+      let totalHealthyWeight = 0;
+      for (const n of healthyPool) {
+        const s = getEffectiveNodeVariant(n, policy);
+        const w = Number(weights[s]) || 0;
+        if (w > 0) totalHealthyWeight += w;
+      }
+      if (totalHealthyWeight === 0) {
+        if (nodeIsHealthy) {
+          return {
+            state: "fallback",
+            label: "Accepting traffic (fallback)",
+            percent: 100,
+            isFallback: true,
+          };
+        }
+        return { state: "standby", label: "Standby", percent: 0, isFallback: false };
+      }
+    }
     return weight > 0
-      ? { state: "accepting", label: `Accepting ${weight}%`, percent: weight }
-      : { state: "standby", label: "Standby", percent: 0 };
+      ? { state: "accepting", label: `Accepting ${weight}%`, percent: weight, isFallback: false }
+      : { state: "standby", label: "Standby", percent: 0, isFallback: false };
   }
+
   const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
-  return slot === activeSlot
-    ? { state: "accepting", label: "Accepting traffic", percent: 100 }
-    : { state: "standby", label: "Standby", percent: 0 };
+  if (slot === activeSlot) {
+    return { state: "accepting", label: "Accepting traffic", percent: 100, isFallback: false };
+  }
+  if (healthyPool && nodeIsHealthy) {
+    const hasActiveHealthy = healthyPool.some(
+      (n) => getEffectiveNodeVariant(n, policy) === activeSlot
+    );
+    if (!hasActiveHealthy) {
+      const otherSlot = activeSlot === "blue" ? "green" : "blue";
+      const hasOtherHealthy = healthyPool.some(
+        (n) => getEffectiveNodeVariant(n, policy) === otherSlot
+      );
+      if (slot === otherSlot || !hasOtherHealthy) {
+        return {
+          state: "fallback",
+          label: "Accepting traffic (fallback)",
+          percent: 100,
+          isFallback: true,
+        };
+      }
+    }
+  }
+  return { state: "standby", label: "Standby", percent: 0, isFallback: false };
 }
 
 function rolePlaceholderLabel(role) {
@@ -340,6 +431,8 @@ export function createClusterConsole({
   topbarLabelEl = null,
   getDbInfo = null,
   onSwitchToPostgres = null,
+  isSessionTainted = null,
+  onVaultPersisted = null,
   onClose = null,
   doc = typeof document !== "undefined" ? document : null,
 } = {}) {
@@ -354,6 +447,7 @@ export function createClusterConsole({
   let showCreateForm = false;
   let showShareQr = false;
   let showDeleteConfirm = false;
+  let showReplaceVaultForm = false;
   let selectedRouterTab = null;
   let selectedInvitePool = null; // null (auto) | "live" | "standby"
   let abDraftBlue = 80;
@@ -860,6 +954,27 @@ export function createClusterConsole({
   nodesHead.appendChild(nodesCountPill);
   nodesSection.appendChild(nodesHead);
 
+  const nodesFallbackBanner = el(doc, "div", "cc-fallback-banner hidden");
+  const nodesFallbackText = el(doc, "span", "cc-fallback-text", "");
+  const btnNodesSwitchFallback = el(doc, "button", "btn sm primary cc-fallback-switch-btn", "Switch live traffic to Blue");
+  btnNodesSwitchFallback.type = "button";
+  btnNodesSwitchFallback.addEventListener("click", () => {
+    const targetSlot = btnNodesSwitchFallback.dataset.targetSlot === "green" ? "green" : "blue";
+    setNotice("");
+    void runExclusive("router-bg", async () => {
+      try {
+        await manager.setBlueGreen(targetSlot);
+        selectedRouterTab = "blue-green";
+        setNotice(`Switched live traffic to ${capitalizeWord(targetSlot)}`);
+      } catch (err) {
+        setNotice(err?.message || "Failed to update live traffic slot", true);
+      }
+    });
+  });
+  nodesFallbackBanner.appendChild(nodesFallbackText);
+  nodesFallbackBanner.appendChild(btnNodesSwitchFallback);
+  nodesSection.appendChild(nodesFallbackBanner);
+
   const nodesListEl = el(doc, "div", "cc-nodes-list");
   nodesSection.appendChild(nodesListEl);
   const pgCohostNote = el(
@@ -871,12 +986,73 @@ export function createClusterConsole({
   nodesSection.appendChild(pgCohostNote);
   nodesTabPane.appendChild(nodesSection);
 
-  // 1d. Add Node Card (Online Invite Link & QR + Collapsed Manual Offline Pairing)
+  // 1d. Add Node Card (Online Invite Link & QR + Same-Browser Join + Collapsed Manual Offline Pairing)
   const addNodeSection = el(doc, "section", "cc-panel");
   const addNodeHead = el(doc, "div", "cc-panel-head");
   addNodeHead.appendChild(el(doc, "span", "cc-panel-title", "Add Node"));
   addNodeHead.appendChild(el(doc, "span", "cc-muted", "Verified with 6-character SAS code"));
   addNodeSection.appendChild(addNodeHead);
+
+  const localJoinStrip = el(doc, "div", "cc-local-join-strip hidden");
+  const localJoinCopy = el(doc, "div", "cc-local-join-copy");
+  const localJoinTitle = el(doc, "span", "cc-local-join-title", "Join this tab as Node 2");
+  const localJoinSub = el(
+    doc,
+    "span",
+    "cc-note",
+    "Connect this tab directly using your unlocked browser vault."
+  );
+  localJoinCopy.appendChild(localJoinTitle);
+  localJoinCopy.appendChild(localJoinSub);
+  const btnJoinNode2 = el(doc, "button", "btn sm primary cc-join-node2-btn", "Join as Node 2");
+  btnJoinNode2.type = "button";
+  btnJoinNode2.addEventListener("click", () => {
+    setNotice("");
+    if (typeof isSessionTainted === "function" && isSessionTainted()) {
+      setNotice("Reload this tab before joining a saved cluster after importing external code", true);
+      return;
+    }
+    const activeCid = currentState.activeClusterId;
+    if (!activeCid || typeof manager.joinLocalClusterAsMember !== "function") return;
+    const controllerApproval =
+      currentState.activeCluster?.approvalMode === "approval" ||
+      currentState.activeCluster?.approvalMode === "open"
+        ? currentState.activeCluster.approvalMode
+        : currentState.approvalMode === "approval" || currentState.approvalMode === "open"
+          ? currentState.approvalMode
+          : "open";
+    void runExclusive("join-node-2", async () => {
+      try {
+        const res = await manager.joinLocalClusterAsMember(activeCid, {
+          role: "web",
+          autoConnect: true,
+          approvalMode: controllerApproval,
+        });
+        setNotice(`Connected this tab as ${res.label} (${capitalizeWord(res.variant)})`);
+      } catch (err) {
+        setNotice(err?.message || "Failed to join as Node 2", true);
+      }
+    });
+  });
+  localJoinStrip.appendChild(localJoinCopy);
+  localJoinStrip.appendChild(btnJoinNode2);
+  addNodeSection.appendChild(localJoinStrip);
+
+  const ephemeralAddNodeNote = el(
+    doc,
+    "p",
+    "cc-note hidden",
+    "Temporary link stays in this tab's memory. Save it as permanent in Live Preview to unlock same-browser Join as Node 2 and keep the URL across reloads."
+  );
+  addNodeSection.appendChild(ephemeralAddNodeNote);
+
+  const approvalMultiNodeNote = el(
+    doc,
+    "p",
+    "cc-note hidden",
+    "Guest approval currently applies on the control tab. Member tabs accept open visitors."
+  );
+  addNodeSection.appendChild(approvalMultiNodeNote);
 
   const inviteForm = el(doc, "div", "cc-form-grid is-two");
   const invLabelInput = el(doc, "input", "ai-field-input");
@@ -1497,42 +1673,191 @@ export function createClusterConsole({
   vaultHead.appendChild(vaultStatusPill);
   vaultSection.appendChild(vaultHead);
 
-  vaultSection.appendChild(
-    el(
-      doc,
-      "p",
-      "cc-note",
-      "By default, cluster keys stay only in this tab's memory so untrusted code in Live Preview cannot read them. Set a password to save them encrypted in this browser."
-    )
+  const vaultDescNote = el(
+    doc,
+    "p",
+    "cc-note",
+    "By default, cluster keys stay only in this tab's memory. Set a passphrase (min 10 chars) to save permanent links encrypted in this browser."
   );
+  vaultSection.appendChild(vaultDescNote);
+
+  const vaultTaintNote = el(
+    doc,
+    "div",
+    "cc-taint-note hidden",
+    "Vault unlock is disabled after importing external code. Reload this tab to use saved links."
+  );
+  vaultSection.appendChild(vaultTaintNote);
+
+  const vaultChangedNote = el(
+    doc,
+    "div",
+    "cc-taint-note hidden",
+    "Vault changed in another tab. Re-enter your passphrase to unlock."
+  );
+  vaultSection.appendChild(vaultChangedNote);
 
   const vaultUnlockRow = el(doc, "div", "cc-form-row");
   const vaultPassInput = el(doc, "input", "ai-field-input");
   vaultPassInput.type = "password";
-  vaultPassInput.placeholder = "Browser vault password (min 4 chars)";
-  vaultPassInput.autocomplete = "off";
+  vaultPassInput.placeholder = "New vault passphrase (min 10 chars)";
+  vaultPassInput.autocomplete = "new-password";
+  const btnVaultGenKey = el(doc, "button", "btn sm", "Generate recovery key");
+  btnVaultGenKey.type = "button";
+  btnVaultGenKey.addEventListener("click", () => {
+    const key = generateRecoveryKey();
+    vaultPassInput.value = key;
+    vaultRecoveryCode.textContent = key;
+    vaultRecoveryBox.classList.remove("hidden");
+  });
   const btnVaultUnlockSubmit = el(doc, "button", "btn primary", "Save Encrypted in Browser");
   btnVaultUnlockSubmit.type = "button";
   btnVaultUnlockSubmit.addEventListener("click", () => {
     setNotice("");
+    if (typeof isSessionTainted === "function" && isSessionTainted()) {
+      setNotice("Reload this tab before unlocking or saving the vault after importing external code", true);
+      return;
+    }
+    const vs = currentState.vaultStatus || { mode: "ram", locked: false, hasEncryptedVault: false };
+    const isUnlockExisting = Boolean(vs.hasEncryptedVault);
+    const minLen = isUnlockExisting
+      ? MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH
+      : MIN_NEW_VAULT_PASSPHRASE_LENGTH;
     const pass = vaultPassInput.value;
-    if (!pass || pass.length < 4) {
-      setNotice("Enter a password with at least 4 characters", true);
+    if (!pass || pass.length < minLen) {
+      setNotice(`Enter a passphrase with at least ${minLen} characters`, true);
       return;
     }
     void runExclusive("vault-unlock", async () => {
       try {
         await manager.unlockEncryptedVault(pass);
         vaultPassInput.value = "";
-        setNotice("Cluster keys saved encrypted in this browser");
+        vaultRecoveryCode.textContent = "";
+        vaultRecoveryBox.classList.add("hidden");
+        showReplaceVaultForm = false;
+        onVaultPersisted?.();
+        setNotice(
+          isUnlockExisting
+            ? "Unlocked saved encrypted vault"
+            : "Cluster keys saved encrypted in this browser"
+        );
       } catch (err) {
         setNotice(err?.message || "Failed to unlock encrypted vault", true);
       }
     });
   });
   vaultUnlockRow.appendChild(vaultPassInput);
+  vaultUnlockRow.appendChild(btnVaultGenKey);
   vaultUnlockRow.appendChild(btnVaultUnlockSubmit);
   vaultSection.appendChild(vaultUnlockRow);
+
+  const vaultRecoveryBox = el(doc, "div", "cc-recovery-box hidden");
+  const vaultRecoveryCode = el(doc, "code", "cc-recovery-code", "");
+  const btnVaultCopyRecovery = el(doc, "button", "mp-link-btn", "Copy");
+  btnVaultCopyRecovery.type = "button";
+  btnVaultCopyRecovery.addEventListener("click", async () => {
+    if (!vaultRecoveryCode.textContent) return;
+    const ok = await copyText(vaultRecoveryCode.textContent);
+    if (ok) setNotice("Copied recovery key");
+  });
+  vaultRecoveryBox.appendChild(vaultRecoveryCode);
+  vaultRecoveryBox.appendChild(btnVaultCopyRecovery);
+  vaultSection.appendChild(vaultRecoveryBox);
+
+  const vaultReplaceToggleRow = el(doc, "div", "cc-inline-actions hidden");
+  const btnReplaceVaultToggle = el(doc, "button", "mp-link-btn danger", "Replace saved vault");
+  btnReplaceVaultToggle.type = "button";
+  btnReplaceVaultToggle.addEventListener("click", () => {
+    showReplaceVaultForm = !showReplaceVaultForm;
+    render();
+  });
+  vaultReplaceToggleRow.appendChild(btnReplaceVaultToggle);
+  vaultSection.appendChild(vaultReplaceToggleRow);
+
+  const replaceVaultBox = el(doc, "div", "cc-replace-vault-box hidden");
+  replaceVaultBox.appendChild(
+    el(
+      doc,
+      "p",
+      "cc-note",
+      "Creates a new encrypted browser vault (min 10 chars) and clears previously saved clusters in this browser."
+    )
+  );
+  const replaceVaultRow = el(doc, "div", "cc-form-row");
+  const replaceVaultPassInput = el(doc, "input", "ai-field-input");
+  replaceVaultPassInput.type = "password";
+  replaceVaultPassInput.placeholder = "New vault passphrase (min 10 chars)";
+  replaceVaultPassInput.autocomplete = "new-password";
+  const btnReplaceGenKey = el(doc, "button", "btn sm", "Generate recovery key");
+  btnReplaceGenKey.type = "button";
+  btnReplaceGenKey.addEventListener("click", () => {
+    const key = generateRecoveryKey();
+    replaceVaultPassInput.value = key;
+    replaceRecoveryCode.textContent = key;
+    replaceRecoveryBox.classList.remove("hidden");
+  });
+  replaceVaultRow.appendChild(replaceVaultPassInput);
+  replaceVaultRow.appendChild(btnReplaceGenKey);
+  replaceVaultBox.appendChild(replaceVaultRow);
+
+  const replaceRecoveryBox = el(doc, "div", "cc-recovery-box hidden");
+  const replaceRecoveryCode = el(doc, "code", "cc-recovery-code", "");
+  const btnReplaceCopyRecovery = el(doc, "button", "mp-link-btn", "Copy");
+  btnReplaceCopyRecovery.type = "button";
+  btnReplaceCopyRecovery.addEventListener("click", async () => {
+    if (!replaceRecoveryCode.textContent) return;
+    const ok = await copyText(replaceRecoveryCode.textContent);
+    if (ok) setNotice("Copied recovery key");
+  });
+  replaceRecoveryBox.appendChild(replaceRecoveryCode);
+  replaceRecoveryBox.appendChild(btnReplaceCopyRecovery);
+  replaceVaultBox.appendChild(replaceRecoveryBox);
+
+  const replaceVaultActions = el(doc, "div", "cc-inline-actions");
+  const btnReplaceVaultCancel = el(doc, "button", "btn sm", "Cancel");
+  btnReplaceVaultCancel.type = "button";
+  btnReplaceVaultCancel.addEventListener("click", () => {
+    showReplaceVaultForm = false;
+    replaceVaultPassInput.value = "";
+    replaceRecoveryCode.textContent = "";
+    replaceRecoveryBox.classList.add("hidden");
+    render();
+  });
+  const btnReplaceVaultConfirm = el(doc, "button", "btn sm ai-delete-btn", "Confirm Replace");
+  btnReplaceVaultConfirm.type = "button";
+  btnReplaceVaultConfirm.addEventListener("click", () => {
+    setNotice("");
+    if (typeof isSessionTainted === "function" && isSessionTainted()) {
+      setNotice("Reload this tab before modifying the vault after importing external code", true);
+      return;
+    }
+    const nextPass = replaceVaultPassInput.value;
+    if (!nextPass || nextPass.length < MIN_NEW_VAULT_PASSPHRASE_LENGTH) {
+      setNotice(`Enter a new passphrase with at least ${MIN_NEW_VAULT_PASSPHRASE_LENGTH} characters`, true);
+      return;
+    }
+    if (typeof manager.resetEncryptedVault !== "function") {
+      setNotice("Replacing the browser vault is unavailable", true);
+      return;
+    }
+    void runExclusive("vault-replace", async () => {
+      try {
+        await manager.resetEncryptedVault(nextPass);
+        replaceVaultPassInput.value = "";
+        replaceRecoveryCode.textContent = "";
+        replaceRecoveryBox.classList.add("hidden");
+        showReplaceVaultForm = false;
+        onVaultPersisted?.();
+        setNotice("Replaced encrypted browser vault");
+      } catch (err) {
+        setNotice(err?.message || "Failed to replace encrypted vault", true);
+      }
+    });
+  });
+  replaceVaultActions.appendChild(btnReplaceVaultCancel);
+  replaceVaultActions.appendChild(btnReplaceVaultConfirm);
+  replaceVaultBox.appendChild(replaceVaultActions);
+  vaultSection.appendChild(replaceVaultBox);
 
   const vaultLockRow = el(doc, "div", "cc-inline-actions hidden");
   const btnVaultLock = el(doc, "button", "btn ai-delete-btn", "Lock & Clear RAM");
@@ -1542,40 +1867,66 @@ export function createClusterConsole({
     void runExclusive("vault-lock", async () => {
       try {
         await manager.lockEncryptedVault();
-        setNotice("Vault locked and all in-memory keys cleared");
+        setNotice("Vault locked, in-memory keys cleared, and any live temporary link stopped");
       } catch (err) {
         setNotice(err?.message || "Failed to lock vault", true);
       }
     });
   });
   vaultLockRow.appendChild(btnVaultLock);
+  vaultLockRow.appendChild(
+    el(doc, "span", "cc-note", "Locking clears in-memory keys and ends any live temporary link.")
+  );
   vaultSection.appendChild(vaultLockRow);
   keysTabPane.appendChild(vaultSection);
 
-  // 3b. Encrypted Backup File
+  // 3b. Encrypted Backup File (Route A .phx-vault.json)
   const backupSection = el(doc, "section", "cc-panel");
   const backupHead = el(doc, "div", "cc-panel-head");
   backupHead.appendChild(el(doc, "span", "cc-panel-title", "Encrypted Backup File"));
+  backupHead.appendChild(el(doc, "span", "cc-muted", ".phx-vault.json"));
   backupSection.appendChild(backupHead);
 
   const backupPassRow = el(doc, "div", "cc-form-row");
   const backupPassInput = el(doc, "input", "ai-field-input");
   backupPassInput.type = "password";
-  backupPassInput.placeholder = "Backup password (min 4 chars)";
+  backupPassInput.placeholder = "Passphrase (min 10 chars to export, min 4 to import)";
   backupPassInput.autocomplete = "off";
+  const btnBackupGenKey = el(doc, "button", "btn sm", "Generate recovery key");
+  btnBackupGenKey.type = "button";
+  btnBackupGenKey.addEventListener("click", () => {
+    const key = generateRecoveryKey();
+    backupPassInput.value = key;
+    backupRecoveryCode.textContent = key;
+    backupRecoveryBox.classList.remove("hidden");
+  });
   const backupScopeDropdown = makeSelectWidget({
     doc,
     value: "selected",
     options: [
-      { value: "selected", label: "Active Cluster" },
-      { value: "all", label: "All Clusters" },
+      { value: "selected", label: "Active Permanent Link" },
+      { value: "all", label: "All Permanent Links" },
     ],
     ariaLabel: "Backup scope",
     className: "cc-scope-dd",
   });
   backupPassRow.appendChild(backupPassInput);
+  backupPassRow.appendChild(btnBackupGenKey);
   backupPassRow.appendChild(backupScopeDropdown.el);
   backupSection.appendChild(backupPassRow);
+
+  const backupRecoveryBox = el(doc, "div", "cc-recovery-box hidden");
+  const backupRecoveryCode = el(doc, "code", "cc-recovery-code", "");
+  const btnBackupCopyRecovery = el(doc, "button", "mp-link-btn", "Copy");
+  btnBackupCopyRecovery.type = "button";
+  btnBackupCopyRecovery.addEventListener("click", async () => {
+    if (!backupRecoveryCode.textContent) return;
+    const ok = await copyText(backupRecoveryCode.textContent);
+    if (ok) setNotice("Copied backup recovery key");
+  });
+  backupRecoveryBox.appendChild(backupRecoveryCode);
+  backupRecoveryBox.appendChild(btnBackupCopyRecovery);
+  backupSection.appendChild(backupRecoveryBox);
 
   const backupExportRow = el(doc, "div", "cc-inline-actions");
   const btnBackupDownload = el(doc, "button", "btn primary", "Export Backup");
@@ -1586,7 +1937,7 @@ export function createClusterConsole({
   btnBackupFile.type = "button";
   const backupFileInput = el(doc, "input", "hidden");
   backupFileInput.type = "file";
-  backupFileInput.accept = ".json,application/json";
+  backupFileInput.accept = ".json,.phx-vault.json,application/json";
   backupFileInput.addEventListener("change", async () => {
     const file = backupFileInput.files?.[0];
     backupFileInput.value = "";
@@ -1603,17 +1954,27 @@ export function createClusterConsole({
   const runExport = (mode) => {
     setNotice("");
     const pass = backupPassInput.value;
-    if (!pass || pass.length < 4) {
-      setNotice("Enter a password with at least 4 characters", true);
+    if (!pass || pass.length < MIN_NEW_VAULT_PASSPHRASE_LENGTH) {
+      setNotice(
+        `Enter an export passphrase with at least ${MIN_NEW_VAULT_PASSPHRASE_LENGTH} characters`,
+        true
+      );
       return;
     }
     const scope = backupScopeDropdown.getValue() === "all" ? "all" : currentState.activeClusterId;
+    if (scope !== "all" && currentState.activeCluster?.isEphemeral) {
+      setNotice("Save this temporary link as permanent before exporting", true);
+      return;
+    }
     void runExclusive("backup-export", async () => {
       try {
         const blob = await manager.exportClusterBackup(scope, pass);
         backupBlobTextarea.value = blob;
         if (mode === "download") {
-          const fname = scope === "all" ? "phx-clusters-backup.json" : `phx-cluster-${scope.slice(0, 8)}.json`;
+          const fname =
+            scope === "all"
+              ? "phx-vault-all.phx-vault.json"
+              : `${sanitizeBackupFileSlug(currentState.activeCluster?.name, scope)}.phx-vault.json`;
           triggerJsonDownload(fname, blob);
           setNotice(`Exported encrypted backup ${fname}`);
         } else {
@@ -1636,7 +1997,7 @@ export function createClusterConsole({
 
   const backupBlobTextarea = el(doc, "textarea", "cc-textarea");
   backupBlobTextarea.rows = 3;
-  backupBlobTextarea.placeholder = "Paste encrypted cluster backup JSON here to import";
+  backupBlobTextarea.placeholder = "Paste encrypted .phx-vault.json backup here to import";
   backupBlobTextarea.spellcheck = false;
   backupSection.appendChild(backupBlobTextarea);
 
@@ -1645,22 +2006,31 @@ export function createClusterConsole({
   btnBackupRestore.type = "button";
   btnBackupRestore.addEventListener("click", () => {
     setNotice("");
+    if (typeof isSessionTainted === "function" && isSessionTainted()) {
+      setNotice("Reload this tab before importing saved links after importing external code", true);
+      return;
+    }
     const pass = backupPassInput.value;
     const blob = backupBlobTextarea.value.trim();
     if (!blob) {
       setNotice("Paste an encrypted backup JSON or load a backup file first", true);
       return;
     }
-    if (!pass || pass.length < 4) {
-      setNotice("Enter the backup password to decrypt", true);
+    if (!pass || pass.length < MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH) {
+      setNotice("Enter the backup passphrase to decrypt", true);
       return;
     }
     void runExclusive("backup-restore", async () => {
       try {
-        const res = await manager.importClusterBackup(blob, pass);
+        const res = await manager.importClusterBackup(blob, pass, {
+          pinTab: false,
+          requireEncryptedVault: true,
+          mintFreshNodeId: true,
+        });
         backupBlobTextarea.value = "";
         activeTab = "nodes";
-        setNotice(`Imported ${res.count} cluster(s)`);
+        onVaultPersisted?.();
+        setNotice(`Imported ${res.count} permanent ${res.count === 1 ? "link" : "links"}`);
       } catch (err) {
         setNotice(err?.message || "Backup import failed", true);
       }
@@ -1967,6 +2337,46 @@ export function createClusterConsole({
     const tagCodeState = currentState.tagCodeState || {};
     const tagReleaseStatus = currentState.tagReleaseStatus || {};
 
+    const displayWebNodes = displayNodes.filter((n) => {
+      if (!n || !n.nodeId) return false;
+      const r = n.role || "web";
+      return r === "web" || r === "control";
+    });
+    const selfNode = displayWebNodes.find((n) => n.nodeId === active.nodeId) || null;
+    const selfTrafficSt = selfNode
+      ? getNodeTrafficStatus(selfNode, currentState.routingPolicy, displayWebNodes)
+      : null;
+    const localEffectiveSlot = selfNode
+      ? getEffectiveNodeVariant(selfNode, currentState.routingPolicy)
+      : active.variant === "green"
+        ? "green"
+        : active.variant === "canary"
+          ? "canary"
+          : "blue";
+    const canSwitchBgSlot = localEffectiveSlot === "blue" || localEffectiveSlot === "green";
+    const showFallbackBanner = Boolean(
+      active.isController &&
+        currentState.connectionState === "connected" &&
+        selfTrafficSt?.isFallback
+    );
+    nodesFallbackBanner.classList.toggle("hidden", !showFallbackBanner);
+    if (showFallbackBanner) {
+      const configuredSlot = pol.activeVariant === "green" ? "Green" : "Blue";
+      nodesFallbackText.textContent =
+        pol.mode === "blue-green"
+          ? `Active ${configuredSlot} pool has no online nodes. This tab (${capitalizeWord(localEffectiveSlot)}) is serving fallback traffic.`
+          : `Configured traffic target has no online nodes. This tab (${capitalizeWord(localEffectiveSlot)}) is serving fallback traffic.`;
+      btnNodesSwitchFallback.classList.toggle("hidden", !canSwitchBgSlot);
+      if (canSwitchBgSlot) {
+        btnNodesSwitchFallback.dataset.targetSlot = localEffectiveSlot;
+        btnNodesSwitchFallback.textContent = `Switch live traffic to ${capitalizeWord(localEffectiveSlot)}`;
+        btnNodesSwitchFallback.disabled = inFlightActions.has("router-bg");
+      } else {
+        delete btnNodesSwitchFallback.dataset.targetSlot;
+        btnNodesSwitchFallback.disabled = true;
+      }
+    }
+
     const fp = JSON.stringify({
       selfId: active.nodeId,
       isCtrl: active.isController,
@@ -1995,6 +2405,7 @@ export function createClusterConsole({
           n.expiresAt || n.certExpiresAt || 0,
           Boolean(n.draining),
           Boolean(n.offlineLocal),
+          n.serveWeb !== false,
           mesh?.peers?.[n.nodeId]?.pqcState || "",
           Boolean(mesh?.peers?.[n.nodeId]?.beamLinked),
           badges.isPgHost,
@@ -2036,7 +2447,9 @@ export function createClusterConsole({
       const role = node.role || "web";
       const isWebCapable = role === "web" || role === "control";
       const effectiveSlot = getEffectiveNodeVariant(node, currentState.routingPolicy);
-      const trafficSt = isWebCapable ? getNodeTrafficStatus(node, currentState.routingPolicy) : null;
+      const trafficSt = isWebCapable
+        ? getNodeTrafficStatus(node, currentState.routingPolicy, displayWebNodes)
+        : null;
       const nodeBadges = resolveNodeBadges(node);
       const card = el(
         doc,
@@ -2271,15 +2684,19 @@ export function createClusterConsole({
       }
     } else {
       // Blue / Green mode shows Active pool on top and Standby pool underneath
+      const activePoolReady = (bySlot[activeSlot] || []).filter(
+        (n) => isHealthyOnlineWebNode(n)
+      ).length;
       for (const [slotName, isPrimary] of [
         [activeSlot, true],
         [standbySlot, false],
       ]) {
         const list = bySlot[slotName] || [];
-        const readyCount = list.filter((n) => !n.draining && !n.offlineLocal).length;
-        const pct = isPrimary ? 100 : 0;
+        const readyCount = list.filter((n) => isHealthyOnlineWebNode(n)).length;
         const accepting = isPrimary && readyCount > 0;
-        const standbyReady = !isPrimary && readyCount > 0;
+        const isFallback = !isPrimary && activePoolReady === 0 && readyCount > 0;
+        const pct = isPrimary ? (activePoolReady > 0 ? 100 : 0) : isFallback ? 100 : 0;
+        const standbyReady = !isPrimary && !isFallback && readyCount > 0;
         lanes.push({
           key: slotName,
           tag: slotName,
@@ -2288,14 +2705,17 @@ export function createClusterConsole({
           percent: pct,
           nodes: list,
           isAccepting: accepting,
+          isFallback,
           standbyReady,
           badgeText: accepting
             ? "Accepting traffic (100%)"
-            : isPrimary
-              ? "No ready nodes"
-              : standbyReady
-                ? "Standby (0%) Ready to switch"
-                : "Standby (0%)",
+            : isFallback
+              ? "Accepting traffic (fallback)"
+              : isPrimary
+                ? "No ready nodes"
+                : standbyReady
+                  ? "Standby (0%) Ready to switch"
+                  : "Standby (0%)",
           quickAddPool: isPrimary ? "live" : "standby",
           quickAddLabel: isPrimary
             ? `+ Scale ${capitalizeWord(slotName)}`
@@ -2371,6 +2791,7 @@ export function createClusterConsole({
         l.title,
         l.percent,
         l.isAccepting,
+        Boolean(l.isFallback),
         Boolean(l.standbyReady),
         l.badgeText,
         l.quickAddPool,
@@ -2411,7 +2832,7 @@ export function createClusterConsole({
       const poolCard = el(
         doc,
         "div",
-        `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.standbyReady ? " is-ready" : ""}`
+        `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.isFallback ? " is-fallback" : ""}${lane.standbyReady ? " is-ready" : ""}`
       );
       if (lane.tag) {
         poolCard.dataset.tag = lane.tag;
@@ -2428,13 +2849,13 @@ export function createClusterConsole({
       const badge = el(
         doc,
         "span",
-        `cc-flow-status${lane.isAccepting ? " is-accepting" : lane.standbyReady ? " is-ready" : ""}`
+        `cc-flow-status${lane.isAccepting ? " is-accepting" : lane.isFallback ? " is-fallback" : lane.standbyReady ? " is-ready" : ""}`
       );
       if (!showLaneSyncPill && laneRelStatus) {
         const liveTip = formatCodeSyncTooltip(laneCodeState, laneRelStatus);
         if (liveTip) badge.title = liveTip;
       }
-      if (lane.isAccepting) {
+      if (lane.isAccepting || lane.isFallback) {
         const dot = el(doc, "span", "cc-traffic-dot");
         dot.setAttribute("aria-hidden", "true");
         badge.appendChild(dot);
@@ -2591,7 +3012,7 @@ export function createClusterConsole({
     for (const node of webNodes) {
       const isSelf = node.nodeId === selfId;
       const effectiveSlot = getEffectiveNodeVariant(node, currentState.routingPolicy);
-      const trafficSt = getNodeTrafficStatus(node, currentState.routingPolicy);
+      const trafficSt = getNodeTrafficStatus(node, currentState.routingPolicy, webNodes);
       const row = el(
         doc,
         "div",
@@ -2655,15 +3076,21 @@ export function createClusterConsole({
   function syncTopbarButton() {
     const st = currentState;
     const pendingCount = (st.pendingEnrollments || []).length;
+    const liveCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
+    const knownCount = Object.keys(st.activeCluster?.knownNodes || {}).length;
+    const isMultiNodeLive = st.connectionState === "connected" && liveCount >= 2;
+    const isMultiNodeCluster =
+      liveCount >= 2 || knownCount >= 2 || Boolean(st.activeCluster && !st.activeCluster.isController);
+
     if (topbarDotEl) {
       topbarDotEl.className = "cc-topbar-dot";
       if (pendingCount > 0) {
         topbarDotEl.classList.add("is-pending");
-      } else if (st.connectionState === "connected") {
+      } else if (isMultiNodeLive) {
         topbarDotEl.classList.add("is-live");
-      } else if (st.connectionState === "connecting") {
+      } else if (st.connectionState === "connecting" && isMultiNodeCluster) {
         topbarDotEl.classList.add("is-connecting");
-      } else if (st.connectionState === "error") {
+      } else if (st.connectionState === "error" && isMultiNodeCluster) {
         topbarDotEl.classList.add("is-error");
       } else {
         topbarDotEl.classList.add("hidden");
@@ -2672,23 +3099,30 @@ export function createClusterConsole({
     if (topbarLabelEl) {
       if (pendingCount > 0) {
         topbarLabelEl.textContent = `Cluster (${pendingCount})`;
-      } else if (st.connectionState === "connected") {
-        const count = Array.isArray(st.nodes) && st.nodes.length > 0 ? st.nodes.length : 1;
-        topbarLabelEl.textContent = `Cluster (${count})`;
+      } else if (isMultiNodeLive) {
+        topbarLabelEl.textContent = `Cluster (${liveCount})`;
       } else {
         topbarLabelEl.textContent = "Cluster";
       }
     }
     if (topbarBtnEl) {
-      topbarBtnEl.classList.toggle("is-cluster-live", st.connectionState === "connected");
+      topbarBtnEl.classList.toggle("is-cluster-live", isMultiNodeLive);
       topbarBtnEl.classList.toggle("is-cluster-pending", pendingCount > 0);
     }
   }
 
   function renderVaultControls() {
-    const vs = currentState.vaultStatus || { mode: "ram", locked: false, hasEncryptedVault: false };
-    const isLocked = Boolean(vs.locked || (vs.hasEncryptedVault && vs.mode === "ram"));
-    const isSaved = vs.mode === "encrypted_idb";
+    const vs = currentState.vaultStatus || {
+      mode: "ram",
+      locked: false,
+      needsUnlock: false,
+      vaultChangedInAnotherTab: false,
+      hasEncryptedVault: false,
+    };
+    const isSaved = vs.mode === "encrypted_idb" && !vs.locked;
+    const isLocked = Boolean(vs.needsUnlock || vs.locked || (vs.hasEncryptedVault && !isSaved));
+    const hasExistingVault = Boolean(vs.hasEncryptedVault);
+    const tainted = Boolean(typeof isSessionTainted === "function" && isSessionTainted());
 
     // Subtle clickable header key-state pill
     if (isLocked) {
@@ -2702,29 +3136,55 @@ export function createClusterConsole({
       keyStateBtn.className = "cc-key-pill";
     }
 
+    vaultTaintNote.classList.toggle("hidden", !tainted);
+    vaultChangedNote.classList.toggle("hidden", !vs.vaultChangedInAnotherTab);
+
     // Keys tab browser vault card
-    if (isLocked) {
+    if (isLocked && hasExistingVault) {
       vaultStatusPill.textContent = "Locked";
       vaultStatusPill.className = "cc-vault-pill is-locked";
+      vaultDescNote.textContent =
+        "Enter your vault passphrase (min 4 chars) to unlock saved permanent links in this browser.";
+      vaultPassInput.placeholder = "Vault passphrase (min 4 chars)";
+      vaultPassInput.autocomplete = "current-password";
+      btnVaultGenKey.classList.add("hidden");
       btnVaultUnlockSubmit.textContent = "Unlock Saved Clusters";
       vaultUnlockRow.classList.remove("hidden");
       vaultLockRow.classList.add("hidden");
+      vaultReplaceToggleRow.classList.remove("hidden");
+      replaceVaultBox.classList.toggle("hidden", !showReplaceVaultForm);
     } else if (isSaved) {
       vaultStatusPill.textContent = "Saved encrypted";
       vaultStatusPill.className = "cc-vault-pill is-unlocked";
+      vaultDescNote.textContent =
+        "Permanent links are encrypted in this browser. Temporary links stay in RAM until promoted.";
       vaultUnlockRow.classList.add("hidden");
+      vaultRecoveryBox.classList.add("hidden");
+      vaultReplaceToggleRow.classList.add("hidden");
+      replaceVaultBox.classList.add("hidden");
       vaultLockRow.classList.remove("hidden");
     } else {
       vaultStatusPill.textContent = "Session only";
       vaultStatusPill.className = "cc-vault-pill";
+      vaultDescNote.textContent =
+        "Set a new vault passphrase (min 10 chars) or generate a recovery key to save permanent links encrypted in this browser.";
+      vaultPassInput.placeholder = "New vault passphrase (min 10 chars)";
+      vaultPassInput.autocomplete = "new-password";
+      btnVaultGenKey.classList.remove("hidden");
       btnVaultUnlockSubmit.textContent = "Save Encrypted in Browser";
       vaultUnlockRow.classList.remove("hidden");
       vaultLockRow.classList.add("hidden");
+      vaultReplaceToggleRow.classList.add("hidden");
+      replaceVaultBox.classList.add("hidden");
     }
 
-    btnVaultUnlockSubmit.disabled = inFlightActions.has("vault-unlock");
+    btnVaultUnlockSubmit.disabled = tainted || inFlightActions.has("vault-unlock");
+    btnVaultGenKey.disabled = tainted || inFlightActions.has("vault-unlock");
+    btnReplaceVaultToggle.disabled = tainted || inFlightActions.has("vault-replace");
+    btnReplaceVaultConfirm.disabled = tainted || inFlightActions.has("vault-replace");
     btnVaultLock.disabled = inFlightActions.has("vault-lock");
     emptyLockedHint.classList.toggle("hidden", !isLocked);
+    btnEmptyUnlock.disabled = tainted;
   }
 
   function render() {
@@ -2735,8 +3195,16 @@ export function createClusterConsole({
     const hasCluster = Boolean(active);
     const isController = Boolean(active?.isController);
     const pendingCount = (st.pendingEnrollments || []).length;
-    const vs = st.vaultStatus || { mode: "ram", locked: false, hasEncryptedVault: false };
-    const isVaultLocked = Boolean(vs.locked || (vs.hasEncryptedVault && vs.mode === "ram"));
+    const vs = st.vaultStatus || {
+      mode: "ram",
+      locked: false,
+      needsUnlock: false,
+      hasEncryptedVault: false,
+    };
+    const isVaultSaved = vs.mode === "encrypted_idb" && !vs.locked;
+    const isVaultLocked = Boolean(vs.needsUnlock || vs.locked || (vs.hasEncryptedVault && !isVaultSaved));
+    const tainted = Boolean(typeof isSessionTainted === "function" && isSessionTainted());
+    const permanentClusters = clusters.filter((c) => c && !c.isEphemeral);
 
     if (hasCluster) {
       showOnboardingKeys = false;
@@ -2802,7 +3270,7 @@ export function createClusterConsole({
           ? "Connecting"
           : connState === "error"
             ? "Error"
-            : "Offline";
+            : "Offline (0 nodes)";
 
     btnConnectToggle.disabled = !active || inFlightActions.has("connect-toggle");
     btnConnectToggle.textContent =
@@ -2810,7 +3278,9 @@ export function createClusterConsole({
         ? "Disconnect"
         : connState === "connecting"
           ? "Cancel"
-          : "Connect";
+          : !active?.isEphemeral && isVaultSaved
+            ? "Resume"
+            : "Connect";
     btnConnectToggle.classList.toggle("primary", connState === "offline" || connState === "error");
 
     // 3-Tab state & pending approval alert badge on Nodes tab
@@ -2831,12 +3301,12 @@ export function createClusterConsole({
     // Backup & Danger controls on Keys tab
     onboardingBackRow.classList.toggle("hidden", hasCluster || !showOnboardingKeys);
     vaultSection.classList.toggle("hidden", !hasCluster && !isVaultLocked);
-    backupScopeDropdown.el.classList.toggle("hidden", clusters.length === 0);
-    btnBackupDownload.classList.toggle("hidden", clusters.length === 0);
-    btnBackupCopy.classList.toggle("hidden", clusters.length === 0);
-    btnBackupDownload.disabled = clusters.length === 0 || inFlightActions.has("backup-export");
-    btnBackupCopy.disabled = clusters.length === 0 || inFlightActions.has("backup-export");
-    btnBackupRestore.disabled = inFlightActions.has("backup-restore");
+    backupScopeDropdown.el.classList.toggle("hidden", permanentClusters.length === 0);
+    btnBackupDownload.classList.toggle("hidden", permanentClusters.length === 0);
+    btnBackupCopy.classList.toggle("hidden", permanentClusters.length === 0);
+    btnBackupDownload.disabled = permanentClusters.length === 0 || inFlightActions.has("backup-export");
+    btnBackupCopy.disabled = permanentClusters.length === 0 || inFlightActions.has("backup-export");
+    btnBackupRestore.disabled = tainted || inFlightActions.has("backup-restore");
     dangerSection.classList.toggle("hidden", !active);
     btnRotateKey.classList.toggle("hidden", !isController || !active?.shareUrl);
     btnRotateKey.disabled = inFlightActions.has("rotate-key");
@@ -2898,7 +3368,7 @@ export function createClusterConsole({
 
     csrSignBlock.classList.toggle("hidden", !isController);
 
-    // --- TAB 1: Nodes ---
+    // --- TAB 1 Nodes ---
     const hasShareUrl = Boolean(active.shareUrl);
     shareSection.classList.toggle("hidden", !hasShareUrl);
     if (hasShareUrl) {
@@ -2906,6 +3376,11 @@ export function createClusterConsole({
       shareMetaBadge.title = active.clusterId;
       shareUrlInput.value = active.shareUrl;
       linkShareOpen.href = active.shareUrl;
+      shareHonestNote.textContent = active.isEphemeral
+        ? "Temporary link for this tab. Save it as permanent in Live Preview to keep it across reloads."
+        : isVaultSaved
+          ? "Permanent link saved in your encrypted browser vault."
+          : "Permanent URL derived from your cluster key. Save your key in the Keys tab to keep it after reloading.";
       renderShareQr();
     }
 
@@ -2913,6 +3388,21 @@ export function createClusterConsole({
 
     // Add Node panel (Controller only; offline CSR remains accessible inside it for controllers)
     addNodeSection.classList.toggle("hidden", !isController);
+    const canJoinNode2 = Boolean(
+      isController &&
+        !active.isEphemeral &&
+        isVaultSaved &&
+        connState !== "connected" &&
+        !tainted &&
+        typeof manager.joinLocalClusterAsMember === "function"
+    );
+    localJoinStrip.classList.toggle("hidden", !canJoinNode2);
+    if (canJoinNode2) {
+      localJoinTitle.textContent = `Join "${active.name}" as Node 2`;
+      btnJoinNode2.disabled = inFlightActions.has("join-node-2");
+    }
+    ephemeralAddNodeNote.classList.toggle("hidden", !active.isEphemeral);
+    approvalMultiNodeNote.classList.toggle("hidden", st.approvalMode !== "approval");
     const invRole = invRoleDropdown.getValue() || "web";
     invitePoolWrap.classList.toggle("hidden", invRole !== "web");
     if (invRole === "web") {
@@ -2998,17 +3488,23 @@ export function createClusterConsole({
 
       const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
       const standbySlot = activeSlot === "green" ? "blue" : "green";
+      const activeReadyCount = trafficWebNodes.filter(
+        (n) =>
+          getEffectiveNodeVariant(n, st.routingPolicy) === activeSlot &&
+          isHealthyOnlineWebNode(n)
+      ).length;
       const standbyReadyCount = trafficWebNodes.filter(
         (n) =>
           getEffectiveNodeVariant(n, st.routingPolicy) === standbySlot &&
-          !n.draining &&
-          !n.offlineLocal
+          isHealthyOnlineWebNode(n)
       ).length;
 
       btnBgSwitch.textContent =
-        standbyReadyCount > 0
-          ? `Switch to ${capitalizeWord(standbySlot)} (${standbyReadyCount} ${standbyReadyCount === 1 ? "node" : "nodes"})`
-          : `Stage a ${capitalizeWord(standbySlot)} node first`;
+        standbyReadyCount > 0 && activeReadyCount === 0
+          ? `Switch live traffic to ${capitalizeWord(standbySlot)}`
+          : standbyReadyCount > 0
+            ? `Switch to ${capitalizeWord(standbySlot)} (${standbyReadyCount} ${standbyReadyCount === 1 ? "node" : "nodes"})`
+            : `Stage a ${capitalizeWord(standbySlot)} node first`;
       btnBgSwitch.disabled = !isController || standbyReadyCount === 0 || inFlightActions.has("router-bg");
       btnBgMigrate.disabled = !isController || connState !== "connected";
 

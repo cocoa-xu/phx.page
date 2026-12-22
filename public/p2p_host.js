@@ -696,6 +696,68 @@ async function executeGuestHttp4000(
   }
 }
 
+const BYE_DRAIN_CAP_MS = 250;
+
+function formatPeerShortId(peerId) {
+  return (
+    String(peerId || "")
+      .replace(/^(?:p|v)_?/i, "")
+      .replace(/[^A-Za-z0-9]/g, "")
+      .slice(0, 6)
+      .toUpperCase() || "GUEST"
+  );
+}
+
+function normalizeDenyReason(reason) {
+  if (reason === "timeout" || reason === "capacity" || reason === "reroute") return reason;
+  return "declined";
+}
+
+function normalizeByeReason(reason) {
+  if (reason === "kicked" || reason === "reroute") return reason;
+  return "host-stopped";
+}
+
+async function waitDataChannelDrain(dc, maxWaitMs = BYE_DRAIN_CAP_MS) {
+  if (!dc || dc.readyState !== "open") return;
+  if (typeof dc.bufferedAmount !== "number" || dc.bufferedAmount <= 0) return;
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearInterval(poll);
+      dc.removeEventListener?.("bufferedamountlow", onLow);
+      dc.removeEventListener?.("close", finish);
+      dc.removeEventListener?.("error", finish);
+      resolve();
+    };
+    const onLow = () => {
+      if (typeof dc.bufferedAmount !== "number" || dc.bufferedAmount <= 0) {
+        finish();
+      }
+    };
+    try {
+      dc.bufferedAmountLowThreshold = 0;
+    } catch {}
+    dc.addEventListener?.("bufferedamountlow", onLow);
+    dc.addEventListener?.("close", finish);
+    dc.addEventListener?.("error", finish);
+    const poll = setInterval(() => {
+      if (
+        dc.readyState !== "open" ||
+        typeof dc.bufferedAmount !== "number" ||
+        dc.bufferedAmount <= 0
+      ) {
+        finish();
+      }
+    }, 10);
+    poll.unref?.();
+    const timer = setTimeout(finish, maxWaitMs);
+  });
+}
+
 function defaultSignalUrl() {
   const cfg = (typeof window !== "undefined" && window.__PHX_CONFIG__) || {};
   if (typeof cfg.signalUrl === "string" && cfg.signalUrl.trim()) {
@@ -860,6 +922,20 @@ export function createP2pHost({
     return out;
   }
 
+  function listActivePeers() {
+    const out = [];
+    for (const peer of peers.values()) {
+      if (peer.authenticated && !peer.closed) {
+        out.push({
+          peerId: peer.peerId,
+          shortId: peer.shortId,
+          connectedAt: peer.connectedAt || 0,
+        });
+      }
+    }
+    return out;
+  }
+
   function getState() {
     return {
       state,
@@ -868,6 +944,7 @@ export function createP2pHost({
       viewerCount: authenticatedViewerCount(),
       approvalMode: currentApprovalMode,
       pendingPeers: listPendingPeers(),
+      activePeers: listActivePeers(),
       error,
     };
   }
@@ -900,7 +977,10 @@ export function createP2pHost({
   function createPeerSession(peerId, peerIceServers = activeIceServers) {
     const peer = {
       peerId,
+      shortId: formatPeerShortId(peerId),
+      connectedAt: null,
       closed: false,
+      closingBye: false,
       authenticated: false,
       authAttempted: false,
       answerReceived: false,
@@ -1217,6 +1297,7 @@ export function createP2pHost({
         peer.authTimer = null;
       }
       peer.authenticated = true;
+      peer.connectedAt = Date.now();
       const hostProof = await computeAuthProof(secret, { ...authParamsBase, role: "host" });
       if (peer.closed) return;
       const okFrames = encodeJsonFrames(MSG.AUTH_OK, 0, {
@@ -2042,7 +2123,7 @@ export function createP2pHost({
           sendSignal({
             type: "signal",
             to: msg.peerId,
-            payload: { type: "approval-denied" },
+            payload: { type: "approval-denied", reason: "capacity" },
           });
           return;
         }
@@ -2052,9 +2133,7 @@ export function createP2pHost({
         if (currentApprovalMode === "open") {
           createPeerSession(msg.peerId, peerIce);
         } else {
-          const cleanShort =
-            msg.peerId.replace(/^(?:p|v)_?/i, "").replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase() ||
-            "GUEST";
+          const cleanShort = formatPeerShortId(msg.peerId);
           const entry = {
             peerId: msg.peerId,
             shortId: cleanShort,
@@ -2066,7 +2145,7 @@ export function createP2pHost({
             entry.waitTimer = setTimeout(() => {
               entry.waitTimer = null;
               if (pendingPeers.get(msg.peerId) === entry) {
-                denyPeer(msg.peerId);
+                denyPeer(msg.peerId, "timeout");
               }
             }, approvalWaitTimeoutMs);
             entry.waitTimer.unref?.();
@@ -2131,15 +2210,19 @@ export function createP2pHost({
   }
 
   async function start() {
-    if (state === "live") {
+    if (!stopping && state === "live") {
       return { roomId, secret, shareUrl, viewerCount: authenticatedViewerCount() };
     }
-    if (state === "starting" && startPromise) {
+    if (!stopping && state === "starting" && startPromise) {
       return startPromise;
+    }
+    if (stopping && (state === "live" || state === "starting")) {
+      stop();
     }
 
     const myGen = ++sessionGen;
     stopping = false;
+    stopWithByePromise = null;
     externalTransport = null;
     clearSignalTimers();
     signalReconnectAttempt = 0;
@@ -2237,9 +2320,12 @@ export function createP2pHost({
     return startPromise;
   }
 
+  let stopWithByePromise = null;
+
   function stop() {
     sessionGen++;
     stopping = true;
+    stopWithByePromise = null;
     clearSignalTimers();
     signalReconnectAttempt = 0;
     const rej = startRejectFn;
@@ -2274,6 +2360,138 @@ export function createP2pHost({
     }
   }
 
+  async function sendByeAndClosePeer(peer, byeReason, closeReason, drainCapMs = BYE_DRAIN_CAP_MS) {
+    if (!peer || peer.closed) return false;
+    if (peer.byePromise) {
+      return await peer.byePromise;
+    }
+    const normalized = normalizeByeReason(byeReason);
+    const op = (async () => {
+      if (peer.authenticated && peer.ctrlDc && peer.ctrlDc.readyState === "open") {
+        peer.closingBye = true;
+        try {
+          const frames = encodeJsonFrames(MSG.BYE, 0, { type: "bye", reason: normalized });
+          await sendFramesWithBackpressure(peer.ctrlDc, frames);
+          await waitDataChannelDrain(peer.ctrlDc, drainCapMs);
+        } catch {}
+      }
+      peer.close(closeReason);
+      return true;
+    })().finally(() => {
+      peer.byePromise = null;
+    });
+    peer.byePromise = op;
+    return await op;
+  }
+
+  function sendByeSyncAndClosePeer(peer, byeReason, closeReason) {
+    if (!peer || peer.closed) return false;
+    const normalized = normalizeByeReason(byeReason);
+    if (peer.authenticated && !peer.closingBye && peer.ctrlDc && peer.ctrlDc.readyState === "open") {
+      peer.closingBye = true;
+      try {
+        const frames = encodeJsonFrames(MSG.BYE, 0, { type: "bye", reason: normalized });
+        for (const frame of frames) {
+          peer.ctrlDc.send(frame);
+        }
+      } catch {}
+    }
+    peer.close(closeReason);
+    return true;
+  }
+
+  async function kickPeer(peerId) {
+    if (typeof peerId !== "string") return false;
+    const peer = peers.get(peerId);
+    if (!peer || peer.closed) return false;
+    log(`[p2p-host] removing guest ${peer.shortId}`);
+    return await sendByeAndClosePeer(peer, "kicked", "Removed by host");
+  }
+
+  function resolveStopPendingReason(byeReason, denyPendingReason) {
+    if (
+      denyPendingReason === "declined" ||
+      denyPendingReason === "timeout" ||
+      denyPendingReason === "capacity" ||
+      denyPendingReason === "reroute"
+    ) {
+      return denyPendingReason;
+    }
+    return byeReason === "reroute" ? "reroute" : null;
+  }
+
+  function flushPendingAndUnauthPeersOnStop(pendingReason) {
+    if (pendingReason) {
+      for (const entry of Array.from(pendingPeers.values())) {
+        if (entry.waitTimer) {
+          clearTimeout(entry.waitTimer);
+          entry.waitTimer = null;
+        }
+        pendingPeers.delete(entry.peerId);
+        sendSignal({
+          type: "signal",
+          to: entry.peerId,
+          payload: { type: "approval-denied", reason: pendingReason },
+        });
+      }
+      if (pendingReason === "reroute" || pendingReason === "capacity") {
+        for (const peer of Array.from(peers.values())) {
+          if (!peer.closed && !peer.authenticated) {
+            sendSignal({
+              type: "signal",
+              to: peer.peerId,
+              payload: { type: "approval-denied", reason: pendingReason },
+            });
+          }
+        }
+      }
+    } else {
+      // Cancel pending wait timers immediately so timeouts never fire during BYE drain
+      clearAllPendingPeers();
+    }
+  }
+
+  function stopWithByeSync(reason = "host-stopped", { denyPendingReason = null } = {}) {
+    const byeReason = normalizeByeReason(reason);
+    if (stopping && state === "off") return;
+    stopping = true;
+    const pendingReason = resolveStopPendingReason(byeReason, denyPendingReason);
+    flushPendingAndUnauthPeersOnStop(pendingReason);
+    const closeReason = byeReason === "reroute" ? "Rerouting viewer" : "Host stopped sharing";
+    for (const peer of Array.from(peers.values())) {
+      sendByeSyncAndClosePeer(peer, byeReason, closeReason);
+    }
+    stop();
+  }
+
+  function stopWithBye(reason = "host-stopped", { denyPendingReason = null } = {}) {
+    if (stopWithByePromise) return stopWithByePromise;
+    const byeReason = normalizeByeReason(reason);
+    if (stopping && state === "off") return Promise.resolve();
+    const myGen = sessionGen;
+    stopping = true;
+    const pendingReason = resolveStopPendingReason(byeReason, denyPendingReason);
+    flushPendingAndUnauthPeersOnStop(pendingReason);
+    const closeReason = byeReason === "reroute" ? "Rerouting viewer" : "Host stopped sharing";
+    const activeList = Array.from(peers.values());
+    const op = (async () => {
+      if (activeList.length > 0) {
+        await Promise.all(
+          activeList.map((peer) => sendByeAndClosePeer(peer, byeReason, closeReason))
+        );
+      }
+      if (myGen === sessionGen) {
+        stop();
+      }
+    })().finally(() => {
+      if (stopWithByePromise === op) {
+        stopWithByePromise = null;
+      }
+    });
+    stopWithByePromise = op;
+    return op;
+  }
+
   async function rotate() {
     stop();
     return await start();
@@ -2293,7 +2511,7 @@ export function createP2pHost({
       sendSignal({
         type: "signal",
         to: peerId,
-        payload: { type: "approval-denied" },
+        payload: { type: "approval-denied", reason: "capacity" },
       });
       emitState();
       return false;
@@ -2304,7 +2522,7 @@ export function createP2pHost({
     return true;
   }
 
-  function denyPeer(peerId) {
+  function denyPeer(peerId, reason = "declined") {
     if (typeof peerId !== "string") return false;
     const entry = pendingPeers.get(peerId);
     if (!entry) return false;
@@ -2313,12 +2531,13 @@ export function createP2pHost({
       entry.waitTimer = null;
     }
     pendingPeers.delete(peerId);
+    const denyReason = normalizeDenyReason(reason);
     sendSignal({
       type: "signal",
       to: peerId,
-      payload: { type: "approval-denied" },
+      payload: { type: "approval-denied", reason: denyReason },
     });
-    log(`[p2p-host] declined guest ${entry.shortId}`);
+    log(`[p2p-host] declined guest ${entry.shortId} (${denyReason})`);
     emitState();
     return true;
   }
@@ -2351,7 +2570,7 @@ export function createP2pHost({
     secret: nextSecret,
     iceServers: nextIceServers = null,
     shareUrl: nextShareUrl = null,
-    approvalMode: nextApprovalMode = "open",
+    approvalMode: nextApprovalMode = undefined,
     sendSignal: sendSignalFn = null,
   } = {}) {
     if (typeof clusterId !== "string" || !ROOM_ID_RE.test(clusterId)) {
@@ -2370,7 +2589,9 @@ export function createP2pHost({
       secret = nextSecret;
       shareUrl = typeof nextShareUrl === "string" && nextShareUrl ? nextShareUrl : shareUrl;
       error = null;
-      currentApprovalMode = nextApprovalMode === "approval" ? "approval" : "open";
+      if (nextApprovalMode !== undefined) {
+        currentApprovalMode = nextApprovalMode === "approval" ? "approval" : "open";
+      }
       if (nextIceServers) {
         activeIceServers = mergeIceServers(nextIceServers, baseIceServers);
       }
@@ -2405,7 +2626,7 @@ export function createP2pHost({
       sendSignal({
         type: "signal",
         to: peerId,
-        payload: { type: "approval-denied" },
+        payload: { type: "approval-denied", reason: "capacity" },
       });
       return false;
     }
@@ -2417,9 +2638,7 @@ export function createP2pHost({
       emitState();
       return true;
     }
-    const cleanShort =
-      peerId.replace(/^(?:p|v)_?/i, "").replace(/[^A-Za-z0-9]/g, "").slice(0, 6).toUpperCase() ||
-      "GUEST";
+    const cleanShort = formatPeerShortId(peerId);
     const entry = {
       peerId,
       shortId: cleanShort,
@@ -2431,7 +2650,7 @@ export function createP2pHost({
       entry.waitTimer = setTimeout(() => {
         entry.waitTimer = null;
         if (pendingPeers.get(peerId) === entry) {
-          denyPeer(peerId);
+          denyPeer(peerId, "timeout");
         }
       }, approvalWaitTimeoutMs);
       entry.waitTimer.unref?.();
@@ -2500,12 +2719,15 @@ export function createP2pHost({
   return {
     start,
     stop,
+    stopWithBye,
+    stopWithByeSync,
     rotate,
     setVm,
     setApprovalMode,
     admitPeer,
     denyPeer,
     admitAllPending,
+    kickPeer,
     startClusterNodeMode,
     handleClusterPeerJoined,
     handleClusterPeerLeft,
