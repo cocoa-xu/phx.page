@@ -1,19 +1,4 @@
-#!/usr/bin/env node
-// ============================================================================
-// Unit & Mock-MCP Integration Tests for public/db_viewer.js
-//
-// Verifies:
-//   1. Zero forbidden DOM / dynamic code execution sinks in public/db_viewer.js
-//   2. quoteSqlIdent() — SQLite & Postgres quoting, SQL injection & NUL rejection
-//   3. escapeElixirString() — quotes, backslashes, #{interpolation} prevention
-//   4. formatCellValue() — NULL badges, JSON previews, blob & string truncation
-//   5. isMutatingSql() — SELECT vs DML/DDL/CTE detection
-//   6. parseMcpHttpBody() & parseMcpEvalResponse() — JSON, SSE, Tidewave envelopes
-//   7. createDbMcpClient() — full SQLite & PostgreSQL 17 mock MCP flows +
-//      automatic session-reset retry after Phoenix restart
-//   8. createDatabaseViewer() — lifecycle (refresh, setVisible, resetSession, destroy)
-// ============================================================================
-
+import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,29 +14,14 @@ import {
   parseMcpEvalResponse,
   createDbMcpClient,
   createDatabaseViewer,
-} from "../public/db_viewer.js";
+} from "../../public/db_viewer.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DB_VIEWER_PATH = path.resolve(__dirname, "../public/db_viewer.js");
-
-let passed = 0;
-async function runTest(name, fn) {
-  try {
-    await fn();
-    passed++;
-    console.log(`  PASS  ${name}`);
-  } catch (err) {
-    console.error(`  FAIL  ${name}`);
-    console.error(err);
-    process.exitCode = 1;
-  }
-}
-
-console.log("Running db_viewer.js test suite...\n");
+const DB_VIEWER_PATH = path.resolve(__dirname, "../../public/db_viewer.js");
 
 // ---- 1. Static Security Audit ----------------------------------------------
 
-await runTest("Static audit: zero forbidden DOM or dynamic eval sinks", () => {
+test("Static audit: zero forbidden DOM or dynamic eval sinks", () => {
   const src = fs.readFileSync(DB_VIEWER_PATH, "utf8");
   const forbidden = [
     /\binnerHTML\b/,
@@ -68,7 +38,7 @@ await runTest("Static audit: zero forbidden DOM or dynamic eval sinks", () => {
 
 // ---- 2. quoteSqlIdent() ----------------------------------------------------
 
-await runTest("quoteSqlIdent: valid SQLite & PostgreSQL identifiers", () => {
+test("quoteSqlIdent: valid SQLite & PostgreSQL identifiers", () => {
   assert.equal(quoteSqlIdent("tasks", "sqlite"), '"tasks"');
   assert.equal(quoteSqlIdent("tasks", "postgres"), '"tasks"');
   assert.equal(quoteSqlIdent("schema_migrations"), '"schema_migrations"');
@@ -76,7 +46,7 @@ await runTest("quoteSqlIdent: valid SQLite & PostgreSQL identifiers", () => {
   assert.equal(quoteSqlIdent("a".repeat(128), "sqlite"), `"${"a".repeat(128)}"`);
 });
 
-await runTest("quoteSqlIdent: doubles internal quotes and neutralizes SQL injection", () => {
+test("quoteSqlIdent: doubles internal quotes and neutralizes SQL injection", () => {
   assert.equal(quoteSqlIdent('my"table', "sqlite"), '"my""table"');
   const injected = 'tasks"; DROP TABLE tasks; --';
   const quoted = quoteSqlIdent(injected, "postgres");
@@ -86,7 +56,7 @@ await runTest("quoteSqlIdent: doubles internal quotes and neutralizes SQL inject
   assert.equal(inner.replace(/""/g, "").includes('"'), false);
 });
 
-await runTest("quoteSqlIdent: rejects NUL, control chars, >128 length, empty, invalid types/engines", () => {
+test("quoteSqlIdent: rejects NUL, control chars, >128 length, empty, invalid types/engines", () => {
   assert.throws(() => quoteSqlIdent("tasks\x00; DROP TABLE tasks", "sqlite"), /control|NUL/i);
   assert.throws(() => quoteSqlIdent("\x00", "postgres"), /control|NUL/i);
   assert.throws(() => quoteSqlIdent("tasks\nDROP TABLE x", "sqlite"), /control|NUL/i);
@@ -104,7 +74,7 @@ await runTest("quoteSqlIdent: rejects NUL, control chars, >128 length, empty, in
 
 // ---- 3. escapeElixirString() -----------------------------------------------
 
-await runTest("escapeElixirString: escapes quotes, backslashes, and #{interpolation} attacks", () => {
+test("escapeElixirString: escapes quotes, backslashes, and #{interpolation} attacks", () => {
   assert.equal(escapeElixirString("hello"), '"hello"');
   assert.equal(escapeElixirString('a"b'), '"a\\"b"');
   assert.equal(escapeElixirString("a\\b"), '"a\\\\b"');
@@ -135,7 +105,7 @@ await runTest("escapeElixirString: escapes quotes, backslashes, and #{interpolat
 
 // ---- 4. formatCellValue() --------------------------------------------------
 
-await runTest("formatCellValue: NULL vs string 'NULL', booleans, numbers", () => {
+test("formatCellValue: NULL vs string 'NULL', booleans, numbers", () => {
   const n1 = formatCellValue(null);
   assert.deepEqual(n1, { text: "NULL", title: "NULL", kind: "null", isNull: true, truncated: false });
 
@@ -155,7 +125,7 @@ await runTest("formatCellValue: NULL vs string 'NULL', booleans, numbers", () =>
   assert.equal(formatCellValue(3.14).text, "3.14");
 });
 
-await runTest("formatCellValue: JSON objects/arrays with pretty hover tooltip", () => {
+test("formatCellValue: JSON objects/arrays with pretty hover tooltip", () => {
   const obj = { role: "admin", tags: ["phoenix", "ecto"] };
   const f = formatCellValue(obj);
   assert.equal(f.kind, "json");
@@ -172,7 +142,7 @@ await runTest("formatCellValue: JSON objects/arrays with pretty hover tooltip", 
   assert.ok(fb.title.includes("\n"));
 });
 
-await runTest("formatCellValue: long strings, multiline strings, and binary blobs", () => {
+test("formatCellValue: long strings, multiline strings, and binary blobs", () => {
   const longStr = "x".repeat(200);
   const fl = formatCellValue(longStr, 50);
   assert.equal(fl.kind, "string");
@@ -209,7 +179,7 @@ await runTest("formatCellValue: long strings, multiline strings, and binary blob
 
 // ---- 5. isMutatingSql() ----------------------------------------------------
 
-await runTest("isMutatingSql: distinguishes read vs write SQL statements", () => {
+test("isMutatingSql: distinguishes read vs write SQL statements", () => {
   assert.equal(isMutatingSql("SELECT * FROM tasks LIMIT 50;"), false);
   assert.equal(isMutatingSql("SELECT 'DELETE FROM tasks' AS msg;"), false);
   assert.equal(isMutatingSql('PRAGMA table_info("tasks");'), false);
@@ -224,7 +194,7 @@ await runTest("isMutatingSql: distinguishes read vs write SQL statements", () =>
 
 // ---- 6. MCP HTTP & Eval Response Parsing -----------------------------------
 
-await runTest("parseMcpHttpBody: handles plain JSON, SSE event-stream, and RPC errors", () => {
+test("parseMcpHttpBody: handles plain JSON, SSE event-stream, and RPC errors", () => {
   const plain = parseMcpHttpBody(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { ok: 1 } }));
   assert.deepEqual(plain, { ok: 1 });
 
@@ -245,7 +215,7 @@ await runTest("parseMcpHttpBody: handles plain JSON, SSE event-stream, and RPC e
   );
 });
 
-await runTest("parseMcpEvalResponse: unwraps Tidewave json:true, inspect-string, direct JSON, and error shapes", () => {
+test("parseMcpEvalResponse: unwraps Tidewave json:true, inspect-string, direct JSON, and error shapes", () => {
   const payload = { ok: true, engine: "sqlite", tables: [{ name: "tasks", rows: 3 }] };
 
   // Shape A: Tidewave json:true with JSON-encoded Elixir string result
@@ -294,7 +264,7 @@ await runTest("parseMcpEvalResponse: unwraps Tidewave json:true, inspect-string,
 
 // ---- 7. End-to-End Mock MCP Client (SQLite + PostgreSQL 17 + Session Reset)
 
-await runTest("createDbMcpClient: SQLite overview, browse, schema, SQL console & Elixir injection safety", async () => {
+test("createDbMcpClient: SQLite overview, browse, schema, SQL console & Elixir injection safety", async () => {
   const seenCalls = [];
   const mockFetch = async (url, init) => {
     assert.equal(url, "/__vm/4000/tidewave/mcp");
@@ -359,7 +329,7 @@ await runTest("createDbMcpClient: SQLite overview, browse, schema, SQL console &
         ms: 1,
       };
     } else {
-      // SQL console query — verify Elixir interpolation was escaped!
+      // SQL console query - verify Elixir interpolation was escaped!
       assert.ok(code.includes('\\#{System.cmd(\\"id\\", [])}'));
       assert.equal(/(?<!\\)#\{/.test(code), false, "Unescaped #{} interpolation found in generated Elixir!");
       payload = {
@@ -416,7 +386,7 @@ await runTest("createDbMcpClient: SQLite overview, browse, schema, SQL console &
   assert.equal(seenCalls[4].sid, "tw-sqlite-1");
 });
 
-await runTest("createDbMcpClient: PostgreSQL 17 SSE responses, JSONB/schema shapes & session-reset auto-retry", async () => {
+test("createDbMcpClient: PostgreSQL 17 SSE responses, JSONB/schema shapes & session-reset auto-retry", async () => {
   let sessionCounter = 0;
   let forceSessionExpiry = false;
 
@@ -522,7 +492,7 @@ await runTest("createDbMcpClient: PostgreSQL 17 SSE responses, JSONB/schema shap
 
 // ---- 8. createDatabaseViewer() Lifecycle Smoke Test ------------------------
 
-await runTest("createDatabaseViewer: mounts via safe DOM APIs, refreshes, switches states & destroys cleanly", async () => {
+test("createDatabaseViewer: mounts via safe DOM APIs, refreshes, switches states & destroys cleanly", async () => {
   // Minimal DOM stub verifying ZERO innerHTML/outerHTML usage and full lifecycle
   class FakeClassList {
     constructor(el) {
@@ -678,7 +648,7 @@ await runTest("createDatabaseViewer: mounts via safe DOM APIs, refreshes, switch
   }
 });
 
-await runTest("createDbMcpClient: reports deleted/not-initialized database cleanly", async () => {
+test("createDbMcpClient: reports deleted/not-initialized database cleanly", async () => {
   const mockFetch = async (_url, init) => {
     const body = JSON.parse(init.body);
     if (body.method === "initialize") {
@@ -719,7 +689,7 @@ await runTest("createDbMcpClient: reports deleted/not-initialized database clean
   assert.equal(ov.error, "Database file does not exist");
 });
 
-await runTest("createDbMcpClient: guards non-finite page/pageSize (Infinity, -Infinity, NaN) from reaching Elixir", async () => {
+test("createDbMcpClient: guards non-finite page/pageSize (Infinity, -Infinity, NaN) from reaching Elixir", async () => {
   const seenCode = [];
   const mockFetch = async (_url, init) => {
     const body = JSON.parse(init.body);
@@ -775,7 +745,7 @@ await runTest("createDbMcpClient: guards non-finite page/pageSize (Infinity, -In
   }
 });
 
-await runTest("tokenizeSql: highlights SQLite & PostgreSQL 17 syntax losslessly in linear time", () => {
+test("tokenizeSql: highlights SQLite & PostgreSQL 17 syntax losslessly in linear time", () => {
   const sample =
     "-- list tasks\nSELECT COUNT(*), payload->>'tag', id::bigint FROM \"tasks\" WHERE id = $1 AND status = 'done' /* /* nested */ */ LIMIT 50; SELECT $$hello$$;";
   const toks = tokenizeSql(sample);
@@ -803,7 +773,3 @@ await runTest("tokenizeSql: highlights SQLite & PostgreSQL 17 syntax losslessly 
   assert.ok(performance.now() - t0 < 50);
 });
 
-console.log(`\n${passed} tests passed.`);
-if (process.exitCode && process.exitCode !== 0) {
-  process.exit(process.exitCode);
-}

@@ -5,16 +5,14 @@
 // verifies zero missing shared libraries, --version, CDP :9222, WebSocket
 // Page.navigate + Page.captureScreenshot PNG (> 2 KB), latency, and RAM delta.
 import fs from "node:fs";
-import net from "node:net";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { importUnkernelNode, parseMemInfo, startTcpBridge, CdpClient } from "./lib/vm_helpers.mjs";
 
 const POC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DISTRO_DIR = process.env.DISTRO_DIR || path.join(POC_DIR, "distros");
 const CDP_EROFS = path.join(POC_DIR, "dist", "cdp-headless.erofs");
-const UNKERNEL_NODE =
-  process.env.UNKERNEL_NODE || path.join(process.env.UNKERNEL_DIR || path.resolve(POC_DIR, "../unkernel"), "dist/node.mjs");
 
 if (!fs.existsSync(CDP_EROFS)) {
   console.error(`Missing ${CDP_EROFS}`);
@@ -22,162 +20,9 @@ if (!fs.existsSync(CDP_EROFS)) {
 }
 
 const erofsBytes = fs.statSync(CDP_EROFS).size;
-console.log(`[verify-cdp] Target image: ${CDP_EROFS} (${erofsBytes} bytes / ${(erofsBytes / 1048576).toFixed(2)} MiB)`);
+console.log(`[verify-cdp] Target image ${CDP_EROFS} (${erofsBytes} bytes / ${(erofsBytes / 1048576).toFixed(2)} MiB)`);
 
-const { createKernel } = await import(pathToFileURL(UNKERNEL_NODE).href);
-
-function parseMemInfo(text) {
-  const out = {};
-  for (const line of text.split("\n")) {
-    const m = /^(\w+):\s+(\d+)\s+kB/.exec(line);
-    if (m) out[m[1]] = Number(m[2]);
-  }
-  return out;
-}
-
-async function startTcpBridge(vm, guestPort) {
-  const server = net.createServer((sock) => {
-    let guest = null;
-    let writer = null;
-    let reader = null;
-    let closed = false;
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      try { sock.destroy(); } catch {}
-      try { reader?.cancel().catch(() => {}); } catch {}
-      try { writer?.close().catch(() => {}); } catch {}
-      try { guest?.close().catch(() => {}); } catch {}
-    };
-
-    sock.pause();
-    vm.connect(guestPort).then(async (g) => {
-      guest = g;
-      writer = g.writable.getWriter();
-      reader = g.readable.getReader();
-
-      sock.on("data", (chunk) => {
-        sock.pause();
-        writer
-          .write(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength))
-          .then(() => { if (!closed) sock.resume(); })
-          .catch(cleanup);
-      });
-      sock.on("end", () => { writer?.close().catch(() => {}); });
-      sock.on("error", cleanup);
-      sock.on("close", cleanup);
-      sock.resume();
-
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!sock.destroyed) {
-            const ok = sock.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-            if (!ok) await new Promise((r) => sock.once("drain", r));
-          }
-        }
-      } catch {}
-      if (!sock.destroyed) sock.end();
-      cleanup();
-    }).catch(cleanup);
-  });
-
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", resolve);
-  });
-  const addr = server.address();
-  return { server, port: addr.port };
-}
-
-class CdpClient {
-  constructor(url) {
-    this.url = url;
-    this.ws = null;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.eventWaiters = [];
-  }
-
-  async connect(timeoutMs = 15000) {
-    await new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.url);
-      this.ws = ws;
-      const timer = setTimeout(() => {
-        try { ws.close(); } catch {}
-        reject(new Error(`WebSocket connect timeout: ${this.url}`));
-      }, timeoutMs);
-
-      ws.addEventListener("open", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-      ws.addEventListener("error", (ev) => {
-        clearTimeout(timer);
-        reject(new Error(`WebSocket error: ${ev.message || "connection failed"}`));
-      });
-      ws.addEventListener("message", (ev) => {
-        const msg = JSON.parse(typeof ev.data === "string" ? ev.data : Buffer.from(ev.data).toString("utf8"));
-        if (msg.id !== undefined && this.pending.has(msg.id)) {
-          const p = this.pending.get(msg.id);
-          this.pending.delete(msg.id);
-          clearTimeout(p.timer);
-          if (msg.error) p.reject(new Error(`CDP error (${msg.error.code}): ${msg.error.message}`));
-          else p.resolve(msg.result);
-        } else if (msg.method) {
-          const rest = [];
-          for (const w of this.eventWaiters) {
-            if (w.method === msg.method) {
-              clearTimeout(w.timer);
-              w.resolve(msg.params);
-            } else {
-              rest.push(w);
-            }
-          }
-          this.eventWaiters = rest;
-        }
-      });
-      ws.addEventListener("close", () => {
-        for (const p of this.pending.values()) {
-          clearTimeout(p.timer);
-          p.reject(new Error("CDP WebSocket closed"));
-        }
-        this.pending.clear();
-      });
-    });
-  }
-
-  send(method, params = {}, timeoutMs = 30000) {
-    return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`CDP ${method} timed out`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  waitForEvent(method, timeoutMs = 15000) {
-    return new Promise((resolve, reject) => {
-      const w = {
-        method,
-        resolve,
-        timer: setTimeout(() => {
-          this.eventWaiters = this.eventWaiters.filter((x) => x !== w);
-          reject(new Error(`Timed out waiting for CDP event ${method}`));
-        }, timeoutMs),
-      };
-      this.eventWaiters.push(w);
-    });
-  }
-
-  close() {
-    try { this.ws?.close(); } catch {}
-  }
-}
+const { createKernel } = await importUnkernelNode(POC_DIR);
 
 const tVm0 = performance.now();
 console.log("[verify-cdp] Booting CLEAN debian.erofs VM (no apt-get, no network, cdp-headless.erofs on /dev/wdb)...");

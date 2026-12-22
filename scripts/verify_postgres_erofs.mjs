@@ -15,54 +15,28 @@
 //   - Stale postmaster.pid recovery
 //   - pg-stop -> warm pg-start timing & data persistence
 //   - pg-drop-db with active connection termination
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { importUnkernelNode, sha256File, parseMemInfo } from "./lib/vm_helpers.mjs";
 
 const POC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DISTRO_DIR = process.env.DISTRO_DIR || path.join(POC_DIR, "distros");
 const PG_EROFS = path.join(POC_DIR, "dist", "postgres.erofs");
-const UNKERNEL_NODE =
-  process.env.UNKERNEL_NODE || path.join(process.env.UNKERNEL_DIR || path.resolve(POC_DIR, "../unkernel"), "dist/node.mjs");
 
 if (!fs.existsSync(PG_EROFS)) {
   console.error(`Missing ${PG_EROFS}`);
   process.exit(1);
 }
 
-function sha256File(filePath) {
-  const h = crypto.createHash("sha256");
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
-    let n;
-    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-      h.update(buf.subarray(0, n));
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return h.digest("hex");
-}
-
-function parseMemInfo(text) {
-  const out = {};
-  for (const line of text.split("\n")) {
-    const m = /^(\w+):\s+(\d+)\s+kB/.exec(line);
-    if (m) out[m[1]] = Number(m[2]);
-  }
-  return out;
-}
-
 const erofsBytes = fs.statSync(PG_EROFS).size;
 const erofsSha256 = sha256File(PG_EROFS);
-console.log(`[verify-pg] Target image: ${PG_EROFS}`);
-console.log(`[verify-pg] Size:   ${erofsBytes} bytes (${(erofsBytes / 1048576).toFixed(2)} MiB)`);
-console.log(`[verify-pg] SHA256: ${erofsSha256}`);
+console.log(`[verify-pg] Target image ${PG_EROFS}`);
+console.log(`[verify-pg] Size ${erofsBytes} bytes (${(erofsBytes / 1048576).toFixed(2)} MiB)`);
+console.log(`[verify-pg] SHA256 ${erofsSha256}`);
 
-const { createKernel } = await import(pathToFileURL(UNKERNEL_NODE).href);
+const { createKernel } = await importUnkernelNode(POC_DIR);
 
 const tVm0 = performance.now();
 console.log("[verify-pg] Booting CLEAN debian.erofs VM (no apt-get, no network, postgres.erofs on /dev/wdb)...");

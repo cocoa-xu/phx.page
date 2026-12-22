@@ -3,35 +3,18 @@
 // Contains Debian Trixie PostgreSQL 17 server + client + contrib + pgvector (if available)
 // + runtime shared library closure + wrapper scripts.
 // Mounted on-demand at /opt/postgres ONLY when PostgreSQL is enabled.
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { importUnkernelNode, sha256File, copyLddDepsShellSnippet } from "./lib/vm_helpers.mjs";
 
 const POC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DISTRO_DIR = process.env.DISTRO_DIR || path.join(POC_DIR, "distros");
 const DIST_DIR = path.join(POC_DIR, "dist");
-const UNKERNEL_NODE =
-  process.env.UNKERNEL_NODE || path.join(process.env.UNKERNEL_DIR || path.resolve(POC_DIR, "../unkernel"), "dist/node.mjs");
 
 fs.mkdirSync(DIST_DIR, { recursive: true });
-const { createKernel, nodeFs } = await import(pathToFileURL(UNKERNEL_NODE).href);
-
-function sha256File(filePath) {
-  const h = crypto.createHash("sha256");
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
-    let n;
-    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-      h.update(buf.subarray(0, n));
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return h.digest("hex");
-}
+const { createKernel, nodeFs } = await importUnkernelNode(POC_DIR);
 
 function b64(text) {
   return Buffer.from(text, "utf8").toString("base64");
@@ -452,21 +435,7 @@ rm -rf \
   /tmp/pg_root/usr/share/postgresql/17/locale
 
 # 4. Collect transitive shared library closure (excluding core base libs guaranteed in debian.erofs)
-copy_ldd_deps() {
-  for bin in "$@"; do
-    [ -f "$bin" ] || continue
-    ldd "$bin" 2>/dev/null | grep '=> /' | awk '{print $3}'
-  done | sort -u | while read -r lib; do
-    [ -f "$lib" ] || continue
-    base=$(basename "$lib")
-    case "$base" in
-      libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|libresolv.so*|libgcc_s.so*|libstdc++.so*|ld-linux*) continue ;;
-    esac
-    [ -e "/tmp/pg_root/usr/lib/postgresql/17/lib/$base" ] && continue
-    [ -e "/tmp/pg_root/lib/$base" ] && continue
-    cp -L "$lib" "/tmp/pg_root/lib/$base" 2>/dev/null || true
-  done
-}
+${copyLddDepsShellSnippet("/tmp/pg_root/lib", ["/tmp/pg_root/usr/lib/postgresql/17/lib"])}
 
 # Pass 1: all PostgreSQL binaries and extension .so files
 copy_ldd_deps /tmp/pg_root/usr/lib/postgresql/17/bin/* /tmp/pg_root/usr/lib/postgresql/17/lib/*.so*

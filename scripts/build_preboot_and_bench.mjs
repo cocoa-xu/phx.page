@@ -25,152 +25,41 @@
 //   - LiveDebugger TracingManager dbg_pid verified alive via Tidewave MCP BEFORE snapshot
 //   - Full BEAM GC across all processes + vm.snapshot({ dropCaches: true }) right at freeze time
 // ============================================================================
-import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import zlib from "node:zlib";
 import { execFileSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import {
+  importUnkernelNode,
+  sha256File,
+  createSparseFile,
+  waitForHttp,
+  tidewaveRpc,
+  extractMcpText,
+} from "./lib/vm_helpers.mjs";
+import {
+  GiB,
+  DATA_GIB,
+  PRESETS,
+  SMP_CMDLINE,
+  resolveDebianIdentity,
+  verifyPrebootDiskMap,
+  basePrebootShellCommands,
+  waitForLiveDebuggerTracerReady,
+  runFullBeamGc,
+  saveAndCompressKwsnap3,
+  writeJsonAtomic,
+  assertManifestByteBudget,
+} from "./lib/preboot_common.mjs";
 
 const POC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DISTRO_DIR = process.env.DISTRO_DIR || path.join(POC_DIR, "distros");
 const DIST_DIR = path.join(POC_DIR, "dist");
-const UNKERNEL_NODE =
-  process.env.UNKERNEL_NODE || path.join(process.env.UNKERNEL_DIR || path.resolve(POC_DIR, "../unkernel"), "dist/node.mjs");
-const GiB = 1024 * 1024 * 1024;
-const DATA_GIB = 8;
 
-const { createKernel, encodeSnapshot, parseSnapshotHeader, DistroDisk, FileDisk } = await import(
-  pathToFileURL(UNKERNEL_NODE).href
-);
-
-function sha256File(filePath) {
-  const h = crypto.createHash("sha256");
-  const fd = fs.openSync(filePath, "r");
-  try {
-    const buf = Buffer.allocUnsafe(4 * 1024 * 1024);
-    let n;
-    while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
-      h.update(buf.subarray(0, n));
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return h.digest("hex");
-}
-
-function createSparseFile(filePath, bytes) {
-  const fd = fs.openSync(filePath, "w");
-  try {
-    fs.ftruncateSync(fd, bytes);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-async function waitForHttp(vm, url, timeoutMs = 120000) {
-  const t0 = performance.now();
-  while (performance.now() - t0 < timeoutMs) {
-    try {
-      const r = await vm.fetch(url);
-      if (r.status >= 200 && r.status < 500) {
-        return { ms: Math.round(performance.now() - t0), status: r.status, text: await r.text() };
-      }
-    } catch {}
-    await new Promise((r) => setTimeout(r, 150));
-  }
-  const log = await vm.exec("tail", ["-n", "60", "/tmp/phoenix.log"], { user: "root" }).catch(() => ({ stdout: "" }));
-  throw new Error(`Timeout waiting for ${url}:\n${log.stdout || ""}`);
-}
-
-async function tidewaveRpc(vm, id, method, params, sessionId = null) {
-  const headers = {
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-  if (sessionId) headers["mcp-session-id"] = sessionId;
-  const resp = await vm.fetch("http://127.0.0.1:4000/tidewave/mcp", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-  });
-  const text = await resp.text();
-  let json = null;
-  try {
-    json = JSON.parse(text);
-  } catch {}
-  return {
-    status: resp.status,
-    sessionId: resp.headers?.get?.("mcp-session-id") || sessionId,
-    text,
-    json,
-  };
-}
-
-function extractMcpText(res) {
-  const parts = res?.json?.result?.content;
-  if (Array.isArray(parts)) {
-    return parts.map((p) => p?.text || "").join("\n");
-  }
-  return res?.text || "";
-}
-
-async function waitForLiveDebuggerTracerReady(vm, { callTimeoutMs = 60000, overallTimeoutMs = 90000 } = {}) {
-  const t0 = performance.now();
-  const init = await tidewaveRpc(vm, 100, "initialize", {
-    protocolVersion: "2025-03-26",
-    capabilities: {},
-    clientInfo: { name: "preboot-gate", version: "0.2" },
-  });
-  if (init.status !== 200) {
-    throw new Error(`Tidewave MCP initialize failed: HTTP ${init.status} ${init.text}`);
-  }
-
-  let seq = 101;
-  let lastText = "";
-  const code = `
-    case GenServer.whereis(LiveDebugger.Services.CallbackTracer.GenServers.TracingManager) do
-      nil ->
-        "TRACER_NOT_STARTED"
-      _ ->
-        state = GenServer.call(LiveDebugger.Services.CallbackTracer.GenServers.TracingManager, :get_state, ${callTimeoutMs})
-        dbg_pid = is_map(state) and Map.get(state, :dbg_pid)
-        alive = is_pid(dbg_pid) and Process.alive?(dbg_pid)
-        update_checks = Application.get_env(:live_debugger, :update_checks?)
-        api_module = Application.get_env(:live_debugger, :api_module)
-        loaded_mods = length(:code.all_loaded())
-        editor = LiveDebugger.App.Debugger.Utils.Editor.detect_editor()
-        env_editor = System.get_env("ELIXIR_EDITOR")
-        "TRACER_ALIVE=#{alive} DBG_PID=#{inspect(dbg_pid)} UPDATE_CHECKS=#{inspect(update_checks)} API_MODULE=#{inspect(api_module)} LOADED_MODS=#{loaded_mods} EDITOR=#{editor} ENV_EDITOR=#{env_editor}"
-    end
-  `;
-
-  while (performance.now() - t0 < overallTimeoutMs) {
-    try {
-      const ev = await tidewaveRpc(
-        vm,
-        seq++,
-        "tools/call",
-        { name: "project_eval", arguments: { code } },
-        init.sessionId
-      );
-      lastText = extractMcpText(ev);
-      if (lastText.includes("TRACER_ALIVE=true")) {
-        return {
-          ms: Math.round(performance.now() - t0),
-          summary: lastText.trim(),
-          sessionId: init.sessionId,
-        };
-      }
-    } catch (err) {
-      lastText = String(err?.message || err);
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  throw new Error(`LiveDebugger TracingManager dbg_pid not alive within ${overallTimeoutMs}ms! Last result: ${lastText}`);
-}
+const { createKernel, encodeSnapshot, parseSnapshotHeader, DistroDisk, FileDisk } =
+  await importUnkernelNode(POC_DIR);
 
 const debPath = path.join(DISTRO_DIR, "debian.erofs");
 const rtPath = path.join(DISTRO_DIR, "livemd-runtime.erofs");
@@ -195,27 +84,8 @@ const phxSha = sha256File(phxPath);
 const cdpSha = sha256File(cdpPath);
 const pgSha = sha256File(pgPath);
 
-let debIdentityDisk = null;
-const debIdentityFile = new FileDisk(debPath, { readOnly: true });
-let debianIdentity;
-try {
-  debIdentityDisk = await DistroDisk.open(debIdentityFile, { sha256: debSha });
-  debianIdentity = debIdentityDisk.info.identity;
-} finally {
-  if (debIdentityDisk) debIdentityDisk.close();
-  else debIdentityFile.close();
-}
-if (!debianIdentity || !debianIdentity.startsWith("distro erofs ") || !debianIdentity.includes(`size=${debBytes}`)) {
-  throw new Error(`Unexpected debian DistroDisk identity: ${debianIdentity}`);
-}
-console.log(`[preboot] Canonical debian DistroDisk identity: ${debianIdentity}`);
-
-const PRESETS = [
-  { key: "1c-1g", cpus: 1, memoryMiB: 1024, shm: false, label: "1 vCPU, 1 GiB (Embed / No-SAB)" },
-  { key: "4c-1g", cpus: 4, memoryMiB: 1024, shm: true, label: "4 vCPU, 1 GiB (Default)" },
-  { key: "8c-2g", cpus: 8, memoryMiB: 2048, shm: true, label: "8 vCPU, 2 GiB (Power)" },
-];
-const SMP_CMDLINE = "console=hvc0 rdinit=/init kw_fork_local=0 kw.smp=boot";
+const debianIdentity = await resolveDebianIdentity(debPath, debSha, { DistroDisk, FileDisk });
+console.log(`[preboot] Canonical debian DistroDisk identity ${debianIdentity}`);
 
 const results = {};
 const manifestPresets = {};
@@ -249,107 +119,21 @@ try {
       ...(preset.cpus > 1 ? { cmdline: SMP_CMDLINE } : {}),
     });
 
-    // Dynamically inspect /dev/wd* to verify exact /dev/wdd, /dev/wde (CDP), /dev/wdf (Postgres) mapping
-    const diskProbe = await vm.exec(
-      "sh",
-      ["-c", 'for d in /dev/wd*; do echo "$d $(blockdev --getsize64 "$d" 2>/dev/null || echo 0)"; done'],
-      { user: "root" }
-    );
-    const diskMap = new Map();
-    for (const line of (diskProbe.stdout || "").trim().split("\n").filter(Boolean)) {
-      const [dev, sz] = line.trim().split(/\s+/);
-      diskMap.set(dev, Number(sz));
-    }
-    if (diskMap.get("/dev/wdd") !== DATA_GIB * GiB) {
-      throw new Error(`Expected /dev/wdd to be ${DATA_GIB * GiB} bytes, got ${diskMap.get("/dev/wdd")} (${diskProbe.stdout})`);
-    }
-    const cdpDeviceEntry = [...diskMap.entries()].find(([, sz]) => sz === cdpBytes);
-    if (!cdpDeviceEntry) {
-      throw new Error(`Could not locate cdp-headless.erofs (${cdpBytes} bytes) in /dev/wd*: ${diskProbe.stdout}`);
-    }
-    const cdpDevice = cdpDeviceEntry[0];
+    const { diskMap, cdpDevice, pgDevice } = await verifyPrebootDiskMap(vm, { cdpBytes, pgBytes });
     if (verifiedCdpDevice && verifiedCdpDevice !== cdpDevice) {
-      throw new Error(`Inconsistent CDP device across presets: ${verifiedCdpDevice} vs ${cdpDevice}`);
+      throw new Error(`Inconsistent CDP device across presets ${verifiedCdpDevice} vs ${cdpDevice}`);
     }
     verifiedCdpDevice = cdpDevice;
-    if (cdpDevice !== "/dev/wde") {
-      throw new Error(`Expected cdp-headless.erofs at /dev/wde (matching public/cdp_client.js), got ${cdpDevice}`);
-    }
-    const pgDeviceEntry = [...diskMap.entries()].find(([, sz]) => sz === pgBytes);
-    if (!pgDeviceEntry) {
-      throw new Error(`Could not locate postgres.erofs (${pgBytes} bytes) in /dev/wd*: ${diskProbe.stdout}`);
-    }
-    const pgDevice = pgDeviceEntry[0];
     if (verifiedPgDevice && verifiedPgDevice !== pgDevice) {
-      throw new Error(`Inconsistent Postgres device across presets: ${verifiedPgDevice} vs ${pgDevice}`);
+      throw new Error(`Inconsistent Postgres device across presets ${verifiedPgDevice} vs ${pgDevice}`);
     }
     verifiedPgDevice = pgDevice;
-    if (pgDevice !== "/dev/wdf") {
-      throw new Error(`Expected postgres.erofs at /dev/wdf (matching public/workspace_db.js), got ${pgDevice}`);
-    }
     console.log(
-      `[${preset.key}] Verified block devices: ${JSON.stringify(Object.fromEntries(diskMap))} (cdpHeadless=${cdpDevice}, postgres=${pgDevice})`
+      `[${preset.key}] Verified block devices ${JSON.stringify(Object.fromEntries(diskMap))} (cdpHeadless=${cdpDevice}, postgres=${pgDevice})`
     );
 
     const bootScript = [
-      "set -e",
-      "mkdir -p /opt/livemd /opt/phx /tmp/ovl/upper /tmp/ovl/work /workspace/app /mnt/local /data /opt/cdp /opt/postgres /opt/expert_cache /etc/profile.d /etc/apt/apt.conf.d",
-      "mount -t erofs -o ro /dev/wdb /opt/livemd",
-      "mount -t erofs -o ro /dev/wdc /opt/phx",
-      "mount -t overlay overlay -o lowerdir=/opt/phx/app,upperdir=/tmp/ovl/upper,workdir=/tmp/ovl/work /workspace/app",
-
-      // Symlinks so Expert finds Hex/Mix archives offline even when Expert.Port scrubs MIX_HOME
-      "ln -sfn /opt/phx/mix_home /root/.mix",
-      "ln -sfn /opt/phx/hex_home /root/.hex",
-
-      // Leave /opt/cdp, /opt/postgres, /workspace/app/.expert & /opt/expert_cache UNMOUNTED at snapshot time!
-
-      // Add llm.phx.local host entry & start BOTH isolated single-threaded C vsock relays:
-      //   - :4099 <-> AF_VSOCK(2, 4099) for BYOK LLM APIs
-      //   - :4098 <-> AF_VSOCK(2, 4098) for read-only Hex + Debian APT mirror
-      'grep -qE "(^|[[:space:]])llm\\.phx\\.local([[:space:]]|$)" /etc/hosts || printf "\\n127.0.0.1 llm.phx.local\\n" >> /etc/hosts',
-      "setsid /opt/phx/bin/llm-vsock-relay 4099 4099 </dev/null >/tmp/llm_vsock_relay.log 2>&1 &",
-      "setsid /opt/phx/bin/llm-vsock-relay 4098 4098 </dev/null >/tmp/pkg_vsock_relay.log 2>&1 &",
-
-      // Wait up to 5s for BOTH relays to bind 127.0.0.1:4099 (0100007F:1003) and 127.0.0.1:4098 (0100007F:1002)
-      "RELAY_OK=0",
-      "for i in $(seq 1 50); do",
-      '  if grep -qi "0100007F:1003 " /proc/net/tcp 2>/dev/null && grep -qi "0100007F:1002 " /proc/net/tcp 2>/dev/null; then RELAY_OK=1; break; fi',
-      "  sleep 0.1",
-      "done",
-      'if [ "$RELAY_OK" != "1" ]; then cat /tmp/llm_vsock_relay.log /tmp/pkg_vsock_relay.log 2>/dev/null || true; echo "llm-vsock-relay failed to bind 127.0.0.1:4099 and :4098" >&2; exit 1; fi',
-
-      // Configure Debian APT to use our isolated read-only port 4098 mirror
-      "rm -f /etc/apt/sources.list.d/debian.sources",
-      "cat > /etc/apt/sources.list <<'APT_SOURCES'",
-      "deb http://127.0.0.1:4098/debian trixie main contrib non-free-firmware",
-      "deb http://127.0.0.1:4098/debian-security trixie-security main contrib non-free-firmware",
-      "APT_SOURCES",
-      "cat > /etc/apt/apt.conf.d/99phx-page <<'APT_CONF'",
-      'Acquire::Retries "2";',
-      'Acquire::http::Pipeline-Depth "0";',
-      "APT_CONF",
-
-      // Export runtime environment for login shells & terminal sessions
-      "cat > /etc/profile.d/phx_page.sh <<'PROFILE_SH'",
-      'export PATH="/opt/postgres/bin:/opt/phx/bin:/opt/livemd/elixir/bin:/opt/livemd/erlang/bin:$PATH"',
-      'export LD_LIBRARY_PATH="/opt/phx/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"',
-      'export MIX_ENV="dev"',
-      'export ELIXIR_EDITOR="true"',
-      'export HEX_MIRROR="http://127.0.0.1:4098/hex"',
-      'export HEX_HOME="/data/hex"',
-      'export MIX_HOME="/data/mix"',
-      'export ELIXIR_ERL_OPTIONS="+fnu"',
-      "PROFILE_SH",
-      "chmod 644 /etc/profile.d/phx_page.sh",
-
-      // Enable 512 MiB zram swap if available so 1 GiB presets have extra safety margin
-      'if [ -w /sys/block/zram0/disksize ] && [ "$(cat /sys/block/zram0/disksize 2>/dev/null)" = "0" ]; then',
-      '  echo zstd > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true',
-      '  echo 536870912 > /sys/block/zram0/disksize 2>/dev/null && mkswap /dev/zram0 >/dev/null 2>&1 && swapon /dev/zram0 2>/dev/null || true',
-      "fi",
-
-      // Start Phoenix via /opt/phx/bin/phx-server-loop supervisor
+      ...basePrebootShellCommands({ mountPostgres: false }),
       "setsid /opt/phx/bin/phx-server-loop </dev/null >/tmp/phoenix.log 2>&1 &",
     ].join("\n");
 
@@ -358,8 +142,8 @@ try {
       throw new Error(`Setup failed: ${setup.stderr || setup.stdout}`);
     }
 
-    const p4000 = await waitForHttp(vm, "http://127.0.0.1:4000/", 120000);
-    const p4007 = await waitForHttp(vm, "http://127.0.0.1:4007/", 60000);
+    const p4000 = await waitForHttp(vm, "http://127.0.0.1:4000/", 120000, { tailLogOnTimeout: true });
+    const p4007 = await waitForHttp(vm, "http://127.0.0.1:4007/", 60000, { tailLogOnTimeout: true });
     const coldMs = Math.round(performance.now() - tCold0);
     console.log(`[${preset.key}] Cold boot HTTP ready: total=${coldMs}ms (:4000=${p4000.status}, :4007=${p4007.status})`);
 
@@ -412,62 +196,31 @@ try {
       throw new Error(`[${preset.key}] Pre-snapshot invariant check failed: ${preSnapCheck.stderr || preSnapCheck.stdout}`);
     }
 
-    // Trigger full BEAM GC across all processes right before freezing; do NOT run free/ps after GC!
-    const gcRes = await tidewaveRpc(
-      vm,
-      900,
-      "tools/call",
-      {
-        name: "project_eval",
-        arguments: { code: "Enum.each(Process.list(), &:erlang.garbage_collect/1); :ok" },
-      },
-      tracerGate.sessionId
-    );
-    if (gcRes.status !== 200) {
-      throw new Error(`[${preset.key}] Pre-snapshot BEAM GC failed: HTTP ${gcRes.status} ${gcRes.text}`);
-    }
+    await runFullBeamGc(vm, tracerGate.sessionId, preset.key);
 
     console.log(`[${preset.key}] Taking snapshot with { dropCaches: true } (encoding as KWSNAP3 raw)...`);
-    const tSnap = performance.now();
-    const snap = await vm.snapshot({ dropCaches: true });
-    // Mark wdd (index 3: distro=0, wdb=1, wdc=2, wdd=3, wde=4, wdf=5) adoptable so browser OPFS attaches cleanly!
-    if (!snap.disks || snap.disks.length !== 6) {
-      throw new Error(`[${preset.key}] Expected 6 disks in snapshot header, got ${snap.disks?.length}`);
-    }
-    snap.disks[3].adopt = true;
-    const rawSnap = encodeSnapshot(snap, { format: "kwsnap3", compression: "none" });
-    const snapHdr = parseSnapshotHeader(rawSnap);
-    if (snapHdr.version !== 3 || snapHdr.pageSize !== 4096 || snapHdr.compression !== "none") {
-      throw new Error(
-        `[${preset.key}] Unexpected KWSNAP3 header: version=${snapHdr.version}, pageSize=${snapHdr.pageSize}, compression=${snapHdr.compression}`
-      );
-    }
-    const rawPath = path.join(tmpDir, `phx-preboot-${preset.key}.kwsnap`);
-    const zstPath = path.join(DIST_DIR, `phx-preboot-${preset.key}.kwsnap.zst`);
-    const brPath = path.join(DIST_DIR, `phx-preboot-${preset.key}.kwsnap.br`);
-    fs.writeFileSync(rawPath, rawSnap);
-    vm.stop();
-
-    execFileSync("zstd", ["-19", "-T0", "--force", rawPath, "-o", zstPath], { stdio: "inherit" });
-    const brBuf = zlib.brotliCompressSync(rawSnap, {
-      params: {
-        [zlib.constants.BROTLI_PARAM_QUALITY]: 6,
-        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: rawSnap.byteLength,
-      },
+    const {
+      snapHdr,
+      zstPath,
+      saveMs,
+      rawBytes,
+      rawMB,
+      zstBytes,
+      zstMB,
+      brBytes,
+      brMB,
+      rawSha256,
+      zstSha256,
+      brSha256,
+    } = await saveAndCompressKwsnap3(vm, {
+      tmpDir,
+      distDir: DIST_DIR,
+      baseName: `phx-preboot-${preset.key}`,
+      encodeSnapshot,
+      parseSnapshotHeader,
     });
-    fs.writeFileSync(brPath, brBuf);
-
-    const rawBytes = rawSnap.byteLength;
-    const rawMB = +(rawBytes / 1048576).toFixed(2);
-    const zstBytes = fs.statSync(zstPath).size;
-    const zstMB = +(zstBytes / 1048576).toFixed(2);
-    const brBytes = brBuf.byteLength;
-    const brMB = +(brBytes / 1048576).toFixed(2);
-    const rawSha256 = sha256File(rawPath);
-    const zstSha256 = sha256File(zstPath);
-    const brSha256 = sha256File(brPath);
     console.log(
-      `[${preset.key}] KWSNAP3 saved in ${Math.round(performance.now() - tSnap)} ms (pages=${snapHdr.units}): raw=${rawMB} MB -> zstd-19=${zstMB} MB, brotli-6=${brMB} MB`
+      `[${preset.key}] KWSNAP3 saved in ${saveMs} ms (pages=${snapHdr.units}) raw=${rawMB} MB -> zstd-19=${zstMB} MB, brotli-6=${brMB} MB`
     );
 
     // ---- VERIFY & BENCHMARK DIRECT STREAMING RESTORE + TRACER + HOT-RELOAD + TIDEWAVE + LIVEDEBUGGER ----
@@ -677,9 +430,8 @@ try {
     presets: manifestPresets,
   };
 
-  const manifestJson = JSON.stringify(manifest) + "\n";
-  const manifestBytes = Buffer.byteLength(manifestJson, "utf8");
-  fs.writeFileSync(path.join(DIST_DIR, "manifest.json"), manifestJson);
+  const manifestBytes = writeJsonAtomic(path.join(DIST_DIR, "manifest.json"), manifest);
+  assertManifestByteBudget(manifest, manifestBytes);
 
   const benchReport = {
     version: manifest.version,
@@ -688,12 +440,9 @@ try {
     presets: fullPresets,
     benchmark: results,
   };
-  fs.writeFileSync(path.join(DIST_DIR, "bench-last.json"), JSON.stringify(benchReport, null, 2) + "\n");
+  writeJsonAtomic(path.join(DIST_DIR, "bench-last.json"), benchReport, { pretty: true });
 
   console.log(`\n[preboot] Wrote dist/manifest.json (${manifestBytes} bytes) & dist/bench-last.json`);
-  if (manifestBytes >= 1843) {
-    throw new Error(`dist/manifest.json is ${manifestBytes} bytes (expected < 1843 bytes / 1.8 KiB)`);
-  }
   console.log("\n================ FINAL BENCHMARK SUMMARY ================");
   console.log(JSON.stringify(results, null, 2));
 } finally {

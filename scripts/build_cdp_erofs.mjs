@@ -5,16 +5,15 @@
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
+import { importUnkernelNode, copyLddDepsShellSnippet } from "./lib/vm_helpers.mjs";
 
 const POC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DISTRO_DIR = process.env.DISTRO_DIR || path.join(POC_DIR, "distros");
 const DIST_DIR = path.join(POC_DIR, "dist");
-const UNKERNEL_NODE =
-  process.env.UNKERNEL_NODE || path.join(process.env.UNKERNEL_DIR || path.resolve(POC_DIR, "../unkernel"), "dist/node.mjs");
 
 fs.mkdirSync(DIST_DIR, { recursive: true });
-const { createKernel, nodeFs } = await import(pathToFileURL(UNKERNEL_NODE).href);
+const { createKernel, nodeFs } = await importUnkernelNode(POC_DIR);
 
 const t0 = performance.now();
 console.log("[cdp-erofs] Booting builder VM (8 vCPU, 2048 MiB)...");
@@ -90,23 +89,7 @@ dpkg -L libnss3 2>/dev/null | grep -E '[.](so([.][0-9]+)*|chk)$' | while read -r
   cp -L "$nss_file" "/tmp/cdp_root/lib/$(basename "$nss_file")" 2>/dev/null || true
 done
 
-copy_ldd_deps() {
-  for bin in "$@"; do
-    [ -f "$bin" ] || continue
-    ldd "$bin" 2>/dev/null | grep '=> /' | awk '{print $3}'
-  done | sort -u | while read -r lib; do
-    [ -f "$lib" ] || continue
-    base=$(basename "$lib")
-    # Skip core glibc / libstdc++ / ld-linux already guaranteed in debian.erofs
-    case "$base" in
-      libc.so*|libm.so*|libdl.so*|librt.so*|libpthread.so*|libresolv.so*|libgcc_s.so*|libstdc++.so*|ld-linux*) continue ;;
-    esac
-    [ -e "/tmp/cdp_root/chromium/$base" ] && continue
-    [ -e "/tmp/cdp_root/lib/nss/$base" ] && continue
-    [ -e "/tmp/cdp_root/lib/$base" ] && continue
-    cp -L "$lib" "/tmp/cdp_root/lib/$base" 2>/dev/null || true
-  done
-}
+${copyLddDepsShellSnippet("/tmp/cdp_root/lib", ["/tmp/cdp_root/chromium", "/tmp/cdp_root/lib/nss"])}
 
 # Pass 1: chromium-headless-shell binary, bundled chromium .so files, and NSS modules
 copy_ldd_deps /tmp/cdp_root/chromium/chromium-headless-shell /tmp/cdp_root/chromium/*.so* /tmp/cdp_root/lib/*.so* /tmp/cdp_root/lib/nss/*.so*
