@@ -1,0 +1,527 @@
+// ============================================================================
+// phx.page Cluster Manager Runtime Adapters (P2pHost, Mesh, Code Sync & Env)
+// ============================================================================
+// Owns wiring for P2pHost, ClusterMesh, and CodeSyncEngine, delegating live
+// peer lists directly to P2pHost, live slot env state directly to ClusterMesh,
+// and durable rebase/tag-sync state directly to the cluster vault store.
+
+import { CLUSTER_ID_RE, isValidTag, base64UrlToBytes, bytesToBase64Url } from "./core/jcs_and_ids.js";
+import { createSlotEnvEpochAuth, getEffectiveNodeVariant, verifyTagRebaseCmd } from "./crypto_identity.js";
+import { signTagRebaseCmd } from "./crypto_sign.js";
+import { CODE_SYNC_ROLES } from "./code_sync_constants.js";
+import { resolveRecordRootPubHash } from "./policy_controller.js";
+
+function cloneSlotEntry(s) {
+  return {
+    pgProviderNodeId: typeof s?.pgProviderNodeId === "string" ? s.pgProviderNodeId : "",
+    env: s?.env && typeof s.env === "object" ? { ...s.env } : {},
+    stagedEpoch: Number.isSafeInteger(s?.stagedEpoch) && s.stagedEpoch >= 0 ? s.stagedEpoch : 0,
+    applyEpoch: Number.isSafeInteger(s?.applyEpoch) && s.applyEpoch >= 0 ? s.applyEpoch : 0,
+  };
+}
+
+function buildOfflineSlotEnvBase(savedConfig) {
+  const base = savedConfig || { epoch: 0, slots: {} };
+  return {
+    epoch: Number.isSafeInteger(base.epoch) && base.epoch >= 0 ? base.epoch : 0,
+    slots: {
+      blue: cloneSlotEntry(base.slots?.blue),
+      green: cloneSlotEntry(base.slots?.green),
+      canary: cloneSlotEntry(base.slots?.canary),
+    },
+  };
+}
+
+function snapshotMeshLocalApplied(meshStatus, fallback = null) {
+  if (!meshStatus || typeof meshStatus !== "object") return fallback;
+  return {
+    slot: meshStatus.localSlot || "blue",
+    epoch: Number.isSafeInteger(meshStatus.appliedEnvEpoch) ? meshStatus.appliedEnvEpoch : 0,
+    pgProviderNodeId:
+      typeof meshStatus.appliedPgProviderNodeId === "string" ? meshStatus.appliedPgProviderNodeId : "",
+    env: meshStatus.appliedEnv && typeof meshStatus.appliedEnv === "object" ? { ...meshStatus.appliedEnv } : {},
+  };
+}
+
+export function createManagerAdapters(ctx) {
+  const {
+    vault, createP2pHost = null, createClusterMesh = null, createCodeSyncEngine = null,
+    PcCtor, deferBeamBootstrap = false, getApprovalMode, getActiveClusterId, getConnectionState,
+    getCachedClusters, getActiveRecordCached, refreshClustersCache, sendClusterWs,
+    onLastViewerLeft, onClusterPgChange = null, onSlotEnvChange = null, emitState, log,
+  } = ctx;
+
+  let currentVm = null;
+  let p2pHost = null;
+  let fallbackHostSnapshot = { viewerCount: 0, activePeers: [], pendingPeers: [] };
+  let clusterMesh = null;
+  let clusterMeshScopeKey = "";
+  let codeSyncVmAdapter = null;
+  let codeSyncEngine = null;
+  let codeSyncScopeKey = "";
+  let pendingCodeSyncSnapshot = null;
+  let desiredLocalPgProvider = null; // null | { active: true, dbName }
+  // Only holds offline-staged or post-stop (epoch > 0) controller slot env snapshots;
+  // while clusterMesh is active, clusterMesh itself is the sole owner of live slot env state.
+  const offlineSlotEnvByCluster = new Map();
+
+  function readP2pHostSnapshot() {
+    const src = p2pHost && typeof p2pHost.getState === "function" ? p2pHost.getState() : fallbackHostSnapshot;
+    return {
+      viewerCount: Number(src?.viewerCount) || 0,
+      activePeers: Array.isArray(src?.activePeers) ? src.activePeers.map((p) => ({ ...p })) : [],
+      pendingPeers: Array.isArray(src?.pendingPeers) ? src.pendingPeers.map((p) => ({ ...p })) : [],
+    };
+  }
+
+  function clearFallbackHostSnapshot() {
+    fallbackHostSnapshot = { viewerCount: 0, activePeers: [], pendingPeers: [] };
+  }
+
+  function ensureP2pHostInstance() {
+    if (p2pHost || typeof createP2pHost !== "function") return p2pHost;
+    p2pHost = createP2pHost({
+      vm: currentVm,
+      getVm: () => currentVm,
+      approvalMode: getApprovalMode(),
+      onStateChange: (st) => {
+        fallbackHostSnapshot = {
+          viewerCount: Number(st?.viewerCount) || 0,
+          activePeers: Array.isArray(st?.activePeers) ? st.activePeers.map((p) => ({ ...p })) : [],
+          pendingPeers: Array.isArray(st?.pendingPeers) ? st.pendingPeers.map((p) => ({ ...p })) : [],
+        };
+        onLastViewerLeft?.();
+        emitState();
+      },
+      onLog: (line) => log(line),
+    });
+    return p2pHost;
+  }
+
+  function destroyCodeSyncEngine() {
+    if (!codeSyncEngine) return;
+    try { codeSyncEngine.destroy(); } catch {}
+    codeSyncEngine = null;
+    codeSyncScopeKey = "";
+  }
+
+  function ensureCodeSyncEngine(rec, meshInst) {
+    if (!rec || !meshInst || typeof createCodeSyncEngine !== "function") return null;
+    const cid = rec.clusterId || "";
+    const nid = rec.nodeIdentity?.nodeId || "";
+    const role = rec.nodeCert?.payload?.role || (rec.isController ? "control" : "web");
+    if (!cid || !nid || !CODE_SYNC_ROLES.has(role)) {
+      destroyCodeSyncEngine();
+      return null;
+    }
+    const isCtrl = Boolean(role === "control" && rec.isController && rec.rootKeypair?.rootSecretKeyB64);
+    const scopeKey = `${cid}|${nid}|${role}|${isCtrl ? "ctrl" : "member"}`;
+    if (codeSyncEngine && codeSyncScopeKey === scopeKey) return codeSyncEngine;
+    destroyCodeSyncEngine();
+
+    const selfVariant = rec.nodeCert?.payload?.variant || "blue";
+    const localTag = getEffectiveNodeVariant({ nodeId: nid, variant: selfVariant }, rec.routingPolicy || null);
+    const initialRebaseEpoch =
+      Number.isSafeInteger(rec.controllerRebaseEpoch) && rec.controllerRebaseEpoch >= 0
+        ? rec.controllerRebaseEpoch : 0;
+    const initialTagCodeState =
+      rec.persistedTagCodeState && typeof rec.persistedTagCodeState === "object"
+        ? { ...rec.persistedTagCodeState } : {};
+    const initialVerifiedRebaseCmds = {};
+    if (rec.verifiedRebaseCmds && typeof rec.verifiedRebaseCmds === "object") {
+      for (const [t, item] of Object.entries(rec.verifiedRebaseCmds)) {
+        if (!item || !item.payload || typeof item.sigB64 !== "string") continue;
+        try { initialVerifiedRebaseCmds[t] = { payload: item.payload, sigBytes: base64UrlToBytes(item.sigB64) }; } catch {}
+      }
+    }
+
+    const signRebaseFn =
+      isCtrl && rec.rootKeypair?.rootSecretKeyB64 && rec.rootKeypair?.rootPubKeyB64
+        ? (fields) =>
+            signTagRebaseCmd(
+              base64UrlToBytes(rec.rootKeypair.rootSecretKeyB64),
+              base64UrlToBytes(rec.rootKeypair.rootPubKeyB64),
+              fields
+            )
+        : null;
+
+    const engine = createCodeSyncEngine({
+      clusterId: cid,
+      selfNodeId: nid,
+      selfRole: role,
+      selfVariant,
+      isController: isCtrl,
+      localTag: isValidTag(localTag) ? localTag : "blue",
+      routingPolicy: rec.routingPolicy || null,
+      expectedRootPubHash: resolveRecordRootPubHash(rec),
+      initialRebaseEpoch,
+      initialTagCodeState,
+      initialVerifiedRebaseCmds,
+      vm: codeSyncVmAdapter,
+      transport: {
+        sendFrame: (peerId, msgType, streamId, payload, opts) =>
+          meshInst.sendTagCodeFrame?.(peerId, msgType, streamId, payload, opts) ?? Promise.resolve(false),
+        broadcastFrame: (msgType, payload, opts) =>
+          meshInst.broadcastTagCodeFrame?.(msgType, payload, opts) ?? Promise.resolve([]),
+        getPeers: () => meshInst.getCodeSyncPeers?.() || [],
+      },
+      signRebaseCmd: signRebaseFn,
+      verifyRebaseCmd: (payload, sigBytes, opts) => verifyTagRebaseCmd(payload, sigBytes, opts),
+      onRebaseEpochAdvance: (nextEpoch) => {
+        void vault
+          .updateCluster(
+            cid,
+            (cur) => ({ ...cur, controllerRebaseEpoch: Math.max(cur.controllerRebaseEpoch || 0, nextEpoch) }),
+            { nodeId: nid, pinTab: false }
+          )
+          .then(() => refreshClustersCache())
+          .catch(() => {});
+      },
+      onPersistTagCodeState: (persisted) => {
+        if (!persisted || typeof persisted !== "object") return;
+        const nextTagStates =
+          persisted.tagCodeState && typeof persisted.tagCodeState === "object" ? persisted.tagCodeState : {};
+        const nextEncodedCmds = {};
+        if (persisted.verifiedRebaseCmds && typeof persisted.verifiedRebaseCmds === "object") {
+          for (const [t, item] of Object.entries(persisted.verifiedRebaseCmds)) {
+            if (!item || !item.payload || !(item.sigBytes instanceof Uint8Array)) continue;
+            nextEncodedCmds[t] = { payload: item.payload, sigB64: bytesToBase64Url(item.sigBytes) };
+          }
+        }
+        void vault
+          .updateCluster(
+            cid,
+            (cur) => ({
+              ...cur,
+              persistedTagCodeState: { ...(cur.persistedTagCodeState || {}), ...nextTagStates },
+              verifiedRebaseCmds: { ...(cur.verifiedRebaseCmds || {}), ...nextEncodedCmds },
+            }),
+            { nodeId: nid, pinTab: false }
+          )
+          .then(() => refreshClustersCache())
+          .catch(() => {});
+      },
+      onStateChange: (snap) => {
+        pendingCodeSyncSnapshot = snap || null;
+        try { emitState(); } finally { pendingCodeSyncSnapshot = null; }
+      },
+      onLog: (line) => log(line),
+    });
+
+    meshInst.setTagCodeFrameHandler?.((ev) => { void engine.handleIncomingFrame(ev); });
+    meshInst.setCodeSyncPeerHandlers?.({
+      onPeerPqcReady: (peerInfo) => engine.handlePeerConnected(peerInfo),
+      onPeerDisconnected: (peerId) => engine.handlePeerDisconnected(peerId),
+    });
+    codeSyncEngine = engine;
+    codeSyncScopeKey = scopeKey;
+    return engine;
+  }
+
+  function snapshotActiveMeshSlotEnvBeforeStop() {
+    if (!clusterMesh || typeof clusterMesh.getStatus !== "function") return;
+    const st = clusterMesh.getStatus();
+    if (!st?.active || !st.clusterId || !(st.slotEnvConfig?.epoch > 0)) return;
+    const rec = getCachedClusters().find((c) => c.clusterId === st.clusterId);
+    if (rec?.isController) {
+      offlineSlotEnvByCluster.set(st.clusterId, {
+        config: st.slotEnvConfig,
+        localApplied: snapshotMeshLocalApplied(st, null),
+      });
+    }
+  }
+
+  function ensureClusterMeshInstance(rec = null) {
+    if (typeof createClusterMesh !== "function") return null;
+    const cid = rec?.clusterId || getActiveClusterId() || "";
+    const role = rec?.nodeCert?.payload?.role || (rec?.isController ? "control" : "web");
+    const hasRootSecret = Boolean(role === "control" && rec?.isController && rec?.rootKeypair?.rootSecretKeyB64);
+    const scopeKey = `${cid}|${role}|${hasRootSecret ? "ctrl" : "member"}`;
+    if (clusterMesh && clusterMeshScopeKey === scopeKey) {
+      if (rec) ensureCodeSyncEngine(rec, clusterMesh);
+      return clusterMesh;
+    }
+    if (clusterMesh) {
+      snapshotActiveMeshSlotEnvBeforeStop();
+      destroyCodeSyncEngine();
+      try { clusterMesh.stop(); } catch {}
+      clusterMesh = null;
+      clusterMeshScopeKey = "";
+    }
+    let epochAuth = null;
+    if (hasRootSecret && CLUSTER_ID_RE.test(cid)) {
+      try {
+        epochAuth = createSlotEnvEpochAuth({ clusterId: cid, rootSecretKeyB64: rec.rootKeypair.rootSecretKeyB64 });
+      } catch (err) {
+        log(`[cluster-mesh] Failed deriving slot env epoch MAC (${err?.message || err})`);
+      }
+    }
+    clusterMeshScopeKey = scopeKey;
+    clusterMesh = createClusterMesh({
+      getVm: () => currentVm,
+      RTCPeerConnectionImpl: PcCtor,
+      deferBeamBootstrap: Boolean(deferBeamBootstrap),
+      sendNodeSignal: (targetNodeId, payload) =>
+        sendClusterWs({ type: "signal", target: targetNodeId, payload }),
+      ...(epochAuth
+        ? { signSlotEnvEpoch: epochAuth.signSlotEnvEpoch, verifySlotEnvEpoch: epochAuth.verifySlotEnvEpoch }
+        : {}),
+      onMeshStateChange: () => emitState(),
+      onClusterPgChange: (pgInfo) => { try { onClusterPgChange?.(pgInfo); } catch {} },
+      onSlotEnvChange: (slotEnv) => { try { onSlotEnvChange?.(slotEnv); } catch {} },
+      onStatusLog: (line) => log(line),
+    });
+    if (rec) ensureCodeSyncEngine(rec, clusterMesh);
+    return clusterMesh;
+  }
+
+  function syncLocalSlotToMesh(rec, policy) {
+    if (!clusterMesh || !rec?.nodeCert?.payload) return;
+    const resolvedPolicy = policy || rec.routingPolicy || null;
+    const eff = getEffectiveNodeVariant(
+      { nodeId: rec.nodeIdentity?.nodeId, variant: rec.nodeCert.payload.variant || "blue" },
+      resolvedPolicy
+    );
+    clusterMesh.setLocalEffectiveSlot?.(eff);
+    codeSyncEngine?.handleRoutingPolicyUpdate?.(resolvedPolicy);
+  }
+
+  function bindLiveRuntimeOnReady({
+    record, clusterId, iceServers, liveNodes, readyCanServeWeb, shareUrl, approvalMode, sendSignal,
+  }) {
+    if (readyCanServeWeb && shareUrl) {
+      ensureP2pHostInstance()?.startClusterNodeMode({
+        clusterId, secret: record.viewerKey, iceServers, shareUrl, approvalMode, sendSignal,
+      });
+    }
+    const meshInst = ensureClusterMeshInstance(record);
+    if (!meshInst || !record?.nodeIdentity?.nodeSecretKeyB64 || !record?.nodeCert) return;
+    try {
+      const alreadyActive = Boolean(meshInst.isActiveFor?.(clusterId, record.nodeIdentity.nodeId));
+      if (!alreadyActive) {
+        meshInst.start({
+          clusterId,
+          nodeId: record.nodeIdentity.nodeId,
+          role: record.nodeCert?.payload?.role || "web",
+          nodeCert: record.nodeCert,
+          nodeSecretKeyB64: record.nodeIdentity.nodeSecretKeyB64,
+          rootPubHash: resolveRecordRootPubHash(record),
+          revocationList: record.revocationList || null,
+          iceServers,
+        });
+      } else {
+        meshInst.updateLocalCert?.(record.nodeCert);
+      }
+      if (desiredLocalPgProvider?.active) {
+        try { meshInst.setLocalPgProvider?.(desiredLocalPgProvider); } catch {}
+      }
+      // Apply ONLY already-verified cached policy synchronously; incoming msg.routingPolicy
+      // is ML-DSA-87 verified via applyIncomingPolicyIfNewer immediately afterwards.
+      syncLocalSlotToMesh(record, record.routingPolicy);
+      const savedSlotEntry = offlineSlotEnvByCluster.get(clusterId) || null;
+      if (!alreadyActive && savedSlotEntry?.config && record.isController) {
+        try {
+          if (typeof meshInst.restoreSlotEnvConfig === "function") {
+            meshInst.restoreSlotEnvConfig(savedSlotEntry.config, savedSlotEntry.localApplied);
+          } else {
+            meshInst.setSlotEnvConfig?.(savedSlotEntry.config);
+          }
+        } catch {}
+        offlineSlotEnvByCluster.delete(clusterId);
+      }
+      meshInst.syncTopology(liveNodes, iceServers);
+      const syncEngine = ensureCodeSyncEngine(record, meshInst);
+      if (syncEngine && !syncEngine.isStarted?.()) void syncEngine.start();
+    } catch (err) {
+      log(`[cluster-mesh] Failed to start mesh (${err?.message || err})`);
+    }
+  }
+
+  function mutateSlotEnv(slot, { actionLabel, meshMethod, mode, patchSlot }) {
+    const activeRec = getActiveRecordCached();
+    if (!activeRec || !activeRec.isController) {
+      throw new Error(`Only the control node can ${actionLabel} slot environment settings`);
+    }
+    const cid = activeRec.clusterId;
+    const cleanSlot = ["blue", "green", "canary"].includes(slot) ? slot : "green";
+    const meshActive = Boolean(
+      clusterMesh &&
+        getConnectionState() === "connected" &&
+        clusterMesh.isActiveFor?.(cid, activeRec.nodeIdentity?.nodeId)
+    );
+    if (meshActive && typeof clusterMesh[meshMethod] === "function") {
+      meshMethod === "stageSlotEnv"
+        ? clusterMesh.stageSlotEnv(cleanSlot, patchSlot.stageArgs)
+        : clusterMesh.applySlotEnv(cleanSlot);
+      offlineSlotEnvByCluster.delete(cid);
+      const updatedCfg = clusterMesh.getStatus?.()?.slotEnvConfig || null;
+      emitState();
+      return updatedCfg;
+    }
+
+    const prevSaved = offlineSlotEnvByCluster.get(cid) || null;
+    const meshSlotCfg = meshActive ? clusterMesh.getStatus?.()?.slotEnvConfig : null;
+    const nextConfig = buildOfflineSlotEnvBase(meshSlotCfg || prevSaved?.config);
+    nextConfig.epoch += 1;
+    nextConfig.slots[cleanSlot] = patchSlot.build(nextConfig.slots[cleanSlot], nextConfig.epoch);
+    if (meshActive) {
+      clusterMesh.setSlotEnvConfig?.({ ...nextConfig, mode });
+      offlineSlotEnvByCluster.delete(cid);
+      emitState();
+      return clusterMesh.getStatus?.()?.slotEnvConfig || nextConfig;
+    }
+    offlineSlotEnvByCluster.set(cid, { config: nextConfig, localApplied: prevSaved?.localApplied || null });
+    emitState();
+    return nextConfig;
+  }
+
+  function stageSlotEnv(slot, { pgProviderNodeId = "", env = {} } = {}) {
+    const cleanProv = typeof pgProviderNodeId === "string" ? pgProviderNodeId.trim() : "";
+    const cleanEnv = env && typeof env === "object" && !Array.isArray(env) ? { ...env } : {};
+    return mutateSlotEnv(slot, {
+      actionLabel: "stage",
+      meshMethod: "stageSlotEnv",
+      mode: "stage",
+      patchSlot: {
+        stageArgs: { pgProviderNodeId: cleanProv, env: cleanEnv },
+        build: (prevSlot, epoch) => ({
+          pgProviderNodeId: cleanProv,
+          env: cleanEnv,
+          stagedEpoch: epoch,
+          applyEpoch: prevSlot.applyEpoch || 0,
+        }),
+      },
+    });
+  }
+
+  function applySlotEnv(slot) {
+    return mutateSlotEnv(slot, {
+      actionLabel: "apply",
+      meshMethod: "applySlotEnv",
+      mode: "apply",
+      patchSlot: {
+        build: (prevSlot, epoch) => {
+          const appliedEp = Math.max(prevSlot.stagedEpoch || 0, epoch);
+          return { ...prevSlot, stagedEpoch: appliedEp, applyEpoch: appliedEp };
+        },
+      },
+    });
+  }
+
+  function stopRuntime() {
+    snapshotActiveMeshSlotEnvBeforeStop();
+    try { p2pHost?.stop(); } catch {}
+    try { clusterMesh?.stop(); } catch {}
+    destroyCodeSyncEngine();
+    clearFallbackHostSnapshot();
+  }
+
+  function setVm(nextVm) {
+    const changed = currentVm !== nextVm;
+    currentVm = nextVm;
+    p2pHost?.setVm?.(nextVm);
+    if (changed && nextVm && clusterMesh && getConnectionState() === "connected") {
+      void clusterMesh.rebootstrapGuestBeam?.();
+    }
+    if (changed && nextVm && codeSyncEngine) void codeSyncEngine.notifyVmReady?.();
+  }
+
+  function setLocalPgProvider(info) {
+    desiredLocalPgProvider = info && info.active ? { active: true, dbName: info.dbName } : null;
+    if (clusterMesh && getConnectionState() === "connected") {
+      try { return clusterMesh.setLocalPgProvider?.(desiredLocalPgProvider) ?? false; } catch (err) {
+        log(`[cluster-mesh] Failed updating local PG provider (${err?.message || err})`);
+      }
+    }
+    return false;
+  }
+
+  return {
+    readP2pHostSnapshot,
+    clearFallbackHostSnapshot,
+    getLocalViewerCount: () => readP2pHostSnapshot().viewerCount,
+    getActivePeers: () => readP2pHostSnapshot().activePeers,
+    getPendingPeers: () => readP2pHostSnapshot().pendingPeers,
+    startP2pHostClusterMode: (opts) => ensureP2pHostInstance()?.startClusterNodeMode(opts),
+    stopP2pHostWithBye: async (reason, opts) => {
+      if (!p2pHost) return;
+      try {
+        if (typeof p2pHost.stopWithBye === "function") await p2pHost.stopWithBye(reason, opts);
+        else p2pHost.stop();
+      } catch {}
+    },
+    stopP2pHostWithByeSync: (reason, opts) => {
+      if (!p2pHost) return;
+      try {
+        if (typeof p2pHost.stopWithByeSync === "function") p2pHost.stopWithByeSync(reason, opts);
+        else p2pHost.stop();
+      } catch {}
+    },
+    setP2pApprovalMode: (mode) => p2pHost?.setApprovalMode?.(mode),
+    admitPeer: (peerId) => p2pHost?.admitPeer?.(peerId) ?? false,
+    denyPeer: (peerId, reason = "declined") => p2pHost?.denyPeer?.(peerId, reason) ?? false,
+    admitAllPending: (expectedPeerIds = null) => p2pHost?.admitAllPending?.(expectedPeerIds) ?? 0,
+    kickPeer: async (peerId) => (await p2pHost?.kickPeer?.(peerId)) ?? false,
+    disconnectAllPeers: (reason) => p2pHost?.disconnectAllPeers?.(reason),
+    updateClusterSecret: (secret, opts) => p2pHost?.updateClusterSecret?.(secret, opts),
+    handleClusterPeerJoined: (peerId, opts) => p2pHost?.handleClusterPeerJoined?.(peerId, opts),
+    handleClusterPeerLeft: (peerId) => p2pHost?.handleClusterPeerLeft?.(peerId),
+    handleClusterSignal: (peerId, payload) => p2pHost?.handleClusterSignal?.(peerId, payload),
+    handleNodeSignal: (from, payload) => { void clusterMesh?.handleNodeSignal?.(from, payload); },
+    syncMeshTopology: (nodes, iceServers) => clusterMesh?.syncTopology?.(nodes, iceServers),
+    updateMeshLocalCert: (cert) => clusterMesh?.updateLocalCert?.(cert),
+    updateMeshRevocations: (revList) => clusterMesh?.updateRevocations?.(revList),
+    syncLocalSlotToMesh,
+    handleRoutingPolicyUpdate: (policy) => codeSyncEngine?.handleRoutingPolicyUpdate?.(policy),
+    bindLiveRuntimeOnReady,
+    stopRuntime,
+    setVm,
+    notifyGuestBeamRestarted: () => {
+      if (clusterMesh && getConnectionState() === "connected") void clusterMesh.rebootstrapGuestBeam?.();
+    },
+    notifyCodeSyncVmReady: () => { void codeSyncEngine?.notifyVmReady?.(); },
+    setLocalPgProvider,
+    setCodeSyncVmAdapter: (adapter) => {
+      codeSyncVmAdapter = adapter || null;
+      codeSyncEngine?.setVmAdapter?.(codeSyncVmAdapter);
+    },
+    syncTagFrom: async (targetTag, sourceTag) => {
+      if (!codeSyncEngine) throw new Error("Code sync engine is not active");
+      return await codeSyncEngine.syncTagFrom(targetTag, sourceTag);
+    },
+    notifyLocalCodeChange: (relPaths = []) => codeSyncEngine?.noteLocalChange?.(relPaths),
+    flushLocalCodeSync: async (opts = {}) => (codeSyncEngine ? await codeSyncEngine.flushLocal(opts) : null),
+    getTagCodeState: () => (codeSyncEngine ? codeSyncEngine.getTagCodeState() : {}),
+    getTagReleaseStatus: () => (codeSyncEngine ? codeSyncEngine.getTagReleaseStatus() : {}),
+    retryTagCodeSync: () => codeSyncEngine?.retrySync?.(),
+    stageSlotEnv,
+    applySlotEnv,
+    updateSlotEnv: (slot, { pgProviderNodeId = "", env = {}, apply = false } = {}) => {
+      const res = stageSlotEnv(slot, { pgProviderNodeId, env });
+      return apply ? applySlotEnv(slot) : res;
+    },
+    deleteClusterSlotEnv: (cid) => offlineSlotEnvByCluster.delete(cid),
+    getMeshStatus: () => (clusterMesh ? clusterMesh.getStatus() : null),
+    getSlotEnvProjection: (activeClusterId, meshStatus) => {
+      const activeMeshSlotEnv =
+        meshStatus && meshStatus.clusterId === activeClusterId ? meshStatus.slotEnvConfig : null;
+      const offlineEntry = activeClusterId ? offlineSlotEnvByCluster.get(activeClusterId) : null;
+      return activeMeshSlotEnv || offlineEntry?.config || null;
+    },
+    getCodeSyncProjection: () => ({
+      tagCodeState: pendingCodeSyncSnapshot
+        ? pendingCodeSyncSnapshot.tagCodeState
+        : codeSyncEngine ? codeSyncEngine.getTagCodeState() : {},
+      tagReleaseStatus: pendingCodeSyncSnapshot
+        ? pendingCodeSyncSnapshot.tagReleaseStatus
+        : codeSyncEngine ? codeSyncEngine.getTagReleaseStatus() : {},
+    }),
+    hasCodeSyncEngine: () => codeSyncEngine !== null,
+    resetMeshAndCache: () => {
+      destroyCodeSyncEngine();
+      clusterMesh = null;
+      clusterMeshScopeKey = "";
+      offlineSlotEnvByCluster.clear();
+    },
+  };
+}

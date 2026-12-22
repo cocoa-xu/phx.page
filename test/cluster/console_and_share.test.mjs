@@ -460,11 +460,17 @@ test("17.6 Console skips hidden renders, preserves DOM across unchanged fingerpr
 });
 
 test("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node Traffic empty state, and live custom slot dropdowns", async () => {
-  // Static check: ZERO createElement("select") or el(doc, "select") in cluster_console.js
-  const consoleSrc = fs.readFileSync(path.join(ROOT, "public/cluster_console.js"), "utf8");
-  assert.equal(/createElement\s*\(\s*["']select["']\s*\)/i.test(consoleSrc), false, "cluster_console.js must never call createElement('select')");
-  assert.equal(/\bel\s*\(\s*doc\s*,\s*["']select["']/i.test(consoleSrc), false, "cluster_console.js must never create native select elements");
-  assert.ok(consoleSrc.includes('from "./ui_dropdown.js"'), "cluster_console.js must import custom dropdowns from ui_dropdown.js");
+  // Static check: ZERO createElement("select") or el(doc, "select") in cluster console modules
+  const consoleFiles = [
+    "public/cluster_console.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/cluster"))
+      .filter((n) => /^(?:ui_helpers|console_|join_dialog)/.test(n) && n.endsWith(".js"))
+      .map((n) => `public/__phx/cluster/${n}`),
+  ];
+  const consoleSrc = consoleFiles.map((f) => fs.readFileSync(path.join(ROOT, f), "utf8")).join("\n");
+  assert.equal(/createElement\s*\(\s*["']select["']\s*\)/i.test(consoleSrc), false, "cluster console must never call createElement('select')");
+  assert.equal(/\bel\s*\(\s*doc\s*,\s*["']select["']/i.test(consoleSrc), false, "cluster console must never create native select elements");
+  assert.ok(consoleSrc.includes('ui_dropdown.js"'), "cluster console must import custom dropdowns from ui_dropdown.js");
 
   // Interactive mock DOM check
   function makeInteractiveDoc() {

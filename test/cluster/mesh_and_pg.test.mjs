@@ -662,8 +662,14 @@ test("19.4 SQLite Demo.Tasks cluster RPC bootstrap + restrained PostgreSQL 17 re
   assert.ok(bootCtrl.includes(":phx_cluster_primary"), "Bootstrap must track primary node");
   assert.ok(bootCtrl.includes(`["n_aaaaaaaaaaaaaaaa", "control"]`), "Bootstrap must pass validated role");
 
-  const consoleSrc = fs.readFileSync(path.join(ROOT, "public/cluster_console.js"), "utf8");
-  assert.equal(/[—–·：]/.test(consoleSrc), false, "cluster_console.js must keep zero banned punctuation");
+  const consoleFiles = [
+    "public/cluster_console.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/cluster"))
+      .filter((n) => /^(?:ui_helpers|console_|join_dialog)/.test(n) && n.endsWith(".js"))
+      .map((n) => `public/__phx/cluster/${n}`),
+  ];
+  const consoleSrc = consoleFiles.map((f) => fs.readFileSync(path.join(ROOT, f), "utf8")).join("\n");
+  assert.equal(/[—–·：]/.test(consoleSrc), false, "cluster console modules must keep zero banned punctuation");
   assert.ok(consoleSrc.includes("Switch to PG 17"), "Restrained PG 17 switch CTA must exist");
   assert.ok(consoleSrc.includes("cc-db-hint"), "SQLite -> PG 17 hint bar must exist");
 });
@@ -3761,7 +3767,13 @@ test("20.R2 Regression: ensureGuestBeamBootstrapped handles null VM/evalElixir w
 });
 
 test("20.R7 Regression: cluster_mesh enqueuePeerBeamOp never emits unhandledRejection and recovers from stale beamBootstrapped", () => {
-  const src = fs.readFileSync(path.join(ROOT, "public/cluster_mesh.js"), "utf8");
+  const meshFiles = [
+    "public/cluster_mesh.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/cluster"))
+      .filter((n) => /^(?:beam_|mesh_|pg_tunnel|slot_env_sync)/.test(n) && n.endsWith(".js"))
+      .map((n) => `public/__phx/cluster/${n}`),
+  ];
+  const src = meshFiles.map((f) => fs.readFileSync(path.join(ROOT, f), "utf8")).join("\n");
   assert.equal(
     /portOpQueues\.set\([\s\S]{0,120}\n\s*next\.finally\(/.test(src),
     false,

@@ -1179,8 +1179,14 @@ test("21.6 resumeSignaling preserves active viewers and Web Lock on signaling ex
 });
 
 test("21.7 Atomic ifAvailable lock probing, zero locks.query, pinTab false, and unknown topology peer knownNodes refresh", async () => {
-  const mgrSrc = fs.readFileSync(path.join(ROOT, "public/cluster_manager.js"), "utf8");
-  assert.equal(/\blocks\.query\b/.test(mgrSrc), false, "cluster_manager.js must never call navigator.locks.query()");
+  const mgrFiles = [
+    "public/cluster_manager.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/cluster"))
+      .filter((n) => /^(?:node_lock|cert_renewer|signal_transport|policy_controller|enrollment_|manual_csr|manager_)/.test(n) && n.endsWith(".js"))
+      .map((n) => `public/__phx/cluster/${n}`),
+  ];
+  const mgrSrc = mgrFiles.map((f) => fs.readFileSync(path.join(ROOT, f), "utf8")).join("\n");
+  assert.equal(/\blocks\.query\b/.test(mgrSrc), false, "cluster manager modules must never call navigator.locks.query()");
 
   let sharedBlob = null;
   const makeDriver = () => ({

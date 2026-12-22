@@ -18244,7 +18244,14 @@ await test("25.2 Stage 3 Unified Live Share toolbar/modal wiring, zero dual-host
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   const htmlSrc = fs.readFileSync(path.join(ROOT, "public", "ide.html"), "utf8");
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
-  const consoleSrc = fs.readFileSync(path.join(ROOT, "public", "cluster_console.js"), "utf8");
+  const consoleSrc = [
+    "public/cluster_console.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/cluster"))
+      .filter((n) => /^(?:ui_helpers|console_|join_dialog)/.test(n) && n.endsWith(".js"))
+      .map((n) => `public/__phx/cluster/${n}`),
+  ]
+    .map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"))
+    .join("\n");
 
   // 1. Dual-host port-4000 conflict eliminated with zero p2pHostInstance or getP2pSuite in app.js
   assert.equal(appSrc.includes("p2pHostInstance"), false, "app.js must not maintain separate p2pHostInstance");
@@ -18425,7 +18432,14 @@ await test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediatio
   const cssSrc = fs.readFileSync(path.join(ROOT, "public", "app.css"), "utf8");
   const appSrc = fs.readFileSync(path.join(ROOT, "public", "app.js"), "utf8");
   const wdbSrc = fs.readFileSync(path.join(ROOT, "public", "workspace_db.js"), "utf8");
-  const cmSrc = fs.readFileSync(path.join(ROOT, "public", "cluster_manager.js"), "utf8");
+  const cmSrc = [
+    "public/cluster_manager.js",
+    ...fs.readdirSync(path.join(ROOT, "public/__phx/cluster"))
+      .filter((n) => /^(?:node_lock|cert_renewer|signal_transport|policy_controller|enrollment_|manual_csr|manager_)/.test(n) && n.endsWith(".js"))
+      .map((n) => `public/__phx/cluster/${n}`),
+  ]
+    .map((f) => fs.readFileSync(path.join(ROOT, f), "utf8"))
+    .join("\n");
 
   // 1. #import-modal and #untrusted-import-modal Trust UI structure, honest disclosures, static inert, ARIA, zero banned punctuation, zero PQC jargon, zero XSS sinks
   const importStart = htmlSrc.indexOf('<div id="import-modal"');
