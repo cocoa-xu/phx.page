@@ -331,13 +331,16 @@ export function createPhoenixRuntime(ctx) {
       };
 
       if (fetchDeps) {
-        ctx.emitServerState("fetching_deps", "Running mix deps.get and mix compile...");
-        ctx.log("Running mix deps.get && mix compile...");
+        ctx.emitServerState("fetching_deps", "Checking dependencies and compiling...");
+        ctx.log("Checking dependencies and running mix compile...");
         const depRes = await ctx.runStreamingShell(
           `
             set -e
             ${ctx.buildMixEnvHeader(ctx.state.activeProject)}
-            mix deps.get
+            if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then
+              echo "PHX_RAN_DEPS_GET=1"
+              mix deps.get
+            fi
             mix compile
           `,
           { cwd: WORKSPACE_APP_DIR, onOutput: forwardOutput }

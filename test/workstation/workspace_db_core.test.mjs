@@ -3293,3 +3293,41 @@ test("25.1 Stage 2 workspace_db preferredClusterId round-trip, persistence reaso
   assert.equal(ctrlTemp.getPreferredClusterId(), validCidA);
   ctrlTemp.dispose();
 });
+
+test("Wave 7c restartPhoenix({ fetchDeps: true }) guards mix deps.get behind local mix deps.loadpaths --no-compile", async () => {
+  const ranShells = [];
+  const ctrl = createWorkspaceDbController({
+    fetchInVm: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      async text() {
+        return "<html>Task Board</html>";
+      },
+      async json() {
+        return {};
+      },
+    }),
+    execInVm: async (cmd) => {
+      if (cmd.includes("mix deps.loadpaths")) {
+        ranShells.push(cmd);
+      }
+      if (cmd.includes("/dev/tcp/127.0.0.1/4000")) {
+        return { code: 0, stdout: "HTTP/1.0 200 OK\r\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  const res = await ctrl.restartPhoenix({ fetchDeps: true, needCompile: true, skipStop: true });
+  assert.equal(res.ok, true);
+  assert.equal(ranShells.length, 1, "restartPhoenix({ fetchDeps: true }) must execute dependency check shell");
+  assert.ok(
+    ranShells[0].includes("if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then") &&
+      ranShells[0].includes('echo "PHX_RAN_DEPS_GET=1"') &&
+      ranShells[0].includes("mix deps.get") &&
+      ranShells[0].includes("mix compile"),
+    "fetchDeps shell must skip network mix deps.get when local baked deps already satisfy mix.exs + mix.lock"
+  );
+  ctrl.dispose();
+});
