@@ -50,9 +50,8 @@ import {
   jcsStringify,
 } from "./jcs_and_ids.js";
 
-export function createPayloadVerifiers({ ml_dsa87, sha512, derivers, defaults = {} }) {
+export function createPayloadVerifiers({ ml_dsa87, sha512, derivers }) {
   const { deriveClusterId, deriveNodeId } = derivers;
-  const defaultAllowNullNodeSlots = Boolean(defaults.allowNullNodeSlots);
 
   function mlDsaVerifySafe(sigBytes, msgBytes, pubBytes) {
     if (!(pubBytes instanceof Uint8Array) || pubBytes.length !== ML_DSA_87_PUB_BYTES) return false;
@@ -326,7 +325,6 @@ export function createPayloadVerifiers({ ml_dsa87, sha512, derivers, defaults = 
       expectedClusterId,
       currentEpoch = 0,
       requireStrictlyNewer = false,
-      allowNullNodeSlots = defaultAllowNullNodeSlots,
     } = {}
   ) {
     if (!isPlainObject(policy) || !isPlainObject(policy.payload) || typeof policy.sigB64 !== "string") {
@@ -346,10 +344,7 @@ export function createPayloadVerifiers({ ml_dsa87, sha512, derivers, defaults = 
     if (!keysValid) {
       return { ok: false, error: "Routing policy payload has unexpected or missing fields" };
     }
-    const shouldCheckSlots = allowNullNodeSlots
-      ? p.nodeSlots !== undefined && p.nodeSlots !== null
-      : Object.prototype.hasOwnProperty.call(p, "nodeSlots");
-    if (shouldCheckSlots) {
+    if (Object.prototype.hasOwnProperty.call(p, "nodeSlots")) {
       const slotsCheck = validateNodeSlots(p.nodeSlots);
       if (!slotsCheck.ok) return { ok: false, error: slotsCheck.error };
     }

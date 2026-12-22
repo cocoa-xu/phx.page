@@ -122,7 +122,6 @@ const browserVerifier = createClusterVerifier({
   sha512,
   randomBytes,
   defaults: {
-    allowNullNodeSlots: false,
     defaultMaxViewersPerNode: DEFAULT_MAX_VIEWERS_PER_NODE,
     fallbackToDefaultCap: true,
     nonStickyBucketMode: "random",

@@ -10,7 +10,6 @@ const workerVerifier = createClusterVerifier({
   ml_dsa87,
   sha512,
   defaults: {
-    allowNullNodeSlots: true,
     defaultMaxViewersPerNode: null,
     fallbackToDefaultCap: false,
     nonStickyBucketMode: "sha512-ephemeral",

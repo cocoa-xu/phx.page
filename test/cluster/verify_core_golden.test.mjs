@@ -75,7 +75,7 @@ test("verify_core golden parity across browser cluster_crypto.js and worker clus
     false
   );
 
-  // 3b. verifyRoutingPolicy nodeSlots: null rejected by browser, accepted by worker default (if validly signed)
+  // 3b. verifyRoutingPolicy rejects nodeSlots: null identically in browser and worker
   const validPolicy = browserCrypto.signRoutingPolicy(rootSec, rootPub, {
     clusterId: root.clusterId,
     policyEpoch: 1,
@@ -88,6 +88,12 @@ test("verify_core golden parity across browser cluster_crypto.js and worker clus
   });
   assert.equal(browserCrypto.verifyRoutingPolicy(validPolicy, { expectedClusterId: root.clusterId }).ok, true);
   assert.equal(workerVerify.verifyRoutingPolicy(validPolicy, { expectedClusterId: root.clusterId }).ok, true);
+  const nullSlotsPolicy = {
+    payload: { ...validPolicy.payload, nodeSlots: null },
+    sigB64: validPolicy.sigB64,
+  };
+  assert.equal(browserCrypto.verifyRoutingPolicy(nullSlotsPolicy, { expectedClusterId: root.clusterId }).ok, false);
+  assert.equal(workerVerify.verifyRoutingPolicy(nullSlotsPolicy, { expectedClusterId: root.clusterId }).ok, false);
 
   // 3c. selectRouteTarget default capacity (browser cap=10 vs worker uncapped default)
   const busyNodes = [{ nodeId: node.nodeId, role: "web", variant: "blue", healthy: true, viewerCount: 15 }];
