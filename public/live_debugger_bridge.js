@@ -302,7 +302,11 @@ export function createLiveDebuggerBridge(tidewave) {
     getState: (pid, cid = null) => evalJson(tidewave, ELIXIR_GET_STATE, [String(pid), cid]),
     getAssignKey: (pid, cid, key) => evalJson(tidewave, ELIXIR_GET_ASSIGN_KEY, [String(pid), cid, String(key)]),
     getTraces: (pid, limit = 20) => evalJson(tidewave, ELIXIR_GET_TRACES, [String(pid), Number(limit) || 20]),
-    getTraceDetail: (pid, traceId, includePrivate = false) =>
-      evalJson(tidewave, ELIXIR_GET_TRACE_DETAIL, [String(pid), Number(traceId), Boolean(includePrivate)]),
+    getTraceDetail: (pid, traceId, includePrivate = false) => {
+      const allowPrivate =
+        includePrivate === true ||
+        Boolean(includePrivate && typeof includePrivate === "object" && includePrivate.includePrivate === true);
+      return evalJson(tidewave, ELIXIR_GET_TRACE_DETAIL, [String(pid), Number(traceId), allowPrivate]);
+    },
   };
 }

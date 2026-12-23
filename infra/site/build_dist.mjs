@@ -328,7 +328,9 @@ export function buildDist(envName, options = {}) {
   fs.mkdirSync(siteOutDir, { recursive: true });
   copyFilteredDir(publicDir, siteOutDir, {
     excludeTopLevel: EXCLUDED_PUBLIC_TOP_LEVEL,
-    excludeRelPrefixes: EXCLUDED_PUBLIC_REL_PREFIXES,
+    excludeRelPrefixes: cfg.mcpRelayUrl
+      ? EXCLUDED_PUBLIC_REL_PREFIXES
+      : [...EXCLUDED_PUBLIC_REL_PREFIXES, "__phx/mcp"],
   });
 
   const ideHtmlPath = path.join(publicDir, "ide.html");

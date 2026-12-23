@@ -115,7 +115,7 @@ export function createVmFileOpsController(ctx) {
     return { code: r.exitCode ?? r.code ?? 0, stdout: r.stdout || "", stderr: r.stderr || "" };
   }
 
-  async function listFiles() {
+  async function listFiles({ includeLocalMount = true } = {}) {
     const r = await execInVm(
       `cd /workspace/app && find . -maxdepth 8 ${WORKSPACE_FIND_PRUNE} -o -type f ! -name '*.db' ! -name '*.db-wal' ! -name '*.db-shm' ! -name '*.db-journal' ! -name '.DS_Store' ! -name '.phx_project.json' -print 2>/dev/null | sed 's|^\\./||' | LC_ALL=C sort -u`
     );
@@ -123,7 +123,7 @@ export function createVmFileOpsController(ctx) {
       .split("\n")
       .map((s) => s.trim())
       .filter((rel) => !isExcludedWorkspaceRel(rel));
-    if (ctx.state.activeMountInfo) {
+    if (includeLocalMount && ctx.state.activeMountInfo) {
       const lr = await execInVm(
         "find /mnt/local -maxdepth 3 -type f 2>/dev/null | head -n 80 | sort"
       );

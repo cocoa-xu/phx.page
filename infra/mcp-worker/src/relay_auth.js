@@ -105,10 +105,27 @@ export function acceptHeaderFlags(acceptRaw) {
   if (acceptRaw === null || acceptRaw === undefined || String(acceptRaw).trim() === "") {
     return { ok: true, wantsJson: true, wantsSse: false };
   }
-  const lower = String(acceptRaw).toLowerCase();
-  const wantsJson = lower.includes("application/json") || lower.includes("*/*") || lower.includes("application/*");
-  const wantsSse = lower.includes("text/event-stream");
+  let wantsJson = false;
+  let wantsSse = false;
+  for (const part of String(acceptRaw).split(",")) {
+    const segs = part.split(";").map((s) => s.trim().toLowerCase()).filter(Boolean);
+    if (segs.length === 0) continue;
+    const type = segs[0];
+    const qParam = segs.slice(1).find((p) => p.startsWith("q="));
+    if (qParam) {
+      const q = Number(qParam.slice(2));
+      if (!Number.isFinite(q) || q <= 0) continue;
+    }
+    if (type === "application/json" || type === "*/*" || type === "application/*") wantsJson = true;
+    if (type === "text/event-stream") wantsSse = true;
+  }
   return { ok: wantsJson || wantsSse, wantsJson, wantsSse };
+}
+
+export function isJsonContentType(raw) {
+  if (typeof raw !== "string") return false;
+  const mediaType = raw.split(";")[0].trim().toLowerCase();
+  return mediaType === "application/json";
 }
 
 export function isLocalDevHostname(hostname) {
@@ -119,9 +136,9 @@ export function validateEdgeRequest(request, env) {
   const url = new URL(request.url);
   const host = url.hostname.toLowerCase();
 
-  // 1. Exact Host allowlist (prevents DNS rebinding & unintended routes)
+  // 1. Exact Host allowlist (FAIL CLOSED when unset/empty to prevent DNS rebinding)
   const allowedHosts = parseCsvSet(env?.ALLOWED_HOSTS);
-  if (allowedHosts.size > 0 && !allowedHosts.has(host)) {
+  if (allowedHosts.size === 0 || !allowedHosts.has(host)) {
     return { ok: false, response: plainResponse(404, "Not found") };
   }
   if (url.protocol !== "https:" && !isLocalDevHostname(host)) {
@@ -202,8 +219,7 @@ export function validateEdgeRequest(request, env) {
   }
 
   if (request.method === "POST") {
-    const ct = (request.headers.get("content-type") || "").toLowerCase();
-    if (!ct.startsWith("application/json")) {
+    if (!isJsonContentType(request.headers.get("content-type"))) {
       return {
         ok: false,
         response: jsonErrorResponse(415, "Content-Type must be application/json"),
@@ -266,7 +282,14 @@ export function createIpAuthGuard({ maxIps = 128, softThreshold = 5, baseDelayMs
 
   function prune(now) {
     for (const [k, v] of entries.entries()) {
-      if (now - v.lastSeen > 15 * 60_000) entries.delete(k);
+      if (now - v.lastSeen > 15 * 60_000 && now >= v.blockedUntil) entries.delete(k);
+    }
+    if (entries.size > maxIps) {
+      // Prefer evicting unblocked LRU entries first so rotating IPs cannot evict active lockouts
+      for (const [k, v] of entries.entries()) {
+        if (entries.size <= maxIps) break;
+        if (now >= v.blockedUntil) entries.delete(k);
+      }
     }
     while (entries.size > maxIps) {
       const oldest = entries.keys().next().value;
@@ -296,6 +319,8 @@ export function createIpAuthGuard({ maxIps = 128, softThreshold = 5, baseDelayMs
       const delay = Math.min(maxDelayMs, baseDelayMs * (1 << shift));
       blockedUntil = now + delay;
     }
+    // Delete and re-insert to maintain true LRU ordering
+    entries.delete(key);
     entries.set(key, { fails, blockedUntil, lastSeen: now });
     return { fails, blockedUntil };
   }

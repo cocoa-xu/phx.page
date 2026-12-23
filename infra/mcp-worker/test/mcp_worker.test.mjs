@@ -372,3 +372,57 @@ test("M1.3 UTF-8 byte-safe WS chunking round-trips multibyte payloads and reject
   assert.equal(reasm.push({ frameId: "y", idx: 0, total: 2, data: "aa" }).ok, true);
   assert.equal(reasm.push({ frameId: "y", idx: 0, total: 2, data: "aa" }).ok, false);
 });
+
+test("M1.4 Red-team regressions: pre-auth chunk ban, ALLOWED_HOSTS fail-closed, strict Content-Type/Accept, scoped notifications/cancelled, negative TTL", async () => {
+  // Missing ALLOWED_HOSTS fails closed (404)
+  const noHostEnv = { HOST_ALLOWED_ORIGINS: ENV.HOST_ALLOWED_ORIGINS, MCP_ROOMS: { idFromName: (x) => x, get: () => { throw new Error("no wake"); } } };
+  const rNoHost = await handleWorkerFetch(new Request(`https://mcp-staging.phx.page/v1/mcp/${VALID_SID}`, { method: "POST" }), noHostEnv);
+  assert.equal(rNoHost.status, 404);
+
+  // Strict Content-Type (reject application/jsonfoo) & Accept q=0
+  const bearer = `Bearer phx_mcp_${VALID_SID}.${VALID_SECRET}`;
+  const url = `https://mcp-staging.phx.page/v1/mcp/${VALID_SID}`;
+  const dummyEnv = makeRoomEnv({ fetch: () => { throw new Error("no wake"); } });
+  const rCt = await handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/jsonfoo" }, body: "{}" }), dummyEnv);
+  assert.equal(rCt.status, 415);
+  const rAcc = await handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json", Accept: "application/json;q=0" }, body: "{}" }), dummyEnv);
+  assert.equal(rAcc.status, 406);
+
+  // Pre-auth chunk frame closes unregistered socket (1008) without touching reassembler
+  const ctx = makeMockDoCtx();
+  const room = createMcpRelayRoom(ctx, ENV, { now: () => 1_700_000_000_000 });
+  const unreg = ctx._makeSocket();
+  ctx.acceptWebSocket(unreg);
+  unreg.serializeAttachment({ role: "host", sessionId: VALID_SID, origin: "https://staging.phx.page", registered: false });
+  await room.webSocketMessage(unreg, JSON.stringify({ type: "chunk", frameId: "atk", idx: 0, total: 2, data: "e30=" }));
+  assert.equal(unreg.closed?.code, 1008);
+
+  // Negative ttlMs rejected (1008)
+  const badTtlWs = ctx._makeSocket();
+  ctx.acceptWebSocket(badTtlWs);
+  badTtlWs.serializeAttachment({ role: "host", sessionId: VALID_SID, origin: "https://staging.phx.page", registered: false });
+  const h = await sha256Base64Url(VALID_SECRET);
+  await room.webSocketMessage(badTtlWs, JSON.stringify({ type: "host_register", clientSecretHash: h, hostProofHash: h, ttlMs: -5 }));
+  assert.equal(badTtlWs.closed?.code, 1008);
+
+  // Valid register -> notifications/cancelled cancels matching pending call & emits mcp_cancel
+  const hostWs = ctx._makeSocket();
+  ctx.acceptWebSocket(hostWs);
+  hostWs.serializeAttachment({ role: "host", sessionId: VALID_SID, origin: "https://staging.phx.page", registered: false });
+  await room.webSocketMessage(hostWs, JSON.stringify({ type: "host_register", clientSecretHash: h, hostProofHash: h, ttlMs: 60_000 }));
+  const env = makeRoomEnv(room);
+
+  const initP = handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) }), env);
+  await new Promise((r) => setTimeout(r, 10));
+  const f1 = JSON.parse(hostWs.sent.at(-1));
+  await room.webSocketMessage(hostWs, JSON.stringify({ type: "mcp_response", callId: f1.callId, payload: { jsonrpc: "2.0", id: 1, result: {} } }));
+  const mcpSid = (await initP).headers.get("mcp-session-id");
+
+  const slowP = handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json", "Mcp-Session-Id": mcpSid }, body: JSON.stringify({ jsonrpc: "2.0", id: 42, method: "tools/call", params: { name: "vm_get_health" } }) }), env);
+  await new Promise((r) => setTimeout(r, 10));
+  const cancelRes = await handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json", "Mcp-Session-Id": mcpSid }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 42 } }) }), env);
+  assert.equal(cancelRes.status, 202);
+  const slowRes = await slowP;
+  assert.equal(slowRes.status, 410);
+  assert.ok(hostWs.sent.some((s) => JSON.parse(s).type === "mcp_cancel"), "DO must emit mcp_cancel on notifications/cancelled");
+});

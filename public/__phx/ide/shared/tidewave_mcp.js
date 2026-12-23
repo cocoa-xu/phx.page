@@ -379,7 +379,17 @@ export class TidewaveMcpClient {
       throw new Error(`Tidewave tool "${name}" is blocked for host browser security`);
     }
     if (!this.initialized) await this.connect(signal);
-    return this.rpc("tools/call", { name, arguments: args }, signal);
+    try {
+      return await this.rpc("tools/call", { name, arguments: args }, signal);
+    } catch (err) {
+      if (isMcpSessionResetError(err)) {
+        this.initialized = false;
+        this.sessionId = null;
+        await this.connect(signal);
+        return this.rpc("tools/call", { name, arguments: args }, signal);
+      }
+      throw err;
+    }
   }
 
   async callProjectEval(

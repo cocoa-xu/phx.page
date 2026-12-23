@@ -105,17 +105,29 @@ export function createBrowserMcpHost({
     const trust = ctx.stores?.trustStore?.getState?.() || {};
     return {
       isSandboxOrigin: Boolean(ctx.stores?.runtimeEnv?.IS_DEDICATED_SANDBOX_ORIGIN),
-      isSessionTainted: Boolean(trust.sessionTaintedByUntrustedImport),
+      isSessionTainted: Boolean(
+        trust.sessionTaintedByUntrustedImport ||
+          trust.sandboxStorageLocked ||
+          trust.apiKeysLockedByUntrusted
+      ),
     };
   }
 
   function getClusterSnapshot() {
     const mgr = ctx.state.clusterManagerInstance;
     const st = mgr?.getState?.();
+    const ha = st?.dbHa || {};
+    const dbSnap = ctx.stores?.dbStore?.getSnapshot?.() || {};
     return {
       clusterId: st?.activeCluster?.clusterId || "",
       policyEpoch: Number(st?.routingPolicy?.payload?.policyEpoch || 0),
-      dbEpoch: Number(st?.dbHa?.dbEpoch || 0),
+      dbEpoch: Number(ha.dbEpoch || 0),
+      charterEpoch: Number(ha.charterEpoch || 0),
+      dbMode: String(ha.mode || "local_primary"),
+      dbEngine: String(dbSnap.activeDbEngine || ha.engine || "sqlite"),
+      dbName: String(ha.dbName || ""),
+      primaryNodeId: String(ha.primaryNodeId || ""),
+      bootGen: Number(ctx.state.bootGen || 0),
     };
   }
 
@@ -149,6 +161,7 @@ export function createBrowserMcpHost({
       else {
         stopLagSampler();
         browserOnlyInvite = null;
+        revealToken = false;
       }
       render();
     },
@@ -160,7 +173,9 @@ export function createBrowserMcpHost({
   // Subscribe live to trustStore so importing untrusted code mid-session IMMEDIATELY downgrades MCP
   let prevTainted = getTrustState().isSessionTainted;
   const unsubscribeTrust = ctx.stores?.trustStore?.subscribe?.((st) => {
-    const nextTainted = Boolean(st?.sessionTaintedByUntrustedImport);
+    const nextTainted = Boolean(
+      st?.sessionTaintedByUntrustedImport || st?.sandboxStorageLocked || st?.apiKeysLockedByUntrusted
+    );
     if (nextTainted && !prevTainted) {
       prevTainted = true;
       dispatcher.handleTrustChanged();
@@ -183,7 +198,7 @@ export function createBrowserMcpHost({
   }
 
   function requireTrustedClick(ev) {
-    if (ev && ev.isTrusted === false) {
+    if (!ev || ev.isTrusted !== true) {
       setNotice("Blocked non-user synthetic click on MCP security control", true);
       return false;
     }
@@ -265,6 +280,10 @@ export function createBrowserMcpHost({
   const chkDev = d.input("", "checkbox");
   chkDev.addEventListener("change", (ev) => {
     if (!requireTrustedClick(ev)) { chkDev.checked = !chkDev.checked; return; }
+    if (chkDev.checked) {
+      // Detach BYOK LLM proxy whenever MCP Dev is enabled so external agents cannot spend host API keys
+      ctx.actions.detachLlmProxy?.();
+    }
     const snap = dispatcher.getSnapshot();
     dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, dev: chkDev.checked } });
     relay.notifyPolicyUpdate();
@@ -284,11 +303,11 @@ export function createBrowserMcpHost({
 
   const devNote = d.h(
     "p", "cc-note",
-    "Dev grants code writes, Tidewave eval, and SQL inside this tab's VM (preview runs same-origin on main site; use sandbox-staging.phx.page for untrusted projects)."
+    "Dev grants guest VM code, Tidewave eval, and SQL execution (same-origin preview on main site and live cluster peer sync when connected) and detaches the BYOK LLM proxy while enabled. Use sandbox-staging.phx.page for untrusted projects."
   );
   const blocklistNote = d.h(
     "p", "cc-note cc-custody-note",
-    "Permanently blocked under every scope. Browser Vault, cluster root and viewer keys, BYOK API keys, External DB passwords, FORCE PROMOTE, Delete Cluster, and host DOM access are never exposed to MCP."
+    "No MCP APIs exist for Browser Vault, cluster root/viewer keys, BYOK API keys, External DB passwords, FORCE PROMOTE, or Delete Cluster."
   );
 
   const ttlSeg = d.segGroup("mp-seg mcp-ttl-seg", {
@@ -306,6 +325,8 @@ export function createBrowserMcpHost({
 
   const btnStart = d.btn("btn primary", "Start MCP Session", (ev) => {
     if (!requireTrustedClick(ev)) return;
+    revealToken = false;
+    if (dispatcher.getSnapshot().effectiveScopes.dev) ctx.actions.detachLlmProxy?.();
     const ttlObj = TTL_OPTIONS.find((o) => o.key === selectedTtlKey) || TTL_OPTIONS[1];
     void relay.start({ ttlMs: ttlObj.ms }).then(
       () => setNotice("MCP session started"),
@@ -341,12 +362,30 @@ export function createBrowserMcpHost({
     ],
   });
   const snippetPre = d.h("pre", "mcp-snippet-pre", "");
-  const btnCopySnippet = d.copyBtn("btn primary sm", "Copy Command", () => {
+  const btnCopySnippet = d.btn("btn primary sm", "Copy Command", async (ev) => {
+    if (!requireTrustedClick(ev)) return;
     const rs = relay.getState();
-    return buildSnippet(selectedSnippetKind, rs.endpointUrl, rs.bearerToken);
-  }, { copiedLabel: "Copied" });
-  const btnCopyToken = d.copyBtn("btn sm", "Copy Bearer Token", () => relay.getState().bearerToken, { copiedLabel: "Copied" });
-  const btnToggleReveal = d.btn("btn sm", "Show Token", () => { revealToken = !revealToken; render(); });
+    const text = buildSnippet(selectedSnippetKind, rs.endpointUrl, rs.bearerToken);
+    if (!text) return;
+    if (await copyText(text)) {
+      btnCopySnippet.textContent = "Copied";
+      setTimeout(() => { btnCopySnippet.textContent = "Copy Command"; }, 1800);
+    }
+  });
+  const btnCopyToken = d.btn("btn sm", "Copy Bearer Token", async (ev) => {
+    if (!requireTrustedClick(ev)) return;
+    const tok = relay.getState().bearerToken;
+    if (!tok) return;
+    if (await copyText(tok)) {
+      btnCopyToken.textContent = "Copied";
+      setTimeout(() => { btnCopyToken.textContent = "Copy Bearer Token"; }, 1800);
+    }
+  });
+  const btnToggleReveal = d.btn("btn sm", "Show Token", (ev) => {
+    if (!requireTrustedClick(ev)) return;
+    revealToken = !revealToken;
+    render();
+  });
   const expiryPill = d.h("span", "cc-mono-pill", "");
 
   const connectPanel = d.panel("Connect Local Agent", {
@@ -363,12 +402,17 @@ export function createBrowserMcpHost({
   // ---- Browser-Only Node Invite Box (shown if MCP called cluster_create_node_invite) ----
   const inviteUrlInput = d.readonlyUrlInput("Browser-only node invite URL");
   const inviteQrBox = d.h("div", "cc-qr-box");
+  const btnDismissInvite = d.btn("btn sm", "Dismiss", (ev) => {
+    if (!requireTrustedClick(ev)) return;
+    browserOnlyInvite = null;
+    render();
+  });
   const invitePanel = d.panel("Node Invite (Browser Tab Only)", {
     cls: "cc-panel hidden",
     right: d.h("span", "cc-mono-pill", "SAS approval required"),
     children: [
       d.h("p", "cc-note", "Created via MCP. The invite secret stays strictly inside this browser tab and was not returned over MCP."),
-      d.h("div", "cc-form-row", inviteUrlInput, d.copyBtn("btn sm primary", "Copy Invite", () => browserOnlyInvite?.joinUrl || "", { copiedLabel: "Copied" })),
+      d.h("div", "cc-form-row", inviteUrlInput, d.copyBtn("btn sm primary", "Copy Invite", () => browserOnlyInvite?.joinUrl || "", { copiedLabel: "Copied" }), btnDismissInvite),
       d.h("div", "cc-qr-drawer", inviteQrBox),
     ],
   });
@@ -465,7 +509,12 @@ export function createBrowserMcpHost({
       expiryPill.textContent = rs.expiresAt ? `Expires ${formatClock(rs.expiresAt)}` : "Active";
     }
 
-    // Browser-only invite display
+    // Clear stale browser-only invite if expired or cluster disconnected
+    if (browserOnlyInvite) {
+      const mgrSt = ctx.state.clusterManagerInstance?.getState?.();
+      const expired = browserOnlyInvite.expiresAt && Date.now() >= browserOnlyInvite.expiresAt;
+      if (expired || mgrSt?.connectionState !== "connected") browserOnlyInvite = null;
+    }
     show(invitePanel, Boolean(browserOnlyInvite?.joinUrl));
     if (browserOnlyInvite?.joinUrl) {
       inviteUrlInput.value = browserOnlyInvite.joinUrl;
@@ -502,6 +551,7 @@ export function createBrowserMcpHost({
       render();
     },
     close() {
+      revealToken = false;
       modalEl.classList.add("hidden");
     },
     revoke() {

@@ -24,19 +24,31 @@ export function createMcpHostBridge(ctx) {
     ctx.stores.modalManager?.noteClosed?.("mcp", { restoreFocus: true });
   }
 
+  let openPromise = null;
+
   async function openModal() {
-    const mod = await ctx.modules.getMcpHost();
-    if (!ctx.state.mcpHostInstance) {
-      ctx.state.mcpHostInstance = mod.createBrowserMcpHost({
-        ctx,
-        modalEl: modal,
-        rootEl: root,
-        topbarBtnEl: btn,
-        topbarDotEl: dot,
-        onClose: closeModal,
-      });
+    if (!openPromise) {
+      openPromise = ctx.modules
+        .getMcpHost()
+        .then((mod) => {
+          if (!ctx.state.mcpHostInstance) {
+            ctx.state.mcpHostInstance = mod.createBrowserMcpHost({
+              ctx,
+              modalEl: modal,
+              rootEl: root,
+              topbarBtnEl: btn,
+              topbarDotEl: dot,
+              onClose: closeModal,
+            });
+          }
+          return ctx.state.mcpHostInstance;
+        })
+        .finally(() => {
+          openPromise = null;
+        });
     }
-    ctx.state.mcpHostInstance.open();
+    const host = await openPromise;
+    host.open();
     ctx.stores.modalManager?.noteOpened?.("mcp", { triggerEl: btn });
   }
 

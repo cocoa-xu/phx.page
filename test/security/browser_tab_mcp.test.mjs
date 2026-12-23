@@ -2,12 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { TidewaveMcpClient, isBlockedTidewaveTool } from "../../public/__phx/ide/shared/tidewave_mcp.js";
+import { createLiveDebuggerBridge } from "../../public/live_debugger_bridge.js";
 import {
   PERMANENT_HARD_BLOCKLIST,
   assertJailedMcpWorkspacePath,
   evaluateTrustPosture,
   filterMcpListedFiles,
   isToolHardBlocked,
+  normalizeAndValidateOpsArgs,
   wrapUntrustedData,
 } from "../../public/__phx/mcp/mcp_policy.js";
 import { buildSanitizedClusterStatus, createMcpToolExecutor } from "../../public/__phx/mcp/mcp_tools.js";
@@ -32,13 +34,23 @@ test("M2.1 Permanent hard blocklist, Tidewave callTool direct guard, and /worksp
   assert.equal(isToolHardBlocked("unknown_invented_tool"), true);
   assert.equal(isToolHardBlocked("vm_get_health"), false);
 
-  // Path jail blocks /mnt/local, .env*, DBs, .git, keys
+  // Prototype-chain keys must be hard blocked (null-prototype TOOL_TIER_MAP)
+  for (const protoKey of ["toString", "constructor", "valueOf", "hasOwnProperty", "__proto__"]) {
+    assert.equal(isToolHardBlocked(protoKey), true, `Prototype key ${protoKey} must be blocked`);
+  }
+
+  // Path jail blocks /mnt/local, .env*, DBs, .git, keys, dumps, ssh keys
   const badPaths = [
     "/mnt/local/secret.txt",
     "mnt/local/secret.txt",
     "/workspace/app/mnt/local/secret.txt",
     ".env",
     ".env.local",
+    ".envrc",
+    ".pgpass",
+    "id_ed25519",
+    "config/prod.secret.exs",
+    "backup.sql",
     "demo_dev.db",
     "demo_dev.db-wal",
     ".git/config",
@@ -138,14 +150,18 @@ test("M2.3 Dispatcher enforces scopes, live taint downgrade, FIFO ops approval c
   const mockCtx = {
     doc: { visibilityState: "visible" },
     state: {
-      vm: {},
+      vm: { exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }) },
       phoenixServerState: "ready",
       lastVmRamUsedMiB: 256,
       lastVmRamTotalMiB: 1024,
-      workbenchInstance: { getLocalEditedPaths: () => dirtySet },
+      workbenchInstance: { getDirtyOpenPaths: () => Array.from(dirtySet) },
       vmFileOps: {
         listFiles: async () => ["lib/dirty.ex", "mix.exs", "mnt/local/secret.txt"],
         writeFile: async (_p, _c, opts) => { writeOptsSeen = opts; return { ok: true }; },
+      },
+      cdpManagerInstance: {
+        isReady: () => true,
+        getPerfMetrics: async () => ({ Nodes: 42 }),
       },
       clusterManagerInstance: {
         getState: () => ({ connectionState: "connected", activeCluster: { clusterId: clusterSnap.clusterId } }),
@@ -153,12 +169,15 @@ test("M2.3 Dispatcher enforces scopes, live taint downgrade, FIFO ops approval c
         flushLocalCodeSync: async () => { codeSyncFlushed = true; },
       },
     },
-    stores: { dbStore: { getState: () => ({ activeEngine: "postgres" }) }, fileBus: { runWorkspaceExclusive: (_n, fn) => fn() } },
+    stores: { dbStore: { getSnapshot: () => ({ activeDbEngine: "postgres" }) }, fileBus: { runWorkspaceExclusive: (_n, fn) => fn() } },
     actions: { refreshFileTree: async () => {} },
     modules: {
+      getExportImport: async () => ({
+        fetchHexDocsLlmsTxt: async () => ({ url: "https://hexdocs.pm/demo/llms.txt", content: "# Demo Docs" }),
+      }),
       getAgentSuite: async () => ({
         ldBridge: {
-          getTraceDetail: async (_pid, _tid, opts) => { ldPrivateSeen = opts; return { ok: true }; },
+          getTraceDetail: async (_pid, _tid, includePrivate) => { ldPrivateSeen = includePrivate; return { ok: true }; },
         },
       }),
     },
@@ -177,10 +196,10 @@ test("M2.3 Dispatcher enforces scopes, live taint downgrade, FIFO ops approval c
     now: () => clock,
   });
 
-  // 1. initialize returns immutable instructions with boundary nonce
+  // 1. initialize returns immutable instructions with 128-bit (32 hex char) boundary nonce
   const initRes = await dispatcher.dispatchPayload({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
   assert.equal(initRes.result.protocolVersion, "2025-03-26");
-  assert.match(initRes.result.instructions, /untrusted_data_[0-9a-f]{12}/);
+  assert.match(initRes.result.instructions, /untrusted_data_[0-9a-f]{32}/);
   assert.equal(initRes.result.capabilities.tools.listChanged, undefined);
 
   // 2. Default scopes = inspect only -> vm_write_file denied; vm_get_health succeeds
@@ -198,15 +217,31 @@ test("M2.3 Dispatcher enforces scopes, live taint downgrade, FIFO ops approval c
   });
   assert.match(healthRes.result.content[0].text, /"vmMemoryUsedMiB": 256/);
   assert.match(healthRes.result.content[0].text, /"phoenixStatus": "ready"/);
+  assert.match(healthRes.result.content[0].text, /"dbEngine": "postgres"/);
 
-  // live_debugger_get_trace_detail forces includePrivate: false even if caller requests true
+  // B1 regression: live_debugger_get_trace_detail passes positional boolean false (NOT { includePrivate: false })
   await dispatcher.dispatchPayload({
     jsonrpc: "2.0",
     id: 4,
     method: "tools/call",
     params: { name: "live_debugger_get_trace_detail", arguments: { pid: "0.42.0", trace_id: -1, include_private: true } },
   });
-  assert.deepEqual(ldPrivateSeen, { includePrivate: false });
+  assert.strictEqual(ldPrivateSeen, false, "getTraceDetail MUST receive positional boolean false");
+
+  // Also verify live_debugger_bridge.js fails closed if any caller ever passes { includePrivate: false }
+  let evalArgsSeen = null;
+  const realBridge = createLiveDebuggerBridge({
+    callTool: async (_n, a) => { evalArgsSeen = a.arguments; return { content: [{ type: "text", text: "{}" }] }; },
+  });
+  await realBridge.getTraceDetail("0.42.0", -1, { includePrivate: false });
+  assert.strictEqual(evalArgsSeen[2], false, "live_debugger_bridge must fail closed on { includePrivate: false }");
+
+  // M1/M10 regressions: cdp_perf_metrics calls getPerfMetrics(), hexdocs returns string content (not [object Object])
+  const perfRes = await dispatcher.dispatchPayload({ jsonrpc: "2.0", id: 41, method: "tools/call", params: { name: "cdp_perf_metrics", arguments: {} } });
+  assert.match(perfRes.result.content[0].text, /"Nodes": 42/);
+  const hexRes = await dispatcher.dispatchPayload({ jsonrpc: "2.0", id: 42, method: "tools/call", params: { name: "hexdocs_llms_txt", arguments: { package: "demo" } } });
+  assert.match(hexRes.result.content[0].text, /# Demo Docs/);
+  assert.equal(hexRes.result.content[0].text.includes("[object Object]"), false);
 
   // 3. Enable dev -> dirty file refused unless overwrite_dirty; mix.exs skips triggerReload & sets allowLocalMount=false
   dispatcher.setPolicy({ scopes: { inspect: true, dev: true, ops: true } });
@@ -244,7 +279,7 @@ test("M2.3 Dispatcher enforces scopes, live taint downgrade, FIFO ops approval c
   assert.equal(dispatcher.resolveApproval(appr1.id, true), true);
   const opsRes1 = await opsPromise1;
   assert.equal(opsRes1.result.isError, true);
-  assert.match(opsRes1.result.content[0].text, /Cluster state changed/);
+  assert.match(opsRes1.result.content[0].text, /Cluster or database state changed/);
   assert.equal(switchedTo, null);
 
   // Clean approval without TOCTOU succeeds
@@ -259,10 +294,19 @@ test("M2.3 Dispatcher enforces scopes, live taint downgrade, FIFO ops approval c
   assert.equal(opsRes2.result.isError, undefined);
   assert.equal(switchedTo, "green");
 
-  // 5. Importing untrusted code mid-session IMMEDIATELY downgrades back to inspect
+  // 5. Importing untrusted code mid-session IMMEDIATELY downgrades back to inspect AND re-arms requireOpsConfirm
+  dispatcher.setPolicy({ nextRequireOpsConfirm: false });
   trust = { isSandboxOrigin: false, isSessionTainted: true };
   dispatcher.handleTrustChanged();
   assert.deepEqual(dispatcher.getSnapshot().effectiveScopes, { inspect: true, dev: false, ops: false });
+  assert.equal(dispatcher.getSnapshot().requireOpsConfirm, true, "Taint downgrade must re-arm requireOpsConfirm");
+
+  // H4 canonical Ops validator rejects spoofing, silent coercion, and empty durability patches
+  assert.throws(() => normalizeAndValidateOpsArgs("cluster_switch_traffic", { mode: "blue-green", active_variant: "canary" }));
+  assert.throws(() => normalizeAndValidateOpsArgs("cluster_set_node_slot", { node_id: "aaaaaaaaaaaaaaaa", slot: "custom-ghost" }));
+  assert.throws(() => normalizeAndValidateOpsArgs("db_ha_set_durability", { unknown_key: "x".repeat(200) }));
+  const stickyNorm = normalizeAndValidateOpsArgs("cluster_switch_traffic", { mode: "blue-green", active_variant: "green", sticky: false });
+  assert.ok(stickyNorm.summary.includes("sticky=false"), "Approval summary must explicitly show sticky mutation");
 
   // Sandbox origin checked BEFORE sessionTaintedByUntrustedImport, and Ops override forbidden on sandbox
   const sandboxPosture = evaluateTrustPosture({ isSandboxOrigin: true, isSessionTainted: true, overrideDev: true, overrideOps: true });

@@ -8,7 +8,8 @@
 
 const WS_CHUNK_MAX_BYTES = 240_000;
 const MAX_REASSEMBLED_BYTES = 16 * 1024 * 1024;
-const MAX_INCOMPLETE_FRAMES = 4;
+const MAX_INCOMPLETE_FRAMES = 2;
+const MAX_CHUNKS_PER_FRAME = 128;
 const INCOMPLETE_FRAME_TTL_MS = 15_000;
 const HEARTBEAT_MS = 25_000;
 
@@ -55,13 +56,16 @@ function base64ToUtf8(b64) {
 function sendChunked(ws, obj) {
   if (!ws || ws.readyState !== 1) return false;
   const raw = JSON.stringify(obj);
-  if (textEnc.encode(raw).byteLength <= WS_CHUNK_MAX_BYTES) {
+  const rawBytes = textEnc.encode(raw).byteLength;
+  if (rawBytes > MAX_REASSEMBLED_BYTES) return false;
+  if (rawBytes <= WS_CHUNK_MAX_BYTES) {
     ws.send(raw);
     return true;
   }
   const b64 = utf8ToBase64(raw);
   const sliceLen = Math.max(4096, Math.floor(WS_CHUNK_MAX_BYTES / 4) * 4);
   const total = Math.ceil(b64.length / sliceLen);
+  if (total > MAX_CHUNKS_PER_FRAME) return false;
   const frameId = randomBase64Url(10);
   for (let idx = 0; idx < total; idx += 1) {
     ws.send(JSON.stringify({ type: "chunk", frameId, idx, total, data: b64.slice(idx * sliceLen, (idx + 1) * sliceLen) }));
@@ -89,6 +93,19 @@ export function createMcpRelayClient({
   let reconnectAttempt = 0;
   let intentionallyClosed = false;
   const chunkFrames = new Map();
+  let totalChunkBytes = 0;
+
+  function dropChunkFrame(id) {
+    const prev = chunkFrames.get(id);
+    if (!prev) return;
+    totalChunkBytes = Math.max(0, totalChunkBytes - prev.bytes);
+    chunkFrames.delete(id);
+  }
+
+  function clearChunkFrames() {
+    chunkFrames.clear();
+    totalChunkBytes = 0;
+  }
 
   function clearTimers() {
     if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
@@ -115,18 +132,21 @@ export function createMcpRelayClient({
   function pushChunk(msg) {
     const now = Date.now();
     for (const [id, f] of chunkFrames.entries()) {
-      if (now - f.createdAt > INCOMPLETE_FRAME_TTL_MS) chunkFrames.delete(id);
+      if (now - f.createdAt > INCOMPLETE_FRAME_TTL_MS) dropChunkFrame(id);
     }
     const { frameId, idx, total, data } = msg;
     if (
       typeof frameId !== "string" ||
+      !frameId ||
+      frameId.length > 48 ||
       !Number.isInteger(idx) ||
       !Number.isInteger(total) ||
       total < 1 ||
-      total > 128 ||
+      total > MAX_CHUNKS_PER_FRAME ||
       idx < 0 ||
       idx >= total ||
-      typeof data !== "string"
+      typeof data !== "string" ||
+      data.length > WS_CHUNK_MAX_BYTES + 4096
     ) {
       return null;
     }
@@ -137,22 +157,24 @@ export function createMcpRelayClient({
       chunkFrames.set(frameId, entry);
     }
     if (entry.total !== total || entry.parts.has(idx)) {
-      chunkFrames.delete(frameId);
+      dropChunkFrame(frameId);
       return null;
     }
     const approx = Math.ceil((data.length * 3) / 4);
-    if (entry.bytes + approx > MAX_REASSEMBLED_BYTES) {
-      chunkFrames.delete(frameId);
+    if (entry.bytes + approx > MAX_REASSEMBLED_BYTES || totalChunkBytes + approx > MAX_REASSEMBLED_BYTES) {
+      dropChunkFrame(frameId);
       return null;
     }
     entry.parts.set(idx, data);
     entry.bytes += approx;
+    totalChunkBytes += approx;
     if (entry.parts.size < entry.total) return undefined;
-    chunkFrames.delete(frameId);
+    dropChunkFrame(frameId);
     let full = "";
     for (let i = 0; i < entry.total; i += 1) full += entry.parts.get(i);
     try {
-      return JSON.parse(base64ToUtf8(full));
+      const parsed = JSON.parse(base64ToUtf8(full));
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
     } catch {
       return null;
     }
@@ -196,13 +218,14 @@ export function createMcpRelayClient({
       return;
     }
     if (msg.type === "mcp_notify") {
-      void dispatcher.dispatchPayload(msg.payload, {});
+      void dispatcher.dispatchPayload(msg.payload, { mcpSessionId: msg.mcpSessionId });
       return;
     }
     if (msg.type === "mcp_request") {
       const callId = msg.callId;
       const responsePayload = await dispatcher.dispatchPayload(msg.payload, {
         callId,
+        mcpSessionId: msg.mcpSessionId,
         onProgress: (progress, total, message) => {
           sendChunked(ws, { type: "mcp_progress", callId, progress, total, message });
         },
@@ -219,21 +242,26 @@ export function createMcpRelayClient({
     ws = socket;
 
     socket.addEventListener("open", async () => {
-      if (ws !== socket) return;
-      if (isReconnect) {
-        sendChunked(socket, { type: "host_reconnect", hostProof });
-      } else {
-        const [clientSecretHash, hostProofHash] = await Promise.all([
-          sha256Base64Url(clientSecret),
-          sha256Base64Url(hostProof),
-        ]);
+      try {
         if (ws !== socket) return;
-        sendChunked(socket, { type: "host_register", clientSecretHash, hostProofHash, ttlMs });
+        if (isReconnect) {
+          sendChunked(socket, { type: "host_reconnect", hostProof });
+        } else {
+          const [clientSecretHash, hostProofHash] = await Promise.all([
+            sha256Base64Url(clientSecret),
+            sha256Base64Url(hostProof),
+          ]);
+          if (ws !== socket) return;
+          sendChunked(socket, { type: "host_register", clientSecretHash, hostProofHash, ttlMs });
+        }
+        pingTimer = setInterval(() => {
+          if (ws === socket && socket.readyState === 1) sendChunked(socket, { type: "ping" });
+        }, HEARTBEAT_MS);
+        pingTimer.unref?.();
+      } catch (err) {
+        lastError = err?.message || "Failed initializing MCP relay socket";
+        stopInternal("error");
       }
-      pingTimer = setInterval(() => {
-        if (ws === socket && socket.readyState === 1) sendChunked(socket, { type: "ping" });
-      }, HEARTBEAT_MS);
-      pingTimer.unref?.();
     });
 
     socket.addEventListener("message", (ev) => {
@@ -245,7 +273,7 @@ export function createMcpRelayClient({
       if (ws !== socket) return;
       ws = null;
       clearTimers();
-      chunkFrames.clear();
+      clearChunkFrames();
       if (intentionallyClosed || !sessionId || !hostProof) return;
       if (expiresAt && Date.now() >= expiresAt) {
         stopInternal("stopped");
@@ -275,7 +303,7 @@ export function createMcpRelayClient({
 
   function stopInternal(nextState = "stopped") {
     clearTimers();
-    chunkFrames.clear();
+    clearChunkFrames();
     if (ws) {
       const sock = ws;
       ws = null;

@@ -394,6 +394,18 @@ export function createHeadlessCdpManager({
     if (validatedUrl) {
       await sendCdp("Page.navigate", { url: validatedUrl });
       await new Promise((r) => setTimeout(r, 700));
+      // Post-redirect URL verification: abort if app redirected off allowed loopback origin or onto /tidewave
+      const locRes = await sendCdp("Runtime.evaluate", {
+        expression: "String(window.location && window.location.href || '')",
+        returnByValue: true,
+      });
+      const landedUrl = String(locRes?.result?.value || "");
+      if (landedUrl) {
+        const landedCheck = validateCdpScreenshotUrl(landedUrl);
+        if (!landedCheck.ok) {
+          throw new Error(`Screenshot aborted after disallowed redirect (${landedCheck.reason})`);
+        }
+      }
     }
     const res = await sendCdp("Page.captureScreenshot", {
       format: "png",

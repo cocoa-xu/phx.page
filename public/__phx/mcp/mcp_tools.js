@@ -6,242 +6,60 @@
 // allowLocalMount=false, secret/DB path exclusion, dirty-editor protection,
 // and CRDT/code-sync flushing.
 
-import { LOCAL_FILE_TOOLS } from "../ide/shared/local_tools.js";
 import { safeWorkspacePath } from "../ide/shared/workspace_paths.js";
 import { buildGuestPathGuardSh, shellQuote } from "../ide/vm/vm_upload_ops.js";
+import { ALL_MCP_TOOLS } from "./mcp_schemas.js";
+export { ALL_MCP_TOOLS };
 import {
   TIDEWAVE_DEV_ALLOWLIST,
   TIDEWAVE_INSPECT_ALLOWLIST,
   assertJailedMcpWorkspacePath,
   filterMcpListedFiles,
+  normalizeAndValidateOpsArgs,
   stripBidiAndControl,
 } from "./mcp_policy.js";
 
 const MAX_READ_BYTES = 2 * 1024 * 1024; // 2 MiB regular-file read cap
-const LIVEVIEW_PID_RE = /^<?\d+\.\d+\.\d+>?$/;
-const SAFE_SLOT_RE = /^[a-z][a-z0-9_-]{0,23}$/;
-const SAFE_NODE_ID_RE = /^[a-z0-9]{16}$/;
+const LIVEVIEW_PID_RE = /^(?:\d{1,8}\.\d{1,8}\.\d{1,8}|<\d{1,8}\.\d{1,8}\.\d{1,8}>)$/;
 const SAFE_CDP_4000_RE = /^http:\/\/127\.0\.0\.1:4000(?:\/[^\s#]*)?$/;
 
-const EXTRA_TOOL_SCHEMAS = Object.freeze([
-  {
-    name: "vm_get_health",
-    description:
-      "Read lightweight runtime pressure telemetry (VM RAM, Phoenix status, inflight MCP calls, main-thread event loop lag, tab visibility) to self-pace heavy operations.",
-    inputSchema: { type: "object", properties: {}, required: [] },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "tidewave__get_logs",
-    description: "Read recent Phoenix application logs from Tidewave MCP.",
-    inputSchema: {
-      type: "object",
-      properties: { tail: { type: "integer", description: "Number of recent log lines (default 50)" } },
-      required: [],
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "tidewave__get_source_location",
-    description: "Resolve the file path and line number of an Elixir module or function.",
-    inputSchema: {
-      type: "object",
-      properties: { reference: { type: "string", description: "Module or MFA string, e.g. Demo.Tasks" } },
-      required: ["reference"],
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "tidewave__get_docs",
-    description: "Read Elixir documentation for a loaded module or function.",
-    inputSchema: {
-      type: "object",
-      properties: { reference: { type: "string", description: "Module or MFA string" } },
-      required: ["reference"],
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "tidewave__project_eval",
-    description: "Evaluate Elixir code inside the guest Phoenix BEAM VM.",
-    inputSchema: {
-      type: "object",
-      properties: { code: { type: "string", description: "Elixir expression to evaluate" } },
-      required: ["code"],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  },
-  {
-    name: "tidewave__execute_sql_query",
-    description: "Execute a SQL query against the active guest project Ecto Repo.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        query: { type: "string", description: "SQL statement" },
-        arguments: { type: "array", items: {}, description: "Optional bound query parameters" },
-      },
-      required: ["query"],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  },
-  {
-    name: "phoenix_restart",
-    description: "Compile and cleanly restart the Phoenix server inside the guest VM.",
-    inputSchema: {
-      type: "object",
-      properties: { need_compile: { type: "boolean", description: "Run mix compile before restart (default true)" } },
-      required: [],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "cluster_get_status",
-    description:
-      "Inspect sanitized read-only cluster topology, active routing policy, and database HA status (never returns keys or credentials).",
-    inputSchema: { type: "object", properties: {}, required: [] },
-    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "cluster_switch_traffic",
-    description:
-      "Switch live cluster routing policy (Blue/Green pool switch, A/B weights, or single-node pin). Requires human confirmation in the browser tab by default.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        mode: { type: "string", enum: ["blue-green", "ab-weighted", "manual-pin"] },
-        active_variant: { type: "string", enum: ["blue", "green"], description: "For blue-green mode" },
-        weights: {
-          type: "object",
-          properties: { blue: { type: "integer" }, green: { type: "integer" }, canary: { type: "integer" } },
-          description: "For ab-weighted mode (must sum to 100)",
-        },
-        node_id: { type: "string", description: "For manual-pin mode (16-char node ID)" },
-        sticky: { type: "boolean", description: "Optional sticky routing toggle" },
-      },
-      required: ["mode"],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "cluster_set_node_slot",
-    description: "Reassign an online cluster web node to a pool slot (blue, green, or canary).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        node_id: { type: "string" },
-        slot: { type: "string", enum: ["blue", "green", "canary"] },
-      },
-      required: ["node_id", "slot"],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "cluster_drain_local_node",
-    description: "Enable or disable graceful visitor drain on this local browser tab node.",
-    inputSchema: {
-      type: "object",
-      properties: { draining: { type: "boolean" } },
-      required: ["draining"],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "cluster_create_node_invite",
-    description:
-      "Generate a single-use SAS-verified node invite displayed inside the browser tab UI (invite secret is never returned over MCP).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        label: { type: "string", description: "Human label for the invited node, e.g. node-2" },
-        slot: { type: "string", enum: ["blue", "green", "canary"], description: "Target pool slot (default green)" },
-      },
-      required: [],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  },
-  {
-    name: "db_ha_move_primary",
-    description:
-      "Perform a zero-loss planned Replicated HA primary switchover to a healthy streaming replica node.",
-    inputSchema: {
-      type: "object",
-      properties: { target_node_id: { type: "string", description: "16-char node ID of healthy replica" } },
-      required: ["target_node_id"],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-  },
-  {
-    name: "db_ha_set_durability",
-    description: "Update Replicated HA durability and auto-failover settings.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        sync_policy: { type: "string", enum: ["async", "sync"] },
-        sync_degrade_policy: { type: "string", enum: ["manual_warn", "auto_degrade"] },
-        auto_failover: { type: "boolean" },
-      },
-      required: [],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-]);
-
-function annotateLocalTool(t) {
-  if (t.name === "vm_write_file") {
-    return {
-      ...t,
-      inputSchema: {
-        type: "object",
-        properties: {
-          path: { type: "string" },
-          content: { type: "string" },
-          overwrite_dirty: {
-            type: "boolean",
-            description: "Set true only to overwrite a file that has unsaved editor edits in this tab",
-          },
-        },
-        required: ["path", "content"],
-      },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    };
+function decodeCdpUrlPathFully(rawUrl) {
+  let cur = String(rawUrl || "");
+  for (let i = 0; i < 4; i += 1) {
+    try {
+      const next = decodeURIComponent(cur);
+      if (next === cur) break;
+      cur = next;
+    } catch {
+      return null;
+    }
   }
-  if (t.name === "live_debugger_get_trace_detail") {
-    return {
-      ...t,
-      description:
-        "Fetch details of a single LiveDebugger trace by ID (socket.private is always omitted for security).",
-      inputSchema: {
-        type: "object",
-        properties: {
-          pid: { type: "string" },
-          trace_id: { type: "integer", description: "Non-positive trace ID such as 0, -1, -42" },
-        },
-        required: ["pid", "trace_id"],
-      },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    };
-  }
-  if (t.name === "cdp_eval") {
-    return {
-      ...t,
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
-    };
-  }
-  return {
-    ...t,
-    annotations: {
-      readOnlyHint: true,
-      destructiveHint: false,
-      idempotentHint: true,
-      openWorldHint: t.name === "hexdocs_llms_txt",
-    },
-  };
+  return cur;
 }
 
-export const ALL_MCP_TOOLS = Object.freeze([
-  ...LOCAL_FILE_TOOLS.map(annotateLocalTool),
-  ...EXTRA_TOOL_SCHEMAS,
-]);
+function buildAllowlistedTidewaveArgs(rawName, args) {
+  const a = args && typeof args === "object" ? args : {};
+  if (rawName === "get_logs") {
+    const tail = Math.max(1, Math.min(500, Math.trunc(Number(a.tail) || 50)));
+    return { tail };
+  }
+  if (rawName === "get_source_location" || rawName === "get_docs") {
+    const ref = typeof a.reference === "string" ? a.reference.trim() : "";
+    if (!ref || ref.length > 200) throw new Error("A valid Elixir module or MFA reference is required");
+    return { reference: ref };
+  }
+  if (rawName === "project_eval") {
+    if (typeof a.code !== "string" || !a.code.trim()) throw new Error("code is required");
+    return { code: a.code };
+  }
+  if (rawName === "execute_sql_query") {
+    if (typeof a.query !== "string" || !a.query.trim()) throw new Error("query is required");
+    const out = { query: a.query };
+    if (Array.isArray(a.arguments)) out.arguments = a.arguments;
+    return out;
+  }
+  throw new Error(`Unsupported Tidewave tool "${rawName}"`);
+}
 
 export function mapPhoenixStatus(raw) {
   switch (String(raw || "").toLowerCase()) {
@@ -303,12 +121,13 @@ export function buildSanitizedClusterStatus(manager) {
           dbName: stripBidiAndControl(ha.dbName || "", 64),
           fsmState: String(ha.fsmState || "IDLE"),
           dbEpoch: Number(ha.dbEpoch || 0),
-          timeline: Number(ha.timeline || 1),
+          timeline: Number.isFinite(Number(ha.timeline)) ? Number(ha.timeline) : 0,
           primaryNodeId: ha.primaryNodeId ? String(ha.primaryNodeId) : null,
           isPrimary: Boolean(ha.isPrimary),
           leaseValid: Boolean(ha.leaseValid),
           syncPolicy: String(ha.syncPolicy || "async"),
           syncEffective: String(ha.syncEffective || "async"),
+          syncDegradePolicy: String(ha.syncDegradePolicy || "manual_warn"),
           autoFailover: Boolean(ha.autoFailover),
           busyOp: ha.busyOp ? String(ha.busyOp) : null,
           peers: Object.entries(ha.peers || {}).map(([nodeId, p]) => ({
@@ -333,9 +152,21 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     const cleanRel = assertJailedMcpWorkspacePath(rawPath);
     const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
     const guard = buildGuestPathGuardSh("$1", abs);
-    const r = await execInVm(
-      `set -- ${shellQuote(abs)}; ${guard} [ -f "$1" ] || { echo "Not a regular file" >&2; exit 2; }; SZ=$(wc -c < "$1" 2>/dev/null || echo 0); [ "$SZ" -le ${MAX_READ_BYTES} ] || { echo "File exceeds 2 MiB MCP read cap" >&2; exit 3; }; cat -- "$1"`
-    );
+    // Reject intermediate directory symlinks (realpath -e must match lexical path),
+    // reject hardlinks (nlink must be 1), and enforce fail-closed streaming byte cap via head -c.
+    const cmd = [
+      `set -- ${shellQuote(abs)}`,
+      guard,
+      `[ -f "$1" ] || { echo "Not a regular file" >&2; exit 2; }`,
+      `_mcp_real=$(realpath -e -- "$1" 2>/dev/null) || { echo "Path resolution failed" >&2; exit 2; }`,
+      `[ "$_mcp_real" = "$1" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
+      `_mcp_nlink=$(stat -c '%h' "$1" 2>/dev/null || echo 2)`,
+      `[ "$_mcp_nlink" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }`,
+      `_mcp_sz=$(wc -c < "$1") || { echo "File size check failed" >&2; exit 3; }`,
+      `[ "$_mcp_sz" -le ${MAX_READ_BYTES} ] || { echo "File exceeds 2 MiB MCP read cap" >&2; exit 3; }`,
+      `head -c ${MAX_READ_BYTES} -- "$1"`,
+    ].join("\n");
+    const r = await execInVm(cmd);
     if (r.code !== 0) throw new Error((r.stderr || `Failed to read ${cleanRel}`).trim());
     return { path: cleanRel, content: r.stdout };
   }
@@ -343,10 +174,18 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
   async function writeJailedFile(rawPath, content, { overwriteDirty = false } = {}) {
     const cleanRel = assertJailedMcpWorkspacePath(rawPath);
     if (typeof content !== "string") throw new Error("content must be a string");
+    const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
     const runExclusive = ctx.stores?.fileBus?.runWorkspaceExclusive;
     const doWrite = async () => {
+      // Reject intermediate symlinked parent directories before writing
+      const dirAbs = abs.slice(0, abs.lastIndexOf("/")) || "/workspace/app";
+      const dirCheck = await execInVm(
+        `set -- ${shellQuote(dirAbs)}; if [ -e "$1" ]; then _r=$(realpath -e -- "$1" 2>/dev/null) || exit 2; [ "$_r" = "$1" ] || { echo "Symlinked directory blocked in MCP" >&2; exit 2; }; fi`
+      );
+      if (dirCheck.code !== 0) throw new Error((dirCheck.stderr || "Symlinked target directory blocked in MCP").trim());
+
       const wb = ctx.state.workbenchInstance;
-      const rawDirty = wb?.getLocalEditedPaths?.();
+      const rawDirty = wb?.getDirtyOpenPaths?.() ?? wb?.getLocalEditedPaths?.();
       const dirtyPaths = new Set(
         Array.isArray(rawDirty)
           ? rawDirty
@@ -359,12 +198,12 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
           `File "${cleanRel}" has unsaved editor changes in the browser tab. Save it or pass overwrite_dirty: true.`
         );
       }
-      const existingFiles = await ctx.state.vmFileOps.listFiles();
+      const existingFiles = await ctx.state.vmFileOps.listFiles({ includeLocalMount: false });
       const existed = filterMcpListedFiles(existingFiles).includes(cleanRel);
       const triggerReload = cleanRel !== "mix.exs" && cleanRel !== "mix.lock";
       const res = await ctx.state.vmFileOps.writeFile(cleanRel, content, {
         allowLocalMount: false,
-        syncWorkbench: true,
+        syncWorkbench: !overwriteDirty,
         triggerReload,
         notifyCodeSync: true,
       });
@@ -381,7 +220,9 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
 
   function collectHealth() {
     const vm = ctx.state.vm;
-    const presetMem = Number(ctx.state.activePresetMemMiB || 1024);
+    const presetKey = ctx.state.presetDropdown?.getValue?.() || "";
+    const presetCfg = presetKey && ctx.state.manifest?.presets?.[presetKey];
+    const presetMem = Number(presetCfg?.memoryMiB || presetCfg?.ramMiB || ctx.state.activePresetMemMiB || 1024);
     const usedMiB = Number.isFinite(ctx.state.lastVmRamUsedMiB) ? Math.round(ctx.state.lastVmRamUsedMiB) : null;
     const totalMiB = Number.isFinite(ctx.state.lastVmRamTotalMiB) ? Math.round(ctx.state.lastVmRamTotalMiB) : presetMem;
     let pressure = "low";
@@ -390,7 +231,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       if (ratio >= 0.85) pressure = "high";
       else if (ratio >= 0.65) pressure = "moderate";
     }
-    const dbInfo = ctx.stores?.dbStore?.getState?.();
+    const dbSnap = ctx.stores?.dbStore?.getSnapshot?.() || ctx.stores?.dbStore?.getState?.() || {};
     const mgr = ctx.state.clusterManagerInstance;
     return {
       vmRunning: Boolean(vm),
@@ -401,7 +242,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       inflightMcpCalls: getInflightCount(),
       eventLoopLagMs: Math.round(getEventLoopLagMs()),
       tabVisible: typeof ctx.doc?.visibilityState === "string" ? ctx.doc.visibilityState === "visible" : true,
-      dbEngine: String(dbInfo?.activeEngine || dbInfo?.engine || "sqlite"),
+      dbEngine: String(dbSnap.activeDbEngine || dbSnap.activeEngine || dbSnap.engine || "sqlite"),
       clusterOnline: Boolean(mgr?.getState?.()?.connectionState === "connected"),
     };
   }
@@ -423,7 +264,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       return { kind: "json", source: "vm_health", data: collectHealth() };
     }
     if (name === "vm_list_files") {
-      const files = await ctx.state.vmFileOps.listFiles();
+      const files = await ctx.state.vmFileOps.listFiles({ includeLocalMount: false });
       return { kind: "json", source: "workspace_files", data: { files: filterMcpListedFiles(files) } };
     }
     if (name === "vm_read_file") {
@@ -436,24 +277,29 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     }
     if (name === "phoenix_restart") {
       const needCompile = a.need_compile !== false;
-      await ctx.actions.restartPhoenixServer({ fetchDeps: false, needCompile, openLogs: false });
+      const res = await ctx.actions.restartPhoenixServer({ fetchDeps: false, needCompile, openLogs: false });
+      if (res && res.ok === false) throw new Error(res.error || "Phoenix server restart failed");
       return { kind: "json", source: "phoenix_restart", data: { ok: true, needCompile } };
     }
 
-    // Tidewave tools (strict positive allowlist)
+    // Tidewave tools (strict positive allowlist + allowlisted arguments + full content join)
     if (name.startsWith("tidewave__")) {
       const raw = name.slice("tidewave__".length);
       if (!TIDEWAVE_INSPECT_ALLOWLIST.has(raw) && !TIDEWAVE_DEV_ALLOWLIST.has(raw)) {
         throw new Error(`Tidewave tool "${raw}" is not allowed over MCP`);
       }
+      const safeArgs = buildAllowlistedTidewaveArgs(raw, a);
       const { tidewave } = await ctx.modules.getAgentSuite();
-      const res = await tidewave.callTool(raw, a, signal);
-      const text = res?.content?.[0]?.text ?? JSON.stringify(res);
+      const res = await tidewave.callTool(raw, safeArgs, signal);
+      const blocks = Array.isArray(res?.content) ? res.content : [];
+      const text = blocks.length > 0
+        ? blocks.map((b) => (typeof b?.text === "string" ? b.text : JSON.stringify(b))).join("\n")
+        : JSON.stringify(res);
       if (res?.isError) throw new Error(text || `Tidewave ${raw} failed`);
       return { kind: "text", source: `tidewave:${raw}`, text };
     }
 
-    // LiveDebugger read-only inspection (strict arg validation + include_private forced false)
+    // LiveDebugger read-only inspection (strict arg validation + positional false for includePrivate)
     if (name.startsWith("live_debugger_")) {
       const { ldBridge } = await ctx.modules.getAgentSuite();
       if (name === "live_debugger_list_views") {
@@ -476,7 +322,8 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       if (name === "live_debugger_get_trace_detail") {
         const tid = Number(a.trace_id);
         if (!Number.isSafeInteger(tid) || tid > 0) throw new Error("trace_id must be a non-positive integer");
-        const res = await ldBridge.getTraceDetail(pid, tid, { includePrivate: false });
+        // Positional boolean false (live_debugger_bridge.js takes boolean, NOT options object!)
+        const res = await ldBridge.getTraceDetail(pid, tid, false);
         return { kind: "json", source: `live_debugger:trace:${pid}:${tid}`, data: res };
       }
     }
@@ -486,7 +333,8 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       const page = typeof a.page === "string" ? a.page.trim() : "";
       if (!pkg || pkg.length > 64 || page.length > 160) throw new Error("Invalid HexDocs package or page");
       const exportMod = await ctx.modules.getExportImport();
-      const text = await exportMod.fetchHexDocsLlmsTxt(pkg, page);
+      const res = await exportMod.fetchHexDocsLlmsTxt(pkg, page);
+      const text = typeof res === "string" ? res : String(res?.content ?? JSON.stringify(res));
       return { kind: "text", source: `hexdocs:${pkg}`, text };
     }
 
@@ -497,7 +345,8 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       }
       if (name === "cdp_screenshot") {
         const targetUrl = typeof a.url === "string" && a.url.trim() ? a.url.trim() : "http://127.0.0.1:4000/";
-        if (!SAFE_CDP_4000_RE.test(targetUrl) || targetUrl.toLowerCase().includes("tidewave")) {
+        const decoded = decodeCdpUrlPathFully(targetUrl);
+        if (!decoded || !SAFE_CDP_4000_RE.test(targetUrl) || decoded.toLowerCase().includes("tidewave") || decoded.includes("..")) {
           throw new Error("MCP cdp_screenshot is restricted to http://127.0.0.1:4000/ application pages");
         }
         const shot = await cdp.captureScreenshot({
@@ -515,7 +364,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
         const res = await cdp.evaluateJs(a.expression);
         return { kind: "json", source: "cdp_eval", data: res };
       }
-      const metrics = await cdp.getPerformanceMetrics();
+      const metrics = await (cdp.getPerfMetrics ? cdp.getPerfMetrics() : cdp.getPerformanceMetrics());
       return { kind: "json", source: "cdp_perf_metrics", data: metrics };
     }
 
@@ -523,55 +372,40 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       return { kind: "json", source: "cluster_status", data: buildSanitizedClusterStatus(ctx.state.clusterManagerInstance) };
     }
 
-    // Ops tier tools
+    // Ops tier tools (strictly canonicalized before any side effect)
     if (name === "cluster_switch_traffic") {
+      const { args: norm } = normalizeAndValidateOpsArgs(name, a);
       const { mgr } = assertClusterReady();
-      const mode = String(a.mode || "");
-      if (typeof a.sticky === "boolean") await mgr.setSticky(a.sticky);
-      if (mode === "blue-green") {
-        const variant = a.active_variant === "green" ? "green" : "blue";
-        await mgr.setBlueGreen(variant);
-        return { kind: "json", source: "cluster_ops", data: { ok: true, mode, activeVariant: variant } };
+      if (norm.mode === "blue-green") {
+        await mgr.setBlueGreen(norm.active_variant);
+      } else if (norm.mode === "ab-weighted") {
+        const w = norm.weights;
+        await mgr.setAbWeights({ blue: w.blue, green: w.green, ...(w.canary > 0 ? { canary: w.canary } : {}) });
+      } else if (norm.mode === "manual-pin") {
+        await mgr.setManualPin(norm.node_id);
       }
-      if (mode === "ab-weighted") {
-        const w = a.weights || {};
-        const blue = Math.max(0, Math.min(100, Math.trunc(Number(w.blue) || 0)));
-        const green = Math.max(0, Math.min(100, Math.trunc(Number(w.green) || 0)));
-        const canary = Math.max(0, Math.min(100, Math.trunc(Number(w.canary) || 0)));
-        if (blue + green + canary !== 100) throw new Error("A/B weights must sum to 100");
-        await mgr.setAbWeights({ blue, green, ...(canary > 0 ? { canary } : {}) });
-        return { kind: "json", source: "cluster_ops", data: { ok: true, mode, weights: { blue, green, canary } } };
-      }
-      if (mode === "manual-pin") {
-        const nid = String(a.node_id || "").trim();
-        if (!SAFE_NODE_ID_RE.test(nid)) throw new Error("Invalid 16-char node_id");
-        await mgr.setManualPin(nid);
-        return { kind: "json", source: "cluster_ops", data: { ok: true, mode, pinnedNodeId: nid } };
-      }
-      throw new Error("Unsupported traffic mode");
+      if (typeof norm.sticky === "boolean") await mgr.setSticky(norm.sticky);
+      return { kind: "json", source: "cluster_ops", data: { ok: true, ...norm } };
     }
 
     if (name === "cluster_set_node_slot") {
+      const { args: norm } = normalizeAndValidateOpsArgs(name, a);
       const { mgr } = assertClusterReady();
-      const nid = String(a.node_id || "").trim();
-      const slot = String(a.slot || "").trim().toLowerCase();
-      if (!SAFE_NODE_ID_RE.test(nid) || !SAFE_SLOT_RE.test(slot)) throw new Error("Invalid node_id or slot");
-      await mgr.assignNodeSlot(nid, slot);
-      return { kind: "json", source: "cluster_ops", data: { ok: true, nodeId: nid, slot } };
+      await mgr.assignNodeSlot(norm.node_id, norm.slot);
+      return { kind: "json", source: "cluster_ops", data: { ok: true, nodeId: norm.node_id, slot: norm.slot } };
     }
 
     if (name === "cluster_drain_local_node") {
+      const { args: norm } = normalizeAndValidateOpsArgs(name, a);
       const { mgr } = assertClusterReady();
-      const draining = Boolean(a.draining);
-      await mgr.toggleDrain(draining);
-      return { kind: "json", source: "cluster_ops", data: { ok: true, localDraining: draining } };
+      await mgr.toggleDrain(norm.draining);
+      return { kind: "json", source: "cluster_ops", data: { ok: true, localDraining: norm.draining } };
     }
 
     if (name === "cluster_create_node_invite") {
+      const { args: norm } = normalizeAndValidateOpsArgs(name, a);
       const { mgr } = assertClusterReady();
-      const label = stripBidiAndControl(a.label || "node-2", 32) || "node-2";
-      const slot = a.slot === "blue" || a.slot === "canary" ? a.slot : "green";
-      const inv = await mgr.startEnrollmentInvite({ role: "web", label, variant: slot });
+      const inv = await mgr.startEnrollmentInvite({ role: "web", label: norm.label, variant: norm.slot });
       onShowInviteInBrowser?.(inv);
       // Never return joinUrl (#ek= enrollSecret) or qrSvg over MCP!
       return {
@@ -580,9 +414,9 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
         data: {
           ok: true,
           enrollId: inv.enrollId,
-          label,
+          label: norm.label,
           role: "web",
-          slot,
+          slot: norm.slot,
           expiresAt: inv.expiresAt,
           note: "Invite link and QR code are shown only inside the phx.page browser tab. Human SAS approval is required when the node joins.",
         },
@@ -590,34 +424,33 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     }
 
     if (name === "db_ha_move_primary") {
+      const { args: norm } = normalizeAndValidateOpsArgs(name, a);
       const { mgr } = assertClusterReady();
-      const targetId = String(a.target_node_id || "").trim();
-      if (!SAFE_NODE_ID_RE.test(targetId)) throw new Error("Invalid 16-char target_node_id");
       if (!mgr.dbHa?.movePrimary) throw new Error("Replicated DB HA is not initialized");
-      mgr.dbHa.movePrimary(targetId);
       const snap = mgr.dbHa.getSnapshot?.() || {};
+      if (snap.mode !== "replicated_ha") throw new Error("Replicated HA is not enabled");
+      if (snap.fsmState !== "PRIMARY_ACTIVE") throw new Error(`Cannot move primary from state ${snap.fsmState || "unknown"}`);
+      if (norm.target_node_id === snap.localNodeId) throw new Error("Target node is already the primary");
+      if (!Object.hasOwn(snap.peers || {}, norm.target_node_id)) {
+        throw new Error(`Target replica ${norm.target_node_id} is not connected`);
+      }
+      mgr.dbHa.movePrimary(norm.target_node_id);
+      const after = mgr.dbHa.getSnapshot?.() || {};
       return {
         kind: "json",
         source: "db_ha_ops",
-        data: { ok: true, requestedTargetNodeId: targetId, fsmState: snap.fsmState || null, busyOp: snap.busyOp || null },
+        data: { ok: true, requestedTargetNodeId: norm.target_node_id, fsmState: after.fsmState || null, busyOp: after.busyOp || null },
       };
     }
 
     if (name === "db_ha_set_durability") {
+      const { args: norm } = normalizeAndValidateOpsArgs(name, a);
       const { mgr } = assertClusterReady();
       if (!mgr.dbHa?.updateSettings) throw new Error("Replicated DB HA is not initialized");
       const patch = {};
-      if (a.sync_policy !== undefined) {
-        if (a.sync_policy !== "async" && a.sync_policy !== "sync") throw new Error("Invalid sync_policy");
-        patch.syncPolicy = a.sync_policy;
-      }
-      if (a.sync_degrade_policy !== undefined) {
-        if (a.sync_degrade_policy !== "manual_warn" && a.sync_degrade_policy !== "auto_degrade") {
-          throw new Error("Invalid sync_degrade_policy");
-        }
-        patch.syncDegradePolicy = a.sync_degrade_policy;
-      }
-      if (typeof a.auto_failover === "boolean") patch.autoFailover = a.auto_failover;
+      if (norm.sync_policy !== undefined) patch.syncPolicy = norm.sync_policy;
+      if (norm.sync_degrade_policy !== undefined) patch.syncDegradePolicy = norm.sync_degrade_policy;
+      if (norm.auto_failover !== undefined) patch.autoFailover = norm.auto_failover;
       await mgr.dbHa.updateSettings(patch);
       return { kind: "json", source: "db_ha_ops", data: { ok: true, updated: patch } };
     }

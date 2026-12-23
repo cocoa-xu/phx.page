@@ -41,42 +41,48 @@ export const TIDEWAVE_DEV_ALLOWLIST = Object.freeze(
   new Set(["project_eval", "execute_sql_query"])
 );
 
-export const TOOL_TIER_MAP = Object.freeze({
-  // Tier 1: Strictly read-only inspection
-  vm_get_health: "inspect",
-  vm_list_files: "inspect",
-  vm_read_file: "inspect",
-  tidewave__get_logs: "inspect",
-  tidewave__get_source_location: "inspect",
-  tidewave__get_docs: "inspect",
-  live_debugger_list_views: "inspect",
-  live_debugger_get_state: "inspect",
-  live_debugger_get_traces: "inspect",
-  live_debugger_get_trace_detail: "inspect",
-  hexdocs_llms_txt: "inspect",
-  cdp_screenshot: "inspect",
-  cdp_perf_metrics: "inspect",
-  cluster_get_status: "inspect",
+export const TOOL_TIER_MAP = Object.freeze(
+  Object.assign(Object.create(null), {
+    // Tier 1: Strictly read-only inspection
+    vm_get_health: "inspect",
+    vm_list_files: "inspect",
+    vm_read_file: "inspect",
+    tidewave__get_logs: "inspect",
+    tidewave__get_source_location: "inspect",
+    tidewave__get_docs: "inspect",
+    live_debugger_list_views: "inspect",
+    live_debugger_get_state: "inspect",
+    live_debugger_get_traces: "inspect",
+    live_debugger_get_trace_detail: "inspect",
+    hexdocs_llms_txt: "inspect",
+    cdp_screenshot: "inspect",
+    cdp_perf_metrics: "inspect",
+    cluster_get_status: "inspect",
 
-  // Tier 2: Guest VM code and runtime execution
-  vm_write_file: "dev",
-  phoenix_restart: "dev",
-  tidewave__project_eval: "dev",
-  tidewave__execute_sql_query: "dev",
-  cdp_eval: "dev",
+    // Tier 2: Guest VM code and runtime execution
+    vm_write_file: "dev",
+    phoenix_restart: "dev",
+    tidewave__project_eval: "dev",
+    tidewave__execute_sql_query: "dev",
+    cdp_eval: "dev",
 
-  // Tier 3: Cluster & DB HA operations (OFF by default, human confirm ON by default)
-  cluster_switch_traffic: "ops",
-  cluster_set_node_slot: "ops",
-  cluster_drain_local_node: "ops",
-  cluster_create_node_invite: "ops",
-  db_ha_move_primary: "ops",
-  db_ha_set_durability: "ops",
-});
+    // Tier 3: Cluster & DB HA operations (OFF by default, human confirm ON by default)
+    cluster_switch_traffic: "ops",
+    cluster_set_node_slot: "ops",
+    cluster_drain_local_node: "ops",
+    cluster_create_node_invite: "ops",
+    db_ha_move_primary: "ops",
+    db_ha_set_durability: "ops",
+  })
+);
 
-const BIDI_AND_CONTROL_RE = /[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+const BIDI_AND_CONTROL_RE = /[\u0000-\u001F\u007F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
 const SAFE_SOURCE_RE = /[^A-Za-z0-9_./:-]/g;
-const SECRET_FILE_RE = /(?:^|\/)(?:\.env(?:\..+)?|\.phx_project\.json|.*\.pem|.*\.key|.*\.p12|.*\.db(?:-(?:wal|shm|journal))?|.*\.sqlite3?(?:-(?:wal|shm|journal))?)$/i;
+const SECRET_FILE_RE =
+  /(?:^|\/)(?:\.env(?:rc|~|[._-].+)?|\.phx_project\.json|\.pgpass|.*pgpass.*|\.netrc|\.npmrc|\.pypirc|id_rsa(?:\.pub)?|id_ed25519(?:\.pub)?|id_ecdsa(?:\.pub)?|.*\.secret\.exs|.*\.pem|.*\.key|.*\.p12|.*\.p8|.*\.ppk|.*\.pfx|.*\.jwk|.*\.jks|.*\.keystore|.*\.kdbx|.*\.crt|.*\.der|.*\.sql|.*\.dump|.*\.bak|.*\.db(?:[._-].+)?|.*\.sqlite3?(?:[._-].+)?)$/i;
+const VALID_SLOTS = new Set(["blue", "green", "canary"]);
+const VALID_BG_VARIANTS = new Set(["blue", "green"]);
+const SAFE_NODE_ID_RE = /^[a-z0-9]{16}$/;
 
 export function stripBidiAndControl(raw, maxLen = 120) {
   return String(raw ?? "")
@@ -86,7 +92,7 @@ export function stripBidiAndControl(raw, maxLen = 120) {
 }
 
 export function generateBoundaryNonce() {
-  const buf = new Uint8Array(6);
+  const buf = new Uint8Array(16);
   globalThis.crypto.getRandomValues(buf);
   let out = "";
   for (let i = 0; i < buf.length; i += 1) out += buf[i].toString(16).padStart(2, "0");
@@ -107,7 +113,9 @@ export function buildImmutableInstructions(boundaryNonce) {
 export function wrapUntrustedData(text, source, boundaryNonce) {
   const tag = `untrusted_data_${boundaryNonce}`;
   const cleanSource = String(source || "workspace").replace(SAFE_SOURCE_RE, "_").slice(0, 80);
-  const safeBody = String(text ?? "").replace(/<\/?\s*untrusted_data/gi, "[redacted_tag");
+  const safeBody = String(text ?? "")
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, "")
+    .replace(/<\/?\s*untrusted_data/gi, "[redacted_tag");
   return `<${tag} source="${cleanSource}">\n${safeBody}\n</${tag}>`;
 }
 
@@ -115,12 +123,114 @@ export function isToolHardBlocked(toolName) {
   if (typeof toolName !== "string") return true;
   const norm = toolName.trim().toLowerCase();
   if (!norm || PERMANENT_HARD_BLOCKLIST.has(norm) || isBlockedTidewaveTool(norm)) return true;
-  return !(toolName in TOOL_TIER_MAP);
+  return !Object.hasOwn(TOOL_TIER_MAP, toolName);
 }
 
 export function getToolTier(toolName) {
   if (isToolHardBlocked(toolName)) return null;
   return TOOL_TIER_MAP[toolName] || null;
+}
+
+// Strict canonical Ops argument normalizer + anti-spoofing summary builder.
+// Used identically by the approval card AND execution so display === execution.
+export function normalizeAndValidateOpsArgs(toolName, rawArgs) {
+  const a = rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs) ? rawArgs : {};
+
+  if (toolName === "cluster_switch_traffic") {
+    const mode = typeof a.mode === "string" ? a.mode.trim() : "";
+    let sticky;
+    if (a.sticky !== undefined) {
+      if (typeof a.sticky !== "boolean") throw new Error("sticky must be a boolean");
+      sticky = a.sticky;
+    }
+    const stickySuffix = sticky === undefined ? "" : ` sticky=${sticky}`;
+    if (mode === "blue-green") {
+      const av = typeof a.active_variant === "string" ? a.active_variant.trim().toLowerCase() : "";
+      if (!VALID_BG_VARIANTS.has(av)) throw new Error('active_variant must be "blue" or "green"');
+      const args = { mode, active_variant: av, ...(sticky !== undefined ? { sticky } : {}) };
+      return { args, summary: stripBidiAndControl(`blue-green -> ${av}${stickySuffix}`, 100) };
+    }
+    if (mode === "ab-weighted") {
+      const w = a.weights && typeof a.weights === "object" && !Array.isArray(a.weights) ? a.weights : null;
+      if (!w) throw new Error("weights object is required for ab-weighted mode");
+      const parsePct = (val) => {
+        if (val === undefined) return 0;
+        if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > 100) {
+          throw new Error("A/B weights must be integers between 0 and 100");
+        }
+        return val;
+      };
+      const blue = parsePct(w.blue);
+      const green = parsePct(w.green);
+      const canary = parsePct(w.canary);
+      if (blue + green + canary !== 100) throw new Error("A/B weights must sum to 100");
+      const weights = { blue, green, canary };
+      const args = { mode, weights, ...(sticky !== undefined ? { sticky } : {}) };
+      return {
+        args,
+        summary: stripBidiAndControl(`ab-weighted blue=${blue}% green=${green}% canary=${canary}%${stickySuffix}`, 110),
+      };
+    }
+    if (mode === "manual-pin") {
+      const nid = typeof a.node_id === "string" ? a.node_id.trim() : "";
+      if (!SAFE_NODE_ID_RE.test(nid)) throw new Error("Invalid 16-char node_id");
+      const args = { mode, node_id: nid, ...(sticky !== undefined ? { sticky } : {}) };
+      return { args, summary: stripBidiAndControl(`manual-pin -> ${nid}${stickySuffix}`, 100) };
+    }
+    throw new Error('mode must be "blue-green", "ab-weighted", or "manual-pin"');
+  }
+
+  if (toolName === "cluster_set_node_slot") {
+    const nid = typeof a.node_id === "string" ? a.node_id.trim() : "";
+    const slot = typeof a.slot === "string" ? a.slot.trim().toLowerCase() : "";
+    if (!SAFE_NODE_ID_RE.test(nid)) throw new Error("Invalid 16-char node_id");
+    if (!VALID_SLOTS.has(slot)) throw new Error('slot must be "blue", "green", or "canary"');
+    return { args: { node_id: nid, slot }, summary: stripBidiAndControl(`${nid} -> ${slot}`, 80) };
+  }
+
+  if (toolName === "cluster_drain_local_node") {
+    if (typeof a.draining !== "boolean") throw new Error("draining must be a boolean");
+    return { args: { draining: a.draining }, summary: `local draining=${a.draining}` };
+  }
+
+  if (toolName === "cluster_create_node_invite") {
+    const label = stripBidiAndControl(a.label === undefined ? "node-2" : a.label, 32) || "node-2";
+    const slot = a.slot === undefined ? "green" : (typeof a.slot === "string" ? a.slot.trim().toLowerCase() : "");
+    if (!VALID_SLOTS.has(slot)) throw new Error('slot must be "blue", "green", or "canary"');
+    return { args: { label, slot }, summary: stripBidiAndControl(`invite ${label} (${slot})`, 80) };
+  }
+
+  if (toolName === "db_ha_move_primary") {
+    const targetId = typeof a.target_node_id === "string" ? a.target_node_id.trim() : "";
+    if (!SAFE_NODE_ID_RE.test(targetId)) throw new Error("Invalid 16-char target_node_id");
+    return { args: { target_node_id: targetId }, summary: stripBidiAndControl(`move primary -> ${targetId}`, 80) };
+  }
+
+  if (toolName === "db_ha_set_durability") {
+    const args = {};
+    const parts = [];
+    if (a.sync_policy !== undefined) {
+      if (a.sync_policy !== "async" && a.sync_policy !== "sync") throw new Error('sync_policy must be "async" or "sync"');
+      args.sync_policy = a.sync_policy;
+      parts.push(`sync=${a.sync_policy}`);
+    }
+    if (a.sync_degrade_policy !== undefined) {
+      if (a.sync_degrade_policy !== "manual_warn" && a.sync_degrade_policy !== "auto_degrade") {
+        throw new Error('sync_degrade_policy must be "manual_warn" or "auto_degrade"');
+      }
+      args.sync_degrade_policy = a.sync_degrade_policy;
+      parts.push(`degrade=${a.sync_degrade_policy}`);
+    }
+    if (a.auto_failover !== undefined) {
+      if (typeof a.auto_failover !== "boolean") throw new Error("auto_failover must be a boolean");
+      args.auto_failover = a.auto_failover;
+      parts.push(`autoFailover=${a.auto_failover}`);
+    }
+    if (parts.length === 0) throw new Error("At least one valid durability setting is required");
+    return { args, summary: stripBidiAndControl(parts.join(" "), 100) };
+  }
+
+  throw new Error(`Unknown Ops tool "${toolName}"`);
 }
 
 export function evaluateTrustPosture({
