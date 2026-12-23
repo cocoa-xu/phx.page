@@ -150,8 +150,33 @@ export function createRetrySyncBtn(d, { cls, slot, inFlightActions, manager, act
   );
 }
 
-export function createRecoveryKeyField(d, { placeholder, autocomplete, generateKey, copyNotice, setNotice, trailingEl = null, genLabel = "Generate recovery key" }) {
-  const input = d.input("ai-field-input", "password", placeholder, { autocomplete });
+export function createChevronSvg(doc) {
+  if (doc && typeof doc.createElementNS === "function") {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = doc.createElementNS(ns, "svg");
+    svg.setAttribute("class", "cc-chevron-icon");
+    svg.setAttribute("width", "14");
+    svg.setAttribute("height", "14");
+    svg.setAttribute("viewBox", "0 0 14 14");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("aria-hidden", "true");
+    const path = doc.createElementNS(ns, "path");
+    path.setAttribute("d", "M5 3.25L9.25 7L5 10.75");
+    path.setAttribute("stroke", "currentColor");
+    path.setAttribute("stroke-width", "1.75");
+    path.setAttribute("stroke-linecap", "round");
+    path.setAttribute("stroke-linejoin", "round");
+    svg.appendChild(path);
+    return svg;
+  }
+  return el(doc, "span", "cc-chevron-icon", ">");
+}
+
+export function createRecoveryKeyField(d, { placeholder, autocomplete, generateKey, copyNotice, setNotice, trailingEl = null, genLabel = "Generate recovery key", onEnter = null }) {
+  const input = d.input("ai-field-input", "password", placeholder, {
+    autocomplete,
+    ...(onEnter ? { on: { keydown: (ev) => { if (ev.key === "Enter") { ev.preventDefault?.(); onEnter(); } } } } : {}),
+  });
   const code = d.h("code", "cc-recovery-code", "");
   const box = d.h(
     "div",

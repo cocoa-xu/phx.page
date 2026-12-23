@@ -1496,3 +1496,109 @@ test("21.10 Stale topbar indicator turns amber, hover popover shows traffic/poli
 
   ui.destroy();
 });
+
+test("21.11 Browser Vault unlocks pasted recovery key with whitespace, supports Enter submit, and Reset & Clear Vault wipes back to Session only", async () => {
+  const { createInMemoryBlobDriver } = await import("../../public/__phx/cluster/vault_idb.js");
+  const blobDriver = createInMemoryBlobDriver();
+  const store = createClusterStore({ encryptedBlobDriver: blobDriver });
+  const mgr = createClusterManager({ store });
+  await mgr.init();
+  await mgr.createCluster({ name: "Vault Wipe Test" });
+
+  // 1. Save with a recovery key, lock, then unlock with stray leading/trailing whitespace & newline!
+  const recKey = "PHX-ABCD-EFGH-IJKL-MNOP-QRST";
+  await mgr.unlockEncryptedVault(recKey, { scryptParams: { N: 1024, r: 8, p: 1 } });
+  await mgr.lockEncryptedVault();
+  assert.equal(mgr.getVaultStatus().locked, true);
+
+  await mgr.unlockEncryptedVault(`  ${recKey}\n`, { scryptParams: { N: 1024, r: 8, p: 1 } });
+  assert.equal(mgr.getVaultStatus().locked, false, "Unlock must tolerate stray whitespace/newline on pasted recovery key");
+  assert.equal(mgr.getState().clusters.length, 1);
+
+  // 2. Lock again, then completely clear the encrypted vault WITHOUT needing the old passphrase!
+  await mgr.lockEncryptedVault();
+  assert.equal(mgr.getVaultStatus().hasEncryptedVault, true);
+  await mgr.clearEncryptedVault();
+  const stAfterClear = mgr.getVaultStatus();
+  assert.equal(stAfterClear.hasEncryptedVault, false, "clearEncryptedVault must delete encrypted blob");
+  assert.equal(stAfterClear.locked, false);
+  assert.equal(stAfterClear.mode, "ram");
+  assert.equal(await blobDriver.readPrimaryBlob(), null);
+
+  // 3. UI check: Enter submits unlock, placeholder mentions recovery key, Reset & Clear Vault calls clearEncryptedVault
+  function makeEl(tag) {
+    const classes = new Set();
+    const attrs = new Map();
+    const children = [];
+    const elListeners = new Map();
+    let text = "";
+    const node = {
+      tagName: String(tag).toUpperCase(), children, dataset: {}, style: {}, value: "", disabled: false,
+      get className() { return Array.from(classes).join(" "); },
+      set className(v) { classes.clear(); for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c); },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, f) => { const on = f !== undefined ? Boolean(f) : !classes.has(c); if (on) classes.add(c); else classes.delete(c); return on; },
+        contains: (c) => classes.has(c),
+      },
+      get textContent() { return children.length ? children.map((c) => c.textContent).join("") : text; },
+      set textContent(v) { children.length = 0; text = String(v ?? ""); },
+      get firstChild() { return children[0] || null; },
+      appendChild(c) { children.push(c); return c; },
+      removeChild(c) { const i = children.indexOf(c); if (i >= 0) children.splice(i, 1); return c; },
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      addEventListener(ev, fn) { if (!elListeners.has(ev)) elListeners.set(ev, []); elListeners.get(ev).push(fn); },
+      dispatch(ev, payload = {}) { for (const fn of elListeners.get(ev) || []) fn(payload); },
+      click() { if (!node.disabled) node.dispatch("click"); },
+    };
+    return node;
+  }
+  function findAll(root, pred, out = []) {
+    if (pred(root)) out.push(root);
+    for (const c of root.children || []) findAll(c, pred, out);
+    return out;
+  }
+  const doc = { createElement: (t) => makeEl(t), createElementNS: (_ns, t) => makeEl(t) };
+  const modalEl = doc.createElement("div");
+  const rootEl = doc.createElement("div");
+  const unlockCalls = [];
+  let clearCalls = 0;
+  const lockedState = {
+    clusters: [], activeClusterId: null, activeCluster: null, connectionState: "offline",
+    nodes: [], pendingEnrollments: [],
+    vaultStatus: { mode: "ram", locked: true, needsUnlock: true, vaultChangedInAnotherTab: false, hasEncryptedVault: true },
+  };
+  const ui = createClusterConsole({
+    modalEl, rootEl, doc,
+    manager: {
+      getState: () => lockedState,
+      unlockEncryptedVault: async (p) => { unlockCalls.push(p); },
+      clearEncryptedVault: async () => { clearCalls += 1; },
+    },
+  });
+  ui.open();
+  ui.switchTab("keys");
+
+  const passIn = findAll(rootEl, (n) => n.tagName === "INPUT" && n.type === "password")[0];
+  assert.ok(passIn.placeholder.toLowerCase().includes("recovery key"), `Unlock input must mention recovery key (got: ${passIn.placeholder})`);
+  passIn.value = "PHX-1234-5678-90AB";
+  passIn.dispatch("keydown", { key: "Enter" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(unlockCalls, ["PHX-1234-5678-90AB"], "Pressing Enter in vault passphrase input must submit unlock");
+
+  const chevrons = findAll(rootEl, (n) => n.getAttribute?.("class") === "cc-chevron-icon");
+  assert.ok(chevrons.length >= 2, "Transfer Backup File and Offline Pairing must render crisp SVG chevrons");
+
+  const clearBtn = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Reset & Clear Vault")[0];
+  assert.ok(clearBtn, "Locked Browser Vault must expose Reset & Clear Vault button");
+  clearBtn.click();
+  assert.equal(clearBtn.textContent, "Confirm Clear Vault", "First click must arm 2-step confirmation");
+  clearBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(clearCalls, 1, "Second click must call manager.clearEncryptedVault()");
+
+  ui.destroy();
+  mgr.destroy();
+});

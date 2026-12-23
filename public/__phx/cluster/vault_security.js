@@ -148,7 +148,18 @@ export function createVaultSecurityController({
           vaultProbeState = "known";
         }
         if (existingBlob) {
-          const { data, dek, kdf } = decryptVaultBlob(existingBlob, passphrase);
+          let decrypted;
+          try {
+            decrypted = decryptVaultBlob(existingBlob, passphrase);
+          } catch (firstErr) {
+            const trimmed = typeof passphrase === "string" ? passphrase.trim() : "";
+            if (trimmed && trimmed !== passphrase && trimmed.length >= 4) {
+              decrypted = decryptVaultBlob(existingBlob, trimmed);
+            } else {
+              throw firstErr;
+            }
+          }
+          const { data, dek, kdf } = decrypted;
           const wasChangedInAnotherTab = vaultChangedInAnotherTab;
           if (vaultDek) vaultDek.fill(0);
           vaultDek = dek;
@@ -232,6 +243,32 @@ export function createVaultSecurityController({
     });
   }
 
+  async function clearEncryptedVault() {
+    return await enqueueMutation(async () => {
+      await runWithCrossTabVaultLock(locksImpl, dbName, async () => {
+        if (vaultDek) {
+          vaultDek.fill(0);
+          vaultDek = null;
+        }
+        vaultKdfMeta = null;
+        vaultMode = "ram";
+        vaultLocked = false;
+        vaultChangedInAnotherTab = false;
+        clearNonEphemeralRamState(state);
+        try {
+          await encryptedBlobDriver.deletePrimaryBlob();
+          knownHasEncryptedBlob = false;
+          vaultProbeState = "known";
+          lastPersistenceError = null;
+        } catch (err) {
+          lastPersistenceError = err?.message || "Failed to clear encrypted cluster vault";
+          throw err;
+        }
+      });
+      return getVaultStatus();
+    });
+  }
+
   async function lockEncryptedVault() {
     return await enqueueMutation(async () => {
       if (vaultDek) {
@@ -279,6 +316,7 @@ export function createVaultSecurityController({
     getVaultStatus,
     unlockEncryptedVault,
     resetEncryptedVault,
+    clearEncryptedVault,
     lockEncryptedVault,
   };
 }

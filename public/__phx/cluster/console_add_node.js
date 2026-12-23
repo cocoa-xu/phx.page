@@ -7,7 +7,7 @@ import {
   makeSelectWidget, INVITE_ROLE_OPTIONS, SIGN_CSR_ROLE_OPTIONS,
 } from "./ui_helpers.js";
 import {
-  createDom, webNodesOf, getSlotPair, makeAct, show, renderQrInto,
+  createDom, webNodesOf, getSlotPair, makeAct, show, renderQrInto, createChevronSvg,
 } from "./console_onboarding.js";
 
 export function createAddNodeControls({
@@ -251,7 +251,7 @@ export function createAddNodeControls({
   const offlineDetails = d.h(
     "details",
     "ai-advanced-protocol cc-offline-details",
-    d.h("summary", "ai-advanced-summary", d.h("span", "ai-advanced-chevron", "▸"), d.h("span", "", "Manual offline pairing (no signaling)")),
+    d.h("summary", "ai-advanced-summary cc-backup-summary", createChevronSvg(doc), d.h("span", "", "Manual offline pairing (no signaling)")),
     d.h(
       "div",
       "ai-advanced-body cc-offline-body",

@@ -386,28 +386,22 @@ export function createClusterManagerCore({
     return Boolean(inviterId && adapters.sendEnrollDecision(inviterId, enrollId, "reject"));
   }
 
-  async function unlockEncryptedVault(passphrase, opts = {}) {
-    if (typeof vault.unlockEncryptedVault !== "function") {
-      throw new Error("Encrypted vault persistence is not supported by this store");
-    }
-    const status = await vault.unlockEncryptedVault(passphrase, opts);
-    await refreshCacheFromStore();
-    log("[cluster] Unlocked encrypted IndexedDB cluster vault");
-    return status;
-  }
-
-  async function resetEncryptedVault(newPassphrase, opts = {}) {
-    if (typeof vault.resetEncryptedVault !== "function") {
-      throw new Error("Encrypted vault reset is not supported by this store");
-    }
-    if (!isEphemeralCluster(activeClusterId) && signalTransport.getConnectionState() !== "offline") {
+  async function runVaultMutation(method, args, msg, { disconnectNonEphem = false } = {}) {
+    if (typeof vault[method] !== "function") throw new Error("Encrypted vault operation is not supported by this store");
+    if (disconnectNonEphem && !isEphemeralCluster(activeClusterId) && signalTransport.getConnectionState() !== "offline") {
       signalTransport.disconnectCluster();
     }
-    const status = await vault.resetEncryptedVault(newPassphrase, opts);
+    const status = await vault[method](...args);
     await refreshCacheFromStore();
-    log("[cluster] Replaced encrypted IndexedDB cluster vault");
+    log(msg);
     return status;
   }
+  const unlockEncryptedVault = (passphrase, opts = {}) =>
+    runVaultMutation("unlockEncryptedVault", [passphrase, opts], "[cluster] Unlocked encrypted IndexedDB cluster vault");
+  const resetEncryptedVault = (newPassphrase, opts = {}) =>
+    runVaultMutation("resetEncryptedVault", [newPassphrase, opts], "[cluster] Replaced encrypted IndexedDB cluster vault", { disconnectNonEphem: true });
+  const clearEncryptedVault = () =>
+    runVaultMutation("clearEncryptedVault", [], "[cluster] Cleared encrypted IndexedDB cluster vault", { disconnectNonEphem: true });
 
   async function lockEncryptedVault() {
     signalTransport.disconnectCluster();
@@ -612,7 +606,7 @@ export function createClusterManagerCore({
     init, getState, selectCluster, createCluster, promoteClusterToPermanent, isEphemeralCluster,
     setApprovalMode, joinLocalClusterAsMember, deleteCluster, importClusterBackup, getClusterShareUrl,
     exportClusterBackup: (idOrAll, pass, opts = {}) => vault.exportClusterBackup(idOrAll, pass, opts),
-    unlockEncryptedVault, resetEncryptedVault, lockEncryptedVault, hasEncryptedVault, getVaultStatus, destroy,
+    unlockEncryptedVault, resetEncryptedVault, clearEncryptedVault, lockEncryptedVault, hasEncryptedVault, getVaultStatus, destroy,
     setVm: adapters.setVm, notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
     notifyCodeSyncVmReady: adapters.notifyCodeSyncVmReady, setLocalPgProvider: adapters.setLocalPgProvider,
     setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter, notifyViewersReload: adapters.notifyViewersReload,

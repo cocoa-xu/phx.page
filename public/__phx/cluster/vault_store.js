@@ -455,6 +455,7 @@ export function createClusterStore({
     hasEncryptedVault: security.hasEncryptedVault,
     unlockEncryptedVault: security.unlockEncryptedVault,
     resetEncryptedVault: security.resetEncryptedVault,
+    clearEncryptedVault: security.clearEncryptedVault,
     lockEncryptedVault: security.lockEncryptedVault,
     clearRamSecrets: security.lockEncryptedVault,
     isEphemeralCluster,
