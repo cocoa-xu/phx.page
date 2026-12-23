@@ -3,7 +3,7 @@
 
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
 import {
-  clearChildren, formatCountdown, capitalizeWord, rolePlaceholderLabel,
+  clearChildren, formatCountdown, capitalizeWord, roleDisplayLabel, rolePlaceholderLabel,
   makeSelectWidget, INVITE_ROLE_OPTIONS, SIGN_CSR_ROLE_OPTIONS,
 } from "./ui_helpers.js";
 import {
@@ -56,11 +56,17 @@ export function createAddNodeControls({
             "div",
             "cc-approval-meta",
             d.h("span", "cc-mono-pill", `Node ${req.nodeId}`),
-            d.h("span", "cc-role-badge", req.requestedRole),
+            d.h("span", "cc-role-badge", roleDisplayLabel(req.requestedRole)),
             req.requestedVariant && req.requestedVariant !== "primary" &&
               d.h("span", `cc-var-badge is-${req.requestedVariant}`, req.requestedVariant)
           ),
-          d.h("p", "cc-note", "Confirm this 6-character SAS code matches the joining tab before approving."),
+          d.h(
+            "p",
+            "cc-note",
+            req.requestedRole === "control"
+              ? "Confirm this 6-character SAS code matches the joining tab. Approving grants full peer access to this cluster."
+              : "Confirm this 6-character SAS code matches the joining tab before approving."
+          ),
           d.h(
             "div",
             "cc-inline-actions",
@@ -89,11 +95,18 @@ export function createAddNodeControls({
     "Temporary link stays in this tab's memory. Save it as permanent in Live Preview to unlock same-browser Join as Node 2 and keep the URL across reloads."
   );
 
+  const isWebWorkload = (r) => r === "control" || r === "web";
+  const peerTrustNote = d.h(
+    "p",
+    "cc-note",
+    "Invited tabs join as equal peers with full access to code, database, BEAM, and cluster controls. Share Live Preview for untrusted visitors."
+  );
+
   const invLabelInput = d.input("ai-field-input", "text", "node-2", {
     maxLength: 64, value: "", attrs: { "aria-label": "Optional node name" },
   });
   const invRoleDropdown = makeSelectWidget({
-    doc, value: "web", options: INVITE_ROLE_OPTIONS, ariaLabel: "Node role",
+    doc, value: "control", options: INVITE_ROLE_OPTIONS, ariaLabel: "Node role",
     onChange: (nextRole) => { invLabelInput.placeholder = rolePlaceholderLabel(nextRole); requestRender(); },
   });
 
@@ -120,7 +133,7 @@ export function createAddNodeControls({
 
   const btnGenInvite = d.btn("btn primary", "+ Add Node", () => {
     const st = getState();
-    const role = invRoleDropdown.getValue() || "web";
+    const role = invRoleDropdown.getValue() || "control";
     const p = resolveInvitePoolIntent(st);
     const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
     const usesPg = Boolean(
@@ -128,9 +141,9 @@ export function createAddNodeControls({
       (st?.mesh?.pg?.remote && st.mesh.pg.remote.active !== false) ||
       liveDb?.engine === "postgres" || liveDb?.remoteClusterPg
     );
-    const hint = role === "web" ? ` (targets ${capitalizeWord(p.targetSlot)} ${p.intent === "live" ? "live" : "standby"} pool)` : "";
+    const hint = isWebWorkload(role) ? ` (targets ${capitalizeWord(p.targetSlot)} ${p.intent === "live" ? "live" : "standby"} pool)` : "";
     void act("gen-invite", () => manager.startEnrollmentInvite({
-      role, variant: role === "web" ? p.targetSlot : undefined,
+      role, variant: isWebWorkload(role) ? p.targetSlot : undefined,
       label: invLabelInput.value.trim() || undefined, db: role === "db" || usesPg ? "pg" : null,
     }), `1-time join invite ready${hint}. Share link or QR with the joining tab.`, "Failed to generate enrollment invite");
   });
@@ -163,7 +176,7 @@ export function createAddNodeControls({
   const addNodeSection = d.panel("Add Node", {
     right: d.h("span", "cc-muted", "Verified with 6-character SAS code"),
     children: [
-      topStripEl, ephemeralAddNodeNote,
+      topStripEl, ephemeralAddNodeNote, peerTrustNote,
       d.h("div", "cc-form-grid is-two", invRoleDropdown.el, invLabelInput),
       invitePoolWrap, d.h("div", "cc-inline-actions", btnGenInvite), activeInviteBox,
     ],
@@ -174,12 +187,12 @@ export function createAddNodeControls({
 
   const csrLabelIn = d.input("ai-field-input", "text", "node-2", { maxLength: 64, value: "", attrs: { "aria-label": "Offline node name" } });
   const csrRoleDropdown = makeSelectWidget({
-    doc, value: "web", options: INVITE_ROLE_OPTIONS, ariaLabel: "Offline node role",
+    doc, value: "control", options: INVITE_ROLE_OPTIONS, ariaLabel: "Offline node role",
     onChange: (nextRole) => { csrLabelIn.placeholder = rolePlaceholderLabel(nextRole); },
   });
   const csrOutArea = d.textarea("cc-textarea", "Generated public CSR JSON appears here", { readOnly: true });
   const btnGenCsr = d.btn("btn sm", "Generate CSR", () => act("gen-csr", async () => {
-    const res = await manager.generateManualCsr({ role: csrRoleDropdown.getValue() || "web", label: csrLabelIn.value.trim() || undefined });
+    const res = await manager.generateManualCsr({ role: csrRoleDropdown.getValue() || "control", label: csrLabelIn.value.trim() || undefined });
     csrOutArea.value = res.csrJson;
     return res;
   }, (r) => `Generated offline CSR for node ${r.nodeId}`, "Failed to generate CSR"));
@@ -196,14 +209,14 @@ export function createAddNodeControls({
     csrOutArea
   );
 
-  const csrSignRoleDropdown = makeSelectWidget({ doc, value: "web", options: SIGN_CSR_ROLE_OPTIONS, ariaLabel: "Signed certificate role" });
+  const csrSignRoleDropdown = makeSelectWidget({ doc, value: "control", options: SIGN_CSR_ROLE_OPTIONS, ariaLabel: "Signed certificate role" });
   const csrInArea = d.textarea("cc-textarea", "Paste Joiner CSR JSON here to sign");
   const signedCertOutArea = d.textarea("cc-textarea", "Signed certificate bundle JSON appears here", { readOnly: true });
   const btnSignCsr = d.btn("btn sm primary", "Sign CSR", () => {
     const raw = csrInArea.value.trim();
     if (!raw) return setNotice("Paste a CSR JSON payload first", true);
     void act("sign-csr", async () => {
-      const res = await manager.signManualCsr(getState().activeClusterId, raw, { role: csrSignRoleDropdown.getValue() || "web" });
+      const res = await manager.signManualCsr(getState().activeClusterId, raw, { role: csrSignRoleDropdown.getValue() || "control" });
       signedCertOutArea.value = res.certBundleJson;
       return res;
     }, (r) => `Signed offline certificate for node ${r.cert.payload.nodeId}`, "Failed to sign CSR");
@@ -275,7 +288,7 @@ export function createAddNodeControls({
     renderAddNode(state, { isController }) {
       show(addNodeSection, isController);
       show(ephemeralAddNodeNote, Boolean(state.activeCluster?.isEphemeral));
-      const isWeb = (invRoleDropdown.getValue() || "web") === "web";
+      const isWeb = isWebWorkload(invRoleDropdown.getValue() || "control");
       show(invitePoolWrap, isWeb);
       if (isWeb) {
         const p = resolveInvitePoolIntent(state);
@@ -310,8 +323,8 @@ export function createAddNodeControls({
     },
     prepareForPool(poolIntent) {
       selectedInvitePool = poolIntent === "standby" ? "standby" : "live";
-      invRoleDropdown.setValue("web", true);
-      invLabelInput.placeholder = rolePlaceholderLabel("web");
+      invRoleDropdown.setValue("control", true);
+      invLabelInput.placeholder = rolePlaceholderLabel("control");
     },
     focusLabelInput: () => invLabelInput.focus(),
     stopInviteTimer,

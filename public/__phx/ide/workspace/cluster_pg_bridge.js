@@ -536,7 +536,9 @@ export function createClusterPgBridge(ctx) {
       .writePhxEnvFile(ctx.state.activeProject, { includePostgres: ctx.state.manualPostgresMode })
       .catch(() => {});
     let restartRes = null;
+    let hotRebound = false;
     if (revertToLocal) {
+      const targetDbName = ctx.getDbName(ctx.state.activeProject);
       if (
         ctx.state.activeProject.dbEngine === "postgres" &&
         ctx.state.localPgDaemonStarted === false &&
@@ -544,7 +546,7 @@ export function createClusterPgBridge(ctx) {
       ) {
         await ctx
           .startPostgresInternal({
-            dbName: ctx.getDbName(ctx.state.activeProject),
+            dbName: targetDbName,
             ensureDb: !ctx.state.activeProject.dbDeleted,
           })
           .then(() => {
@@ -552,16 +554,46 @@ export function createClusterPgBridge(ctx) {
           })
           .catch(() => {});
       }
-      if (typeof onStep === "function") {
-        try {
-          onStep("Restarting Phoenix on local database");
-        } catch {}
+      if (
+        ctx.state.activeProject.dbEngine === "postgres" &&
+        !clearCustomEnv &&
+        typeof ctx.resumeDemoRepoPg === "function"
+      ) {
+        if (typeof onStep === "function") {
+          try {
+            onStep("Hot-rebinding Ecto Repo to local PostgreSQL 17");
+          } catch {}
+        }
+        const hotRes = await ctx
+          .resumeDemoRepoPg(targetDbName, {
+            host: "127.0.0.1",
+            port: 5432,
+            runMigrations: !ctx.state.activeProject.dbDeleted,
+            slot: ctx.state.clusterEffectiveSlot,
+          })
+          .catch(() => ({ ok: false }));
+        hotRebound = Boolean(hotRes?.ok);
       }
-      restartRes = await ctx.restartPhoenixInternal({
-        fetchDeps: false,
-        needCompile: false,
-        onOutput,
-      });
+      if (!hotRebound) {
+        if (ctx.state.activeProject.dbEngine === "postgres" && !ctx.state.activeProject.dbDeleted) {
+          await ctx
+            .runExec(
+              `cd ${shQuote(WORKSPACE_APP_DIR)} && [ -f /tmp/phx_env.sh ] && . /tmp/phx_env.sh; mix ecto.migrate --no-compile >/dev/null 2>&1 || true`,
+              "detachRemotePgMigrate"
+            )
+            .catch(() => {});
+        }
+        if (typeof onStep === "function") {
+          try {
+            onStep("Restarting Phoenix on local database");
+          } catch {}
+        }
+        restartRes = await ctx.restartPhoenixInternal({
+          fetchDeps: false,
+          needCompile: false,
+          onOutput,
+        });
+      }
     }
     const db = await ctx.inspectDatabaseInternal().catch(() => null);
     ctx.state.clusterPgFsm?.dispatch?.({
@@ -570,8 +602,9 @@ export function createClusterPgBridge(ctx) {
       localPgRunning: Boolean(ctx.state.localPgDaemonStarted),
     });
     return {
-      ok: restartRes ? Boolean(restartRes.ok) : true,
+      ok: hotRebound ? true : restartRes ? Boolean(restartRes.ok) : true,
       detached: true,
+      hotRebound,
       changedFiles: [],
       db,
       ...(restartRes ? { restart: restartRes } : {}),

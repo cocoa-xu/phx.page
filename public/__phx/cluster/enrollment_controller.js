@@ -24,7 +24,7 @@ import {
   pickAutoEnrollmentVariant,
   pickAutoEnrollmentLabel,
 } from "./policy_controller.js";
-import { CERT_NOT_BEFORE_BACKDATE_MS, DEFAULT_MEMBER_CERT_DAYS } from "./cert_renewer.js";
+import { CONTROL_CERT_TTL_MS, CERT_NOT_BEFORE_BACKDATE_MS, DEFAULT_MEMBER_CERT_DAYS } from "./cert_renewer.js";
 import { buildWsUrl } from "./signal_transport.js";
 import {
   DEFAULT_ENROLL_TTL_MS,
@@ -51,7 +51,7 @@ export function createEnrollmentController(ctx) {
     vault, WsCtor, PcCtor, resolvedSignalUrl, resolvedIdeOrigin, resolvedDoc, renderQrSvg,
     connectTimeoutMs, enrollAckTimeoutMs = DEFAULT_ENROLL_ACK_TIMEOUT_MS,
     getActiveClusterId, getLiveNodes, requireControllerRecord, ensureControllerCryptoState,
-    refreshClustersCache, emitState, onEnrollmentApprovalRequest = null,
+    isEphemeralCluster = null, refreshClustersCache, emitState, onEnrollmentApprovalRequest = null,
     onPendingApprovalsChange = null, log,
   } = ctx;
 
@@ -507,7 +507,9 @@ export function createEnrollmentController(ctx) {
         ? Math.floor(overrides.validDays)
         : inv.validDays || DEFAULT_MEMBER_CERT_DAYS;
 
+    const isFullPeer = finalRole === "control";
     const webAllowed = canRoleServeWeb(finalRole);
+    const certTtlMs = isFullPeer ? CONTROL_CERT_TTL_MS : validDays * 24 * 60 * 60 * 1000;
     const cert = signNodeCertificate(rootSecBytes, rootPubBytes, {
       clusterId: freshRec.clusterId,
       nodePubKeyBytes: base64UrlToBytes(approval.nodePubKeyB64),
@@ -517,7 +519,7 @@ export function createEnrollmentController(ctx) {
       allowedPorts: defaultAllowedPortsForRole(finalRole),
       issuedAt: now,
       notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
-      expiresAt: now + validDays * 24 * 60 * 60 * 1000,
+      expiresAt: now + certTtlMs,
       revocationEpoch: freshRec.revocationList?.payload?.epoch || 1,
     });
 
@@ -553,9 +555,12 @@ export function createEnrollmentController(ctx) {
     });
 
     // HIGH-1: Only pass viewerKey and viewerKeyPolicy to web/control roles (NEVER db/worker!)
+    // Full peer (control) enrollment also delivers rootKeypair over the SAS-confirmed AEAD channel.
     const encPayload = inv.channel.encryptJson({
       t: "enroll_cert",
       cert,
+      rootKeypair: isFullPeer ? freshRec.rootKeypair : null,
+      ephemeral: Boolean(isEphemeralCluster?.(freshRec.clusterId)),
       viewerKey: webAllowed ? freshRec.viewerKey : null,
       viewerKeyPolicy: webAllowed ? freshRec.viewerKeyPolicy : null,
       routingPolicy: freshRec.routingPolicy,

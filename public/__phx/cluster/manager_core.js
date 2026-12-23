@@ -279,6 +279,7 @@ export function createClusterManagerCore({
     connectCluster: (cid, opts) => signalTransport.connectCluster(cid, opts),
     requireControllerRecord: (cid) => policyCtrl.requireControllerRecord(cid),
     ensureControllerCryptoState: (r, opts) => certRenewer.ensureControllerCryptoState(r, opts),
+    isEphemeralCluster,
   };
 
   const nodeLock = createNodeLockController({ locksImpl, vault });
@@ -326,7 +327,10 @@ export function createClusterManagerCore({
     ...shared, renderQrSvg: renderClusterQrSvg, connectTimeoutMs, enrollAckTimeoutMs, onEnrollmentApprovalRequest,
     onPendingApprovalsChange: (list) => adapters.publishLocalEnrollApprovals(list),
   });
-  const enrollJoiner = createEnrollmentJoiner(shared);
+  const enrollJoiner = createEnrollmentJoiner({
+    ...shared,
+    onEnrolledJoin: (nid) => { joinedLocalMemberIds.add(nid); adapters.setLocalPgProvider({ active: false }); },
+  });
   const manualCsr = createManualCsrHandlers(shared);
 
   async function init() {

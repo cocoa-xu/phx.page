@@ -118,6 +118,7 @@ export function createEnrollmentJoiner({
   setActiveClusterId,
   refreshCacheFromStore,
   connectCluster,
+  onEnrolledJoin = null,
   log,
 }) {
   async function joinViaEnrollmentUrl(
@@ -335,6 +336,27 @@ export function createEnrollmentJoiner({
                     }
                   }
 
+                  let peerRootKeypair = null;
+                  if (certCheck.payload.role === "control") {
+                    const rk = reply.rootKeypair;
+                    if (
+                      !rk ||
+                      typeof rk !== "object" ||
+                      typeof rk.rootPubKeyB64 !== "string" ||
+                      typeof rk.rootSecretKeyB64 !== "string" ||
+                      rk.rootSecretKeyB64.length < 32 ||
+                      rk.rootPubKeyB64 !== certCheck.payload.rootPubKeyB64 ||
+                      sha512Hex(base64UrlToBytes(rk.rootPubKeyB64)) !== rootPubHash
+                    ) {
+                      throw new Error("Cluster enrollment response missing valid peer cluster key");
+                    }
+                    peerRootKeypair = {
+                      rootPubKeyB64: rk.rootPubKeyB64,
+                      rootSecretKeyB64: rk.rootSecretKeyB64,
+                      rootPubHash,
+                    };
+                  }
+
                   // Acknowledge delivery over encrypted PqcAeadChannel before tearing down.
                   // Detach error/close handlers first so remote pc.close() after receiving enroll_ack
                   // cannot trigger Chrome's SCTP User-Initiated Abort RTCErrorEvent mid-drain.
@@ -348,6 +370,8 @@ export function createEnrollmentJoiner({
 
                   succeed({
                     cert: reply.cert,
+                    rootKeypair: peerRootKeypair,
+                    ephemeral: Boolean(reply.ephemeral),
                     viewerKey: certNeedsViewerKey ? reply.viewerKey : null,
                     viewerKeyPolicy: certNeedsViewerKey ? (reply.viewerKeyPolicy || null) : null,
                     routingPolicy: reply.routingPolicy || null,
@@ -465,11 +489,14 @@ export function createEnrollmentJoiner({
     });
 
     const now = Date.now();
+    const isFullPeer = Boolean(
+      enrollResult.cert?.payload?.role === "control" && enrollResult.rootKeypair
+    );
     const record = {
       clusterId,
       name: validateLabelOrFallback(enrollResult.clusterName, `Cluster ${clusterId.slice(0, 8)}`),
-      isController: false,
-      rootKeypair: null,
+      isController: isFullPeer,
+      rootKeypair: isFullPeer ? enrollResult.rootKeypair : null,
       rootPubHash: enrollResult.cert?.payload?.rootPubKeyB64
         ? sha512Hex(base64UrlToBytes(enrollResult.cert.payload.rootPubKeyB64))
         : "",
@@ -498,9 +525,11 @@ export function createEnrollmentJoiner({
       updatedAt: now,
     };
 
-    await vault.saveCluster(record);
-    await vault.setActiveClusterId(clusterId);
+    const isEphem = Boolean(enrollResult.ephemeral);
+    await vault.saveCluster(record, { ephemeral: isEphem });
+    if (!isEphem) await vault.setActiveClusterId(clusterId);
     setActiveClusterId(clusterId);
+    try { onEnrolledJoin?.(nodeIdentity.nodeId, enrollResult.cert.payload.role); } catch {}
     await refreshCacheFromStore();
     emitJoinStatus("approved", "Certificate verified and saved to vault");
     log(

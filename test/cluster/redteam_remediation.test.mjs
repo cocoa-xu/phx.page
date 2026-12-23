@@ -368,7 +368,7 @@ test("RT-7 Temporary-storage control node shares PG 17 cleanly while joinedAsLoc
   });
   assert.deepEqual(sharedCalls, [{ active: true, dbName: "example_task_board_dev" }]);
 
-  // Tab 2 (OPFS 4C/1G, joined via Join as Node 2) MUST NOT hijack cluster PG!
+  // Tab 2 (OPFS 4C/1G, joined via Join as Node 2) MUST NOT hijack cluster PG while Tab 1 is online!
   sharedCalls.length = 0;
   const opfsJoiner = createClusterPgEnvSync(makeEnvCtx({ opfsMountedInVm: true, opfsHeldByOtherTab: false }));
   opfsJoiner.syncClusterPgWithCurrentState({
@@ -379,6 +379,24 @@ test("RT-7 Temporary-storage control node shares PG 17 cleanly while joinedAsLoc
     mesh: { pg: { providing: false, remote: null, providers: [] } },
   });
   assert.equal(sharedCalls.length, 0, "Joining local member tab must NOT advertise its own local OPFS PG");
+
+  // If Tab 1 later leaves and Tab 2 becomes the sole survivor (2 -> 1), then invites Tab 3 (1 -> 2),
+  // Tab 2 seamlessly promotes to incumbent PG host and shares its local PG 17 with Tab 3!
+  opfsJoiner.syncClusterPgWithCurrentState({
+    connectionState: "connected",
+    activeCluster: { clusterId: "c1", nodeId: "node-2", role: "control", joinedAsLocalMember: true },
+    joinedAsLocalMember: true,
+    nodes: [{ nodeId: "node-2", role: "control" }],
+    mesh: { pg: { providing: false, remote: null, providers: [] } },
+  });
+  opfsJoiner.syncClusterPgWithCurrentState({
+    connectionState: "connected",
+    activeCluster: { clusterId: "c1", nodeId: "node-2", role: "control", joinedAsLocalMember: true },
+    joinedAsLocalMember: true,
+    nodes: [{ nodeId: "node-2", role: "control" }, { nodeId: "node-3", role: "control" }],
+    mesh: { pg: { providing: false, remote: null, providers: [] } },
+  });
+  assert.deepEqual(sharedCalls, [{ active: true, dbName: "example_task_board_dev" }]);
 });
 
 test("RT-8 Stale .opfs_deps/.mix_sha NEVER forces 55s mix compile when restored mix.exs/mix.lock match booted PG 17 snapshot", async () => {
@@ -425,4 +443,37 @@ test("RT-8 Stale .opfs_deps/.mix_sha NEVER forces 55s mix compile when restored 
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("RT-9 detachRemoteClusterPostgres hot-rebinds local PG 17 with migrations enabled and zero Phoenix restart", async () => {
+  const { createClusterPgBridge } = await import("../../public/__phx/ide/workspace/cluster_pg_bridge.js");
+  const calls = [];
+  const bridge = createClusterPgBridge({
+    state: {
+      remoteClusterPg: { host: "127.0.0.1", port: 15432, dbName: "demo_dev", providerNodeId: "n1", providerRole: "control" },
+      preRemotePgBackup: null,
+      clusterCustomEnv: {},
+      clusterEffectiveSlot: "green",
+      activeProject: { dbEngine: "postgres", dbDeleted: false, pgDbName: "demo_dev" },
+      manualPostgresMode: false,
+      localPgDaemonStarted: false,
+      clusterPgFsm: { getState: () => ({ bootGen: 1 }), dispatch: (ev) => calls.push(["fsm", ev.type]) },
+    },
+    assertNotDisposed: () => {},
+    getDbName: () => "demo_dev",
+    writePhxEnvFile: async () => calls.push(["writeEnv"]),
+    startPostgresInternal: async (opts) => { calls.push(["startPg", opts]); },
+    resumeDemoRepoPg: async (dbName, opts) => { calls.push(["resumePg", dbName, opts]); return { ok: true }; },
+    restartPhoenixInternal: async () => { calls.push(["restartPhoenix"]); return { ok: true }; },
+    inspectDatabaseInternal: async () => ({ engine: "postgres", postgresRunning: true, dbName: "demo_dev" }),
+    runExec: async () => ({ exitCode: 0, stdout: "" }),
+  });
+
+  const res = await bridge._detachRemoteClusterPostgresInternal({ revertToLocal: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.detached, true);
+  assert.equal(res.hotRebound, true);
+  assert.ok(!calls.some((c) => c[0] === "restartPhoenix"), "Must NOT restart Phoenix when hot-rebind succeeds");
+  const resumeCall = calls.find((c) => c[0] === "resumePg");
+  assert.deepEqual(resumeCall, ["resumePg", "demo_dev", { host: "127.0.0.1", port: 5432, runMigrations: true, slot: "green" }]);
 });

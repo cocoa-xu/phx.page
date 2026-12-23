@@ -1,7 +1,7 @@
 // Joiner Enrollment Dialog (Shows 6-Char SAS Code While Awaiting Approval).
 // Strictly safe DOM node construction (zero DOM XSS sinks).
 
-import { el, clearChildren, capitalizeWord } from "./ui_helpers.js";
+import { el, clearChildren, capitalizeWord, roleDisplayLabel } from "./ui_helpers.js";
 
 export function createClusterJoinDialog({
   modalEl,
@@ -73,7 +73,7 @@ export function createClusterJoinDialog({
   function show({ clusterId = "", role = "web", variant = "green", label = "" } = {}) {
     clusterPill.textContent = clusterId ? `Cluster ${clusterId.slice(0, 12)}` : "Cluster";
     clusterPill.title = clusterId;
-    rolePill.textContent = role;
+    rolePill.textContent = roleDisplayLabel(role);
     varPill.className = `cc-var-badge is-${variant}`;
     varPill.textContent = label ? `${capitalizeWord(variant)} (${label})` : capitalizeWord(variant);
     sasWrap.classList.add("hidden");

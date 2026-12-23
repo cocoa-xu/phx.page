@@ -30,6 +30,7 @@ export function createClusterPgEnvSync(ctx) {
   let clusterDbAutoStartAttemptedKey = "";
   let clusterCtrlPgAutoShareKey = "";
   let incumbentHostClusterKey = "";
+  let sawMultiNodeClusterKey = "";
 
   function reconcilePgMutation(res, changedFlag, okMetric) {
     const skippedDirty =
@@ -376,6 +377,7 @@ export function createClusterPgEnvSync(ctx) {
       clusterDbAutoStartAttemptedKey = "";
       clusterCtrlPgAutoShareKey = "";
       incumbentHostClusterKey = "";
+      sawMultiNodeClusterKey = "";
       if (!clusterEnvSyncBusy && wdb && !wdb.isDisposed?.() && wdb.getClusterSlot?.()) {
         void wdb.setClusterSlot?.("", { restartIfChanged: false })?.catch?.(() => {});
       }
@@ -425,24 +427,28 @@ export function createClusterPgEnvSync(ctx) {
       selfNodeId && st.activeCluster?.clusterId
         ? `${ctx.state.bootGen}:${st.activeCluster.clusterId}:${selfNodeId}`
         : "";
+    if (currentHostKey && liveNodeCount >= 2) {
+      sawMultiNodeClusterKey = currentHostKey;
+    }
     if (
       currentHostKey &&
       st.activeCluster?.role === "control" &&
       liveNodeCount === 1 &&
-      !joinedAsMember
+      (!joinedAsMember || sawMultiNodeClusterKey === currentHostKey)
     ) {
       incumbentHostClusterKey = currentHostKey;
     }
     const otherNodes = Array.isArray(st.nodes) ? st.nodes.filter((n) => n && n.nodeId !== selfNodeId) : [];
     const soleEligiblePgHost =
       otherNodes.length > 0 && otherNodes.every((n) => n.role && n.role !== "control" && n.role !== "db");
+    const promotedIncumbent = Boolean(currentHostKey && incumbentHostClusterKey === currentHostKey);
     const startedAsHost = Boolean(
       st.startedAsClusterHost ||
         st.activeCluster?.startedAsClusterHost ||
-        (currentHostKey && incumbentHostClusterKey === currentHostKey)
+        promotedIncumbent
     );
     const isJoiningSecondaryPgTab = Boolean(
-      joinedAsMember ||
+      (joinedAsMember && !promotedIncumbent) ||
         (!storageState.opfsMountedInVm && storageState.opfsHeldByOtherTab && !startedAsHost && !soleEligiblePgHost)
     );
     if (
@@ -476,6 +482,7 @@ export function createClusterPgEnvSync(ctx) {
     clusterDbAutoStartAttemptedKey = "";
     clusterCtrlPgAutoShareKey = "";
     incumbentHostClusterKey = "";
+    sawMultiNodeClusterKey = "";
   }
 
   function resetClusterCtrlPgAutoShareKey() {

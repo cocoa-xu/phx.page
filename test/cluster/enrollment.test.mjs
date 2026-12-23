@@ -573,3 +573,95 @@ test("17.4 enroll-peer-left resets controller invite for retrying joiner and pos
   ctrlMgr.destroy();
   retryMgr.destroy();
 });
+
+test("15.7 Decentralized full-peer enrollment (role: control) survives Tab 1 close so node-2 adds node-3 and switches traffic independently", async () => {
+  const { MockRTCPeerConnection } = createMockRtcEnvironment();
+  const { MockEnrollWebSocket } = createMockEnrollSignaling();
+  const store1 = createClusterStore({ memoryOnly: true });
+  const store2 = createClusterStore({ memoryOnly: true });
+  const store3 = createClusterStore({ memoryOnly: true });
+
+  let resolveReq1;
+  const req1P = new Promise((r) => { resolveReq1 = r; });
+  const node1 = createClusterManager({
+    store: store1,
+    signalUrl: "wss://signal.example.test/__signal",
+    ideOrigin: "https://staging.phx.page",
+    WebSocketImpl: MockEnrollWebSocket,
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+    onEnrollmentApprovalRequest: (req) => resolveReq1(req),
+  });
+  await node1.init();
+  const created = await node1.createCluster({ name: "Flat Peer Cluster", ephemeral: true });
+
+  // node-1 invites node-2 as a full equal peer (role: "control")
+  const inv12 = await node1.startEnrollmentInvite({ role: "control", variant: "blue", label: "node-2" });
+  const node2 = createClusterManager({
+    store: store2,
+    signalUrl: "wss://signal.example.test/__signal",
+    ideOrigin: "https://staging.phx.page",
+    WebSocketImpl: MockEnrollWebSocket,
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+  });
+  await node2.init();
+
+  let sas2 = "";
+  const join2P = node2.joinViaEnrollmentUrl(inv12.joinUrl, {
+    autoConnect: false,
+    onSasReady: (code) => { sas2 = code; },
+  });
+  const req1 = await req1P;
+  assert.equal(req1.sasCode, sas2);
+  assert.equal(req1.requestedRole, "control");
+  await node1.approvePendingEnrollment(inv12.enrollId);
+  const res2 = await join2P;
+  assert.equal(res2.cert.payload.role, "control");
+
+  // Verify node-2 received verified rootKeypair, isController=true, preserved ephemeral=true, and marked joinedAsLocalMember
+  const rec2 = await store2.getCluster(created.clusterId);
+  assert.equal(rec2.isController, true, "Enrolled full peer must have isController=true");
+  assert.equal(rec2.rootKeypair?.rootPubKeyB64, created.rootKeypair.rootPubKeyB64);
+  assert.equal(node2.isEphemeralCluster(created.clusterId), true, "Ephemeral flag must propagate to enrolled peers");
+  assert.equal(node2.getState().joinedAsLocalMember, true, "Enrolled peer must initially defer local PG hosting");
+
+  // Completely destroy Tab 1 (node-1)! No original tab left alive!
+  node1.destroy();
+
+  // node-2 independently switches Blue -> Green AND invites + approves node-3!
+  const nextPol = await node2.setBlueGreen("green");
+  assert.equal(nextPol.payload.activeVariant, "green", "node-2 must independently sign RoutingPolicy after node-1 closes");
+
+  let resolveReq2;
+  const req2P = new Promise((r) => { resolveReq2 = r; });
+  const node2b = createClusterManager({
+    store: store2,
+    signalUrl: "wss://signal.example.test/__signal",
+    ideOrigin: "https://staging.phx.page",
+    WebSocketImpl: MockEnrollWebSocket,
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+    onEnrollmentApprovalRequest: (req) => resolveReq2(req),
+  });
+  await node2b.init();
+  const inv23 = await node2b.startEnrollmentInvite({ role: "control", variant: "green", label: "node-3" });
+  const node3 = createClusterManager({
+    store: store3,
+    signalUrl: "wss://signal.example.test/__signal",
+    ideOrigin: "https://staging.phx.page",
+    WebSocketImpl: MockEnrollWebSocket,
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+  });
+  await node3.init();
+  const join3P = node3.joinViaEnrollmentUrl(inv23.joinUrl, { autoConnect: false });
+  await req2P;
+  await node2b.approvePendingEnrollment(inv23.enrollId);
+  const res3 = await join3P;
+  assert.equal(res3.cert.payload.role, "control");
+  assert.equal(res3.cert.payload.variant, "green");
+  const rec3 = await store3.getCluster(created.clusterId);
+  assert.equal(rec3.isController, true, "node-3 enrolled by node-2 must also be a full equal peer");
+  assert.equal(rec3.rootKeypair?.rootPubKeyB64, created.rootKeypair.rootPubKeyB64);
+
+  node2.destroy();
+  node2b.destroy();
+  node3.destroy();
+});

@@ -12,9 +12,9 @@ export const MIN_NEW_VAULT_PASSPHRASE_LENGTH = 10;
 export const MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH = 4;
 
 export const INVITE_ROLE_OPTIONS = Object.freeze([
-  { value: "web", label: "Web Node", sub: "Serves live Phoenix app traffic" },
+  { value: "control", label: "Web Node", sub: "Full equal peer serving live app traffic" },
   { value: "worker", label: "Worker Node", sub: "Background compute member" },
-  { value: "db", label: "Database Node", sub: "Storage member" },
+  { value: "db", label: "Database Node", sub: "Dedicated PostgreSQL 17 host" },
 ]);
 
 export const SIGN_CSR_ROLE_OPTIONS = Object.freeze([
