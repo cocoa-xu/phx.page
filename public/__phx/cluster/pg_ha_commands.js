@@ -66,12 +66,15 @@ export function haPaths(clusterId, haBase = "/data/databases/postgres/17") {
 function rootPreamble(paths) {
   return [
     "set -eu",
-    "id postgres >/dev/null 2>&1 || (groupadd -r postgres 2>/dev/null || true; useradd -r -g postgres -d /var/lib/postgresql -s /bin/sh postgres 2>/dev/null || true)",
+    "grep -q '^postgres:' /etc/group 2>/dev/null || echo 'postgres:x:115:' >> /etc/group",
+    "grep -q '^postgres:' /etc/passwd 2>/dev/null || echo 'postgres:x:115:115:PostgreSQL administrator:/tmp:/bin/sh' >> /etc/passwd",
+    "PG_UID=$(id -u postgres); PG_GID=$(id -g postgres)",
     "mkdir -p /usr/lib/postgresql /usr/share/postgresql",
     "[ -e /usr/lib/postgresql/17 ] || ln -sf /opt/postgres/usr/lib/postgresql/17 /usr/lib/postgresql/17",
     "[ -e /usr/share/postgresql/17 ] || ln -sf /opt/postgres/usr/share/postgresql/17 /usr/share/postgresql/17",
     `mkdir -p "${paths.root}" "${paths.sockDir}"`,
-    `chown postgres:postgres "${paths.root}" "${paths.sockDir}"`,
+    `d="${paths.root}"; while [ "$d" != "/" ] && [ "$d" != "." ] && [ "$d" != "/tmp" ]; do chmod a+rx "$d" 2>/dev/null || true; d=$(dirname "$d"); done`,
+    `chown "$PG_UID:$PG_GID" "${paths.root}" "${paths.sockDir}"`,
     `chmod 0700 "${paths.sockDir}"`,
   ].join("\n");
 }
@@ -82,6 +85,7 @@ function wrapAsPostgresScript(paths, pgBody) {
       "set -eu",
       `export PATH="${PG_BIN}:/usr/bin:/bin"`,
       `export LD_LIBRARY_PATH="${PG_LIB}"`,
+      "export HOME=/tmp USER=postgres LOGNAME=postgres LC_ALL=C.UTF-8 LANG=C.UTF-8",
       "unset PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE PGPASSFILE",
       pgBody,
     ].join("\n")
@@ -91,9 +95,9 @@ function wrapAsPostgresScript(paths, pgBody) {
     `SCRIPT="/tmp/phx_ha_step_$$.sh"`,
     `trap 'rm -f "$SCRIPT"' EXIT`,
     `printf '%s' '${innerB64}' | base64 -d > "$SCRIPT"`,
-    `chown postgres:postgres "$SCRIPT"`,
+    `chown "$PG_UID:$PG_GID" "$SCRIPT"`,
     `chmod 0700 "$SCRIPT"`,
-    `su -s /bin/sh postgres -c "sh '$SCRIPT'"`,
+    `setpriv --reuid="$PG_UID" --regid="$PG_GID" --clear-groups sh "$SCRIPT"`,
   ].join("\n");
 }
 
@@ -459,8 +463,8 @@ export function buildQueryHaStatusCmd({ clusterId, haBase }) {
     "  'running', true,",
     "  'inRecovery', pg_is_in_recovery(),",
     "  'systemId', (SELECT system_identifier::text FROM pg_control_system()),",
-    "  'timeline', (SELECT timeline_id FROM pg_control_checkpoint()),",
-    "  'lsn', CASE WHEN pg_is_in_recovery() THEN COALESCE(pg_last_wal_replay_lsn()::text, '0/0') ELSE pg_current_wal_flush_lsn()::text END,",
+    "  'timeline', CASE WHEN pg_is_in_recovery() THEN GREATEST((SELECT timeline_id FROM pg_control_checkpoint()), COALESCE((SELECT received_tli FROM pg_stat_wal_receiver LIMIT 1), 0)) ELSE (SELECT timeline_id FROM pg_control_checkpoint()) END,",
+    "  'lsn', CASE WHEN pg_is_in_recovery() THEN COALESCE(pg_last_wal_replay_lsn()::text, pg_last_wal_receive_lsn()::text, '0/0') ELSE pg_current_wal_flush_lsn()::text END,",
     "  'receiveLsn', COALESCE(pg_last_wal_receive_lsn()::text, '0/0'),",
     "  'replayLsn', COALESCE(pg_last_wal_replay_lsn()::text, '0/0'),",
     "  'walReceiverStatus', COALESCE((SELECT status FROM pg_stat_wal_receiver LIMIT 1), ''),",
@@ -490,7 +494,7 @@ export function buildWriteLineageCmd({ clusterId, nodeId, haBase, lineage }) {
     `printf '%s' '${payloadB64}' | base64 -d > "$TMP"`,
     `sync "$TMP" 2>/dev/null || true`,
     `mv -f "$TMP" "${file}"`,
-    `chown postgres:postgres "${file}"`,
+    `chown "$PG_UID:$PG_GID" "${file}"`,
     `chmod 0600 "${file}"`,
   ].join("\n");
 }

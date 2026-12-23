@@ -27,6 +27,7 @@ const FSM_BADGE_MAP = Object.freeze({
   STATELESS_CLIENT: { label: "Stateless", cls: "" },
   EXTERNAL_ACTIVE: { label: "External", cls: "is-live" },
   EXTERNAL_CONNECTING: { label: "Connecting", cls: "is-warn" },
+  IDLE: { label: "Connecting", cls: "" },
   ERROR_BACKOFF: { label: "Error", cls: "is-err" },
 });
 
@@ -177,23 +178,16 @@ export function createDatabaseTab({
     d.h("div", "cc-inline-actions", forcePromoteInput, btnConfirmForcePromote, btnCancelForcePromote)
   );
 
-  // Advanced disclosure
-  const advChevron = createChevronSvg(doc);
-  const advBody = d.h("div", "cc-db-adv-body hidden");
-  const advToggleBtn = d.h(
-    "button", "cc-collapse-btn",
-    {
-      type: "button",
-      on: {
-        click: () => {
-          showAdvanced = !showAdvanced;
-          advToggleBtn.classList.toggle("is-open", showAdvanced);
-          show(advBody, showAdvanced);
-        },
-      },
-    },
-    advChevron,
-    d.h("span", "", "Advanced durability and failover")
+  // Advanced disclosure (matches Keys tab sleek <details> styling)
+  const advBody = d.h("div", "ai-advanced-body cc-db-adv-body");
+  const advDetails = d.h(
+    "details", "ai-advanced-protocol cc-panel cc-db-adv-details",
+    d.h(
+      "summary", "ai-advanced-summary cc-backup-summary",
+      createChevronSvg(doc),
+      d.h("span", "cc-panel-title", "Advanced durability and failover")
+    ),
+    advBody
   );
 
   const syncPolicyDropdown = makeSelectWidget({
@@ -293,7 +287,7 @@ export function createDatabaseTab({
     haRosterList,
     replicaToggleLabel,
     forcePromoteBox,
-    d.h("div", "cc-db-adv-wrap", advToggleBtn, advBody)
+    advDetails
   );
 
   // 5. External DB (BYODB) Panel
@@ -343,7 +337,12 @@ export function createDatabaseTab({
     const rows = liveNodes.map((n) => {
       const isSelf = n.nodeId === myId;
       const peerStat = isSelf ? null : ha.peers?.[n.nodeId] || null;
-      const fsmCode = isSelf ? ha.fsmState : (peerStat?.fsmState || (n.nodeId === primaryId ? "PRIMARY_ACTIVE" : "REPLICA_STREAMING"));
+      const peerEpochFresh = !peerStat?.dbEpoch || !ha.dbEpoch || peerStat.dbEpoch >= ha.dbEpoch;
+      const fsmCode = isSelf
+        ? ha.fsmState
+        : (n.nodeId === primaryId
+            ? (peerEpochFresh && peerStat?.fsmState && peerStat.fsmState !== "REPLICA_STREAMING" ? peerStat.fsmState : "PRIMARY_ACTIVE")
+            : (peerEpochFresh && peerStat?.fsmState ? peerStat.fsmState : "IDLE"));
       return {
         nodeId: n.nodeId,
         label: n.label || n.nodeId.slice(0, 8),
@@ -373,7 +372,8 @@ export function createDatabaseTab({
           }, { disabled: busy })
         );
       }
-      if (row.isSelf && !row.isPrimary && (!primaryOnline || !ha.leaseValid) && row.fsmCode !== "STATELESS_CLIENT") {
+      const leaseExpiredOnClock = Boolean(ha.lease?.leaseExpiresAt && Date.now() >= ha.lease.leaseExpiresAt);
+      if (row.isSelf && !row.isPrimary && (!primaryOnline || leaseExpiredOnClock) && row.fsmCode !== "STATELESS_CLIENT") {
         actions.push(
           d.btn("btn sm primary", "Promote", () => {
             void act("db-ha-promote", async () => { dbHaApi()?.promoteSelf({ forceDataLoss: false }); }, "Promoting this tab to primary", "Promote failed");
@@ -461,7 +461,7 @@ export function createDatabaseTab({
       const errMsg = ha.lastError || "";
       haErrorBanner.textContent = errMsg;
       show(haErrorBanner, Boolean(errMsg));
-      if (FORCE_PROMOTE_REQUIRED_CODES.has(errMsg)) forcePromoteOpen = true;
+      if (FORCE_PROMOTE_REQUIRED_CODES.has(ha.lastErrorCode || errMsg)) forcePromoteOpen = true;
       show(forcePromoteBox, forcePromoteOpen);
 
       replicaToggleInput.checked = Boolean(ha.replicaEnabled);

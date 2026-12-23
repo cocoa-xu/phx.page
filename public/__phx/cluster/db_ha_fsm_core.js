@@ -38,13 +38,13 @@ export function isDbLeaseCurrentlyValid(
 }
 
 export function createInitialDbHaState({
-  nodeId = "", nodeRole = "web", bootGen = 0, clusterGen = 0,
+  nodeId = "", nodeRole = "web", bootGen = 0, clusterGen = 0, vmReady = true,
   replicaEnabled = false, hasValidLocalData = false, localSystemId = null,
   localTimeline = 0, localFlushLsn = "0/0", localInRecovery = false,
 } = {}) {
   return Object.freeze({
     state: "IDLE", nodeId, nodeRole, bootGen, clusterGen, opGen: 0, nextReqSeq: 1,
-    wsConnected: false, charter: null, lease: null, leaseAnchor: null,
+    wsConnected: false, vmReady: Boolean(vmReady), charter: null, lease: null, leaseAnchor: null,
     pendingReqs: Object.freeze({}), pgRunning: false,
     localInRecovery: Boolean(localInRecovery), replicaEnabled: Boolean(replicaEnabled),
     hasValidLocalData: Boolean(hasValidLocalData), localSystemId, localTimeline, localFlushLsn,
@@ -167,6 +167,7 @@ export function enterFromIdle(state, wallNowMs, monoNowMs, fx) {
     fx.push({ type: "set_router_target", target: "legacy" });
     return { state: patchState(state, { state: "LOCAL_LEGACY" }), effects: fx };
   }
+  if (!state.vmReady) return { state, effects: fx };
   if (charter.mode === "external") {
     if (!state.externalConfirmed) return { state, effects: fx };
     const nextOpGen = state.opGen + 1;

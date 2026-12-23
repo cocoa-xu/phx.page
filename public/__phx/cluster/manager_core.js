@@ -613,7 +613,7 @@ export function createClusterManagerCore({
     setApprovalMode, joinLocalClusterAsMember, deleteCluster, importClusterBackup, getClusterShareUrl,
     exportClusterBackup: (idOrAll, pass, opts = {}) => vault.exportClusterBackup(idOrAll, pass, opts),
     unlockEncryptedVault, resetEncryptedVault, clearEncryptedVault, lockEncryptedVault, hasEncryptedVault, getVaultStatus, destroy,
-    setVm: (vm) => { adapters.setVm(vm); dbHa.handleVmChanged(); },
+    setVm: (vm) => { adapters.setVm(vm); dbHa.handleVmChanged(vm); },
     dbHa,
     notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
     notifyCodeSyncVmReady: adapters.notifyCodeSyncVmReady, setLocalPgProvider: adapters.setLocalPgProvider,

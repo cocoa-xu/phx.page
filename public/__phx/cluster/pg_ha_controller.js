@@ -62,6 +62,7 @@ export function createPgHaController({
   let replSecret = "";
   let busyOp = "";
   let lastError = "";
+  let lastErrorCode = "";
   let lastEmittedRouteKey = "";
   let externalHandler = null;
   let sqliteHandler = null;
@@ -186,6 +187,7 @@ export function createPgHaController({
           router.setRoute({ target: "local", dbName, appPassword: phxAppPassword, allowReplIngress: true, paused: false });
           if (dbName) emitAppRouteIfChanged({ active: true, mode: "replicated_ha", host: "127.0.0.1", port: PG_TUNNEL_LOCAL_PORT, dbName, providerNodeId: localNodeId, providerRole: localRole, keepLocalHaPg: true });
           broadcastReplSecretToEligiblePeers();
+          void pollTelemetry();
         } else if (t === "remote") {
           await executor.ensureAppRelay(); router.startLocalListener();
           router.setRoute({ target: "remote", remotePrimary: effect.primaryNodeId || "", dbName, allowReplIngress: false, paused: false });
@@ -275,20 +277,29 @@ export function createPgHaController({
   async function pollTelemetry() {
     const st = getFsmState();
     if (!st?.charter || st.charter.mode !== "replicated_ha" || st.charter.engine !== "postgres") return;
-    if (st.state === "IDLE" || st.state === "STATELESS_CLIENT") return;
+    const broadcast = (stat) => {
+      getMesh?.()?.broadcastDbJson?.(MESH_MSG_DB_STATUS, {
+        dbEpoch: st.lease?.dbEpoch || 0, fsmState: st.state, engine: "postgres",
+        systemId: stat?.systemId || st.localSystemId || "", timeline: stat?.timeline || st.localTimeline || 0,
+        receiveLsn: stat?.receiveLsn || "0/0", replayLsn: stat?.replayLsn || stat?.lsn || st.localFlushLsn || "0/0",
+        walReceiverStatus: stat?.walReceiverStatus || "", diskMode: executor.getDiskMode(),
+        syncReady: Boolean(executor.getActiveSyncStandbyId() === localNodeId), lastError,
+      });
+    };
+    if (st.state === "IDLE" || st.state === "STATELESS_CLIENT" || st.state === "REPLICA_SEEDING" || st.state === "REPLICA_BACKOFF") {
+      if (st.state === "REPLICA_BACKOFF" && !replSecret && st.lease?.primaryNodeId) {
+        getMesh?.()?.sendDbJson?.(st.lease.primaryNodeId, MESH_MSG_DB_REPL_SECRET, { clusterId, request: true });
+      }
+      broadcast(null);
+      return;
+    }
     try {
       const stat = await executor.pollStatus(st);
       if (!stat) return;
       if (st.state === "REPLICA_STREAMING" && stat.running && stat.inRecovery) {
-        dispatch({ type: "replica_telemetry", timeline: stat.timeline || st.localTimeline, flushLsn: stat.replayLsn || st.localFlushLsn });
+        dispatch({ type: "replica_telemetry", timeline: stat.timeline || st.localTimeline, flushLsn: stat.replayLsn || stat.receiveLsn || st.localFlushLsn });
       }
-      getMesh?.()?.broadcastDbJson?.(MESH_MSG_DB_STATUS, {
-        dbEpoch: st.lease?.dbEpoch || 0, fsmState: st.state, engine: "postgres",
-        systemId: stat.systemId || st.localSystemId || "", timeline: stat.timeline || 0,
-        receiveLsn: stat.receiveLsn || "0/0", replayLsn: stat.replayLsn || stat.lsn || "0/0",
-        walReceiverStatus: stat.walReceiverStatus || "", diskMode: executor.getDiskMode(),
-        syncReady: Boolean(executor.getActiveSyncStandbyId() === localNodeId), lastError,
-      });
+      broadcast(stat);
       emitState();
     } catch {}
   }
@@ -300,7 +311,14 @@ export function createPgHaController({
       emitState();
       return;
     }
-    if (frame.msgType === MESH_MSG_DB_REPL_SECRET && frame.data?.replSecret) {
+    if (frame.msgType === MESH_MSG_DB_REPL_SECRET && frame.data) {
+      if (frame.data.request && replSecret) {
+        const st = getFsmState();
+        if (st?.state === "PRIMARY_ACTIVE" && st.charter && isNodeEligibleForDbCharter(st.charter, frame.peerId, frame.peerRole || "web")) {
+          getMesh?.()?.sendDbJson?.(frame.peerId, MESH_MSG_DB_REPL_SECRET, { clusterId, systemId: st.localSystemId || "", replSecret });
+        }
+        return;
+      }
       if (frame.data.clusterId === clusterId && typeof frame.data.replSecret === "string") {
         replSecret = frame.data.replSecret;
         if (getFsmState()?.state === "REPLICA_BACKOFF") dispatch({ type: "seed_backoff_fired" });
@@ -345,7 +363,7 @@ export function createPgHaController({
     peerStatuses.clear();
 
     mailbox = createDbHaMailbox({
-      initialState: createInitialDbHaState({ nodeId, nodeRole: role, replicaEnabled }),
+      initialState: createInitialDbHaState({ nodeId, nodeRole: role, replicaEnabled, vmReady: Boolean(getVm?.()) }),
       onEffect: (eff, snap) => onFsmEffect(eff, snap),
       onStateChange: () => emitState(),
       nowWall,
@@ -383,11 +401,13 @@ export function createPgHaController({
       case "cluster-db-claim-ok":
         if (claimTimeoutTimer) { clearTimeout(claimTimeoutTimer); claimTimeoutTimer = null; }
         lastError = "";
+        lastErrorCode = "";
         dispatch({ type: "do_claim_ok", reqId: msg.reqId, lease: msg.lease });
         break;
       case "cluster-db-claim-rejected":
         if (claimTimeoutTimer) { clearTimeout(claimTimeoutTimer); claimTimeoutTimer = null; }
         lastError = msg.message || msg.code || "Claim rejected";
+        lastErrorCode = msg.code || "";
         dispatch({ type: "do_claim_rejected", reqId: msg.reqId, code: msg.code, retryAfterMs: msg.retryAfterMs, lease: msg.lease });
         break;
       case "cluster-db-renew-ok":
@@ -485,9 +505,7 @@ export function createPgHaController({
   async function disableHaToLocal() {
     const st = getFsmState();
     if (!st?.charter || st.charter.mode === "local_primary") return { ok: true };
-    busyOp = "disabling_ha";
-    lastError = "";
-    emitState();
+    busyOp = "disabling_ha"; lastError = ""; lastErrorCode = ""; emitState();
     try {
       if (st.charter.mode === "replicated_ha" && st.charter.engine === "postgres") {
         if (st.state !== "PRIMARY_ACTIVE") throw new Error("Switch back to Local from the current Primary node");
@@ -502,21 +520,15 @@ export function createPgHaController({
       });
       log("[db-ha] Returned database mode to Local Primary");
       return { ok: true };
-    } catch (err) {
-      lastError = err?.message || String(err);
-      throw err;
-    } finally {
-      busyOp = "";
-      emitState();
-    }
+    } catch (err) { lastError = err?.message || String(err); throw err; }
+    finally { busyOp = ""; emitState(); }
   }
 
   async function updateSettings({ syncPolicy, syncDegradePolicy, autoFailover } = {}) {
     const cur = getFsmState()?.charter;
     if (!cur) throw new Error("No active DB charter");
     return await signAndPublishCharter({
-      mode: cur.mode, engine: cur.engine, dbName: cur.dbName,
-      eligibleRoles: cur.eligibleRoles, eligibleNodeIds: cur.eligibleNodeIds,
+      mode: cur.mode, engine: cur.engine, dbName: cur.dbName, eligibleRoles: cur.eligibleRoles, eligibleNodeIds: cur.eligibleNodeIds,
       syncPolicy: syncPolicy ?? cur.syncPolicy, syncDegradePolicy: syncDegradePolicy ?? cur.syncDegradePolicy,
       autoFailover: autoFailover !== undefined ? Boolean(autoFailover) : cur.autoFailover,
       externalTargetHash: cur.externalTargetHash || null, externalAllowedAuth: cur.externalAllowedAuth || ["scram-sha-256"],
@@ -529,36 +541,24 @@ export function createPgHaController({
     const peersObj = {};
     for (const [pid, info] of peerStatuses.entries()) peersObj[pid] = { ...info };
     return {
-      active: Boolean(clusterId && st),
-      mode: st?.charter?.mode || "local_primary",
-      engine: st?.charter?.engine || "postgres",
-      dbName: st?.charter?.dbName || "",
-      fsmState: st?.state || "IDLE",
-      dbEpoch: st?.lease?.dbEpoch || 0,
-      charterEpoch: st?.charter?.charterEpoch || 0,
-      primaryNodeId: st?.lease?.primaryNodeId || "",
-      localNodeId,
+      active: Boolean(clusterId && st), mode: st?.charter?.mode || "local_primary", engine: st?.charter?.engine || "postgres",
+      dbName: st?.charter?.dbName || "", fsmState: st?.state || "IDLE",
+      dbEpoch: st?.lease?.dbEpoch || 0, charterEpoch: st?.charter?.charterEpoch || 0,
+      primaryNodeId: st?.lease?.primaryNodeId || "", localNodeId,
       isPrimary: Boolean(st && st.state === "PRIMARY_ACTIVE" && st.lease?.primaryNodeId === localNodeId),
       leaseValid: Boolean(st && isDbLeaseCurrentlyValid(st.leaseAnchor, nowWall(), nowMono())),
       systemId: st?.localSystemId || st?.lease?.systemId || "",
       timeline: loc.timeline || st?.localTimeline || st?.lease?.timeline || 0,
       flushLsn: loc.lsn || st?.localFlushLsn || st?.lease?.flushLsn || "0/0",
-      syncPolicy: st?.charter?.syncPolicy || "async",
-      syncEffective: st?.lease?.syncEffective || "async",
+      syncPolicy: st?.charter?.syncPolicy || "async", syncEffective: st?.lease?.syncEffective || "async",
       syncDegradePolicy: st?.charter?.syncDegradePolicy || "manual_warn",
       syncStandbySet: Array.isArray(st?.lease?.syncStandbySet) ? [...st.lease.syncStandbySet] : [],
-      autoFailover: Boolean(st?.charter?.autoFailover),
-      replicaEnabled: Boolean(st?.replicaEnabled),
-      diskMode: executor.getDiskMode(),
-      busyOp,
-      lastError: lastError || st?.lastError || "",
-      localStatus: loc,
-      peers: peersObj,
-      router: router.getState(),
-      charter: st?.charter ? { ...st.charter } : null,
-      lease: st?.lease ? { ...st.lease } : null,
-      external: externalHandler?.getSnapshot?.() || null,
-      sqlite: sqliteHandler?.getSnapshot?.() || null,
+      autoFailover: Boolean(st?.charter?.autoFailover), replicaEnabled: Boolean(st?.replicaEnabled),
+      diskMode: executor.getDiskMode(), busyOp,
+      lastError: lastError || st?.lastError || "", lastErrorCode: lastErrorCode || st?.lastError || "",
+      localStatus: loc, peers: peersObj, router: router.getState(),
+      charter: st?.charter ? { ...st.charter } : null, lease: st?.lease ? { ...st.lease } : null,
+      external: externalHandler?.getSnapshot?.() || null, sqlite: sqliteHandler?.getSnapshot?.() || null,
     };
   }
 
@@ -601,7 +601,14 @@ export function createPgHaController({
     attachCluster, detachCluster, handleSignalEvent, handleSignalMessage,
     handleSignalConnectionChange: (connected) => dispatch({ type: connected ? "ws_connected" : "ws_disconnected" }),
     handleMeshDbFrame, handleMeshPeerConnected,
-    handleVmChanged: () => { executor.resetOnVmChange(); dispatch({ type: "vm_reboot" }); },
+    handleVmChanged: (vm) => {
+      executor.resetOnVmChange();
+      const hasVm = Boolean(vm ?? getVm?.());
+      if (!hasVm) { dispatch({ type: "vm_reboot", vmReady: false }); return; }
+      updatePrimaryPresence();
+      if (getFsmState()?.state !== "IDLE") dispatch({ type: "vm_reboot", vmReady: false });
+      dispatch({ type: "vm_ready", ready: true });
+    },
     getHaPortPolicy,
     handleInboundMeshStream: (peer, sid, port) => router.handleInboundMeshStream(peer, sid, port),
     enableReplicatedHa, disableHaToLocal,

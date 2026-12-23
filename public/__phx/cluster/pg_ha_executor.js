@@ -337,9 +337,14 @@ export function createPgHaExecutor({
             );
             await execGuest(buildStartHaPgCmd({ clusterId: cid, haBase }));
           }
-          const stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase })));
+          let stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase })));
+          const wantTl = Number(st.lease?.timeline) || 1;
+          for (let attempt = 0; attempt < 20 && stat?.inRecovery && (stat?.walReceiverStatus !== "streaming" || (Number(stat?.timeline) || 0) < wantTl); attempt += 1) {
+            await new Promise((r) => setTimeout(r, 250));
+            stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase }))) || stat;
+          }
           localStatus = stat || localStatus;
-          dispatch({ type: "replica_streaming_ok", opGen, timeline: stat?.timeline || 1, flushLsn: stat?.replayLsn || "0/0" });
+          dispatch({ type: "replica_streaming_ok", opGen, timeline: stat?.timeline || 1, flushLsn: stat?.replayLsn || stat?.receiveLsn || "0/0" });
         } catch {
           const failType =
             effect.type === "run_pg_rewind"

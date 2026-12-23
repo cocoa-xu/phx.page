@@ -65,15 +65,22 @@ export function stepDbHaFsm(state, event) {
     if (nextBootGen <= state.bootGen) return noop;
     routerFenceEffects(fx);
     fx.push({ type: "cancel_active_op", opGen: state.opGen });
+    const nextVmReady = event.vmReady !== undefined ? Boolean(event.vmReady) : state.vmReady;
     return {
       state: patchState(state, {
-        state: "IDLE", bootGen: nextBootGen, opGen: state.opGen + 1, pgRunning: false,
-        leaseAnchor: null, pendingReqs: Object.freeze({}), switchoverTargetId: null,
-        switchoverShutdownLsn: null, promoteDonePendingRenew: false, leaveAfterStop: false,
-        seedAttempts: 0, lastError: null,
+        state: "IDLE", bootGen: nextBootGen, opGen: state.opGen + 1, vmReady: nextVmReady,
+        pgRunning: false, leaseAnchor: null, pendingReqs: Object.freeze({}),
+        switchoverTargetId: null, switchoverShutdownLsn: null, promoteDonePendingRenew: false,
+        leaveAfterStop: false, seedAttempts: 0, lastError: null,
       }),
       effects: fx,
     };
+  }
+  if (type === "vm_ready") {
+    const next = patchState(state, { vmReady: Boolean(event.ready !== false) });
+    return next.vmReady && next.state === "IDLE" && next.charter
+      ? enterFromIdle(next, wallNowMs, monoNowMs, fx)
+      : { state: next, effects: fx };
   }
   if (event.clusterGen !== undefined && event.clusterGen !== state.clusterGen) return noop;
   if (event.opGen !== undefined && event.opGen !== state.opGen) return noop;
