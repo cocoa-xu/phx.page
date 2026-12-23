@@ -41,6 +41,15 @@ function describeFsmState(code) {
   return FSM_BADGE_MAP[code] || { label: "Standby", cls: "" };
 }
 
+function getLeaseRemainingSec(ha) {
+  const exp = Number(ha?.lease?.leaseExpiresAt);
+  if (!Number.isFinite(exp) || exp <= 0) return 0;
+  const serverNow = Date.now() + (Number(ha.serverClockOffsetMs) || 0);
+  const remMs = exp - serverNow;
+  if (remMs <= 0) return 0;
+  return Math.min(60, Math.ceil(remMs / 1000));
+}
+
 export function createDatabaseTab({
   doc,
   manager,
@@ -60,6 +69,17 @@ export function createDatabaseTab({
   let forcePromoteOpen = false;
   let disableConfirmOpen = false;
   let lastRenderFp = "";
+  let leaseTickTimer = null;
+
+  function syncLeaseTick(active) {
+    if (active && !leaseTickTimer) {
+      leaseTickTimer = setInterval(() => requestRender(), 1000);
+      leaseTickTimer.unref?.();
+    } else if (!active && leaseTickTimer) {
+      clearInterval(leaseTickTimer);
+      leaseTickTimer = null;
+    }
+  }
 
   const dbHaApi = () => manager.dbHa || null;
 
@@ -329,7 +349,7 @@ export function createDatabaseTab({
 
   const pane = d.h("div", "cc-tab-pane cc-db-pane hidden", modeCard, localPanel, haSetupPanel, haActivePanel, advDetails, externalPanel);
 
-  function renderRoster(st, ha) {
+  function renderRoster(st, ha, leaseRemainingSec = 0) {
     clearChildren(haRosterList);
     const liveNodes = Array.isArray(st.nodes) ? st.nodes : [];
     const primaryId = ha.primaryNodeId || "";
@@ -372,13 +392,24 @@ export function createDatabaseTab({
           }, { disabled: busy })
         );
       }
-      const leaseExpiredOnClock = Boolean(ha.lease?.leaseExpiresAt && Date.now() >= ha.lease.leaseExpiresAt);
+      const leaseExpiredOnClock = Boolean(
+        ha.lease?.leaseExpiresAt && (Date.now() + (Number(ha.serverClockOffsetMs) || 0)) >= ha.lease.leaseExpiresAt
+      );
       if (row.isSelf && !row.isPrimary && (!primaryOnline || leaseExpiredOnClock) && row.fsmCode !== "STATELESS_CLIENT") {
-        actions.push(
-          d.btn("btn sm primary", "Promote", () => {
-            void act("db-ha-promote", async () => { dbHaApi()?.promoteSelf({ forceDataLoss: false }); }, "Promoting this tab to primary", "Promote failed");
-          }, { disabled: busy })
-        );
+        if (!primaryOnline && leaseRemainingSec > 0) {
+          actions.push(
+            d.btn("btn sm", `Promote (${leaseRemainingSec}s)`, () => {}, {
+              disabled: true,
+              title: "Waiting for the previous primary lease to expire to prevent split-brain",
+            })
+          );
+        } else {
+          actions.push(
+            d.btn("btn sm primary", "Promote", () => {
+              void act("db-ha-promote", async () => { dbHaApi()?.promoteSelf({ forceDataLoss: false }); }, "Promoting this tab to primary", "Promote failed");
+            }, { disabled: busy })
+          );
+        }
       }
       if (row.isSelf && row.fsmCode === "REPLICA_FAILED") {
         actions.push(
@@ -410,12 +441,23 @@ export function createDatabaseTab({
     const ha = st.dbHa || { mode: "local_primary", engine: "postgres", fsmState: "IDLE" };
     const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
     const viewMode = selectedMode || ha.mode || "local_primary";
+    const liveNodes = Array.isArray(st.nodes) ? st.nodes : [];
+    const primaryOnline = Boolean(ha.primaryNodeId && liveNodes.some((n) => n.nodeId === ha.primaryNodeId));
+    const waitingLeaseExpiry =
+      viewMode === "replicated_ha" &&
+      ha.mode === "replicated_ha" &&
+      st.connectionState === "connected" &&
+      !ha.isPrimary &&
+      !primaryOnline &&
+      ha.fsmState !== "STATELESS_CLIENT";
+    const leaseRemainingSec = waitingLeaseExpiry ? getLeaseRemainingSec(ha) : 0;
+    syncLeaseTick(leaseRemainingSec > 0);
     const fp = JSON.stringify([
       viewMode, selectedEnableEngine, ha.mode, ha.engine, ha.fsmState, ha.dbEpoch, ha.timeline,
       ha.leaseValid, ha.primaryNodeId, ha.syncPolicy, ha.syncEffective, ha.syncDegradePolicy,
       ha.autoFailover, ha.replicaEnabled, ha.busyOp, ha.lastError, showAdvanced, forcePromoteOpen,
       disableConfirmOpen, st.connectionState, liveDb?.engine, liveDb?.dbName,
-      (st.nodes || []).map((n) => [n.nodeId, n.label]), ha.peers, isController,
+      liveNodes.map((n) => [n.nodeId, n.label]), ha.peers, isController, leaseRemainingSec,
     ]);
     if (fp === lastRenderFp) return;
     lastRenderFp = fp;
@@ -483,7 +525,7 @@ export function createDatabaseTab({
       show(btnOpenDisable, Boolean(isController && ha.isPrimary && !disableConfirmOpen));
       show(disableConfirmRow, Boolean(isController && disableConfirmOpen));
 
-      renderRoster(st, ha);
+      renderRoster(st, ha, leaseRemainingSec);
     }
 
     // External DB panel
@@ -502,6 +544,7 @@ export function createDatabaseTab({
     pane,
     render,
     destroy() {
+      syncLeaseTick(false);
       syncPolicyDropdown.destroy();
       syncDegradeDropdown.destroy();
     },

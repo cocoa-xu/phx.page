@@ -48,25 +48,14 @@ export function createPgHaController({
   nowMono = () => (typeof performance !== "undefined" ? performance.now() : Date.now()),
   log = () => {},
 } = {}) {
-  let clusterId = "";
-  let localNodeId = "";
-  let localRole = "web";
-  let expectedRootPubHash = "";
-  let mailbox = null;
-  let renewDriver = null;
-  let statusPollTimer = null;
-  let claimTimeoutTimer = null;
-  let claimRetryTimer = null;
-  let seedBackoffTimer = null;
-  let phxAppPassword = "";
-  let replSecret = "";
-  let busyOp = "";
-  let lastError = "";
-  let lastErrorCode = "";
-  let lastEmittedRouteKey = "";
-  let externalHandler = null;
-  let sqliteHandler = null;
+  let clusterId = "", localNodeId = "", localRole = "web", expectedRootPubHash = "";
+  let mailbox = null, renewDriver = null, statusPollTimer = null;
+  let claimTimeoutTimer = null, claimRetryTimer = null, seedBackoffTimer = null;
+  let phxAppPassword = "", replSecret = "", busyOp = "", lastError = "", lastErrorCode = "", lastEmittedRouteKey = "";
+  let serverClockOffsetMs = 0, releasedEpoch = 0;
+  let externalHandler = null, sqliteHandler = null;
   const peerStatuses = new Map();
+  const syncServerClock = (serverNow) => { if (Number.isFinite(serverNow)) serverClockOffsetMs = serverNow - nowWall(); };
 
   const getFsmState = () => mailbox?.getState?.() || null;
 
@@ -360,6 +349,8 @@ export function createPgHaController({
     expectedRootPubHash = rootPubHash;
     lastError = "";
     lastEmittedRouteKey = "";
+    serverClockOffsetMs = 0;
+    releasedEpoch = 0;
     peerStatuses.clear();
 
     mailbox = createDbHaMailbox({
@@ -384,6 +375,7 @@ export function createPgHaController({
 
   function handleSignalMessage(msg) {
     if (!mailbox || !msg || typeof msg !== "object") return;
+    syncServerClock(msg.serverNow);
     if (msg.dbCharter) applyVerifiedCharter(msg.dbCharter);
     if (msg.dbLease) { dispatch({ type: "do_lease_update", lease: msg.dbLease }); updatePrimaryPresence(); }
 
@@ -428,6 +420,7 @@ export function createPgHaController({
         dispatch({ type: "do_handoff_expired" });
         break;
       case "cluster-db-lease-expired":
+        if (msg.lease) dispatch({ type: "do_lease_update", lease: msg.lease });
         dispatch({ type: "lease_expired" });
         break;
       case "cluster-topology":
@@ -451,6 +444,8 @@ export function createPgHaController({
     localNodeId = "";
     phxAppPassword = "";
     replSecret = "";
+    serverClockOffsetMs = 0;
+    releasedEpoch = 0;
     peerStatuses.clear();
     emitState();
   }
@@ -546,7 +541,7 @@ export function createPgHaController({
       dbEpoch: st?.lease?.dbEpoch || 0, charterEpoch: st?.charter?.charterEpoch || 0,
       primaryNodeId: st?.lease?.primaryNodeId || "", localNodeId,
       isPrimary: Boolean(st && st.state === "PRIMARY_ACTIVE" && st.lease?.primaryNodeId === localNodeId),
-      leaseValid: Boolean(st && isDbLeaseCurrentlyValid(st.leaseAnchor, nowWall(), nowMono())),
+      leaseValid: Boolean(st && isDbLeaseCurrentlyValid(st.leaseAnchor, nowWall(), nowMono())), serverClockOffsetMs,
       systemId: st?.localSystemId || st?.lease?.systemId || "",
       timeline: loc.timeline || st?.localTimeline || st?.lease?.timeline || 0,
       flushLsn: loc.lsn || st?.localFlushLsn || st?.lease?.flushLsn || "0/0",
@@ -582,13 +577,25 @@ export function createPgHaController({
       if (ev.clusterId && nid) {
         if (clusterId === ev.clusterId && localNodeId === nid && mailbox) {
           dispatch({ type: "ws_connected" });
-          handleSignalMessage({ dbCharter: ev.dbCharter, dbLease: ev.dbLease });
+          handleSignalMessage({ dbCharter: ev.dbCharter, dbLease: ev.dbLease, serverNow: ev.serverNow });
         } else {
           attachCluster({
             clusterId: ev.clusterId, nodeId: nid, role, rootPubHash: rph,
             replicaEnabled: role !== "worker", initialCharter: ev.dbCharter || null, initialLease: ev.dbLease || null,
           });
+          syncServerClock(ev.serverNow);
         }
+      }
+      return;
+    }
+    if (ev.type === "unload_release") {
+      const st = getFsmState();
+      const canRelease = st?.state === "PRIMARY_ACTIVE" || st?.state === "PRIMARY_FENCED" || st?.state === "RECLAIMING";
+      if (canRelease && st.lease?.primaryNodeId === localNodeId && st.lease?.dbEpoch && releasedEpoch !== st.lease.dbEpoch) {
+        releasedEpoch = st.lease.dbEpoch;
+        router.setRoute({ target: "fenced", allowReplIngress: false });
+        sqliteHandler?.stop?.();
+        sendSignal?.({ type: "cluster-db-release", dbEpoch: st.lease.dbEpoch });
       }
       return;
     }

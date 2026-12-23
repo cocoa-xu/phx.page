@@ -146,6 +146,7 @@ export function createSignalTransport(ctx) {
     const cancelPending = pendingConnectReject;
     pendingConnectReject = null;
 
+    if (!keepError && isWsOpen()) onDbSignalEvent?.({ type: "unload_release" });
     const ws = clusterWs;
     clusterWs = null;
     if (ws) { try { ws.close(1000, "Node disconnected"); } catch {} }
@@ -182,6 +183,7 @@ export function createSignalTransport(ctx) {
     if (sync) {
       // Synchronous teardown path for pagehide unload and bfcache freeze
       intentionalDisconnect = true;
+      if (isWsOpen()) onDbSignalEvent?.({ type: "unload_release" });
       if (otherNodes.length >= 1 && otherWebNodes.length > 0) {
         sendNodeState(false, false, getActiveRecordCached()?.viewerKeyEpoch);
         adapters.stopP2pHostWithByeSync("reroute", { denyPendingReason: "reroute" });
@@ -219,6 +221,7 @@ export function createSignalTransport(ctx) {
 
       // 1-node stop marks intentionalDisconnect first to prevent reconnect flash during BYE drain
       intentionalDisconnect = true;
+      if (isWsOpen()) onDbSignalEvent?.({ type: "unload_release" });
       sendClusterWs({ type: "cluster-node-stop" });
       await adapters.stopP2pHostWithBye("host-stopped");
       if (stopGen === clusterSessionGen) disconnectCluster();
@@ -367,7 +370,7 @@ export function createSignalTransport(ctx) {
     });
     if (localDraining || !readyCanServeWeb) sendNodeState(localDraining, readyCanServeWeb, cachedRec?.viewerKeyEpoch);
     if (!(await applySignedTopologyUpdates(clusterId, msg, isStale))) return;
-    onDbSignalEvent?.({ type: "ready", clusterId, record: cachedRec, dbCharter: msg.dbCharter || null, dbLease: msg.dbLease || null });
+    onDbSignalEvent?.({ type: "ready", clusterId, record: cachedRec, dbCharter: msg.dbCharter || null, dbLease: msg.dbLease || null, serverNow: msg.serverNow });
     certRenewer.scheduleControllerCertRenewal(cachedRec, myGen);
     emitState();
     log(`[cluster] Node ${record.nodeIdentity.nodeId} connected to cluster ${clusterId}`);

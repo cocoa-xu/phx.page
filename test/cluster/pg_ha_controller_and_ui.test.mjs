@@ -5,6 +5,7 @@ import path from "node:path";
 
 import * as cryptoCore from "../../public/cluster_crypto.js";
 import { createPgHaController } from "../../public/__phx/cluster/pg_ha_controller.js";
+import { createSignalTransport } from "../../public/__phx/cluster/signal_transport.js";
 import { createClusterConsole } from "../../public/cluster_console.js";
 import { MESH_MSG_DB_REPL_SECRET } from "../../public/__phx/cluster/mesh_codec.js";
 import { ROOT } from "../helpers/cluster_fixtures.mjs";
@@ -301,5 +302,307 @@ test("P2.2 Cluster Console Database tab renders 4-tab layout, HA roster, Move Pr
   await new Promise((r) => setTimeout(r, 10));
   assert.deepEqual(promotedArgs, { forceDataLoss: false });
 
+  // While previous primary lease still has time left, show subtle disabled Promote (Ns) countdown
+  promotedArgs = null;
+  const futureExp = Date.now() + 12_400;
+  state = {
+    ...state,
+    dbHa: {
+      ...state.dbHa,
+      serverClockOffsetMs: 0,
+      lease: { dbEpoch: 2, primaryNodeId: "aaaaaaaaaaaaaaaa", leaseExpiresAt: futureExp },
+    },
+  };
+  ui.updateState(state);
+  const countdownBtn = collectButtons(rootEl).find((b) => /^Promote \(\d+s\)$/.test(b.textContent));
+  assert.ok(countdownBtn, "Must show restrained Promote (Ns) countdown while crashed primary lease is active");
+  assert.equal(countdownBtn.disabled, true);
+  assert.match(countdownBtn.title, /prevent split-brain/i);
+  countdownBtn.click();
+  assert.equal(promotedArgs, null, "Disabled countdown button must not trigger promote");
+
+  // Once DO broadcasts release (leaseExpiresAt <= serverNow), Promote activates immediately with 0s wait
+  state = {
+    ...state,
+    dbHa: {
+      ...state.dbHa,
+      serverClockOffsetMs: 15_000,
+      lease: { dbEpoch: 2, primaryNodeId: "aaaaaaaaaaaaaaaa", leaseExpiresAt: futureExp },
+    },
+  };
+  ui.updateState(state);
+  const readyPromoteBtn = collectButtons(rootEl).find((b) => b.textContent === "Promote");
+  assert.ok(readyPromoteBtn, "Promote must activate immediately once server-aligned lease expires");
+  assert.equal(readyPromoteBtn.disabled, false);
+
+  // When primary is online and healthy, zero Promote or countdown button is shown
+  state = {
+    ...state,
+    nodes: [
+      { nodeId: "aaaaaaaaaaaaaaaa", label: "node-1", role: "control", variant: "blue" },
+      { nodeId: "bbbbbbbbbbbbbbbb", label: "node-2", role: "web", variant: "blue" },
+    ],
+    dbHa: {
+      ...state.dbHa,
+      serverClockOffsetMs: 0,
+      lease: { dbEpoch: 2, primaryNodeId: "aaaaaaaaaaaaaaaa", leaseExpiresAt: Date.now() + 15_000 },
+    },
+  };
+  ui.updateState(state);
+  assert.equal(
+    collectButtons(rootEl).some((b) => /^Promote/.test(b.textContent)),
+    false,
+    "Healthy replica with online primary must show zero Promote clutter"
+  );
+
   ui.destroy();
+});
+
+test("P2.3 pg_ha_controller unload_release synchronously fences router, emits idempotent cluster-db-release, and tracks serverNow clock offset", async () => {
+  const root = cryptoCore.generateClusterRoot();
+  const nA = cryptoCore.generateNodeIdentity();
+  const sentSignals = [];
+  let nowMs = 1_785_000_000_000;
+  let monoMs = 1000;
+
+  const mockVm = {
+    vsock: { listen: () => ({ close() {} }) },
+    async exec(_cmd, args) {
+      const script = decodeWrappedScript(args[1] || "");
+      if (script.includes("PHX_HA_PROBE_OK")) return { exitCode: 0, stdout: "PHX_HA_PROBE_OK shm=1\n" };
+      if (script.includes("mountpoint -q /data")) return { exitCode: 0, stdout: "OPFS\n" };
+      if (script.includes("ALTER DATABASE")) return { exitCode: 0, stdout: "PHX_HA_RENAMED\n" };
+      if (script.includes("initdb")) return { exitCode: 0, stdout: '{"systemId":"7722555500555292858","timeline":1,"flushLsn":"0/1400000"}\n' };
+      if (script.includes("llm-vsock-relay")) return { exitCode: 0, stdout: "" };
+      if (script.includes("lineage_")) return { exitCode: 0, stdout: "null\n" };
+      return { exitCode: 0, stdout: '{"running":true,"inRecovery":false,"systemId":"7722555500555292858","timeline":1,"lsn":"0/1400100","replicas":[]}\n' };
+    },
+  };
+
+  const ctrl = createPgHaController({
+    getVm: () => mockVm,
+    getMesh: () => ({ setDbHaHooks: () => {}, getOnlinePqcPeers: () => [], sendDbJson: () => true, broadcastDbJson: () => 0, closeStreamsForPort: () => {} }),
+    sendSignal: (msg) => sentSignals.push(msg),
+    getActiveRecord: () => ({
+      clusterId: root.clusterId,
+      isController: true,
+      rootKeypair: {
+        rootPubKeyB64: root.rootPubKeyB64,
+        rootSecretKeyB64: root.rootSecretKeyB64,
+        rootPubHash: root.rootPubHash,
+      },
+      nodeIdentity: nA,
+      nodeCert: { payload: { role: "control" } },
+    }),
+    getLiveNodes: () => [{ nodeId: nA.nodeId, role: "control", label: "node-1" }],
+    nowWall: () => nowMs,
+    nowMono: () => monoMs,
+  });
+
+  ctrl.handleSignalEvent({
+    type: "ready",
+    clusterId: root.clusterId,
+    serverNow: nowMs + 4200,
+    record: {
+      clusterId: root.clusterId,
+      nodeIdentity: nA,
+      nodeCert: { payload: { role: "control", rootPubHash: root.rootPubHash } },
+    },
+  });
+  assert.equal(ctrl.getSnapshot().serverClockOffsetMs, 4200);
+
+  // No-op when not primary
+  ctrl.handleSignalEvent({ type: "unload_release" });
+  assert.equal(sentSignals.filter((m) => m.type === "cluster-db-release").length, 0);
+
+  await ctrl.enableReplicatedHa({ dbName: "example_task_board_dev", engine: "postgres" });
+  const claimMsg = sentSignals.find((m) => m.type === "cluster-db-claim");
+  ctrl.handleSignalMessage({
+    type: "cluster-db-claim-ok",
+    reqId: claimMsg.reqId,
+    serverNow: nowMs + 3500,
+    lease: {
+      dbEpoch: 4,
+      charterEpoch: 1,
+      primaryNodeId: nA.nodeId,
+      systemId: "7722555500555292858",
+      timeline: 1,
+      flushLsn: "0/1400000",
+      leaseTtlMs: 20_000,
+      leaseExpiresAt: nowMs + 23_500,
+    },
+  });
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(ctrl.getSnapshot().isPrimary, true);
+  assert.equal(ctrl.getSnapshot().serverClockOffsetMs, 3500);
+  assert.equal(ctrl.getRouter().getState().routeTarget, "local");
+
+  // Clean unload_release fences local router synchronously and sends cluster-db-release once
+  ctrl.handleSignalEvent({ type: "unload_release" });
+  ctrl.handleSignalEvent({ type: "unload_release" });
+  const releases = sentSignals.filter((m) => m.type === "cluster-db-release");
+  assert.equal(releases.length, 1);
+  assert.equal(releases[0].dbEpoch, 4);
+  assert.equal(ctrl.getRouter().getState().routeTarget, "fenced");
+
+  ctrl.detachCluster();
+});
+
+test("P2.4 signal_transport emits unload_release before cluster-node-stop on pagehide and before ws.close on Disconnect (skipped on keepError)", async () => {
+  const root = cryptoCore.generateClusterRoot();
+  const nodeIdObj = cryptoCore.generateNodeIdentity();
+  const cert = cryptoCore.signNodeCertificate(
+    cryptoCore.base64UrlToBytes(root.rootSecretKeyB64),
+    cryptoCore.base64UrlToBytes(root.rootPubKeyB64),
+    {
+      clusterId: root.clusterId,
+      nodeId: nodeIdObj.nodeId,
+      nodePubKeyB64: nodeIdObj.nodePubKeyB64,
+      role: "control",
+      variant: "blue",
+      label: "node-1",
+      issuedAt: Date.now() - 1000,
+      expiresAt: Date.now() + 86_400_000,
+    }
+  );
+  const rec = {
+    clusterId: root.clusterId,
+    isController: true,
+    nodeIdentity: nodeIdObj,
+    nodeCert: cert,
+    viewerKey: "abcd1234abcd1234",
+    viewerKeyEpoch: 1,
+    routingPolicy: null,
+    revocationList: null,
+  };
+
+  async function runScenario(action) {
+    const timeline = [];
+    let lastWs = null;
+    class MockWs {
+      constructor() {
+        this.readyState = 0;
+        lastWs = this;
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.onopen?.({});
+          this.onmessage?.({ data: JSON.stringify({ type: "cluster-challenge", clusterId: root.clusterId, nonce: "a".repeat(32) }) });
+        });
+      }
+      send(raw) {
+        const msg = JSON.parse(raw);
+        timeline.push(`send:${msg.type}`);
+        if (msg.type === "cluster-node-auth") {
+          queueMicrotask(() => {
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: "cluster-node-ready",
+                clusterId: root.clusterId,
+                nodeId: nodeIdObj.nodeId,
+                serverNow: 1_785_000_000_000,
+                nodes: [
+                  { nodeId: nodeIdObj.nodeId, role: "control", serveWeb: true },
+                  { nodeId: "bbbbbbbbbbbbbbbb", role: "web", serveWeb: true },
+                ],
+              }),
+            });
+          });
+        }
+      }
+      close() {
+        timeline.push("ws:close");
+        this.readyState = 3;
+      }
+    }
+
+    let transport = null;
+    transport = createSignalTransport({
+      vault: {
+        getCluster: async () => rec,
+        setActiveClusterId: async () => {},
+        isEphemeralCluster: () => false,
+      },
+      WsCtor: MockWs,
+      resolvedSignalUrl: () => "wss://signal.example/ws",
+      currentTimeMs: () => Date.now(),
+      pingIntervalMs: 0,
+      connectTimeoutMs: 5000,
+      nodeLock: {
+        isHoldingLockFor: () => false,
+        resolveAndAcquireNodeForConnect: async () => ({ acquired: true, record: rec }),
+        releaseActiveNodeLock: () => {},
+        hasHeldLock: () => false,
+      },
+      certRenewer: {
+        resetSession: () => {},
+        clearCertRenewTimer: () => {},
+        clearPendingCertUpdate: () => {},
+        ensureControllerCryptoState: async () => rec,
+        recordServerConfirmedExpiresAt: () => {},
+        scheduleControllerCertRenewal: () => {},
+        hasActiveTimers: () => false,
+      },
+      adapters: {
+        getLocalViewerCount: () => 0,
+        hasCodeSyncEngine: () => false,
+        stopRuntime: () => {},
+        stopP2pHostWithByeSync: () => {},
+        stopP2pHostWithBye: async () => {},
+        bindLiveRuntimeOnReady: () => {},
+        syncMeshTopology: () => {},
+        syncLocalSlotToMesh: () => {},
+        clearFallbackHostSnapshot: () => {},
+        startP2pHostClusterMode: () => {},
+      },
+      policyCtrl: {
+        applyIncomingPolicyIfNewer: async () => true,
+        applyIncomingRevocationIfNewer: async () => true,
+        applyIncomingViewerKeyPolicyIfNewer: async () => true,
+        refreshKnownNodesFromTopology: async () => {},
+      },
+      onDbSignalEvent: (ev) => {
+        if (ev.type === "ready") timeline.push(`db:ready:${ev.serverNow}`);
+        if (ev.type === "unload_release") {
+          timeline.push("db:unload_release");
+          transport.sendClusterWs({ type: "cluster-db-release", dbEpoch: 7 });
+        }
+      },
+      getActiveClusterId: () => root.clusterId,
+      setActiveClusterId: () => {},
+      getActiveNodeId: () => nodeIdObj.nodeId,
+      setActiveNodeId: () => {},
+      getApprovalMode: () => "open",
+      setApprovalModeLocal: () => {},
+      getCachedClusters: () => [rec],
+      getActiveRecordCached: () => rec,
+      refreshCacheFromStore: async () => {},
+      formatClusterShareUrl: () => "https://example.test/c/x",
+      getState: () => ({}),
+      emitState: () => {},
+      log: () => {},
+    });
+
+    await transport.connectCluster(root.clusterId, { serveWeb: true });
+    assert.ok(lastWs, "MockWs must have connected");
+    action(transport);
+    return timeline;
+  }
+
+  // 1. pagehide sync teardown sends cluster-db-release strictly BEFORE cluster-node-stop and ws.close
+  const syncTl = await runScenario((t) => t.stopSharing({ sync: true }));
+  assert.ok(syncTl.includes("db:ready:1785000000000"), "ready event must forward serverNow");
+  const relIdx = syncTl.indexOf("send:cluster-db-release");
+  const stopIdx = syncTl.indexOf("send:cluster-node-stop");
+  const closeIdx = syncTl.indexOf("ws:close");
+  assert.ok(relIdx >= 0 && stopIdx > relIdx && closeIdx > stopIdx, `Expected release < stop < close, got ${JSON.stringify(syncTl)}`);
+
+  // 2. Intentional Disconnect sends cluster-db-release strictly BEFORE ws.close
+  const discTl = await runScenario((t) => t.disconnectCluster());
+  const discRelIdx = discTl.indexOf("send:cluster-db-release");
+  const discCloseIdx = discTl.indexOf("ws:close");
+  assert.ok(discRelIdx >= 0 && discCloseIdx > discRelIdx, `Expected release < close on Disconnect, got ${JSON.stringify(discTl)}`);
+
+  // 3. Error disconnect (keepError: true) does NOT send unload_release
+  const errTl = await runScenario((t) => t.disconnectCluster({ keepError: true }));
+  assert.equal(errTl.includes("send:cluster-db-release"), false, "keepError disconnect must not release lease");
 });
