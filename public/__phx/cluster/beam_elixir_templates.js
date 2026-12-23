@@ -2,11 +2,10 @@
 // Embedded Elixir Guest BEAM Mesh Bootstrap Builder (VirtualEpmd & ClusterMesh)
 // ============================================================================
 // Builds the in-memory Elixir bootstrap script executed via Tidewave
-// project_eval to start VirtualEpmd on 127.0.0.1:4369, upgrade stock
-// Demo.BoardState/Demo.Tasks, and configure PhxPage.ClusterMesh.
+// project_eval to start VirtualEpmd on 127.0.0.1:4369 and configure
+// PhxPage.ClusterMesh without modifying any user application modules.
 
 import { ERLANG_DIST_PORT, VALID_MESH_ROLES, erlNodeShortName } from "./mesh_codec.js";
-import { DEMO_BOARD_STATE_UPGRADE_ELIXIR, DEMO_TASKS_UPGRADE_ELIXIR } from "./beam_demo_upgrades.js";
 
 const VIRTUAL_EPMD_ELIXIR = `unless Code.ensure_loaded?(PhxPage.VirtualEpmd) do
   Code.compile_string(~S"""
@@ -287,13 +286,7 @@ export function buildGuestMeshBootstrapElixir(myNodeId, myRole = "web") {
   const shortName = erlNodeShortName(myNodeId);
   const safeRole = VALID_MESH_ROLES.has(myRole) ? myRole : "web";
   return `
-Code.compiler_options(ignore_module_conflict: true)
-
 ${VIRTUAL_EPMD_ELIXIR}
-
-${DEMO_BOARD_STATE_UPGRADE_ELIXIR}
-
-${DEMO_TASKS_UPGRADE_ELIXIR}
 
 ${CLUSTER_MESH_MODULE_ELIXIR}
 
