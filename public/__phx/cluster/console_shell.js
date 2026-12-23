@@ -2,6 +2,7 @@
 // render skip, fingerprint diffing, and wiring for Nodes / Traffic / Keys).
 
 import { closeAllDropdowns } from "../../ui_dropdown.js";
+import { getEffectiveNodeVariant } from "./core/route_selector.js";
 import { clearChildren, makeSelectWidget, roleDisplayLabel } from "./ui_helpers.js";
 import {
   createDom, isWebRole, plural, setActiveAttr, makeAct, show, createOnboardingForms,
@@ -9,6 +10,7 @@ import {
 import { createNodesTab } from "./console_nodes_tab.js";
 import { createTrafficTab } from "./console_traffic_tab.js";
 import { createKeysTab } from "./console_keys_tab.js";
+import { createClusterTopbarPopover } from "./topbar_popover.js";
 
 export function createClusterConsole({
   modalEl, rootEl, manager, topbarBtnEl = null, topbarDotEl = null, topbarLabelEl = null,
@@ -156,7 +158,7 @@ export function createClusterConsole({
     onCancelCreate: () => { showCreateForm = false; render(); },
     onCreatedCluster: () => { showCreateForm = false; activeTab = "nodes"; },
     onOpenKeysUnlock: () => { switchTab("keys"); keysTab?.focusVaultPassInput(); },
-    onOpenKeysBackup: () => { switchTab("keys"); keysTab?.focusBackupBlobTextarea(); },
+    onOpenKeysBackup: () => { keysTab?.setBackupMode("import"); switchTab("keys"); keysTab?.focusBackupBlobTextarea(); },
   });
   const nodesTab = createNodesTab({
     ...sharedOpts,
@@ -182,28 +184,40 @@ export function createClusterConsole({
   d.append(rootEl, headerBar, tabBar, noticeBox, scrollBody);
 
   // Topbar Sync & Full Render Loop
+  let topbarPopover = null;
   function syncTopbarButton() {
     const st = currentState;
+    const active = st.activeCluster;
     const pendingCount = (st.pendingEnrollments || []).length;
     const liveCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
-    const knownCount = Object.keys(st.activeCluster?.knownNodes || {}).length;
+    const knownCount = Object.keys(active?.knownNodes || {}).length;
     const isMultiNodeLive = st.connectionState === "connected" && liveCount >= 2;
-    const isMultiNodeCluster = liveCount >= 2 || knownCount >= 2 || Boolean(st.activeCluster && !st.activeCluster.isController);
+    const isMultiNodeCluster = liveCount >= 2 || knownCount >= 2 || Boolean(active && !active.isController);
+    const localSlot = active && active.role !== "db"
+      ? getEffectiveNodeVariant({ nodeId: active.nodeId, variant: active.variant || "blue" }, st.routingPolicy)
+      : "";
+    const localRelStatus = localSlot ? st.tagReleaseStatus?.[localSlot]?.status || "" : "";
+    const isLocalStale = Boolean(st.connectionState === "connected" && localRelStatus === "Stale");
+    const isLocalError = Boolean(st.connectionState === "connected" && localRelStatus === "Error");
 
     if (topbarDotEl) {
       const mod = pendingCount > 0 ? "is-pending"
-        : isMultiNodeLive ? "is-live"
-          : st.connectionState === "connecting" && isMultiNodeCluster ? "is-connecting"
-            : st.connectionState === "error" && isMultiNodeCluster ? "is-error" : "hidden";
+        : isLocalError || (st.connectionState === "error" && isMultiNodeCluster) ? "is-error"
+          : isLocalStale ? "is-stale"
+            : isMultiNodeLive ? "is-live"
+              : st.connectionState === "connecting" && isMultiNodeCluster ? "is-connecting"
+                : "hidden";
       topbarDotEl.className = `cc-topbar-dot ${mod}`;
     }
     if (topbarLabelEl) {
       topbarLabelEl.textContent = pendingCount > 0 ? `Cluster (${pendingCount})` : isMultiNodeLive ? `Cluster (${liveCount})` : "Cluster";
     }
     if (topbarBtnEl) {
-      topbarBtnEl.classList.toggle("is-cluster-live", isMultiNodeLive);
+      topbarBtnEl.classList.toggle("is-cluster-live", isMultiNodeLive && !isLocalStale);
+      topbarBtnEl.classList.toggle("is-cluster-stale", isLocalStale);
       topbarBtnEl.classList.toggle("is-cluster-pending", pendingCount > 0);
     }
+    topbarPopover?.updateState(st);
   }
 
   function render() {
@@ -286,12 +300,21 @@ export function createClusterConsole({
   }
 
   const isOpen = () => !modalEl.classList.contains("hidden");
+  function openConsole() {
+    topbarPopover?.hide();
+    if (typeof getDbInfo === "function") dbInfo = getDbInfo();
+    show(modalEl, true);
+    render();
+  }
   function close() { clearSyncTimer(); closeAllDropdowns(); show(modalEl, false); onClose?.(); }
   modalEl.addEventListener("click", (ev) => { if (ev.target === modalEl) close(); });
+  topbarPopover = createClusterTopbarPopover({
+    doc, anchorEl: topbarBtnEl, manager, isModalOpen: isOpen, onOpenConsole: openConsole,
+  });
   syncTopbarButton();
 
   return {
-    open() { if (typeof getDbInfo === "function") dbInfo = getDbInfo(); show(modalEl, true); render(); },
+    open: openConsole,
     close,
     isOpen,
     updateState(nextState) {
@@ -308,6 +331,7 @@ export function createClusterConsole({
     destroy() {
       clearSyncTimer();
       closeAllDropdowns();
+      topbarPopover?.destroy();
       clusterDropdown.destroy();
       nodesTab.destroy();
       trafficTab.destroy();

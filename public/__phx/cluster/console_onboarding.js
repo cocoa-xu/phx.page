@@ -159,7 +159,7 @@ export function createRecoveryKeyField(d, { placeholder, autocomplete, generateK
     code,
     d.copyBtn("mp-link-btn", "Copy", () => code.textContent, { setNotice, noticeOk: copyNotice })
   );
-  const genBtn = d.btn("btn sm", "Generate recovery key", () => {
+  const genBtn = d.btn("btn", "Generate recovery key", () => {
     const key = generateKey();
     input.value = key;
     code.textContent = key;

@@ -645,8 +645,8 @@ test("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node Traffic em
   const bluePol = await mgr.setBlueGreen("blue");
   ui.updateState({ ...mgr.getState(), routingPolicy: bluePol, connectionState: "connected", nodes: twoNodes });
 
-  const acceptingText = findAll(flowEl, (n) => typeof n.textContent === "string" && n.textContent.includes("Accepting traffic (100%)"));
-  assert.ok(acceptingText.length >= 1, "Flow visualizer must explicitly label the Accepting traffic pool");
+  const acceptingText = findAll(flowEl, (n) => typeof n.textContent === "string" && n.textContent.includes("Live, 100% traffic"));
+  assert.ok(acceptingText.length >= 1, "Flow visualizer must explicitly label the Live 100% traffic pool");
 
   const slotWidgets = findAll(rootEl, (n) => n.classList?.contains("cc-node-slot-dd"));
   assert.ok(slotWidgets.length >= 2, "2-node cluster must render custom slot dropdowns for web nodes");
@@ -664,12 +664,12 @@ test("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node Traffic em
     "Clicking Canary in custom slot dropdown must persist signed nodeSlots update"
   );
 
-  // Clicking Keys tab shows Save Cluster Across Reloads, Encrypted Backup File, and Danger Zone
+  // Clicking Keys tab shows Browser Vault, Transfer Backup File, and Danger Zone
   ui.switchTab("keys");
   assert.equal(ui.getActiveTab(), "keys");
   const allTitles = findAll(rootEl, (n) => n.classList?.contains("cc-panel-title")).map((n) => n.textContent);
-  assert.ok(allTitles.includes("Save Cluster Across Reloads"));
-  assert.ok(allTitles.includes("Encrypted Backup File"));
+  assert.ok(allTitles.includes("Browser Vault"));
+  assert.ok(allTitles.includes("Transfer Backup File"));
   assert.ok(allTitles.includes("Share Link & Danger Zone"));
 
   ui.destroy();
@@ -1321,6 +1321,9 @@ test("21.9 Stage 3 Console quiet 1-node topbar rule (live + error), honest fallb
 
   const genKeyBtns = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Generate recovery key");
   assert.ok(genKeyBtns.length >= 2, "Keys tab must expose Generate recovery key buttons");
+  for (const gb of genKeyBtns) {
+    assert.equal(gb.classList.contains("sm"), false, "Generate recovery key buttons must match standard 32px control height");
+  }
   genKeyBtns[0].click();
   assert.ok(vaultPassEl.value.length >= 26, "Generate recovery key must fill high-entropy key");
   vaultSubmitBtn.click();
@@ -1352,10 +1355,13 @@ test("21.9 Stage 3 Console quiet 1-node topbar rule (live + error), honest fallb
     vaultStatus: { mode: "encrypted_idb", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: true },
   };
   ui.updateState(st);
-  const backupPassEl = passInputs[2];
+  const importModeBtn = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Import from File")[0];
+  assert.ok(importModeBtn, "Transfer Backup File must expose Import from File switcher");
+  importModeBtn.click();
+  const importPassEl = findAll(rootEl, (n) => n.tagName === "INPUT" && n.placeholder === "Backup file passphrase")[0];
   const backupTextEl = findAll(rootEl, (n) => n.tagName === "TEXTAREA" && n.placeholder.includes(".phx-vault.json"))[0];
   const importBackupBtn = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Import Backup").at(-1);
-  backupPassEl.value = "valid-passphrase-123";
+  importPassEl.value = "valid-passphrase-123";
   backupTextEl.value = "{\"format\":\"phx.cluster.backup/1\"}";
   importBackupBtn.click();
   await new Promise((r) => setTimeout(r, 10));
@@ -1365,6 +1371,126 @@ test("21.9 Stage 3 Console quiet 1-node topbar rule (live + error), honest fallb
     requireEncryptedVault: true,
     mintFreshNodeId: true,
   });
+
+  ui.destroy();
+});
+
+test("21.10 Stale topbar indicator turns amber, hover popover shows traffic/policy + Sync from Green, and Stale standby never claims Ready to switch", async () => {
+  const listeners = new Map();
+  function makeEl(tag) {
+    const classes = new Set();
+    const attrs = new Map();
+    const children = [];
+    const elListeners = new Map();
+    let text = "";
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      children,
+      dataset: {},
+      style: {},
+      value: "",
+      disabled: false,
+      offsetWidth: 280,
+      get className() { return Array.from(classes).join(" "); },
+      set className(v) { classes.clear(); for (const c of String(v || "").split(/\s+/).filter(Boolean)) classes.add(c); },
+      classList: {
+        add: (...c) => c.forEach((x) => classes.add(x)),
+        remove: (...c) => c.forEach((x) => classes.delete(x)),
+        toggle: (c, f) => { const on = f !== undefined ? Boolean(f) : !classes.has(c); if (on) classes.add(c); else classes.delete(c); return on; },
+        contains: (c) => classes.has(c),
+      },
+      get textContent() { return children.length ? children.map((c) => c.textContent).join("") : text; },
+      set textContent(v) { children.length = 0; text = String(v ?? ""); },
+      get firstChild() { return children[0] || null; },
+      appendChild(c) { children.push(c); return c; },
+      removeChild(c) { const i = children.indexOf(c); if (i >= 0) children.splice(i, 1); return c; },
+      remove() {},
+      setAttribute(k, v) { attrs.set(k, String(v)); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      getBoundingClientRect: () => ({ top: 10, bottom: 40, left: 800, right: 900, width: 100, height: 30 }),
+      addEventListener(ev, fn) { if (!elListeners.has(ev)) elListeners.set(ev, []); elListeners.get(ev).push(fn); },
+      removeEventListener(ev, fn) { const a = elListeners.get(ev); if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } },
+      dispatch(ev, payload = {}) { for (const fn of elListeners.get(ev) || []) fn(payload); },
+      click() { if (!node.disabled) node.dispatch("click"); },
+    };
+    return node;
+  }
+  const body = makeEl("body");
+  const doc = {
+    body,
+    defaultView: { innerWidth: 1280, addEventListener() {}, removeEventListener() {} },
+    createElement: (t) => makeEl(t),
+    addEventListener(ev, fn) { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+    removeEventListener() {},
+  };
+  function findAll(root, pred, out = []) {
+    if (pred(root)) out.push(root);
+    for (const c of root.children || []) findAll(c, pred, out);
+    return out;
+  }
+
+  const syncCalls = [];
+  const modalEl = doc.createElement("div");
+  modalEl.classList.add("hidden");
+  const rootEl = doc.createElement("div");
+  const topbarBtnEl = doc.createElement("button");
+  const topbarDotEl = doc.createElement("span");
+  const topbarLabelEl = doc.createElement("span");
+
+  const staleState = {
+    clusters: [{ clusterId: "a".repeat(26), name: "Live Preview", isController: true, role: "control", variant: "blue", label: "node-1", nodeId: "n1" }],
+    activeClusterId: "a".repeat(26),
+    activeCluster: { clusterId: "a".repeat(26), name: "Live Preview", isController: true, role: "control", variant: "blue", label: "node-1", nodeId: "n1" },
+    connectionState: "connected",
+    nodes: [
+      { nodeId: "n1", label: "node-1", role: "control", variant: "blue", viewerCount: 0 },
+      { nodeId: "n2", label: "node-2", role: "control", variant: "green", viewerCount: 1 },
+    ],
+    routingPolicy: { payload: { policyEpoch: 2, mode: "blue-green", activeVariant: "green", weights: { blue: 0, green: 100 } } },
+    tagCodeState: { blue: { codeEpoch: 1, codeHash: "1".repeat(64) }, green: { codeEpoch: 2, codeHash: "2".repeat(64) } },
+    tagReleaseStatus: {
+      green: { status: "Live" },
+      blue: { status: "Stale", action: { kind: "sync-from", sourceTag: "green", label: "Sync from green" } },
+    },
+    pendingEnrollments: [],
+  };
+
+  const ui = createClusterConsole({
+    modalEl, rootEl, topbarBtnEl, topbarDotEl, topbarLabelEl, doc,
+    manager: {
+      getState: () => staleState,
+      syncTagFrom: async (target, source) => { syncCalls.push([target, source]); },
+    },
+  });
+  ui.updateState(staleState);
+
+  // 1. Topbar dot turns amber (is-stale) and button gets is-cluster-stale!
+  assert.ok(topbarDotEl.classList.contains("is-stale"), "Stale local tab must render amber is-stale dot on topbar");
+  assert.ok(topbarBtnEl.classList.contains("is-cluster-stale"), "Stale local tab must mark topbar button is-cluster-stale");
+
+  // 2. Hovering topbar button reveals overview popover with traffic %, routing policy, and 1-click Sync from Green!
+  topbarBtnEl.dispatch("mouseenter");
+  await new Promise((r) => setTimeout(r, 150));
+  const popover = findAll(body, (n) => n.id === "cluster-hover-popover")[0];
+  assert.ok(popover && !popover.classList.contains("hidden"), "Hovering Cluster topbar button must show overview popover");
+  const popTxt = popover.textContent;
+  assert.ok(popTxt.includes("Standby, 0% traffic"), `Expected traffic share in popover, got: ${popTxt}`);
+  assert.ok(popTxt.includes("Blue / Green, Green 100%"), `Expected routing policy in popover, got: ${popTxt}`);
+  assert.ok(popTxt.includes("Blue is behind Green"), `Expected stale notice in popover, got: ${popTxt}`);
+  const syncBtn = findAll(popover, (n) => n.tagName === "BUTTON" && n.textContent === "Sync from Green")[0];
+  assert.ok(syncBtn, "Hover popover must include 1-click Sync from Green button");
+  syncBtn.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(syncCalls, [["blue", "green"]]);
+
+  // 3. Traffic Flow marks Stale Blue pool with is-stale and Standby, 0% traffic (Outdated), never Ready to switch!
+  ui.open();
+  ui.switchTab("traffic");
+  const bluePool = findAll(rootEl, (n) => n.classList?.contains("cc-flow-pool") && n.dataset?.tag === "blue")[0];
+  assert.ok(bluePool.classList.contains("is-stale"), "Stale standby pool must have is-stale class");
+  assert.equal(bluePool.classList.contains("is-ready"), false, "Stale standby pool must NOT glow green is-ready");
+  assert.ok(bluePool.textContent.includes("Standby, 0% traffic (Outdated)"));
+  assert.equal(bluePool.textContent.includes("Ready to switch"), false);
 
   ui.destroy();
 });

@@ -1,6 +1,6 @@
-// Cluster Console Keys Tab: encrypted browser vault unlock/save/replace/lock,
-// .phx-vault.json backup export/import, recovery key generation, share link
-// rotation, and cluster deletion.
+// Cluster Console Keys Tab: Browser Vault (save/unlock/lock permanent links in
+// this browser) and Transfer Backup File (cleanly separated Export / Import
+// .phx-vault.json switcher), plus Share Link rotation and cluster deletion.
 
 import { generateRecoveryKey } from "./core/backup_codec.js";
 import {
@@ -17,13 +17,14 @@ export function createKeysTab({
   const act = makeAct(runExclusive, setNotice);
   let showDeleteConfirm = false;
   let showReplaceVaultForm = false;
+  let backupMode = null; // null (auto) | "export" | "import"
   const isTainted = () => Boolean(typeof isSessionTainted === "function" && isSessionTainted());
 
   const onboardingBackRow = d.h("div", "cc-onboarding-back hidden", d.btn("btn sm", "Back to Create Cluster", () => onOnboardingBack?.()));
 
-  // 3a. Save Cluster Across Reloads (Encrypted Browser Vault)
+  // 1. Browser Vault (Keep permanent links saved in THIS browser across reloads)
   const vaultStatusPill = d.h("span", "cc-vault-pill", "Session only");
-  const vaultDescNote = d.h("p", "cc-note", "By default, cluster keys stay only in this tab's memory. Set a passphrase (min 10 chars) to save permanent links encrypted in this browser.");
+  const vaultDescNote = d.h("p", "cc-note", "");
   const vaultTaintNote = d.h("div", "cc-taint-note hidden", "Vault unlock is disabled after importing external code. Reload this tab to use saved links.");
   const vaultChangedNote = d.h("div", "cc-taint-note hidden", "Vault changed in another tab. Re-enter your passphrase to unlock.");
 
@@ -44,8 +45,9 @@ export function createKeysTab({
 
   const vaultKeyField = createRecoveryKeyField(d, {
     placeholder: "New vault passphrase (min 10 chars)", autocomplete: "new-password",
-    generateKey: generateRecoveryKey, copyNotice: "Copied recovery key", setNotice, trailingEl: btnVaultUnlockSubmit,
+    generateKey: generateRecoveryKey, copyNotice: "Copied recovery key", setNotice,
   });
+  const vaultSubmitRow = d.h("div", "cc-inline-actions", btnVaultUnlockSubmit);
 
   const btnReplaceVaultToggle = d.btn("mp-link-btn danger", "Replace saved vault", () => {
     showReplaceVaultForm = !showReplaceVaultForm;
@@ -57,7 +59,7 @@ export function createKeysTab({
     placeholder: "New vault passphrase (min 10 chars)", autocomplete: "new-password",
     generateKey: generateRecoveryKey, copyNotice: "Copied recovery key", setNotice,
   });
-  const btnReplaceVaultConfirm = d.btn("btn sm ai-delete-btn", "Confirm Replace", () => {
+  const btnReplaceVaultConfirm = d.btn("btn ai-delete-btn", "Confirm Replace", () => {
     setNotice("");
     if (isTainted()) return setNotice("Reload this tab before modifying the vault after importing external code", true);
     const nextPass = replaceKeyField.input.value;
@@ -80,7 +82,7 @@ export function createKeysTab({
     d.h(
       "div",
       "cc-inline-actions",
-      d.btn("btn sm", "Cancel", () => { showReplaceVaultForm = false; replaceKeyField.clear(); requestRender(); }),
+      d.btn("btn", "Cancel", () => { showReplaceVaultForm = false; replaceKeyField.clear(); requestRender(); }),
       btnReplaceVaultConfirm
     )
   );
@@ -88,43 +90,40 @@ export function createKeysTab({
   const btnVaultLock = d.btn("btn ai-delete-btn", "Lock & Clear RAM", () =>
     act("vault-lock", () => manager.lockEncryptedVault(), "Vault locked, in-memory keys cleared, and any live temporary link stopped", "Failed to lock vault")
   );
-  const vaultLockRow = d.h("div", "cc-inline-actions hidden", btnVaultLock, d.h("span", "cc-note", "Locking clears in-memory keys and ends any live temporary link."));
+  const vaultLockRow = d.h("div", "cc-inline-actions hidden", btnVaultLock, d.h("span", "cc-note", "Clears in-memory keys and ends any live temporary link."));
 
-  const vaultSection = d.panel("Save Cluster Across Reloads", {
+  const vaultSection = d.panel("Browser Vault", {
     right: vaultStatusPill,
     children: [
-      vaultDescNote, vaultTaintNote, vaultChangedNote, vaultKeyField.row, vaultKeyField.box,
+      vaultDescNote, vaultTaintNote, vaultChangedNote,
+      vaultKeyField.row, vaultKeyField.box, vaultSubmitRow,
       vaultReplaceToggleRow, replaceVaultBox, vaultLockRow,
     ],
   });
 
-  // 3b. Encrypted Backup File (Route A .phx-vault.json)
+  // 2. Transfer Backup File (Move permanent links to another device via .phx-vault.json)
+  const backupModeSeg = d.segGroup("mp-seg cc-backup-mode-seg", {
+    ariaLabel: "Backup file mode",
+    items: [
+      { key: "export", label: "Export to File", onClick: () => { backupMode = "export"; requestRender(); } },
+      { key: "import", label: "Import from File", onClick: () => { backupMode = "import"; requestRender(); } },
+    ],
+  });
+
+  // 2a. Export sub-view
+  const exportEmptyNote = d.h("p", "cc-note hidden", "Save a permanent link first (in Live Preview or Browser Vault above) before exporting a backup file.");
   const backupScopeDropdown = makeSelectWidget({
     doc, value: "selected", ariaLabel: "Backup scope", className: "cc-scope-dd",
     options: [{ value: "selected", label: "Active Permanent Link" }, { value: "all", label: "All Permanent Links" }],
   });
-  const backupKeyField = createRecoveryKeyField(d, {
-    placeholder: "Passphrase (min 10 chars to export, min 4 to import)", autocomplete: "off",
-    generateKey: generateRecoveryKey, copyNotice: "Copied backup recovery key", setNotice, trailingEl: backupScopeDropdown.el,
-  });
-
-  const backupBlobTextarea = d.textarea("cc-textarea", "Paste encrypted .phx-vault.json backup here to import", { spellcheck: false });
-  const backupFileInput = d.input("hidden", "file", "", {
-    accept: ".json,.phx-vault.json,application/json",
-    on: {
-      change: async () => {
-        const file = backupFileInput.files?.[0];
-        backupFileInput.value = "";
-        if (!file) return;
-        try { backupBlobTextarea.value = await file.text(); setNotice(`Loaded backup file ${file.name}`); }
-        catch { setNotice("Failed to read backup file", true); }
-      },
-    },
+  const exportKeyField = createRecoveryKeyField(d, {
+    placeholder: "Backup passphrase (min 10 chars)", autocomplete: "new-password",
+    generateKey: generateRecoveryKey, copyNotice: "Copied backup recovery key", setNotice,
   });
 
   const runExport = (mode) => {
     setNotice("");
-    const pass = backupKeyField.input.value;
+    const pass = exportKeyField.input.value;
     if (!pass || pass.length < MIN_NEW_VAULT_PASSPHRASE_LENGTH) {
       return setNotice(`Enter an export passphrase with at least ${MIN_NEW_VAULT_PASSPHRASE_LENGTH} characters`, true);
     }
@@ -133,7 +132,6 @@ export function createKeysTab({
     if (scope !== "all" && st.activeCluster?.isEphemeral) return setNotice("Save this temporary link as permanent before exporting", true);
     void act("backup-export", async () => {
       const blob = await manager.exportClusterBackup(scope, pass);
-      backupBlobTextarea.value = blob;
       if (mode === "download") {
         const fname = scope === "all"
           ? "phx-vault-all.phx-vault.json"
@@ -141,39 +139,78 @@ export function createKeysTab({
         triggerJsonDownload(fname, blob);
         return `Exported encrypted backup ${fname}`;
       }
-      return (await copyText(blob, backupBlobTextarea)) ? "Copied encrypted backup JSON" : "Generated encrypted backup JSON below";
+      return (await copyText(blob)) ? "Copied encrypted backup JSON" : "Failed to copy backup JSON";
     }, (msg) => msg, "Backup export failed");
   };
 
   const btnBackupDownload = d.btn("btn primary", "Export Backup", () => runExport("download"));
   const btnBackupCopy = d.btn("btn", "Copy JSON", () => runExport("copy"));
+  const exportControls = d.h(
+    "div", "cc-backup-subpane",
+    exportKeyField.row,
+    exportKeyField.box,
+    d.h("div", "cc-form-row", backupScopeDropdown.el, btnBackupDownload, btnBackupCopy)
+  );
+  const exportPane = d.h("div", "cc-backup-subpane", exportEmptyNote, exportControls);
+
+  // 2b. Import sub-view
+  const importVaultHint = d.h("div", "cc-taint-note hidden", "Save or unlock Browser Vault above before importing a backup file.");
+  const importFileLabel = d.h("span", "cc-note", "Choose a .phx-vault.json file or paste JSON below.");
+  const backupBlobTextarea = d.textarea("cc-textarea", "Paste encrypted .phx-vault.json backup here to import", { spellcheck: false });
+  const backupFileInput = d.input("hidden", "file", "", {
+    accept: ".json,.phx-vault.json,application/json",
+    on: {
+      change: async () => {
+        const file = backupFileInput.files?.[0];
+        backupFileInput.value = "";
+        if (!file) return;
+        try {
+          backupBlobTextarea.value = await file.text();
+          importFileLabel.textContent = `Loaded ${file.name}`;
+          setNotice(`Loaded backup file ${file.name}`);
+        } catch {
+          setNotice("Failed to read backup file", true);
+        }
+      },
+    },
+  });
+  const importPassInput = d.input("ai-field-input", "password", "Backup file passphrase", { autocomplete: "off" });
   const btnBackupRestore = d.btn("btn primary", "Import Backup", () => {
     setNotice("");
     if (isTainted()) return setNotice("Reload this tab before importing saved links after importing external code", true);
-    const pass = backupKeyField.input.value;
+    const pass = importPassInput.value;
     const blob = backupBlobTextarea.value.trim();
     if (!blob) return setNotice("Paste an encrypted backup JSON or load a backup file first", true);
     if (!pass || pass.length < MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH) return setNotice("Enter the backup passphrase to decrypt", true);
     void act("backup-restore", async () => {
       const res = await manager.importClusterBackup(blob, pass, { pinTab: false, requireEncryptedVault: true, mintFreshNodeId: true });
       backupBlobTextarea.value = "";
+      importPassInput.value = "";
+      importFileLabel.textContent = "Choose a .phx-vault.json file or paste JSON below.";
       onBackupImported?.();
       onVaultPersisted?.();
       return res;
     }, (r) => `Imported ${r.count} permanent ${r.count === 1 ? "link" : "links"}`, "Backup import failed");
   });
+  const importPane = d.h(
+    "div", "cc-backup-subpane hidden",
+    importVaultHint,
+    d.h("div", "cc-inline-actions", d.btn("btn", "Load File", () => backupFileInput.click()), importFileLabel, backupFileInput),
+    backupBlobTextarea,
+    d.h("div", "cc-form-row", importPassInput, btnBackupRestore)
+  );
 
-  const backupSection = d.panel("Encrypted Backup File", {
+  const backupSection = d.panel("Transfer Backup File", {
     right: d.h("span", "cc-muted", ".phx-vault.json"),
     children: [
-      backupKeyField.row, backupKeyField.box,
-      d.h("div", "cc-inline-actions", btnBackupDownload, btnBackupCopy, d.btn("btn", "Load File", () => backupFileInput.click()), backupFileInput),
-      backupBlobTextarea,
-      d.h("div", "cc-inline-actions", btnBackupRestore),
+      d.h("p", "cc-note", "Move permanent links to another computer or keep an offline backup. Uses its own file passphrase."),
+      backupModeSeg.el,
+      exportPane,
+      importPane,
     ],
   });
 
-  // 3c. Share Link & Danger Zone
+  // 3. Share Link & Danger Zone
   const btnRotateKey = d.btn("btn", "Rotate Share Link", () =>
     act("rotate-key", () => manager.rotateViewerKey(), "Rotated share link and pushed signed viewer key update", "Failed to rotate share link")
   );
@@ -195,6 +232,9 @@ export function createKeysTab({
 
   return {
     pane: keysTabPane,
+    setBackupMode(mode) {
+      if (mode === "export" || mode === "import") backupMode = mode;
+    },
     renderVaultControls(state, { tainted }) {
       const vs = state.vaultStatus || { mode: "ram", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: false };
       const isSaved = vs.mode === "encrypted_idb" && !vs.locked;
@@ -205,10 +245,10 @@ export function createKeysTab({
       vaultStatusPill.textContent = lockedExisting ? "Locked" : isSaved ? "Saved encrypted" : "Session only";
       vaultStatusPill.className = lockedExisting ? "cc-vault-pill is-locked" : isSaved ? "cc-vault-pill is-unlocked" : "cc-vault-pill";
       vaultDescNote.textContent = lockedExisting
-        ? "Enter your vault passphrase (min 4 chars) to unlock saved permanent links in this browser."
+        ? "Enter your vault passphrase (min 4 chars) to unlock permanent links saved in this browser."
         : isSaved
-          ? "Permanent links are encrypted in this browser. Temporary links stay in RAM until promoted."
-          : "Set a new vault passphrase (min 10 chars) or generate a recovery key to save permanent links encrypted in this browser.";
+          ? "Permanent links are saved encrypted in this browser across reloads. Temporary links stay in memory until promoted."
+          : "Keep your permanent cluster link saved in this browser across reloads by setting a vault passphrase (min 10 chars).";
 
       if (!isSaved) {
         vaultKeyField.input.placeholder = lockedExisting ? "Vault passphrase (min 4 chars)" : "New vault passphrase (min 10 chars)";
@@ -218,6 +258,7 @@ export function createKeysTab({
       } else show(vaultKeyField.box, false);
 
       show(vaultKeyField.row, !isSaved);
+      show(vaultSubmitRow, !isSaved);
       show(vaultLockRow, isSaved);
       show(vaultReplaceToggleRow, lockedExisting);
       show(replaceVaultBox, lockedExisting && showReplaceVaultForm);
@@ -232,15 +273,23 @@ export function createKeysTab({
     },
     renderSections({ state, hasCluster, isController, isVaultLocked, showOnboardingKeys, permanentClusters, tainted }) {
       const active = state.activeCluster;
+      const vs = state.vaultStatus || { mode: "ram", locked: false };
+      const isVaultSaved = vs.mode === "encrypted_idb" && !vs.locked;
       const noPerm = permanentClusters.length === 0;
+      const activeMode = backupMode || (noPerm ? "import" : "export");
+      backupModeSeg.setActive(activeMode);
+
       const exportBusy = noPerm || inFlightActions.has("backup-export");
       show(onboardingBackRow, !hasCluster && showOnboardingKeys);
       show(vaultSection, hasCluster || isVaultLocked);
-      show(backupScopeDropdown.el, !noPerm);
-      show(btnBackupDownload, !noPerm);
-      show(btnBackupCopy, !noPerm);
+      show(exportPane, activeMode === "export");
+      show(importPane, activeMode === "import");
+      show(exportEmptyNote, noPerm);
+      show(exportControls, !noPerm);
+      show(importVaultHint, !isVaultSaved && !tainted);
       btnBackupDownload.disabled = exportBusy;
       btnBackupCopy.disabled = exportBusy;
+      exportKeyField.genBtn.disabled = exportBusy;
       btnBackupRestore.disabled = tainted || inFlightActions.has("backup-restore");
       show(dangerSection, Boolean(active));
       show(btnRotateKey, Boolean(isController && active?.shareUrl));
@@ -250,7 +299,7 @@ export function createKeysTab({
       btnDeleteCluster.textContent = showDeleteConfirm ? "Confirm Delete" : "Delete Cluster";
     },
     focusVaultPassInput: () => vaultKeyField.input.focus(),
-    focusBackupBlobTextarea: () => backupBlobTextarea.focus(),
+    focusBackupBlobTextarea: () => { backupMode = "import"; requestRender(); backupBlobTextarea.focus(); },
     resetDeleteConfirm: () => { showDeleteConfirm = false; },
     destroy: () => backupScopeDropdown.destroy(),
   };

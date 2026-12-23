@@ -12,7 +12,7 @@ import {
 
 const makeLane = (fields) => ({
   tag: null, percent: 0, nodes: [], isAccepting: false, isFallback: false,
-  standbyReady: false, badgeText: "Standby (0%)", quickAddPool: null, quickAddLabel: "",
+  standbyReady: false, isStale: false, badgeText: "Standby, 0% traffic", quickAddPool: null, quickAddLabel: "",
   ...fields,
 });
 
@@ -46,7 +46,7 @@ export function createTrafficFlowDiagram({
         key: "pinned", tag: pinnedSlot, tone: pinnedSlot,
         title: pinned ? pinned.label || pinned.nodeId : "Single Node",
         percent: accepting ? 100 : 0, nodes: pinned ? [pinned] : [], isAccepting: accepting,
-        badgeText: accepting ? "Accepting traffic (100%)" : pinned?.draining ? "Draining (0%)" : "Offline (0%)",
+        badgeText: accepting ? "Pinned, 100% traffic" : pinned?.draining ? "Draining, 0% traffic" : "Offline, 0% traffic",
       })];
       if (others.length > 0) lanes.push(makeLane({ key: "others", tone: "muted", title: "Other Web Nodes", nodes: others }));
       return lanes;
@@ -66,7 +66,7 @@ export function createTrafficFlowDiagram({
         return makeLane({
           key: slotName, tag: slotName, tone: slotName, title: capitalizeWord(slotName),
           percent: pct, nodes: list, isAccepting: accepting,
-          badgeText: accepting ? `Accepting traffic (${pct}%)` : pct > 0 ? `No ready nodes (${pct}%)` : "Standby (0%)",
+          badgeText: accepting ? `Live, ${pct}% traffic` : pct > 0 ? `No ready nodes, ${pct}% traffic` : "Standby, 0% traffic",
           quickAddPool: addPool, quickAddLabel: addPool ? `+ Add to ${capitalizeWord(slotName)}` : "",
         });
       });
@@ -79,22 +79,25 @@ export function createTrafficFlowDiagram({
       const syncSt = tagReleaseStatus[slotName]?.status || "";
       const accepting = isPrimary && readyCount > 0;
       const isFallback = !isPrimary && activePoolReady === 0 && readyCount > 0;
-      const standbyReady = !isPrimary && !isFallback && readyCount > 0 && syncSt !== "Error" && syncSt !== "Syncing...";
+      const isStale = !isPrimary && !isFallback && readyCount > 0 && syncSt === "Stale";
+      const standbyReady = !isPrimary && !isFallback && readyCount > 0 && syncSt !== "Error" && syncSt !== "Syncing..." && syncSt !== "Stale";
       const badgeText = accepting
-        ? "Accepting traffic (100%)"
+        ? "Live, 100% traffic"
         : isFallback
-          ? "Accepting traffic (fallback)"
+          ? "Fallback, 100% traffic"
           : isPrimary
-            ? "No ready nodes"
+            ? "No ready nodes, 0% traffic"
             : readyCount > 0 && syncSt === "Error"
-              ? "Standby (0%) Sync error"
+              ? "Standby, 0% traffic (Sync error)"
               : readyCount > 0 && syncSt === "Syncing..."
-                ? "Standby (0%) Syncing..."
-                : standbyReady ? "Standby (0%) Ready to switch" : "Standby (0%)";
+                ? "Standby, 0% traffic (Syncing...)"
+                : isStale
+                  ? "Standby, 0% traffic (Outdated)"
+                  : standbyReady ? "Standby, 0% traffic (Ready to switch)" : "Standby, 0% traffic";
       return makeLane({
         key: slotName, tag: slotName, tone: slotName, title: capitalizeWord(slotName),
         percent: isPrimary ? (activePoolReady > 0 ? 100 : 0) : isFallback ? 100 : 0,
-        nodes: list, isAccepting: accepting, isFallback, standbyReady, badgeText,
+        nodes: list, isAccepting: accepting, isFallback, standbyReady, isStale, badgeText,
         quickAddPool: isPrimary ? "live" : "standby",
         quickAddLabel: `${isPrimary ? "+ Scale" : "+ Stage in"} ${capitalizeWord(slotName)}`,
       });
@@ -132,7 +135,7 @@ export function createTrafficFlowDiagram({
       tagCodeState, tagReleaseStatus,
       lanes: lanes.map((l) => [
         l.key, l.tag || "", l.tone, l.title, l.percent, l.isAccepting, l.isFallback,
-        l.standbyReady, l.badgeText, l.quickAddPool,
+        l.standbyReady, l.isStale, l.badgeText, l.quickAddPool,
         Boolean(l.tag && (inFlightActions.has(`code-sync:${l.tag}`) || pendingRebaseTags.has(l.tag))),
         Boolean(l.tag && inFlightActions.has(`code-sync-retry:${l.tag}`)),
         l.nodes.map((n) => [n.nodeId, n.label, n.viewerCount || 0, Boolean(n.draining), Boolean(n.offlineLocal)]),
@@ -148,7 +151,13 @@ export function createTrafficFlowDiagram({
       const laneRel = lane.tag ? tagReleaseStatus[lane.tag] || null : null;
       const laneCode = lane.tag ? tagCodeState[lane.tag] || null : null;
       const showLaneSyncPill = laneRel && !(lane.isAccepting && laneRel.status === "Live");
-      const statusTone = lane.isAccepting ? " is-accepting" : lane.isFallback ? " is-fallback" : lane.standbyReady ? " is-ready" : "";
+      const statusTone = lane.isAccepting
+        ? " is-accepting"
+        : lane.isFallback
+          ? " is-fallback"
+          : lane.isStale
+            ? " is-stale"
+            : lane.standbyReady ? " is-ready" : "";
       const liveTip = !showLaneSyncPill && laneRel ? formatCodeSyncTooltip(laneCode, laneRel) : "";
 
       const badge = d.h(
@@ -225,7 +234,7 @@ export function createTrafficFlowDiagram({
         ),
         d.h(
           "div",
-          `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.isFallback ? " is-fallback" : ""}${lane.standbyReady ? " is-ready" : ""}`,
+          `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.isFallback ? " is-fallback" : ""}${lane.isStale ? " is-stale" : ""}${lane.standbyReady ? " is-ready" : ""}`,
           lane.tag ? { data: { tag: lane.tag } } : null,
           d.h(
             "div",
