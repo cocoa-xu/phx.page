@@ -46,6 +46,7 @@ import {
   MESH_MSG_TAG_CODE_FILES_REQ,
   MESH_MSG_TAG_CODE_FILES_CHUNK,
   MESH_MSG_TAG_CODE_REBASE_CMD,
+  MESH_MSG_TAG_CODE_CRDT,
   TAG_CODE_PORT,
   encodeMeshFrame,
   decodeMeshFrame,
@@ -60,6 +61,7 @@ import {
   createClusterMesh,
 } from "../../public/cluster_mesh.js";
 import * as codeSync from "../../public/cluster_code_sync.js";
+import { mergeRegisterEntries } from "../../public/__phx/cluster/manifest_sync.js";
 import { encodeChunkedFrames, decodeFrame, ChunkReassembler } from "../../public/p2p_protocol.js";
 import {
   createEnvPanel,
@@ -319,7 +321,7 @@ test("20.U4 Delta base mismatch falls back to manifest-diff and transfers 0 byte
   }
 });
 
-test("20.U5 1.9 MiB chunking, deflate-raw compression, out-of-order/duplicate reassembly, and decompression bomb guard", async () => {
+test("20.U5 1.9 MiB chunking, deflate-raw compression, SHA-256 verification, and decompression bomb guard", async () => {
   // 1. Compressible frame >= 1024 B compresses with deflate-raw; bomb guard rejects oversized output
   const compressible = new TextEncoder().encode("phoenix-liveview-chunk-".repeat(200));
   const encoded = await codeSync.encodeTagCodeFrame({
@@ -334,7 +336,6 @@ test("20.U5 1.9 MiB chunking, deflate-raw compression, out-of-order/duplicate re
   assert.deepEqual(decoded.body, compressible);
 
   // Decompression bomb: claim rawLen = 100 while compressed stream expands to > 4000 bytes
-  const bombWire = new Uint8Array(encoded);
   const badHdrBytes = new TextEncoder().encode(JSON.stringify({ seq: 0, rawLen: 100 }));
   const origJsonLen = new DataView(encoded.buffer, encoded.byteOffset, encoded.byteLength).getUint16(2, false);
   const origCompBody = encoded.subarray(codeSync.TC_HDR_BYTES + origJsonLen);
@@ -348,7 +349,7 @@ test("20.U5 1.9 MiB chunking, deflate-raw compression, out-of-order/duplicate re
   bombFrame.set(origCompBody, codeSync.TC_HDR_BYTES + badHdrBytes.byteLength);
   await assert.rejects(() => codeSync.decodeTagCodeFrame(bombFrame), /BAD_FRAME/);
 
-  // 2. 1.9 MiB file chunking into ceil(size / 48 KiB) frames < TC_PLAINTEXT_MAX with out-of-order & duplicate delivery
+  // 2. 1.9 MiB file chunking into ceil(size / 48 KiB) frames <= TC_PLAINTEXT_MAX with SHA-256 verification
   const bigSize = Math.floor(1.9 * 1024 * 1024);
   const bigBytes = new Uint8Array(bigSize);
   for (let i = 0; i < bigSize; i++) bigBytes[i] = (i * 31 + (i >> 8)) & 0xff;
@@ -360,27 +361,13 @@ test("20.U5 1.9 MiB chunking, deflate-raw compression, out-of-order/duplicate re
     const a = sim.addNode({ nodeId: "aaaaaaaaaaaaaaaa", role: "control", variant: "blue", files: { "priv/static/big.bin": bigBytes } });
     const b = sim.addNode({ nodeId: "bbbbbbbbbbbbbbbb", role: "web", variant: "blue", files: {} });
 
-    // Wrap B's handleIncomingFrame to shuffle & duplicate FILES_CHUNK frames!
     const origHandleB = b.engine.handleIncomingFrame.bind(b.engine);
-    const heldChunks = [];
     let observedMaxWire = 0;
     let chunkCount = 0;
     b.engine.handleIncomingFrame = async (ev) => {
       if (ev.msgType === MESH_MSG_TAG_CODE_FILES_CHUNK) {
         chunkCount += 1;
         if (7 + ev.payload.byteLength > observedMaxWire) observedMaxWire = 7 + ev.payload.byteLength;
-        heldChunks.push(ev);
-        const f = await codeSync.decodeTagCodeFrame(ev.payload);
-        if (f.final) {
-          // Deliver in reverse order PLUS duplicate the first chunk!
-          const reordered = [...heldChunks].reverse();
-          reordered.splice(1, 0, heldChunks[0]);
-          heldChunks.length = 0;
-          for (const item of reordered) {
-            await origHandleB(item);
-          }
-        }
-        return;
       }
       return origHandleB(ev);
     };
@@ -735,8 +722,8 @@ test("20.U12 Guest scan parser handles ScanIncomplete, racy mtime, cache evictio
   assert.equal(parsed.codeHash, codeSync.computeCodeHash(parsed.entries));
 });
 
-test("20.M1 Frame codec round-trip (0x0A..0x10) and db peer frame drop before parsing on PQC mesh", async () => {
-  // 1. Round-trip all 7 opcodes + malformed rejection
+test("20.M1 Frame codec round-trip (0x0A..0x11) and db peer frame drop before parsing on PQC mesh", async () => {
+  // 1. Round-trip all 8 opcodes (0x0A..0x11) + malformed rejection
   const opcodes = [
     MESH_MSG_TAG_CODE_ANNOUNCE,
     MESH_MSG_TAG_CODE_DELTA,
@@ -745,6 +732,7 @@ test("20.M1 Frame codec round-trip (0x0A..0x10) and db peer frame drop before pa
     MESH_MSG_TAG_CODE_FILES_REQ,
     MESH_MSG_TAG_CODE_FILES_CHUNK,
     MESH_MSG_TAG_CODE_REBASE_CMD,
+    MESH_MSG_TAG_CODE_CRDT,
   ];
   for (const op of opcodes) {
     const body = new Uint8Array([op, 1, 2, 3]);
@@ -818,8 +806,10 @@ test("20.M1 Frame codec round-trip (0x0A..0x10) and db peer frame drop before pa
   mDb.syncTopology(topo);
   assert.equal(await waitUntil(() => mWeb.getStatus().pqcConnectedCount === 1 && mDb.getStatus().pqcConnectedCount === 1), true);
   assert.equal(mWeb.getCodeSyncPeers().length, 0, "db peer must be excluded from getCodeSyncPeers");
-  assert.equal(await mWeb.sendTagCodeFrame(nDb.nodeId, MESH_MSG_TAG_CODE_ANNOUNCE, 0, new Uint8Array([1])), false);
-  assert.equal(await mDb.sendTagCodeFrame(nWeb.nodeId, MESH_MSG_TAG_CODE_ANNOUNCE, 0, new Uint8Array([1])), false);
+  for (const op of [MESH_MSG_TAG_CODE_ANNOUNCE, MESH_MSG_TAG_CODE_DELTA, MESH_MSG_TAG_CODE_REBASE_CMD, MESH_MSG_TAG_CODE_CRDT]) {
+    assert.equal(await mWeb.sendTagCodeFrame(nDb.nodeId, op, 0, new Uint8Array([1])), false);
+    assert.equal(await mDb.sendTagCodeFrame(nWeb.nodeId, op, 0, new Uint8Array([1])), false);
+  }
   await new Promise((r) => setTimeout(r, 30));
   assert.equal(webReceived, 0);
   assert.equal(dbReceived, 0);
@@ -1061,6 +1051,15 @@ test("20.M5 Workspace mutex guarantees non-overlapping execution across apply, c
 test("20.S1 Static security and punctuation audit on Wave 1 & Wave 2 files", () => {
   const files = [
     "public/cluster_code_sync.js",
+    "public/__phx/cluster/code_sync_constants.js",
+    "public/__phx/cluster/code_sync_paths.js",
+    "public/__phx/cluster/code_sync_codec.js",
+    "public/__phx/cluster/code_sync_scan.js",
+    "public/__phx/cluster/code_sync_rebase.js",
+    "public/__phx/cluster/code_sync_engine.js",
+    "public/__phx/cluster/manifest_sync.js",
+    "public/__phx/cluster/blob_fetch.js",
+    "public/__phx/cluster/crdt_buffer_sync.js",
     "public/cluster_crypto.js",
     "infra/signal-worker/src/cluster_verify.js",
     "public/cluster_mesh.js",
@@ -1160,6 +1159,8 @@ test("20.A1 Pass 1 Security BLOCKER-1 cross-tag isolation, tag-flood cap, and BL
       flags: codeSync.TC_FLAG_FINAL,
       header: {
         tag: "blue",
+        rebaseEpoch: 0,
+        digest: "f".repeat(64),
         v: {
           rebaseEpoch: 0,
           codeEpoch: 999,
@@ -1170,7 +1171,7 @@ test("20.A1 Pass 1 Security BLOCKER-1 cross-tag isolation, tag-flood cap, and BL
         applied: true,
         fileCount: 1,
         totalBytes: 10,
-        caps: ["deflate-raw", "delta1"],
+        caps: ["crdt2"],
       },
     });
     await ctrlBlue.engine.handleIncomingFrame({
@@ -1191,6 +1192,8 @@ test("20.A1 Pass 1 Security BLOCKER-1 cross-tag isolation, tag-flood cap, and BL
         flags: codeSync.TC_FLAG_FINAL,
         header: {
           tag: floodTag,
+          rebaseEpoch: 0,
+          digest: "e".repeat(64),
           v: {
             rebaseEpoch: 0,
             codeEpoch: 1,
@@ -1199,6 +1202,7 @@ test("20.A1 Pass 1 Security BLOCKER-1 cross-tag isolation, tag-flood cap, and BL
           },
           baseCodeHash: null,
           applied: true,
+          caps: ["crdt2"],
         },
       });
       await ctrlBlue.engine.handleIncomingFrame({
@@ -1220,6 +1224,8 @@ test("20.A1 Pass 1 Security BLOCKER-1 cross-tag isolation, tag-flood cap, and BL
         flags: codeSync.TC_FLAG_FINAL,
         header: {
           tag: "green",
+          rebaseEpoch: badRebase,
+          digest: "d".repeat(64),
           v: {
             rebaseEpoch: badRebase,
             codeEpoch: 99,
@@ -1228,6 +1234,7 @@ test("20.A1 Pass 1 Security BLOCKER-1 cross-tag isolation, tag-flood cap, and BL
           },
           baseCodeHash: null,
           applied: true,
+          caps: ["crdt2"],
         },
       });
       await ctrlBlue.engine.handleIncomingFrame({
@@ -1324,7 +1331,7 @@ test("20.A2 Pass 1 Security HIGH-1 live-tag rebase reject, A-H5 reconnect rebase
       "Reconnected standby node must receive cached signed rebase command and converge"
     );
 
-    // 3. MEDIUM-1 & LOW-1 handleDelta rejects bad updatedByNodeId, mismatched sender, and cross-tag control delta
+    // 3. MEDIUM-1 & LOW-1 handleRegisterDelta rejects bad updatedByNodeId and cross-tag control delta
     const badDeltaPayload = new TextEncoder().encode("hijacked");
     const badDigest = await globalThis.crypto.subtle.digest("SHA-256", badDeltaPayload);
     const badHex = Array.from(new Uint8Array(badDigest), (x) => x.toString(16).padStart(2, "0")).join("");
@@ -1333,18 +1340,12 @@ test("20.A2 Pass 1 Security HIGH-1 live-tag rebase reject, A-H5 reconnect rebase
       flags: codeSync.TC_FLAG_FINAL,
       header: {
         tag: "green",
-        v: {
-          rebaseEpoch: 1,
-          codeEpoch: 99,
-          updatedByNodeId: ctrlBlue.nodeId,
-          codeHash: postHash,
+        rebaseEpoch: 1,
+        digest: postHash,
+        entries: {
+          "lib/a.ex": { lamport: 99, nodeId: ctrlBlue.nodeId, sha256: badHex, size: badDeltaPayload.byteLength, kind: "text" },
         },
-        baseCodeHash: null,
-        prevCodeHash: webGreen.engine.getLocalCodeHash(),
-        rawLen: badDeltaPayload.byteLength,
-        ops: [{ op: "put", path: "lib/a.ex", sha256: badHex, size: badDeltaPayload.byteLength, off: 0 }],
       },
-      body: badDeltaPayload,
     });
     await webGreen.engine.handleIncomingFrame({
       peerId: ctrlBlue.nodeId,
@@ -1362,6 +1363,8 @@ test("20.A2 Pass 1 Security HIGH-1 live-tag rebase reject, A-H5 reconnect rebase
       flags: codeSync.TC_FLAG_FINAL,
       header: {
         tag: "green",
+        rebaseEpoch: 1,
+        digest: postHash,
         v: {
           rebaseEpoch: 1,
           codeEpoch: 100,
@@ -1370,6 +1373,7 @@ test("20.A2 Pass 1 Security HIGH-1 live-tag rebase reject, A-H5 reconnect rebase
         },
         baseCodeHash: null,
         applied: true,
+        caps: ["crdt2"],
       },
     });
     await webGreen.engine.handleIncomingFrame({
@@ -1545,7 +1549,7 @@ test("20.A3 Pass 1 Reliability A-C1 150-file chunked pull, A-C2 lone standby rel
 });
 
 test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream caps, MEDIUM-2/3/5/6, LOW-2 weights cap", async () => {
-  // 1. HIGH-3 File vs directory prefix collision in validateBatch & decodeManifestBinary (including non-adjacent "a", "a-b", "a/b")
+  // 1. HIGH-3 File vs directory prefix collision in validateBatch & mergeRegisterEntries (including non-adjacent "a", "a-b", "a/b")
   const collRes = codeSync.validateBatch([
     { path: "a", size: 1, sha256: "1".repeat(64) },
     { path: "a-b", size: 1, sha256: "2".repeat(64) },
@@ -1554,25 +1558,13 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
   assert.equal(collRes.ok, false, "validateBatch must reject file-vs-directory prefix collision");
   assert.equal(collRes.code, "limit:path");
 
-  // Manually craft a binary manifest containing "a", "a-b", "a/b" in strict UTF-8 ascending order
-  const mkRec = (p, hChar) => {
-    const pb = new TextEncoder().encode(p);
-    const rec = new Uint8Array(2 + pb.byteLength + 32 + 4);
-    const dv = new DataView(rec.buffer);
-    dv.setUint16(0, pb.byteLength, false);
-    rec.set(pb, 2);
-    rec.fill(parseInt(hChar + hChar, 16), 2 + pb.byteLength, 2 + pb.byteLength + 32);
-    dv.setUint32(2 + pb.byteLength + 32, 1, false);
-    return rec;
-  };
-  const r1 = mkRec("a", "1");
-  const r2 = mkRec("a-b", "2");
-  const r3 = mkRec("a/b", "3");
-  const badBin = new Uint8Array(r1.byteLength + r2.byteLength + r3.byteLength);
-  badBin.set(r1, 0);
-  badBin.set(r2, r1.byteLength);
-  badBin.set(r3, r1.byteLength + r2.byteLength);
-  assert.throws(() => codeSync.decodeManifestBinary(badBin), /BAD_FRAME/);
+  const regCollRes = mergeRegisterEntries(new Map(), [
+    { path: "a", lamport: 1, nodeId: "aaaaaaaaaaaaaaaa", size: 1, sha256: "1".repeat(64), kind: "text" },
+    { path: "a-b", lamport: 1, nodeId: "aaaaaaaaaaaaaaaa", size: 1, sha256: "2".repeat(64), kind: "text" },
+    { path: "a/b", lamport: 1, nodeId: "aaaaaaaaaaaaaaaa", size: 1, sha256: "3".repeat(64), kind: "text" },
+  ]);
+  assert.equal(regCollRes.ok, false, "mergeRegisterEntries must reject file-vs-directory prefix collision");
+  assert.equal(regCollRes.code, "limit_path");
 
   // 2. MEDIUM-2 DENY_FILE_RE blocks .seed_complete and *.phx_tmp.*
   assert.equal(codeSync.isSyncablePath(".seed_complete"), false);
@@ -1582,11 +1574,9 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
   assert.ok(scanCmd.includes("*.phx_tmp.*"));
   assert.ok(scanCmd.includes("|| true"));
 
-  // 3. HIGH-5 & MEDIUM-5 Pull stream caps (duplicate seq, empty parts) and duplicate outbound streamId rejection
+  // 3. HIGH-5 & MEDIUM-5 Stage B blob_fetch / manifest_sync wire caps (>96 wants, tampered SHA-256, isStarted)
   {
     const replies = [];
-    let releaseRead;
-    const readGate = new Promise((r) => { releaseRead = r; });
     const hFile = await (async () => {
       const d = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode("abc")));
       return Array.from(d, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -1607,11 +1597,8 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
       },
       vm: {
         scanManifest: async () => ({ entries: [{ path: "lib/x.ex", size: 3, sha256: hFile }], codeHash }),
-        readFileBytes: async () => {
-          await readGate;
-          return new TextEncoder().encode("abc");
-        },
-        applyRemoteCodeBatch: async () => {},
+        readFileBytes: async () => new TextEncoder().encode("abc"),
+        applyRemoteCodeBatch: async () => ({ ok: true }),
       },
       heartbeatMs: 0,
     });
@@ -1619,56 +1606,57 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
     await eng.start();
     assert.equal(eng.isStarted(), true, "MEDIUM-6 isStarted must be true after start()");
 
-    const reqBytes = await codeSync.encodeTagCodeFrame({
+    // Announce crdt2 peer first
+    const peerAnn = await codeSync.encodeTagCodeFrame({
       flags: codeSync.TC_FLAG_FINAL,
-      header: { tag: "blue", codeHash, want: [hFile] },
-    });
-    // Fire two concurrent FILES_REQ with identical streamId = 77 from same peer
-    await eng.handleIncomingFrame({
-      peerId: "bbbbbbbbbbbbbbbb",
-      peerRole: "web",
-      peerVariant: "blue",
-      msgType: MESH_MSG_TAG_CODE_FILES_REQ,
-      streamId: 77,
-      payload: reqBytes,
+      header: { tag: "blue", rebaseEpoch: 0, digest: codeSync.EMPTY_CODE_HASH, caps: ["crdt2"] },
     });
     await eng.handleIncomingFrame({
       peerId: "bbbbbbbbbbbbbbbb",
       peerRole: "web",
       peerVariant: "blue",
-      msgType: MESH_MSG_TAG_CODE_FILES_REQ,
-      streamId: 77,
-      payload: reqBytes,
+      msgType: MESH_MSG_TAG_CODE_ANNOUNCE,
+      streamId: 0,
+      payload: peerAnn,
     });
-    assert.equal(
-      await waitUntil(() => replies.some((r) => r.streamId === 77 && r.frame.error && r.frame.header.code === "BAD_REQ"), 1000),
-      true,
-      "Duplicate active streamId in handleFilesReq must reply BAD_REQ"
-    );
-    releaseRead();
-    await new Promise((r) => setTimeout(r, 20));
+    replies.length = 0;
 
-    const overWant = Array.from({ length: 97 }, (_, i) => String(i).padStart(64, "0"));
+    // FILES_REQ with > 96 want entries exceeds TC_JSON_MAX in encodeTagCodeFrame AND is rejected by blob_fetch
+    const overWants = Array.from({ length: 97 }, (_, i) => ({
+      path: `lib/f_${i}.ex`,
+      sha256: String(i).padStart(64, "0"),
+    }));
+    await assert.rejects(
+      () =>
+        codeSync.encodeTagCodeFrame({
+          flags: codeSync.TC_FLAG_FINAL,
+          header: { reqId: "req-over", tag: "blue", rebaseEpoch: 0, wants: overWants },
+        }),
+      /exceeds/i,
+      "FILES_REQ JSON header > 8 KiB must be rejected by frame codec"
+    );
+    const overCompact = Array.from({ length: 97 }, () => ({ p: 1 }));
     const overReqBytes = await codeSync.encodeTagCodeFrame({
       flags: codeSync.TC_FLAG_FINAL,
-      header: { tag: "blue", codeHash, want: overWant },
+      header: { reqId: "req-over", tag: "blue", rebaseEpoch: 0, wants: overCompact },
     });
     await eng.handleIncomingFrame({
       peerId: "bbbbbbbbbbbbbbbb",
       peerRole: "web",
       peerVariant: "blue",
       msgType: MESH_MSG_TAG_CODE_FILES_REQ,
-      streamId: 78,
+      streamId: 0,
       payload: overReqBytes,
     });
-    assert.ok(
-      replies.some((r) => r.streamId === 78 && r.frame.error && r.frame.header.code === "BAD_REQ"),
-      "FILES_REQ with > 96 want hashes must reply BAD_REQ"
+    assert.equal(
+      replies.filter((r) => r.msgType === MESH_MSG_TAG_CODE_FILES_CHUNK).length,
+      0,
+      "FILES_REQ with > 96 wants must be rejected with 0 chunks served"
     );
 
-    // Test HIGH-5 empty parts rejection on inbound FILES_CHUNK stream
-    const peerHash = "7".repeat(64);
-    let capturedSid = null;
+    // Tampered FILES_CHUNK SHA-256 must fail with BLOB_HASH_MISMATCH
+    const targetEntries = { "lib/y.ex": { lamport: 1, nodeId: "aaaaaaaaaaaaaaaa", sha256: hFile, size: 3, kind: "text" } };
+    const targetCodeHash = codeSync.computeCodeHash([{ path: "lib/y.ex", size: 3, sha256: hFile }]);
     const clientEng = codeSync.createCodeSyncEngine({
       clusterId: clusterRoot.clusterId,
       selfNodeId: "bbbbbbbbbbbbbbbb",
@@ -1676,13 +1664,12 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
       selfVariant: "blue",
       routingPolicy: { mode: "blue-green", activeVariant: "blue" },
       transport: {
-        sendFrame: async (_peerId, msgType, streamId) => {
+        sendFrame: async (_peerId, msgType, _streamId, payload) => {
+          const f = await codeSync.decodeTagCodeFrame(payload);
           if (msgType === MESH_MSG_TAG_CODE_MANIFEST_REQ) {
-            const manifestBin = codeSync.encodeManifestBinary([{ path: "lib/y.ex", size: 3, sha256: hFile }]);
             const res = await codeSync.encodeTagCodeFrame({
               flags: codeSync.TC_FLAG_FINAL,
-              header: { tag: "blue", codeHash: codeSync.computeCodeHash([{ path: "lib/y.ex", size: 3, sha256: hFile }]), seq: 0, fileCount: 1, totalBytes: 3, rawLen: manifestBin.byteLength },
-              body: manifestBin,
+              header: { tag: "blue", rebaseEpoch: 0, digest: targetCodeHash, entries: targetEntries },
             });
             queueMicrotask(() => {
               void clientEng.handleIncomingFrame({
@@ -1690,17 +1677,15 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
                 peerRole: "control",
                 peerVariant: "blue",
                 msgType: MESH_MSG_TAG_CODE_MANIFEST_RES,
-                streamId,
+                streamId: 0,
                 payload: res,
               });
             });
-          } else if (msgType === MESH_MSG_TAG_CODE_FILES_REQ && !capturedSid) {
-            capturedSid = streamId;
-            // Send malicious empty parts frame (parts: []) -> must fail with BAD_FRAME immediately!
-            const emptyPartsFrame = await codeSync.encodeTagCodeFrame({
-              flags: 0,
-              header: { seq: 0, rawLen: 0, parts: [] },
-              body: new Uint8Array(0),
+          } else if (msgType === MESH_MSG_TAG_CODE_FILES_REQ) {
+            const tampered = await codeSync.encodeTagCodeFrame({
+              flags: codeSync.TC_FLAG_FINAL,
+              header: { reqId: f.header.reqId, tag: "blue", rebaseEpoch: 0, sha256: hFile, offset: 0, totalBytes: 3, final: true },
+              body: new TextEncoder().encode("XYZ"),
             });
             queueMicrotask(() => {
               void clientEng.handleIncomingFrame({
@@ -1708,8 +1693,8 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
                 peerRole: "control",
                 peerVariant: "blue",
                 msgType: MESH_MSG_TAG_CODE_FILES_CHUNK,
-                streamId,
-                payload: emptyPartsFrame,
+                streamId: 0,
+                payload: tampered,
               });
             });
           }
@@ -1720,23 +1705,23 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
       vm: {
         scanManifest: async () => ({ entries: [], codeHash: codeSync.EMPTY_CODE_HASH }),
         readFileBytes: async () => new Uint8Array(0),
-        applyRemoteCodeBatch: async () => {},
+        applyRemoteCodeBatch: async () => ({ ok: true }),
       },
       joinSettleMs: 10,
-      deltaGraceMs: 0,
-      retryBaseMs: 5,
-      maxRetryAttempts: 1,
       heartbeatMs: 0,
     });
-    const targetCodeHash = codeSync.computeCodeHash([{ path: "lib/y.ex", size: 3, sha256: hFile }]);
     await clientEng.start();
     const annFrame = await codeSync.encodeTagCodeFrame({
       flags: codeSync.TC_FLAG_FINAL,
       header: {
         tag: "blue",
+        rebaseEpoch: 0,
+        digest: targetCodeHash,
+        maxLamport: 1,
+        entryCount: 1,
         v: { rebaseEpoch: 0, codeEpoch: 1, updatedByNodeId: "aaaaaaaaaaaaaaaa", codeHash: targetCodeHash },
-        baseCodeHash: null,
         applied: true,
+        caps: ["crdt2"],
       },
     });
     await clientEng.handleIncomingFrame({
@@ -1748,13 +1733,12 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
       payload: annFrame,
     });
     assert.equal(
-      await waitUntil(() => clientEng.getSnapshot().lastError?.code === "BAD_FRAME", 2000),
+      await waitUntil(() => clientEng.getSnapshot().lastError?.code === "BLOB_HASH_MISMATCH", 2000),
       true,
-      "Empty parts FILES_CHUNK frame must fail with BAD_FRAME"
+      "Tampered FILES_CHUNK must fail with BLOB_HASH_MISMATCH"
     );
     eng.destroy();
     clientEng.destroy();
-    void peerHash;
   }
 
   // 4. MEDIUM-3 tagCodeLane queue cap (128) and !peer.dc guard in cluster_mesh.js
@@ -2156,7 +2140,9 @@ test("20.F3 Final Delta Pass regressions: NEW-B1 epoch-proof vs execution, NEW-H
     const scanStartedPromise = new Promise((r) => {
       scanStarted = r;
     });
-    const hashA = "c".repeat(64);
+    const fileShaA = "c".repeat(64);
+    const hashA = codeSync.computeCodeHash([{ path: "lib/blue_only.ex", size: 4, sha256: fileShaA }]);
+    const hashRapidA = codeSync.computeCodeHash([{ path: "lib/blue_edit.ex", size: 4, sha256: fileShaA }]);
     const eng = codeSync.createCodeSyncEngine({
       clusterId: clusterRoot.clusterId,
       selfNodeId: "aaaaaaaaaaaaaaaa",
@@ -2176,7 +2162,7 @@ test("20.F3 Final Delta Pass regressions: NEW-B1 epoch-proof vs execution, NEW-H
           await new Promise((r) => {
             releaseScan = r;
           });
-          return { entries: [{ path: "lib/blue_only.ex", size: 4, sha256: hashA }], codeHash: hashA, skippedOversize: [] };
+          return { entries: [{ path: "lib/blue_only.ex", size: 4, sha256: fileShaA }], codeHash: hashA, skippedOversize: [] };
         },
         readFileBytes: async () => new Uint8Array([1, 2, 3, 4]),
         applyRemoteCodeBatch: async () => ({ ok: true }),
@@ -2222,7 +2208,7 @@ test("20.F3 Final Delta Pass regressions: NEW-B1 epoch-proof vs execution, NEW-H
           await new Promise((r) => {
             releaseRapidScan = r;
           });
-          return { entries: [{ path: "lib/blue_edit.ex", size: 4, sha256: hashA }], codeHash: hashA, skippedOversize: [] };
+          return { entries: [{ path: "lib/blue_edit.ex", size: 4, sha256: fileShaA }], codeHash: hashRapidA, skippedOversize: [] };
         },
         readFileBytes: async () => new Uint8Array([1, 2, 3, 4]),
         applyRemoteCodeBatch: async () => ({ ok: true }),
@@ -2238,7 +2224,7 @@ test("20.F3 Final Delta Pass regressions: NEW-B1 epoch-proof vs execution, NEW-H
       assert.equal(engRapid.getLocalTag(), "blue", "Must not flip localTag before old-tag flush finishes");
       releaseRapidScan();
       assert.equal(await waitUntil(() => engRapid.getLocalTag() === "canary"), true, "Must converge on latest tag canary");
-      assert.equal(engRapid.getTagCodeState().blue?.codeHash, hashA, "Blue flush must land on blue");
+      assert.equal(engRapid.getTagCodeState().blue?.codeHash, hashRapidA, "Blue flush must land on blue");
       assert.equal(engRapid.getTagCodeState().canary, undefined, "Blue files must never commit onto canary");
     } finally {
       engRapid.destroy();
@@ -2721,6 +2707,122 @@ test("20.R6 Regression: emptying a standby pool clears ghost tagCodeState so a l
       true,
       "Fresh green-2 after pool emptied must fork blue_v2_latest cleanly without ghost epoch stall"
     );
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("20.B1 Stage B per-path concurrent saves, identical machine writes, CRDT open buffers, checkpoint save, and dirtyOpenCount propagation", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol, engineOpts: { probeWaitMs: 25 } });
+  try {
+    const ctrlBlue = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/shared.ex": "seed\n", "mix.exs": "v1" },
+    });
+    const g1 = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "green",
+      files: {},
+    });
+    const g2 = sim.addNode({
+      nodeId: "cccccccccccccccc",
+      role: "web",
+      variant: "green",
+      files: {},
+    });
+    await ctrlBlue.engine.start();
+    await g1.engine.start();
+    await g2.engine.start();
+    sim.connectAll();
+    assert.equal(
+      await waitUntil(() => g1.vm.readText("lib/shared.ex") === "seed\n" && g2.vm.readText("lib/shared.ex") === "seed\n"),
+      true
+    );
+
+    // 1. Concurrent DIFFERENT-file saves during partition BOTH survive on heal
+    sim.partition([g1.nodeId], [g2.nodeId]);
+    g1.vm.writeFile("lib/from_g1.ex", "defmodule G1, do: 1\n");
+    await g1.engine.flushLocal({ rescan: true });
+    g2.vm.writeFile("lib/from_g2.ex", "defmodule G2, do: 2\n");
+    await g2.engine.flushLocal({ rescan: true });
+
+    sim.healAll();
+    assert.equal(
+      await waitUntil(
+        () =>
+          g1.vm.readText("lib/from_g1.ex") === "defmodule G1, do: 1\n" &&
+          g1.vm.readText("lib/from_g2.ex") === "defmodule G2, do: 2\n" &&
+          g2.vm.readText("lib/from_g1.ex") === "defmodule G1, do: 1\n" &&
+          g2.vm.readText("lib/from_g2.ex") === "defmodule G2, do: 2\n"
+      ),
+      true,
+      "Concurrent different-file saves must both survive with zero clobbering"
+    );
+
+    // 2. Identical machine writes on both peers converge with 0 FILES_REQ blob transfers
+    sim.partition([g1.nodeId], [g2.nodeId]);
+    const pgPatch = "defmodule Demo.MixProject, do: :pg17\n";
+    g1.vm.writeFile("mix.exs", pgPatch);
+    await g1.engine.flushLocal({ rescan: true });
+    g2.vm.writeFile("mix.exs", pgPatch);
+    await g2.engine.flushLocal({ rescan: true });
+    sim.frameLog.length = 0;
+    sim.healAll();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(
+      sim.frameLog.filter((f) => f.msgType === MESH_MSG_TAG_CODE_FILES_REQ).length,
+      0,
+      "Identical machine writes must converge with 0 blob transfers"
+    );
+
+    // 3. CRDT open buffer lifecycle, 0x11 live keystrokes, dirtyOpenCount in 0x0a ANNOUNCE to controller outside pool,
+    //    and save-as-checkpoint preserving peer's in-flight keystrokes without destroying live Y.Doc
+    const bufG1 = await g1.engine.openCrdtBuffer({ path: "lib/shared.ex", rawBytes: "seed\n" });
+    const bufG2 = await g2.engine.openCrdtBuffer({ path: "lib/shared.ex", rawBytes: "seed\n" });
+    assert.ok(bufG1 && bufG2, "Both same-pool peers must open live CRDT buffers");
+    assert.equal(bufG1.docKey, bufG2.docKey);
+    const liveDocG2 = bufG2.ydoc;
+
+    // Live keystroke on g1 syncs to g2 over 0x11 AND propagates dirtyOpenCount to ctrlBlue outside green pool!
+    bufG1.ydoc.transact(() => bufG1.ytext.insert(4, "_live"), "local-g1");
+    assert.equal(await waitUntil(() => bufG2.getText() === "seed_live\n"), true);
+    assert.equal(bufG1.isDirty(), true);
+    assert.equal(bufG2.isDirty(), true);
+    assert.equal(
+      await waitUntil(() => ctrlBlue.engine.getDirtyOpenCount("green") >= 1),
+      true,
+      "Controller outside green pool must observe green dirtyOpenCount via 0x0a ANNOUNCE"
+    );
+    assert.ok(ctrlBlue.engine.getSnapshot().dirtyOpenCountByTag.green >= 1);
+
+    // Partition briefly while g2 types in-flight keystrokes, then g1 saves checkpoint "seed_live\n"
+    sim.partition([g1.nodeId], [g2.nodeId]);
+    bufG2.ydoc.transact(() => bufG2.ytext.insert(bufG2.ytext.length, "wip_g2"), "local-g2");
+    g1.vm.writeFile("lib/shared.ex", "seed_live\n");
+    const cpRes = await g1.engine.checkpointCrdtSave({ path: "lib/shared.ex", rawBytes: "seed_live\n", docKey: bufG1.docKey });
+    assert.equal(cpRes.ok, true);
+    assert.equal(bufG1.isDirty(), false);
+
+    sim.healAll();
+    assert.equal(
+      await waitUntil(() => g2.vm.readText("lib/shared.ex") === "seed_live\n"),
+      true,
+      "g2 must write committed checkpoint bytes to disk"
+    );
+    assert.equal(g2.engine.getOpenCrdtBuffer("lib/shared.ex").ydoc, liveDocG2, "Same-doc checkpoint must NOT rebuild live Y.Doc");
+    assert.ok(bufG2.getText().includes("wip_g2"), "In-flight keystrokes on g2 must survive peer checkpoint save");
+    assert.equal(bufG2.isDirty(), true);
+
+    // Rename & close buffer
+    assert.equal(g1.engine.renameCrdtBuffer("lib/shared.ex", "lib/shared_v2.ex"), true);
+    assert.equal(await waitUntil(() => g2.engine.getOpenCrdtBuffer("lib/shared_v2.ex")?.docKey === bufG1.docKey), true);
+    assert.equal(g1.engine.closeCrdtBuffer("lib/shared_v2.ex"), true);
+    assert.equal(g2.engine.closeCrdtBuffer("lib/shared_v2.ex"), true);
+    assert.equal(g1.engine.getDirtyOpenCount(), 0);
   } finally {
     sim.destroyAll();
   }

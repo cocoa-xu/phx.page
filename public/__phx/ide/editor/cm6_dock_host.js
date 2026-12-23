@@ -2,44 +2,23 @@
 // lifecycle, dirty fast-path updates, save/reload, LSP compartment updates,
 // custom status slots, A-/A+ font controls, and conflict resolution.
 
+import { normalizeRelPath, filePanelId, panelIdToRelPath, basenameOf } from "./editor_helpers.js";
+import { createEditorCodeSyncConflictHelper } from "./cm6_yjs_binding.js";
+import { getCmPrimitives, scrollViewToLocation, createCodeFontController } from "./cm6_theme_and_state.js";
 import {
-  normalizeRelPath,
-  filePanelId,
-  panelIdToRelPath,
-  basenameOf,
-} from "./editor_helpers.js";
-import { createEditorCodeSyncConflictHelper } from "./sync_conflict.js";
-import {
-  getCmPrimitives,
-  scrollViewToLocation,
-  createCodeFontController,
-} from "./cm6_theme_and_state.js";
-import {
-  populateExtraStatusSlot,
-  buildDockFilePane,
-  makeDockPanelSpec,
-  syncDockDirtyVisuals,
-  syncDockConflictUi,
-  syncViewToContent,
-  applyRenamedPathToHost,
-  applyDeletedPathToHost,
+  populateExtraStatusSlot, buildDockFilePane, makeDockPanelSpec, syncDockDirtyVisuals,
+  syncDockConflictUi, syncViewToContent, applyRenamedPathToHost, applyDeletedPathToHost,
+  createPaneCrdtLifecycle,
 } from "./cm6_dock_pane.js";
 
 export function createCm6DockHost({
-  docObj,
-  winObj,
-  dock = null,
-  cm = null,
-  tm = null,
-  readFile,
-  writeFile,
-  callbacks,
-  treeSync,
+  docObj, winObj, dock = null, cm = null, tm = null, readFile, writeFile, callbacks, treeSync,
 }) {
   const primitives = getCmPrimitives(cm);
 
   // Shared document buffer map keyed by normalized relative path
   const docs = new Map();
+  const localEditedPaths = new Set();
   let cacheGen = 0;
   const loadPromises = new Map();
 
@@ -48,6 +27,7 @@ export function createCm6DockHost({
   let activeFilePath = null;
   const customStatusSlots = new Map();
   let lspExtensionFactory = null;
+  let pendingExternalDocKey = null;
   let hadAnyConflictVisuals = false;
   let destroyed = false;
 
@@ -106,7 +86,8 @@ export function createCm6DockHost({
     syncDockDirtyVisuals({ specificPath, docs, dockPanes, dock, treeSync });
   }
 
-  function applyExternalContentToDoc(path, content) {
+  function applyExternalContentToDoc(path, content, { nextDocKey = pendingExternalDocKey } = {}) {
+    localEditedPaths.delete(path);
     const existing = docs.get(path);
     if (existing && !existing.loading) {
       existing.content = content;
@@ -123,7 +104,13 @@ export function createCm6DockHost({
       });
     }
     forEachPane((ref) => {
-      if (ref.path === path && ref.view) {
+      if (ref.path !== path || !ref.view) return;
+      if (ref.yjsBinding) {
+        crdtCtrl.rebuildPaneState(ref, content);
+        if (crdtCtrl.hasBridge()) {
+          ref.crdtBindPromise = crdtCtrl.bindPane(ref, { existingDocKey: nextDocKey || null });
+        }
+      } else {
         syncViewToContent(ref.view, content, primitives);
       }
     });
@@ -141,13 +128,16 @@ export function createCm6DockHost({
         curDoc.contentStale = false;
       }
     }
+    crdtCtrl.unbindPane(paneRef);
     dockPanes.delete(panelId);
     if (paneRef.view) {
       paneRef.view.destroy();
       paneRef.view = null;
     }
     if (countViewsForPath(curPath) === 0) {
+      localEditedPaths.delete(curPath);
       codeSyncConflicts.clearPathConflict(curPath);
+      crdtCtrl.closePath(curPath);
       callbacks.onDocClosed(curPath);
     }
     if (activeFilePath === curPath) {
@@ -217,6 +207,8 @@ export function createCm6DockHost({
         kind === "deleted" ? null : typeof remoteContent === "string" ? remoteContent : null;
       const curText = getDocText(path, existing);
       existing.dirty = existing.savedContent === null ? true : curText !== existing.savedContent;
+      if (existing.dirty) localEditedPaths.add(path);
+      else localEditedPaths.delete(path);
       updateDirtyVisuals(path);
     },
     closeNonTextPath: (path) => closeStaleNonTextPath(path),
@@ -224,12 +216,20 @@ export function createCm6DockHost({
     onConflictVisualsChange: () => syncCodeSyncConflictUi(),
   });
 
+  const crdtCtrl = createPaneCrdtLifecycle({
+    cm, tm, primitives, docs, localEditedPaths, dockPanes,
+    getLspFactory: () => lspExtensionFactory,
+    getDocText, savePath, updateDirtyVisuals, forEachPane,
+    onSaveMetric: callbacks.onSaveMetric,
+    getCacheGen: () => cacheGen,
+    isDestroyed: () => destroyed,
+  });
+
   async function ensureDocLoaded(relPath) {
     const path = normalizeRelPath(relPath);
     if (!path) return null;
     const existing = docs.get(path);
     if (existing && !existing.loading) return existing;
-
     const inFlight = loadPromises.get(path);
     if (inFlight) return inFlight;
 
@@ -244,11 +244,7 @@ export function createCm6DockHost({
         if (myGen !== cacheGen) return null;
         const cur = docs.get(path);
         if (cur !== doc) return cur && !cur.loading ? cur : null;
-        doc.content = content;
-        doc.savedContent = content;
-        doc.dirty = false;
-        doc.loading = false;
-        doc.contentStale = false;
+        Object.assign(doc, { content, savedContent: content, dirty: false, loading: false, contentStale: false });
         return doc;
       } catch (err) {
         if (myGen === cacheGen && docs.get(path) === doc) {
@@ -257,9 +253,7 @@ export function createCm6DockHost({
         }
         throw err;
       } finally {
-        if (promise && loadPromises.get(path) === promise) {
-          loadPromises.delete(path);
-        }
+        if (promise && loadPromises.get(path) === promise) loadPromises.delete(path);
       }
     })();
 
@@ -268,29 +262,14 @@ export function createCm6DockHost({
   }
 
   function populateSlot(paneRef) {
-    populateExtraStatusSlot(paneRef, {
-      customStatusSlots,
-      renderStatusSlot: callbacks.renderStatusSlot,
-      savePath,
-      getDocText,
-    });
+    populateExtraStatusSlot(paneRef, { customStatusSlots, renderStatusSlot: callbacks.renderStatusSlot, savePath, getDocText });
   }
 
   function createPaneAndSpec(path, doc) {
     const paneRef = buildDockFilePane(path, doc, {
-      docObj,
-      cm,
-      tm,
-      primitives,
-      fontCtrlApi,
-      docs,
-      dockPanes,
-      getLspFactory: () => lspExtensionFactory,
-      getDocText,
-      savePath,
-      updateDirtyVisuals,
-      forEachPane,
-      onSaveMetric: callbacks.onSaveMetric,
+      docObj, cm, tm, primitives, fontCtrlApi, docs, localEditedPaths, dockPanes,
+      getLspFactory: () => lspExtensionFactory, getDocText, savePath, updateDirtyVisuals,
+      forEachPane, onSaveMetric: callbacks.onSaveMetric,
       onPaneFocused: (ref) => {
         if (activeFilePath !== ref.path) {
           activeFilePath = ref.path;
@@ -305,30 +284,16 @@ export function createCm6DockHost({
         const curPath = ref.path;
         activeFilePath = curPath;
         treeSync.updateActiveTreeHighlight();
-        if (!codeSyncConflicts.reopenBannerForPath(curPath)) {
-          syncCodeSyncConflictUi();
-        }
+        if (!codeSyncConflicts.reopenBannerForPath(curPath)) syncCodeSyncConflictUi();
         callbacks.onActiveFileChange(curPath);
         ref.view?.requestMeasure();
       },
-      onClose: (ref) => {
-        disposeDockPane(ref.panelId);
-      },
+      onClose: (ref) => disposeDockPane(ref.panelId),
     });
     return { paneRef, spec };
   }
 
-  async function openFile(
-    rawPath,
-    {
-      splitRight = false,
-      splitDir = null,
-      targetLeafId = null,
-      focus = true,
-      line = null,
-      col = null,
-    } = {}
-  ) {
+  async function openFile(rawPath, { splitRight = false, splitDir = null, targetLeafId = null, focus = true, line = null, col = null } = {}) {
     const path = normalizeRelPath(rawPath);
     if (!path) return null;
     const myGen = cacheGen;
@@ -348,8 +313,9 @@ export function createCm6DockHost({
         splitDir: resolvedSplitDir,
         focus,
       });
+      if (crdtCtrl.hasBridge()) paneRef.crdtBindPromise = crdtCtrl.bindPane(paneRef);
     } else {
-      if (paneRef.view && !loadedDoc.contentStale) {
+      if (paneRef.view && !loadedDoc.contentStale && !paneRef.yjsBinding) {
         syncViewToContent(paneRef.view, loadedDoc.content, primitives);
       }
       dock?.openDynamicPanel?.(panelId, {
@@ -358,6 +324,9 @@ export function createCm6DockHost({
         splitDir: resolvedSplitDir,
         focus,
       });
+      if (crdtCtrl.hasBridge() && !paneRef.yjsBinding && !paneRef.crdtBindPromise) {
+        paneRef.crdtBindPromise = crdtCtrl.bindPane(paneRef);
+      }
     }
 
     if (focus) {
@@ -404,8 +373,9 @@ export function createCm6DockHost({
       return true;
     }
 
-    const { spec } = createPaneAndSpec(path, loadedDoc);
+    const { paneRef, spec } = createPaneAndSpec(path, loadedDoc);
     dock.registerDynamicPanel(spec);
+    if (crdtCtrl.hasBridge()) paneRef.crdtBindPromise = crdtCtrl.bindPane(paneRef);
     if (!activeFilePath) {
       activeFilePath = path;
       treeSync.updateActiveTreeHighlight();
@@ -443,9 +413,11 @@ export function createCm6DockHost({
     const latestText = getDocText(path, doc);
     doc.dirty = latestText !== doc.savedContent;
     if (!doc.dirty) {
+      localEditedPaths.delete(path);
       codeSyncConflicts.clearPathConflict(path);
     }
     updateDirtyVisuals(path);
+    await crdtCtrl.checkpointSave(path, savedText, dockPanes.get(filePanelId(path)));
     callbacks.onDocSaved(path, latestText);
     const timing =
       res && typeof res.totalMs === "number"
@@ -454,22 +426,66 @@ export function createCm6DockHost({
     callbacks.onSaveMetric(`Saved ${basenameOf(path)}${timing}`, "ok");
   }
 
+  function syncExternalFile(rawPath, content, { force = false, docKey = null, isSameDocCheckpoint = false } = {}) {
+    const path = normalizeRelPath(rawPath);
+    if (!path) return "not_open";
+    const paneRef = dockPanes.get(filePanelId(path));
+    if (isSameDocCheckpoint && paneRef?.yjsBinding && (!docKey || paneRef.yjsBinding.docKey === docKey)) {
+      const d = docs.get(path);
+      if (d) {
+        d.savedContent = content;
+        const curText = getDocText(path, d);
+        const differs = curText !== d.savedContent;
+        if (!differs) localEditedPaths.delete(path);
+        d.dirty = localEditedPaths.has(path) && differs;
+        if (!differs) codeSyncConflicts.clearPathConflict(path);
+        updateDirtyVisuals(path);
+      }
+      return "checkpointed";
+    }
+    if (!force && paneRef?.yjsBinding?.buffer?.isDirty?.()) {
+      return "skipped_dirty";
+    }
+    pendingExternalDocKey = docKey || null;
+    try {
+      return codeSyncConflicts.syncExternalFile(path, content, { force });
+    } finally {
+      pendingExternalDocKey = null;
+    }
+  }
+
+  function getDirtyOpenPaths() {
+    const out = new Set();
+    for (const p of localEditedPaths) {
+      const d = docs.get(p);
+      if (d && !d.loading && d.dirty) out.add(p);
+    }
+    for (const ref of dockPanes.values()) {
+      const d = docs.get(ref.path);
+      if (d && !d.loading && (d.dirty || ref.yjsBinding?.buffer?.isDirty?.())) out.add(ref.path);
+    }
+    return Array.from(out);
+  }
+
+  async function saveAllDirtyOpenFiles() {
+    const savedPaths = [];
+    const failedPaths = [];
+    for (const p of getDirtyOpenPaths()) {
+      try {
+        await savePath(p);
+        savedPaths.push(p);
+      } catch (err) {
+        failedPaths.push({ path: p, error: err?.message || String(err) });
+      }
+    }
+    return { savedPaths, failedPaths };
+  }
+
   function applyRenamedPath(oldPath, newPath, isDir) {
     const res = applyRenamedPathToHost({
-      oldPath,
-      newPath,
-      isDir,
-      docs,
-      customStatusSlots,
-      dockPanes,
-      dock,
-      cm,
-      tm,
-      getLspFactory: () => lspExtensionFactory,
-      getDocText,
-      populateSlot,
-      callbacks,
-      activeFilePath,
+      oldPath, newPath, isDir, docs, localEditedPaths, customStatusSlots, dockPanes, dock, cm, tm,
+      getLspFactory: () => lspExtensionFactory, getDocText, populateSlot, callbacks,
+      onPaneRenamed: (prevP, nextP) => crdtCtrl.renamePath(prevP, nextP), activeFilePath,
     });
     activeFilePath = res.nextActiveFilePath;
     return res.activeChanged;
@@ -477,15 +493,8 @@ export function createCm6DockHost({
 
   function applyDeletedPath(relPath, isDir) {
     const res = applyDeletedPathToHost({
-      relPath,
-      isDir,
-      loadPromises,
-      docs,
-      customStatusSlots,
-      codeSyncConflicts,
-      dockPanes,
-      forceCloseDockPanel,
-      activeFilePath,
+      relPath, isDir, loadPromises, docs, localEditedPaths, customStatusSlots, codeSyncConflicts,
+      dockPanes, forceCloseDockPanel, activeFilePath,
     });
     if (res.activeChanged) {
       activeFilePath = res.nextActiveFilePath;
@@ -535,6 +544,7 @@ export function createCm6DockHost({
     dockPanes.clear();
     activeFilePath = null;
     docs.clear();
+    localEditedPaths.clear();
     codeSyncConflicts.clearAllConflicts();
   }
 
@@ -542,33 +552,34 @@ export function createCm6DockHost({
     if (destroyed) return;
     destroyed = true;
     for (const paneRef of dockPanes.values()) {
+      crdtCtrl.unbindPane(paneRef);
       if (paneRef.view) paneRef.view.destroy();
     }
     dockPanes.clear();
     docs.clear();
+    localEditedPaths.clear();
     codeSyncConflicts.clearAllConflicts();
   }
 
   return {
-    openFile,
-    closeFile,
-    restoreFilePanel,
-    savePath,
-    syncExternalFile: (rawPath, content, opts = {}) =>
-      codeSyncConflicts.syncExternalFile(rawPath, content, opts),
+    openFile, closeFile, restoreFilePanel, savePath, saveAllDirtyOpenFiles, syncExternalFile,
     closeStaleNonTextPath,
-    showCodeSyncConflictBanner: (conflicts = []) =>
-      codeSyncConflicts.showCodeSyncConflictBanner(conflicts),
-    resolveCodeSyncConflict: (path, action) =>
-      codeSyncConflicts.resolveCodeSyncConflict(path, action),
+    showCodeSyncConflictBanner: (conflicts = []) => codeSyncConflicts.showCodeSyncConflictBanner(conflicts),
+    resolveCodeSyncConflict: (path, action) => codeSyncConflicts.resolveCodeSyncConflict(path, action),
     syncCodeSyncConflictUi,
+    setCrdtBufferBridge: (bridge) => crdtCtrl.setBridge(bridge),
+    rebindCrdtBuffer: (rawPath, handle) => crdtCtrl.rebindPath(normalizeRelPath(rawPath), handle),
+    getActiveCrdtDocKey: (rawPath) => dockPanes.get(filePanelId(normalizeRelPath(rawPath)))?.yjsBinding?.docKey || null,
     getActiveFile,
     isPathDirty: (path) => Boolean(docs.get(path)?.dirty),
     hasConflict: (path) => codeSyncConflicts.hasConflict(path),
     getDirtyFiles: () =>
-      Array.from(docs.entries())
-        .filter(([, d]) => !d.loading && Boolean(d.dirty))
-        .map(([path]) => path),
+      Array.from(localEditedPaths).filter((path) => {
+        const d = docs.get(path);
+        return Boolean(d && !d.loading && d.dirty);
+      }),
+    getDirtyOpenPaths,
+    getLocalEditedPaths: () => Array.from(localEditedPaths),
     getOpenDocs: () =>
       Array.from(docs.entries())
         .filter(([, d]) => !d.loading)
@@ -576,22 +587,12 @@ export function createCm6DockHost({
     getViewsForPath: (relPath) => {
       const clean = normalizeRelPath(relPath);
       const out = [];
-      forEachPane((ref) => {
-        if (ref.path === clean && ref.view) out.push(ref.view);
-      });
+      forEachPane((ref) => { if (ref.path === clean && ref.view) out.push(ref.view); });
       return out;
     },
-    setLspExtensionFactory,
-    setFileStatusSlot,
-    getStatusSlotEl,
-    refreshStatusSlot,
-    getCodeFontSize: fontCtrlApi.getCodeFontSize,
-    setCodeFontSize: fontCtrlApi.setCodeFontSize,
-    stepCodeFontSize: fontCtrlApi.stepCodeFontSize,
-    resetCodeFontSize: fontCtrlApi.resetCodeFontSize,
-    applyRenamedPath,
-    applyDeletedPath,
-    clearCache,
-    destroy,
+    setLspExtensionFactory, setFileStatusSlot, getStatusSlotEl, refreshStatusSlot,
+    getCodeFontSize: fontCtrlApi.getCodeFontSize, setCodeFontSize: fontCtrlApi.setCodeFontSize,
+    stepCodeFontSize: fontCtrlApi.stepCodeFontSize, resetCodeFontSize: fontCtrlApi.resetCodeFontSize,
+    applyRenamedPath, applyDeletedPath, clearCache, destroy,
   };
 }

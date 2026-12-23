@@ -14,7 +14,7 @@ import {
 import {
   CODE_SYNC_ROLES,
   MESH_MSG_TAG_CODE_ANNOUNCE,
-  MESH_MSG_TAG_CODE_REBASE_CMD,
+  MESH_MSG_TAG_CODE_CRDT,
   TAG_CODE_PORT,
 } from "./code_sync_constants.js";
 import {
@@ -298,7 +298,7 @@ export function createClusterMesh({
       peerOpsSync.handleFrame(peer, msgType, payload);
       return;
     }
-    if (msgType >= MESH_MSG_TAG_CODE_ANNOUNCE && msgType <= MESH_MSG_TAG_CODE_REBASE_CMD) {
+    if (msgType >= MESH_MSG_TAG_CODE_ANNOUNCE && msgType <= MESH_MSG_TAG_CODE_CRDT) {
       const peerRole = peer.session?.peerCert?.role;
       // Strict db role exclusion before any payload parsing
       if (!CODE_SYNC_ROLES.has(myRole) || !CODE_SYNC_ROLES.has(peerRole)) {
@@ -379,7 +379,7 @@ export function createClusterMesh({
 
   function sendTagCodeFrame(peerId, msgType, streamId, payload, { bulk } = {}) {
     if (!active || !CODE_SYNC_ROLES.has(myRole)) return Promise.resolve(false);
-    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_REBASE_CMD) {
+    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_CRDT) {
       return Promise.resolve(false);
     }
     const peer = peerLinks.peers.get(peerId);
@@ -398,7 +398,7 @@ export function createClusterMesh({
 
   function broadcastTagCodeFrame(msgType, payload, { filter = null, bulk } = {}) {
     if (!active || !CODE_SYNC_ROLES.has(myRole)) return Promise.resolve([]);
-    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_REBASE_CMD) {
+    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_CRDT) {
       return Promise.resolve([]);
     }
     const sends = [];

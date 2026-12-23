@@ -1,340 +1,239 @@
-// ============================================================================
-// Signed TAG_CODE_REBASE_CMD Validation, Epoch Proof, Execution & Reassignment
-// ============================================================================
-// Handles controller-only ML-DSA-87 signed cross-tag rebase commands, epoch
-// proof caching/replay, and composes join/fork/tag-reassignment lifecycle.
+// Signed TAG_CODE_REBASE_CMD validation, epoch proof caching, replay, and
+// controller-only cross-tag rebase execution for Stage B code sync.
 
+import { isPlainObject } from "../shared/bytes.js";
 import { jcsStringify } from "./core/jcs_and_ids.js";
 import {
-  isValidTag,
-  TC_FLAG_FINAL,
-  MESH_MSG_TAG_CODE_REBASE_CMD,
-  HEX64_RE,
-  MAX_CODE_EPOCH,
-  MAX_REBASE_EPOCH,
+  isValidTag, TC_FLAG_FINAL, HEX64_RE, MAX_CODE_EPOCH, MAX_REBASE_EPOCH,
 } from "./code_sync_constants.js";
-import {
-  toBytesOrEmpty,
-  compareCodeVersion,
-  liveTagsOf,
-} from "./code_sync_paths.js";
+import { toBytesOrEmpty, liveTagsOf, MAX_VERIFIED_REBASE_TAGS } from "./code_sync_paths.js";
 import { encodeTagCodeFrame } from "./code_sync_codec.js";
-import { createCodeSyncJoin } from "./code_sync_join.js";
 
-export function createCodeSyncRebase(ctx) {
-  const { st, cfg } = ctx;
-  const join = createCodeSyncJoin(ctx);
+export function createCodeSyncRebase({
+  clusterId = "", selfNodeId = "", isController = false, expectedRootPubHash = "",
+  initialRebaseEpoch = 0, initialVerifiedRebaseCmds = null, signRebaseCmd = null,
+  verifyRebaseCmd = null, now = () => Date.now(), getRoutingPolicy = () => null,
+  getLocalTag = () => "blue", getLocalCodeHash = () => null, getTagCodeState = () => null,
+  getPersistedTagState = () => null, getMaxLamport = () => 0, getMemberViews = () => ({}),
+  isPeerCrdt2 = () => false, isSyncEnabledRole = () => true, isDestroyed = () => false,
+  sendRebaseFrame = null, broadcastRebaseFrame = null, flushLocalSource = null,
+  onRebaseEpochAdvance = null, onVerifiedEpochAdvanced = null, onVerifiedRebaseApply = null,
+  persistSyncMetadata = null, log = () => {},
+} = {}) {
+  const verifiedRebaseEpochByTag = new Map();
+  const verifiedRebaseCmdByTag = new Map();
+  const seenRebaseCmds = new Set();
+  const replayedProofsToPeer = new Map();
+  let controllerRebaseEpoch =
+    Number.isSafeInteger(initialRebaseEpoch) && initialRebaseEpoch >= 0 && initialRebaseEpoch <= MAX_REBASE_EPOCH
+      ? initialRebaseEpoch : 0;
+
+  const pruneEpochMaps = () => {
+    while (verifiedRebaseCmdByTag.size > MAX_VERIFIED_REBASE_TAGS) {
+      verifiedRebaseCmdByTag.delete(verifiedRebaseCmdByTag.keys().next().value);
+    }
+    while (verifiedRebaseEpochByTag.size > MAX_VERIFIED_REBASE_TAGS) {
+      verifiedRebaseEpochByTag.delete(verifiedRebaseEpochByTag.keys().next().value);
+    }
+  };
+
+  function noteVerifiedEpoch(tag, epoch) {
+    if (!isValidTag(tag) || !Number.isSafeInteger(epoch) || epoch < 1 || epoch > MAX_REBASE_EPOCH) return;
+    if (epoch > (verifiedRebaseEpochByTag.get(tag) || 0)) {
+      verifiedRebaseEpochByTag.set(tag, epoch);
+      pruneEpochMaps();
+    }
+  }
+
+  if (initialVerifiedRebaseCmds && typeof initialVerifiedRebaseCmds === "object") {
+    const items = Array.isArray(initialVerifiedRebaseCmds)
+      ? initialVerifiedRebaseCmds
+      : initialVerifiedRebaseCmds instanceof Map
+        ? Array.from(initialVerifiedRebaseCmds.values())
+        : Object.values(initialVerifiedRebaseCmds);
+    for (const item of items) {
+      if (!isPlainObject(item) || !isPlainObject(item.payload) || !isValidTag(item.payload.targetTag)) continue;
+      let sig;
+      try { sig = toBytesOrEmpty(item.sigBytes).slice(); } catch { continue; }
+      if (typeof verifyRebaseCmd === "function") {
+        const check = verifyRebaseCmd(item.payload, sig, {
+          expectedClusterId: clusterId, expectedRootPubHash, minRebaseEpoch: 0, nowMs: now(), allowExpired: true,
+        });
+        if (!check || !check.ok) continue;
+      }
+      const tTag = item.payload.targetTag, ep = item.payload.rebaseEpoch;
+      if (!Number.isSafeInteger(ep) || ep < 1 || ep > MAX_REBASE_EPOCH) continue;
+      if (ep >= (verifiedRebaseEpochByTag.get(tTag) || 0)) {
+        verifiedRebaseEpochByTag.set(tTag, ep);
+        verifiedRebaseCmdByTag.set(tTag, { payload: { ...item.payload }, sigBytes: sig });
+      }
+      seenRebaseCmds.add(`${tTag}|${ep}`);
+      if (ep > controllerRebaseEpoch) controllerRebaseEpoch = ep;
+    }
+    pruneEpochMaps();
+  }
+
+  const getVerifiedRebaseEpoch = (tag) => (isValidTag(tag) ? verifiedRebaseEpochByTag.get(tag) || 0 : 0);
+
+  function getVerifiedRebaseCmdsObj() {
+    const out = {};
+    for (const [t, item] of verifiedRebaseCmdByTag.entries()) {
+      if (isValidTag(t) && item?.payload && item.sigBytes instanceof Uint8Array) {
+        out[t] = { payload: { ...item.payload }, sigBytes: item.sigBytes };
+      }
+    }
+    return out;
+  }
 
   async function sendCachedRebaseCmdToPeer(peerId, targetTag) {
-    if (st.destroyed || !st.isSyncEnabledRole() || !isValidTag(targetTag)) return false;
-    const cached = st.verifiedRebaseCmdByTag.get(targetTag);
-    if (!cached || !cached.payload || !(cached.sigBytes instanceof Uint8Array)) return false;
-    const activeEpochForTag = Math.max(
-      st.tagCodeState.get(targetTag)?.rebaseEpoch || 0,
-      st.persistedLocalTagStates.get(targetTag)?.rebaseEpoch || 0
+    if (isDestroyed() || !isSyncEnabledRole() || !isValidTag(targetTag) || !isPeerCrdt2(peerId)) return false;
+    const cached = verifiedRebaseCmdByTag.get(targetTag);
+    if (!cached?.payload || !(cached.sigBytes instanceof Uint8Array)) return false;
+    const activeEpoch = Math.max(
+      getTagCodeState(targetTag)?.rebaseEpoch || 0,
+      getPersistedTagState(targetTag)?.rebaseEpoch || 0
     );
-    if (
-      liveTagsOf(st.routingPolicy).liveSet.has(targetTag) &&
-      activeEpochForTag < cached.payload.rebaseEpoch
-    ) {
+    if (liveTagsOf(getRoutingPolicy()).liveSet.has(targetTag) && activeEpoch < cached.payload.rebaseEpoch) {
       return false;
     }
     const wireFrame = await encodeTagCodeFrame({
-      flags: TC_FLAG_FINAL,
-      rawJson: jcsStringify(cached.payload),
-      body: cached.sigBytes,
-      peerSupportsDeflate: false,
+      flags: TC_FLAG_FINAL, rawJson: jcsStringify(cached.payload), body: cached.sigBytes, peerSupportsDeflate: false,
     });
-    if (st.destroyed) return false;
-    return Boolean(
-      await cfg.transport?.sendFrame?.(peerId, MESH_MSG_TAG_CODE_REBASE_CMD, 0, wireFrame, {
-        bulk: false,
-      })
-    );
+    return isDestroyed() ? false : Boolean(await sendRebaseFrame?.(peerId, wireFrame));
   }
 
-  function applyVerifiedRebaseCmd(payload) {
-    if (!payload || !isValidTag(payload.targetTag)) return false;
-    if (liveTagsOf(st.routingPolicy).liveSet.has(payload.targetTag)) {
-      return false;
+  async function replayProofsOnce(peerId) {
+    if (isDestroyed() || !isPeerCrdt2(peerId)) return 0;
+    let sent = replayedProofsToPeer.get(peerId);
+    if (!sent) { sent = new Set(); replayedProofsToPeer.set(peerId, sent); }
+    let count = 0;
+    for (const [tTag, item] of verifiedRebaseCmdByTag.entries()) {
+      const k = `${tTag}|${item.payload.rebaseEpoch}`;
+      if (!sent.has(k) && await sendCachedRebaseCmdToPeer(peerId, tTag)) { sent.add(k); count += 1; }
     }
-    if (
-      !Number.isSafeInteger(payload.rebaseEpoch) ||
-      payload.rebaseEpoch < 1 ||
-      payload.rebaseEpoch > MAX_REBASE_EPOCH ||
-      !Number.isSafeInteger(payload.targetCodeEpoch) ||
-      payload.targetCodeEpoch < 1 ||
-      payload.targetCodeEpoch > MAX_CODE_EPOCH
-    ) {
-      return false;
-    }
-
-    const nextState = {
-      tag: payload.targetTag,
-      rebaseEpoch: payload.rebaseEpoch,
-      codeEpoch: payload.targetCodeEpoch,
-      codeHash: payload.sourceCodeHash,
-      baseCodeHash: payload.sourceCodeHash,
-      updatedByNodeId: payload.controllerNodeId,
-      updatedAtMs: payload.issuedAtMs,
-      lastRebaseFromTag: payload.sourceTag,
-    };
-
-    st.verifiedRebaseEpochByTag.set(
-      payload.targetTag,
-      Math.max(st.verifiedRebaseEpochByTag.get(payload.targetTag) || 0, payload.rebaseEpoch)
-    );
-    st.controllerRebaseEpoch = Math.max(st.controllerRebaseEpoch, payload.rebaseEpoch);
-
-    const cur = st.tagCodeState.get(payload.targetTag) || null;
-    if (cur && compareCodeVersion(nextState, cur) <= 0) {
-      return false;
-    }
-
-    st.lamport.set(
-      payload.targetTag,
-      Math.max(st.lamport.get(payload.targetTag) || 0, payload.targetCodeEpoch)
-    );
-    st.tagCodeState.set(payload.targetTag, nextState);
-
-    if (payload.targetTag === st.localTag) {
-      if (cur && cur.updatedByNodeId === cfg.selfNodeId && cur.codeHash !== nextState.codeHash) {
-        st.recordOrphan(st.localTag, cur, st.localManifest, "rebased");
-      }
-      if (st.localCodeHash && st.localCodeHash === nextState.codeHash) {
-        ctx.pullWorker.cancelActivePull({ sendCancelFrames: true });
-        st.lastAppliedCodeHash.set(st.localTag, nextState.codeHash);
-        st.persistedLocalTagStates.set(st.localTag, { ...nextState });
-        st.persistSyncMetadata();
-        st.localSyncState = "idle";
-        st.localSyncProgress = null;
-        st.lastError = null;
-        st.emitState();
-        void ctx.serve.broadcastAnnounce();
-      } else {
-        ctx.pullWorker.startPull(nextState, { sourceTagHint: payload.sourceTag });
-      }
-    } else {
-      st.emitState();
-    }
-    return true;
+    return count;
   }
+
+  const clearPeerProofs = (peerId) => { replayedProofsToPeer.delete(peerId); };
 
   async function handleRebaseCmd(peerId, frame) {
-    if (typeof cfg.verifyRebaseCmd !== "function") return;
-    const payload = frame.header;
-    const sigBytes = frame.body;
-    const targetTag = payload?.targetTag;
+    if (typeof verifyRebaseCmd !== "function" || isDestroyed()) return;
+    const payload = frame?.header, sigBytes = frame?.body, targetTag = payload?.targetTag;
     if (!isValidTag(targetTag)) return;
 
-    const currentVerified = st.verifiedRebaseEpochByTag.get(targetTag) || 0;
+    const currentVerified = verifiedRebaseEpochByTag.get(targetTag) || 0;
     const incomingEpoch = payload?.rebaseEpoch;
     if (
-      !Number.isSafeInteger(incomingEpoch) ||
-      incomingEpoch < 1 ||
-      incomingEpoch > MAX_REBASE_EPOCH ||
-      !Number.isSafeInteger(payload?.targetCodeEpoch) ||
-      payload.targetCodeEpoch < 1 ||
-      payload.targetCodeEpoch > MAX_CODE_EPOCH
-    ) {
-      return;
-    }
-    if (incomingEpoch < currentVerified) {
-      return;
-    }
-    if (incomingEpoch === currentVerified && st.verifiedRebaseCmdByTag.has(targetTag)) {
+      !Number.isSafeInteger(incomingEpoch) || incomingEpoch < 1 || incomingEpoch > MAX_REBASE_EPOCH ||
+      !Number.isSafeInteger(payload?.targetCodeEpoch) || payload.targetCodeEpoch < 1 || payload.targetCodeEpoch > MAX_CODE_EPOCH
+    ) return;
+    if (incomingEpoch < currentVerified) return;
+    if (incomingEpoch === currentVerified && verifiedRebaseCmdByTag.has(targetTag)) return;
+
+    const nowMs = now();
+    const minRebaseEpoch = incomingEpoch === currentVerified ? Math.max(0, currentVerified - 1) : currentVerified;
+    const check = verifyRebaseCmd(payload, sigBytes, {
+      expectedClusterId: clusterId, expectedRootPubHash, minRebaseEpoch, nowMs, allowExpired: true,
+    });
+    if (!check || !check.ok) {
+      log(`[code-sync] Rejected TAG_CODE_REBASE_CMD from ${peerId} (${check?.error || "invalid"})`);
       return;
     }
 
-    const nowMs = cfg.now();
-    const minRebaseEpoch =
-      incomingEpoch === currentVerified ? Math.max(0, currentVerified - 1) : currentVerified;
-    const check = cfg.verifyRebaseCmd(payload, sigBytes, {
-      expectedClusterId: cfg.clusterId,
-      expectedRootPubHash: cfg.expectedRootPubHash,
-      minRebaseEpoch,
-      nowMs,
-      allowExpired: true,
-    });
-    if (!check || !check.ok) {
-      st.log(`[code-sync] Rejected TAG_CODE_REBASE_CMD from ${peerId} (${check?.error || "invalid"})`);
+    // Never allow a live-tag rebase command to poison an already-active live pool's verified epoch
+    const isLiveTarget = liveTagsOf(getRoutingPolicy()).liveSet.has(targetTag);
+    const curTagState = getTagCodeState(targetTag);
+    if (isLiveTarget && curTagState && curTagState.rebaseEpoch < payload.rebaseEpoch) {
+      log(`[code-sync] Rejected live-tag TAG_CODE_REBASE_CMD for active live tag ${targetTag}`);
       return;
     }
 
     const raisedVerified = payload.rebaseEpoch > currentVerified;
-    const existingCached = st.verifiedRebaseCmdByTag.get(targetTag);
-    st.verifiedRebaseEpochByTag.set(
-      payload.targetTag,
-      Math.max(st.verifiedRebaseEpochByTag.get(payload.targetTag) || 0, payload.rebaseEpoch)
-    );
+    const existingCached = verifiedRebaseCmdByTag.get(targetTag);
+    verifiedRebaseEpochByTag.set(targetTag, Math.max(currentVerified, payload.rebaseEpoch));
     if (payload.rebaseEpoch >= (existingCached?.payload?.rebaseEpoch || 0)) {
-      st.verifiedRebaseCmdByTag.set(payload.targetTag, {
-        payload: { ...payload },
-        sigBytes: toBytesOrEmpty(sigBytes).slice(),
-      });
+      verifiedRebaseCmdByTag.set(targetTag, { payload: { ...payload }, sigBytes: toBytesOrEmpty(sigBytes).slice() });
     }
-    st.pruneUnknownTags();
-    st.persistSyncMetadata();
+    if (payload.rebaseEpoch > controllerRebaseEpoch) controllerRebaseEpoch = payload.rebaseEpoch;
+    pruneEpochMaps();
+    onVerifiedEpochAdvanced?.(targetTag, payload.rebaseEpoch);
+    persistSyncMetadata?.();
 
-    const isLiveTarget = liveTagsOf(st.routingPolicy).liveSet.has(targetTag);
     const isExpired =
-      Boolean(check.expired) ||
-      nowMs > payload.expiresAtMs + 120_000 ||
-      payload.issuedAtMs > nowMs + 120_000;
-    const dedupKey = `${payload.targetTag}:${payload.rebaseEpoch}`;
-    const curTagRebaseEpoch = st.tagCodeState.get(targetTag)?.rebaseEpoch || 0;
-    if (
-      !raisedVerified ||
-      isLiveTarget ||
-      isExpired ||
-      st.seenRebaseCmds.has(dedupKey) ||
-      payload.rebaseEpoch <= curTagRebaseEpoch
-    ) {
-      if (isLiveTarget) {
-        st.log(`[code-sync] Cached ML-DSA-87 epoch proof for live tag ${targetTag} without executing rebase`);
-      }
+      Boolean(check.expired) || nowMs > payload.expiresAtMs + 120_000 || payload.issuedAtMs > nowMs + 120_000;
+    const dedupKey = `${targetTag}|${payload.rebaseEpoch}`;
+    const curTagRebaseEpoch = curTagState?.rebaseEpoch || 0;
+    if (!raisedVerified || isLiveTarget || isExpired || seenRebaseCmds.has(dedupKey) || payload.rebaseEpoch <= curTagRebaseEpoch) {
+      if (isLiveTarget) log(`[code-sync] Cached ML-DSA-87 epoch proof for live tag ${targetTag} without executing rebase`);
       return;
     }
 
-    st.seenRebaseCmds.add(dedupKey);
-    if (st.seenRebaseCmds.size > 512) {
-      const oldest = st.seenRebaseCmds.values().next().value;
-      st.seenRebaseCmds.delete(oldest);
-    }
+    seenRebaseCmds.add(dedupKey);
+    if (seenRebaseCmds.size > 512) seenRebaseCmds.delete(seenRebaseCmds.values().next().value);
 
-    // Re-flood once to other connected code-sync peers
     const wireFrame = await encodeTagCodeFrame({
-      flags: TC_FLAG_FINAL,
-      rawJson: jcsStringify(payload),
-      body: sigBytes,
-      peerSupportsDeflate: false,
+      flags: TC_FLAG_FINAL, rawJson: jcsStringify(payload), body: sigBytes, peerSupportsDeflate: false,
     });
-    if (!st.destroyed) {
-      const filter = (pid) => pid !== peerId;
-      if (cfg.transport && typeof cfg.transport.broadcastFrame === "function") {
-        void cfg.transport.broadcastFrame(MESH_MSG_TAG_CODE_REBASE_CMD, wireFrame, {
-          filter,
-          bulk: false,
-        });
-      } else {
-        for (const p of st.getConnectedCodeSyncPeers()) {
-          if (filter(p.nodeId)) {
-            void cfg.transport?.sendFrame?.(p.nodeId, MESH_MSG_TAG_CODE_REBASE_CMD, 0, wireFrame, {
-              bulk: false,
-            });
-          }
-        }
-      }
-    }
-
-    applyVerifiedRebaseCmd(payload);
+    if (!isDestroyed()) void broadcastRebaseFrame?.(wireFrame, (pid) => pid !== peerId && isPeerCrdt2(pid));
+    onVerifiedRebaseApply?.(payload);
   }
 
   async function syncTagFrom(targetTag, sourceTag) {
-    if (st.destroyed || !cfg.isController || typeof cfg.signRebaseCmd !== "function") {
+    if (isDestroyed() || !isController || typeof signRebaseCmd !== "function") {
       throw new Error("Only the cluster controller can rebase a tag");
     }
     if (!isValidTag(targetTag) || !isValidTag(sourceTag) || targetTag === sourceTag) {
       throw new Error("Invalid targetTag or sourceTag");
     }
-    const { liveSet } = liveTagsOf(st.routingPolicy);
-    if (liveSet.has(targetTag)) {
-      throw new Error("Cannot rebase a live tag");
-    }
+    if (liveTagsOf(getRoutingPolicy()).liveSet.has(targetTag)) throw new Error("Cannot rebase a live tag");
+    if (getLocalTag() === sourceTag && typeof flushLocalSource === "function") await flushLocalSource();
 
-    if (st.localTag === sourceTag && st.vm) {
-      await ctx.pullQueue.flushLocal({ rescan: true });
-    }
-
-    const srcState = st.tagCodeState.get(sourceTag);
-    if (!srcState || !HEX64_RE.test(srcState.codeHash)) {
-      throw new Error("Source tag state is unavailable");
-    }
-
-    const memberViews = st.buildMemberViews();
-    const srcViews = memberViews[sourceTag] || [];
+    const srcState = getTagCodeState(sourceTag);
+    if (!srcState || !HEX64_RE.test(srcState.codeHash)) throw new Error("Source tag state is unavailable");
+    const srcViews = getMemberViews()[sourceTag] || [];
     const hasHolder =
-      (st.localTag === sourceTag && st.localCodeHash === srcState.codeHash) ||
+      (getLocalTag() === sourceTag && getLocalCodeHash() === srcState.codeHash) ||
       srcViews.some((v) => v.appliedCodeHash === srcState.codeHash);
-    if (!hasHolder) {
-      throw new Error("Source tag has no reachable holder");
-    }
-    const srcConverged = srcViews.every(
-      (v) => !v.error && !v.syncing && v.appliedCodeHash === srcState.codeHash
-    );
-    if (!srcConverged) {
+    if (!hasHolder) throw new Error("Source tag has no reachable holder");
+    if (!srcViews.every((v) => !v.error && !v.syncing && v.appliedCodeHash === srcState.codeHash)) {
       throw new Error("Source tag is not yet converged");
     }
 
-    // Compute controllerRebaseEpoch strictly from trusted persisted/verified epochs
-    let maxObsRebase = st.controllerRebaseEpoch;
-    for (const ep of st.verifiedRebaseEpochByTag.values()) {
-      if (ep > maxObsRebase) maxObsRebase = ep;
-    }
-    if (maxObsRebase >= MAX_REBASE_EPOCH) {
-      throw new Error("Rebase epoch limit reached");
-    }
-    st.controllerRebaseEpoch = maxObsRebase + 1;
-    try {
-      cfg.onRebaseEpochAdvance?.(st.controllerRebaseEpoch);
-    } catch {}
+    let maxObsRebase = controllerRebaseEpoch;
+    for (const ep of verifiedRebaseEpochByTag.values()) if (ep > maxObsRebase) maxObsRebase = ep;
+    if (maxObsRebase >= MAX_REBASE_EPOCH) throw new Error("Rebase epoch limit reached");
+    controllerRebaseEpoch = maxObsRebase + 1;
+    try { onRebaseEpochAdvance?.(controllerRebaseEpoch); } catch {}
 
-    const nowMs = cfg.now();
-    const targetCodeEpoch = Math.max(st.lamport.get(targetTag) || 0, srcState.codeEpoch) + 1;
-    if (targetCodeEpoch > MAX_CODE_EPOCH) {
-      throw new Error("Target code epoch limit reached");
-    }
-    const signed = cfg.signRebaseCmd({
-      clusterId: cfg.clusterId,
-      targetTag,
-      sourceTag,
-      sourceCodeHash: srcState.codeHash,
-      sourceCodeEpoch: srcState.codeEpoch,
-      rebaseEpoch: st.controllerRebaseEpoch,
-      targetCodeEpoch,
-      controllerNodeId: cfg.selfNodeId,
-      issuedAtMs: nowMs,
-      expiresAtMs: nowMs + 600_000,
+    const nowMs = now();
+    const targetCodeEpoch = Math.max(getMaxLamport(targetTag), srcState.codeEpoch) + 1;
+    if (targetCodeEpoch > MAX_CODE_EPOCH) throw new Error("Target code epoch limit reached");
+
+    const signed = signRebaseCmd({
+      clusterId, targetTag, sourceTag, sourceCodeHash: srcState.codeHash,
+      sourceCodeEpoch: srcState.codeEpoch, rebaseEpoch: controllerRebaseEpoch, targetCodeEpoch,
+      controllerNodeId: selfNodeId, issuedAtMs: nowMs, expiresAtMs: nowMs + 600_000,
     });
 
-    const dedupKey = `${targetTag}:${signed.payload.rebaseEpoch}`;
-    st.seenRebaseCmds.add(dedupKey);
-    st.verifiedRebaseEpochByTag.set(
-      targetTag,
-      Math.max(st.verifiedRebaseEpochByTag.get(targetTag) || 0, signed.payload.rebaseEpoch)
-    );
-    st.verifiedRebaseCmdByTag.set(targetTag, {
-      payload: { ...signed.payload },
-      sigBytes: toBytesOrEmpty(signed.sigBytes).slice(),
-    });
-    st.pruneUnknownTags();
-    st.persistSyncMetadata();
+    seenRebaseCmds.add(`${targetTag}|${signed.payload.rebaseEpoch}`);
+    verifiedRebaseEpochByTag.set(targetTag, Math.max(verifiedRebaseEpochByTag.get(targetTag) || 0, signed.payload.rebaseEpoch));
+    verifiedRebaseCmdByTag.set(targetTag, { payload: { ...signed.payload }, sigBytes: toBytesOrEmpty(signed.sigBytes).slice() });
+    pruneEpochMaps();
+    onVerifiedEpochAdvanced?.(targetTag, signed.payload.rebaseEpoch);
+    persistSyncMetadata?.();
 
     const wireFrame = await encodeTagCodeFrame({
-      flags: TC_FLAG_FINAL,
-      rawJson: signed.canonicalJson || jcsStringify(signed.payload),
-      body: signed.sigBytes,
-      peerSupportsDeflate: false,
+      flags: TC_FLAG_FINAL, rawJson: signed.canonicalJson || jcsStringify(signed.payload),
+      body: signed.sigBytes, peerSupportsDeflate: false,
     });
-    if (cfg.transport && typeof cfg.transport.broadcastFrame === "function") {
-      await cfg.transport.broadcastFrame(MESH_MSG_TAG_CODE_REBASE_CMD, wireFrame, { bulk: false });
-    } else {
-      for (const p of st.getConnectedCodeSyncPeers()) {
-        await cfg.transport?.sendFrame?.(p.nodeId, MESH_MSG_TAG_CODE_REBASE_CMD, 0, wireFrame, {
-          bulk: false,
-        });
-      }
-    }
-
-    applyVerifiedRebaseCmd(signed.payload);
+    await broadcastRebaseFrame?.(wireFrame, (pid) => isPeerCrdt2(pid));
+    onVerifiedRebaseApply?.(signed.payload);
     return { payload: signed.payload, sigBytes: signed.sigBytes };
   }
 
   return {
-    sendCachedRebaseCmdToPeer,
-    applyVerifiedRebaseCmd,
-    handleRebaseCmd,
-    syncTagFrom,
-    ...join,
+    noteVerifiedEpoch, getVerifiedRebaseEpoch, getVerifiedRebaseCmdsObj,
+    getControllerRebaseEpoch: () => controllerRebaseEpoch,
+    sendCachedRebaseCmdToPeer, replayProofsOnce, clearPeerProofs, handleRebaseCmd, syncTagFrom,
   };
 }

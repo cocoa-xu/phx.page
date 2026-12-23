@@ -38,6 +38,7 @@ export const MESH_MSG_TAG_CODE_MANIFEST_RES = 0x0d;
 export const MESH_MSG_TAG_CODE_FILES_REQ = 0x0e;
 export const MESH_MSG_TAG_CODE_FILES_CHUNK = 0x0f;
 export const MESH_MSG_TAG_CODE_REBASE_CMD = 0x10;
+export const MESH_MSG_TAG_CODE_CRDT = 0x11;
 
 export const TAG_CODE_PORT = 0;
 export const LOCAL_DEBOUNCE_MS = 150;

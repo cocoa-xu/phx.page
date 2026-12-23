@@ -133,6 +133,7 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
             typeof ctx.actions.createCodeSyncVmAdapter === "function"
               ? ctx.actions.createCodeSyncVmAdapter()
               : createClusterCodeSyncAdapter(ctx);
+          ctx.register("syncWorkbenchCrdtBridge", (wb) => adapter?.syncWorkbenchCrdtBridge?.(wb));
           manager.setCodeSyncVmAdapter(adapter);
           await manager.init();
 

@@ -9,6 +9,11 @@ import {
   normalizeCodeFontSize,
   stepCodeFontSize,
 } from "./editor_helpers.js";
+import {
+  createHistoryCompartment,
+  createSoloHistoryExtensions,
+  isRemoteYjsTransaction,
+} from "./cm6_yjs_binding.js";
 
 const cmPrimitivesCache = new WeakMap();
 
@@ -299,8 +304,10 @@ export function createCmState({
   content,
   langComp,
   lspComp,
+  historyComp = null,
   getLspFactory,
   docs,
+  localEditedPaths = null,
   onSave,
   onDirtyChange,
   forEachPane,
@@ -337,13 +344,20 @@ export function createCmState({
   const { syncAnnotation, flashLineField, ideDarkTheme } = primitives;
   const initialPath = paneRef.path;
   const lspFactory = getLspFactory();
+  const resolvedHistoryComp =
+    historyComp ||
+    (cm?.Compartment && history && keymap && historyKeymap ? createHistoryCompartment(cm) : null);
+  const historyExtension =
+    resolvedHistoryComp && typeof resolvedHistoryComp.of === "function"
+      ? resolvedHistoryComp.of(createSoloHistoryExtensions(cm))
+      : [history(), keymap.of(historyKeymap)];
 
   const extensions = [
     ideDarkTheme,
     lineNumbers(),
     highlightActiveLineGutter(),
     highlightSpecialChars(),
-    history(),
+    historyExtension,
     foldGutter({ openText: "▾", closedText: "▸" }),
     drawSelection(),
     dropCursor(),
@@ -373,7 +387,6 @@ export function createCmState({
       ...closeBracketsKeymap,
       ...defaultKeymap,
       ...searchKeymap,
-      ...historyKeymap,
       ...foldKeymap,
       ...completionKeymap,
       indentWithTab,
@@ -386,7 +399,12 @@ export function createCmState({
       if (update.docChanged) {
         const isExternalSync = update.transactions.some((tr) => tr.annotation(syncAnnotation));
         if (isExternalSync) return;
+        const isRemoteYjs = update.transactions.some((tr) => isRemoteYjsTransaction(tr, cm));
         const d = docs.get(curPath);
+        if (isRemoteYjs) {
+          if (d) d.contentStale = true;
+          return;
+        }
         if (d) {
           const prevDirty = Boolean(d.dirty);
           const savedLen = typeof d.savedContent === "string" ? d.savedContent.length : -1;
@@ -401,13 +419,17 @@ export function createCmState({
             nextDirty = nextText !== d.savedContent;
           }
           d.dirty = nextDirty;
+          if (localEditedPaths) {
+            if (nextDirty) localEditedPaths.add(curPath);
+            else localEditedPaths.delete(curPath);
+          }
           if (nextDirty !== prevDirty) {
             onDirtyChange(curPath);
           }
         }
-        // Mirror exact changes to any sibling dock panes displaying the same file
+        // Mirror exact changes to any solo sibling dock panes displaying the same file
         forEachPane((oRef) => {
-          if (oRef !== paneRef && oRef.path === curPath && oRef.view) {
+          if (oRef !== paneRef && oRef.path === curPath && oRef.view && !oRef.yjsBinding) {
             oRef.view.dispatch({
               changes: update.changes,
               annotations: syncAnnotation.of(true),

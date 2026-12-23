@@ -2,30 +2,24 @@
 // render skip, fingerprint diffing, and wiring for Nodes / Traffic / Keys).
 
 import { closeAllDropdowns } from "../../ui_dropdown.js";
-import { el, clearChildren, makeSelectWidget } from "./ui_helpers.js";
-import { createOnboardingForms } from "./console_onboarding.js";
+import { clearChildren, makeSelectWidget, roleDisplayLabel } from "./ui_helpers.js";
+import {
+  createDom, isWebRole, plural, setActiveAttr, makeAct, show, createOnboardingForms,
+} from "./console_onboarding.js";
 import { createNodesTab } from "./console_nodes_tab.js";
 import { createTrafficTab } from "./console_traffic_tab.js";
 import { createKeysTab } from "./console_keys_tab.js";
 
 export function createClusterConsole({
-  modalEl,
-  rootEl,
-  manager,
-  topbarBtnEl = null,
-  topbarDotEl = null,
-  topbarLabelEl = null,
-  getDbInfo = null,
-  onSwitchToPostgres = null,
-  isSessionTainted = null,
-  onVaultPersisted = null,
-  onClose = null,
-  doc = typeof document !== "undefined" ? document : null,
+  modalEl, rootEl, manager, topbarBtnEl = null, topbarDotEl = null, topbarLabelEl = null,
+  getDbInfo = null, onSwitchToPostgres = null, isSessionTainted = null, onVaultPersisted = null,
+  onClose = null, doc = typeof document !== "undefined" ? document : null,
 } = {}) {
   if (!doc || !modalEl || !rootEl || !manager) {
     throw new Error("createClusterConsole requires modalEl, rootEl, manager, and doc");
   }
 
+  const d = createDom(doc);
   let currentState = manager.getState();
   let dbInfo = typeof getDbInfo === "function" ? getDbInfo() : null;
   let activeTab = "nodes"; // "nodes" | "traffic" | "keys"
@@ -37,33 +31,21 @@ export function createClusterConsole({
   let renderCount = 0;
   const inFlightActions = new Set();
 
-  function clearSyncStatusTickTimer() {
-    if (syncStatusTickTimer) {
-      clearInterval(syncStatusTickTimer);
-      syncStatusTickTimer = null;
-    }
-  }
+  const clearSyncTimer = () => {
+    if (syncStatusTickTimer) { clearInterval(syncStatusTickTimer); syncStatusTickTimer = null; }
+  };
 
   function syncStallTickTimer() {
-    const relMap = currentState?.tagReleaseStatus || {};
-    const anySyncing = Object.values(relMap).some((r) => r && r.status === "Syncing...");
-    if (isOpen() && anySyncing) {
-      if (!syncStatusTickTimer) {
-        syncStatusTickTimer = setInterval(() => {
-          if (!isOpen()) {
-            clearSyncStatusTickTimer();
-            return;
-          }
-          const nextSt = typeof manager.getState === "function" ? manager.getState() : null;
-          if (nextSt) {
-            currentState = nextSt;
-          }
-          render();
-        }, 1500);
-        syncStatusTickTimer.unref?.();
-      }
-    } else {
-      clearSyncStatusTickTimer();
+    const anySyncing = Object.values(currentState?.tagReleaseStatus || {}).some((r) => r?.status === "Syncing...");
+    if (!isOpen() || !anySyncing) return clearSyncTimer();
+    if (!syncStatusTickTimer) {
+      syncStatusTickTimer = setInterval(() => {
+        if (!isOpen()) return clearSyncTimer();
+        const nextSt = manager.getState?.();
+        if (nextSt) currentState = nextSt;
+        render();
+      }, 1500);
+      syncStatusTickTimer.unref?.();
     }
   }
 
@@ -71,26 +53,16 @@ export function createClusterConsole({
     if (inFlightActions.has(actionKey)) return false;
     inFlightActions.add(actionKey);
     render();
-    try {
-      await fn();
-      return true;
-    } finally {
-      inFlightActions.delete(actionKey);
-      render();
-    }
+    try { await fn(); return true; }
+    finally { inFlightActions.delete(actionKey); render(); }
   }
 
   function switchTab(nextTab) {
     if (nextTab !== "nodes" && nextTab !== "traffic" && nextTab !== "keys") return;
     closeAllDropdowns();
     if (!currentState.activeCluster) {
-      if (nextTab === "keys") {
-        showOnboardingKeys = true;
-        activeTab = "keys";
-      } else {
-        showOnboardingKeys = false;
-        activeTab = "nodes";
-      }
+      showOnboardingKeys = nextTab === "keys";
+      activeTab = showOnboardingKeys ? "keys" : "nodes";
     } else {
       showOnboardingKeys = false;
       activeTab = nextTab;
@@ -99,289 +71,134 @@ export function createClusterConsole({
     render();
   }
 
+  const noticeBox = d.h("div", "cc-notice hidden", { attrs: { role: "status", "aria-live": "polite" } });
+  function setNotice(msg, isError = false) {
+    if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
+    noticeBox.classList.remove("is-error", "is-ok");
+    if (!msg) { noticeBox.textContent = ""; return show(noticeBox, false); }
+    noticeBox.textContent = msg;
+    show(noticeBox, true);
+    noticeBox.classList.add(isError ? "is-error" : "is-ok");
+    if (!isError) {
+      feedbackTimer = setTimeout(() => { feedbackTimer = null; show(noticeBox, false); }, 4000);
+    }
+  }
+
+  const act = makeAct(runExclusive, setNotice);
   clearChildren(rootEl);
 
-  // ==========================================================================
   // 1. Compact Top Header (Cluster Switcher + New | Status + Key Pill + Connect + Close)
-  // ==========================================================================
-  const headerBar = el(doc, "div", "cc-header-bar");
-  const titleSr = el(doc, "h3", "cc-sr-only", "Cluster Console");
-  titleSr.id = "cluster-console-title";
-  headerBar.appendChild(titleSr);
-
-  const headerLeft = el(doc, "div", "cc-header-left");
-  const emptyHeaderTitle = el(doc, "span", "cc-header-title hidden", "Cluster");
+  const emptyHeaderTitle = d.h("span", "cc-header-title hidden", "Cluster");
   const clusterDropdown = makeSelectWidget({
-    doc,
-    value: "",
-    options: [],
-    placeholder: "No clusters",
-    ariaLabel: "Select Cluster",
-    compact: true,
-    className: "cc-cluster-dd",
-    onChange: (cid) => {
-      if (!cid) return;
-      setNotice("");
-      void runExclusive("select-cluster", async () => {
-        try {
-          await manager.selectCluster(cid);
-        } catch (err) {
-          setNotice(err?.message || "Failed to switch cluster", true);
-        }
-      });
-    },
+    doc, value: "", options: [], placeholder: "No clusters", ariaLabel: "Select Cluster",
+    compact: true, className: "cc-cluster-dd",
+    onChange: (cid) => { if (cid) void act("select-cluster", () => manager.selectCluster(cid), null, "Failed to switch cluster"); },
   });
-
-  const btnNewCluster = el(doc, "button", "btn sm", "+ New");
-  btnNewCluster.type = "button";
-  btnNewCluster.addEventListener("click", () => {
+  const btnNewCluster = d.btn("btn sm", "+ New", () => {
     showCreateForm = !showCreateForm;
     render();
     if (showCreateForm) onboarding.focusCreateName();
   });
 
-  headerLeft.appendChild(emptyHeaderTitle);
-  headerLeft.appendChild(clusterDropdown.el);
-  headerLeft.appendChild(btnNewCluster);
-
-  const headerRight = el(doc, "div", "cc-header-right");
-  const statusPill = el(doc, "span", "p2p-status-badge state-off");
-  const statusDot = el(doc, "span", "p2p-status-dot");
-  statusDot.setAttribute("aria-hidden", "true");
-  const statusText = el(doc, "span", "", "Offline");
-  statusPill.appendChild(statusDot);
-  statusPill.appendChild(statusText);
-
-  const keyStateBtn = el(doc, "button", "cc-key-pill", "Session only");
-  keyStateBtn.type = "button";
-  keyStateBtn.title = "Manage browser vault encryption and cluster backups";
-  keyStateBtn.addEventListener("click", () => {
-    showCreateForm = false;
-    switchTab("keys");
+  const statusDot = d.h("span", "p2p-status-dot", { attrs: { "aria-hidden": "true" } });
+  const statusText = d.h("span", "", "Offline");
+  const statusPill = d.h("span", "p2p-status-badge state-off", statusDot, statusText);
+  const keyStateBtn = d.btn("cc-key-pill", "Session only", () => { showCreateForm = false; switchTab("keys"); }, {
+    title: "Manage browser vault encryption and cluster backups",
   });
-
-  const btnConnectToggle = el(doc, "button", "btn sm primary", "Connect");
-  btnConnectToggle.type = "button";
-  btnConnectToggle.addEventListener("click", () => {
+  const btnConnectToggle = d.btn("btn sm primary", "Connect", () => {
     setNotice("");
     const st = currentState;
-    if (st.connectionState === "connected" || st.connectionState === "connecting") {
-      manager.disconnectCluster();
-      return;
-    }
+    if (st.connectionState === "connected" || st.connectionState === "connecting") return manager.disconnectCluster();
     if (!st.activeClusterId) return;
-    void runExclusive("connect-toggle", async () => {
-      try {
-        const role = st.activeCluster?.role || "web";
-        const serveWeb = role === "web" || role === "control";
-        await manager.connectCluster(st.activeClusterId, { serveWeb });
-      } catch (err) {
-        setNotice(err?.message || "Failed to connect to cluster", true);
-      }
-    });
+    void act(
+      "connect-toggle",
+      () => manager.connectCluster(st.activeClusterId, { serveWeb: isWebRole(st.activeCluster?.role) }),
+      null,
+      "Failed to connect to cluster"
+    );
   });
 
-  const btnClose = el(doc, "button", "icon-btn sm ai-modal-close cc-close-btn", "×");
-  btnClose.type = "button";
-  btnClose.title = "Close (Esc)";
-  btnClose.setAttribute("aria-label", "Close Cluster Console");
-  btnClose.addEventListener("click", () => close());
+  const headerBar = d.h(
+    "div", "cc-header-bar",
+    d.h("h3", "cc-sr-only", { id: "cluster-console-title", text: "Cluster Console" }),
+    d.h("div", "cc-header-left", emptyHeaderTitle, clusterDropdown.el, btnNewCluster),
+    d.h(
+      "div", "cc-header-right", statusPill, keyStateBtn, btnConnectToggle,
+      d.btn("icon-btn sm ai-modal-close cc-close-btn", "×", () => close(), { title: "Close (Esc)", attrs: { "aria-label": "Close Cluster Console" } })
+    )
+  );
 
-  headerRight.appendChild(statusPill);
-  headerRight.appendChild(keyStateBtn);
-  headerRight.appendChild(btnConnectToggle);
-  headerRight.appendChild(btnClose);
-
-  headerBar.appendChild(headerLeft);
-  headerBar.appendChild(headerRight);
-  rootEl.appendChild(headerBar);
-
-  // ==========================================================================
   // 2. Primary 3-Tab Navigation Bar (Nodes | Traffic | Keys)
-  // ==========================================================================
-  const tabBar = el(doc, "div", "cc-tab-bar");
-  tabBar.setAttribute("role", "tablist");
-  tabBar.setAttribute("aria-label", "Cluster Console Sections");
+  const nodesPendingBadge = d.h("span", "cc-tab-badge hidden", "0");
   const tabButtons = new Map();
-  let nodesPendingBadge = null;
+  const tabBar = d.h(
+    "div", "cc-tab-bar", { attrs: { role: "tablist", "aria-label": "Cluster Console Sections" } },
+    ...["nodes", "traffic", "keys"].map((tabKey) => {
+      const b = d.h(
+        "button", "cc-tab-btn",
+        { type: "button", attrs: { role: "tab" }, data: { tab: tabKey }, on: { click: () => switchTab(tabKey) } },
+        d.h("span", "", tabKey[0].toUpperCase() + tabKey.slice(1)),
+        tabKey === "nodes" && nodesPendingBadge
+      );
+      tabButtons.set(tabKey, b);
+      return b;
+    })
+  );
 
-  for (const [tabKey, label] of [
-    ["nodes", "Nodes"],
-    ["traffic", "Traffic"],
-    ["keys", "Keys"],
-  ]) {
-    const btn = el(doc, "button", "cc-tab-btn");
-    btn.type = "button";
-    btn.setAttribute("role", "tab");
-    btn.dataset.tab = tabKey;
-    btn.appendChild(el(doc, "span", "", label));
-    if (tabKey === "nodes") {
-      nodesPendingBadge = el(doc, "span", "cc-tab-badge hidden", "0");
-      btn.appendChild(nodesPendingBadge);
-    }
-    btn.addEventListener("click", () => switchTab(tabKey));
-    tabBar.appendChild(btn);
-    tabButtons.set(tabKey, btn);
-  }
-  rootEl.appendChild(tabBar);
-
-  // --- Inline Feedback / Error Banner ---
-  const noticeBox = el(doc, "div", "cc-notice hidden");
-  noticeBox.setAttribute("role", "status");
-  noticeBox.setAttribute("aria-live", "polite");
-  rootEl.appendChild(noticeBox);
-
-  function setNotice(msg, isError = false) {
-    if (feedbackTimer) {
-      clearTimeout(feedbackTimer);
-      feedbackTimer = null;
-    }
-    if (!msg) {
-      noticeBox.textContent = "";
-      noticeBox.classList.add("hidden");
-      noticeBox.classList.remove("is-error", "is-ok");
-      return;
-    }
-    noticeBox.textContent = msg;
-    noticeBox.classList.remove("hidden", "is-error", "is-ok");
-    noticeBox.classList.add(isError ? "is-error" : "is-ok");
-    if (!isError) {
-      feedbackTimer = setTimeout(() => {
-        feedbackTimer = null;
-        noticeBox.classList.add("hidden");
-      }, 4000);
-    }
-  }
-
-  // --- Scrollable Body ---
-  const scrollBody = el(doc, "div", "cc-body");
-  rootEl.appendChild(scrollBody);
-
-  // ==========================================================================
-  // Mount Onboarding Forms & Tab Modules in Exact DOM Order
-  // ==========================================================================
+  // 3. Mount Onboarding Forms & Tab Modules in Exact DOM Order
   let trafficTab = null;
   let keysTab = null;
+  const sharedOpts = { doc, manager, getState: () => currentState, inFlightActions, runExclusive, setNotice, requestRender: () => render() };
 
   const onboarding = createOnboardingForms({
-    doc,
-    manager,
-    inFlightActions,
-    runExclusive,
-    setNotice,
-    onCancelCreate: () => {
-      showCreateForm = false;
-      render();
-    },
-    onCreatedCluster: () => {
-      showCreateForm = false;
-      activeTab = "nodes";
-    },
-    onOpenKeysUnlock: () => {
-      switchTab("keys");
-      keysTab?.focusVaultPassInput();
-    },
-    onOpenKeysBackup: () => {
-      switchTab("keys");
-      keysTab?.focusBackupBlobTextarea();
-    },
+    ...sharedOpts,
+    onCancelCreate: () => { showCreateForm = false; render(); },
+    onCreatedCluster: () => { showCreateForm = false; activeTab = "nodes"; },
+    onOpenKeysUnlock: () => { switchTab("keys"); keysTab?.focusVaultPassInput(); },
+    onOpenKeysBackup: () => { switchTab("keys"); keysTab?.focusBackupBlobTextarea(); },
   });
-  scrollBody.appendChild(onboarding.createSection);
-
   const nodesTab = createNodesTab({
-    doc,
-    manager,
-    getState: () => currentState,
+    ...sharedOpts,
     getDbInfo: () => (typeof getDbInfo === "function" ? getDbInfo() : dbInfo),
-    inFlightActions,
-    runExclusive,
-    setNotice,
-    requestRender: () => render(),
-    isSessionTainted,
-    onSwitchToPostgres,
+    isSessionTainted, onSwitchToPostgres,
     onSelectRouterTab: (tab) => trafficTab?.setSelectedRouterTab(tab),
   });
-
-  scrollBody.appendChild(nodesTab.dbHintBar);
-  scrollBody.appendChild(onboarding.emptySection);
-  scrollBody.appendChild(nodesTab.pane);
-  scrollBody.appendChild(nodesTab.offlineDetails);
-
   trafficTab = createTrafficTab({
-    doc,
-    manager,
-    getState: () => currentState,
-    inFlightActions,
-    runExclusive,
-    setNotice,
-    requestRender: () => render(),
-    onSwitchTab: switchTab,
-    onOpenAddNodeForPool: (poolIntent) => {
-      nodesTab.prepareAddNodeForPool(poolIntent);
-      switchTab("nodes");
-      nodesTab.focusAddNodeLabel();
-    },
+    ...sharedOpts, onSwitchTab: switchTab,
+    onOpenAddNodeForPool: (poolIntent) => { nodesTab.prepareAddNodeForPool(poolIntent); switchTab("nodes"); nodesTab.focusAddNodeLabel(); },
   });
-  scrollBody.appendChild(trafficTab.pane);
-
   keysTab = createKeysTab({
-    doc,
-    manager,
-    getState: () => currentState,
-    inFlightActions,
-    runExclusive,
-    setNotice,
-    requestRender: () => render(),
-    isSessionTainted,
-    onVaultPersisted,
-    onOnboardingBack: () => {
-      showOnboardingKeys = false;
-      activeTab = "nodes";
-      render();
-    },
-    onBackupImported: () => {
-      showOnboardingKeys = false;
-      activeTab = "nodes";
-    },
+    ...sharedOpts, isSessionTainted, onVaultPersisted,
+    onOnboardingBack: () => { showOnboardingKeys = false; activeTab = "nodes"; render(); },
+    onBackupImported: () => { showOnboardingKeys = false; activeTab = "nodes"; },
   });
-  scrollBody.appendChild(keysTab.pane);
 
-  // ==========================================================================
+  const scrollBody = d.h(
+    "div", "cc-body",
+    onboarding.createSection, nodesTab.dbHintBar, onboarding.emptySection,
+    nodesTab.pane, nodesTab.offlineDetails, trafficTab.pane, keysTab.pane
+  );
+  d.append(rootEl, headerBar, tabBar, noticeBox, scrollBody);
+
   // Topbar Sync & Full Render Loop
-  // ==========================================================================
   function syncTopbarButton() {
     const st = currentState;
     const pendingCount = (st.pendingEnrollments || []).length;
     const liveCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
     const knownCount = Object.keys(st.activeCluster?.knownNodes || {}).length;
     const isMultiNodeLive = st.connectionState === "connected" && liveCount >= 2;
-    const isMultiNodeCluster =
-      liveCount >= 2 ||
-      knownCount >= 2 ||
-      Boolean(st.activeCluster && !st.activeCluster.isController);
+    const isMultiNodeCluster = liveCount >= 2 || knownCount >= 2 || Boolean(st.activeCluster && !st.activeCluster.isController);
 
     if (topbarDotEl) {
-      topbarDotEl.className = "cc-topbar-dot";
-      if (pendingCount > 0) {
-        topbarDotEl.classList.add("is-pending");
-      } else if (isMultiNodeLive) {
-        topbarDotEl.classList.add("is-live");
-      } else if (st.connectionState === "connecting" && isMultiNodeCluster) {
-        topbarDotEl.classList.add("is-connecting");
-      } else if (st.connectionState === "error" && isMultiNodeCluster) {
-        topbarDotEl.classList.add("is-error");
-      } else {
-        topbarDotEl.classList.add("hidden");
-      }
+      const mod = pendingCount > 0 ? "is-pending"
+        : isMultiNodeLive ? "is-live"
+          : st.connectionState === "connecting" && isMultiNodeCluster ? "is-connecting"
+            : st.connectionState === "error" && isMultiNodeCluster ? "is-error" : "hidden";
+      topbarDotEl.className = `cc-topbar-dot ${mod}`;
     }
     if (topbarLabelEl) {
-      if (pendingCount > 0) {
-        topbarLabelEl.textContent = `Cluster (${pendingCount})`;
-      } else if (isMultiNodeLive) {
-        topbarLabelEl.textContent = `Cluster (${liveCount})`;
-      } else {
-        topbarLabelEl.textContent = "Cluster";
-      }
+      topbarLabelEl.textContent = pendingCount > 0 ? `Cluster (${pendingCount})` : isMultiNodeLive ? `Cluster (${liveCount})` : "Cluster";
     }
     if (topbarBtnEl) {
       topbarBtnEl.classList.toggle("is-cluster-live", isMultiNodeLive);
@@ -397,95 +214,45 @@ export function createClusterConsole({
     const hasCluster = Boolean(active);
     const isController = Boolean(active?.isController);
     const pendingCount = (st.pendingEnrollments || []).length;
-    const vs = st.vaultStatus || {
-      mode: "ram",
-      locked: false,
-      needsUnlock: false,
-      hasEncryptedVault: false,
-    };
+    const vs = st.vaultStatus || { mode: "ram", locked: false, needsUnlock: false, hasEncryptedVault: false };
     const isVaultSaved = vs.mode === "encrypted_idb" && !vs.locked;
-    const isVaultLocked = Boolean(
-      vs.needsUnlock || vs.locked || (vs.hasEncryptedVault && !isVaultSaved)
-    );
+    const isVaultLocked = Boolean(vs.needsUnlock || vs.locked || (vs.hasEncryptedVault && !isVaultSaved));
     const tainted = Boolean(typeof isSessionTainted === "function" && isSessionTainted());
     const permanentClusters = clusters.filter((c) => c && !c.isEphemeral);
 
-    if (hasCluster) {
-      showOnboardingKeys = false;
-    } else {
-      showCreateForm = false;
-      if (!showOnboardingKeys && activeTab !== "nodes") {
-        activeTab = "nodes";
-      }
-    }
+    if (hasCluster) showOnboardingKeys = false;
+    else { showCreateForm = false; if (!showOnboardingKeys && activeTab !== "nodes") activeTab = "nodes"; }
 
     syncTopbarButton();
-
-    if (isVaultLocked) {
-      keyStateBtn.textContent = "Locked";
-      keyStateBtn.className = "cc-key-pill is-locked";
-    } else if (isVaultSaved) {
-      keyStateBtn.textContent = "Saved";
-      keyStateBtn.className = "cc-key-pill is-saved";
-    } else {
-      keyStateBtn.textContent = "Session only";
-      keyStateBtn.className = "cc-key-pill";
-    }
+    keyStateBtn.textContent = isVaultLocked ? "Locked" : isVaultSaved ? "Saved" : "Session only";
+    keyStateBtn.className = isVaultLocked ? "cc-key-pill is-locked" : isVaultSaved ? "cc-key-pill is-saved" : "cc-key-pill";
     keysTab.renderVaultControls(st, { tainted });
 
-    // Hide redundant cluster controls and 3-tab bar when no cluster exists yet
     headerBar.classList.toggle("is-empty", !hasCluster);
-    emptyHeaderTitle.classList.toggle("hidden", hasCluster);
-    clusterDropdown.el.classList.toggle("hidden", !hasCluster);
-    btnNewCluster.classList.toggle("hidden", !hasCluster);
-    statusPill.classList.toggle("hidden", !hasCluster);
-    btnConnectToggle.classList.toggle("hidden", !hasCluster);
-    keyStateBtn.classList.toggle("hidden", !hasCluster && !isVaultLocked);
-    tabBar.classList.toggle("hidden", !hasCluster);
+    show(emptyHeaderTitle, !hasCluster);
+    for (const node of [clusterDropdown.el, btnNewCluster, statusPill, btnConnectToggle, tabBar]) show(node, hasCluster);
+    show(keyStateBtn, hasCluster || isVaultLocked);
 
-    // Fingerprint-diff cluster selector options so open dropdowns stay open
-    const clusterFp = JSON.stringify({
-      activeId: st.activeClusterId || "",
-      list: clusters.map((c) => [c.clusterId, c.name, c.isController, c.role]),
-    });
+    const clusterFp = JSON.stringify({ activeId: st.activeClusterId || "", list: clusters.map((c) => [c.clusterId, c.name, c.isController, c.role]) });
     if (clusterFp !== lastClusterSelectFp) {
       lastClusterSelectFp = clusterFp;
-      if (clusters.length === 0) {
-        clusterDropdown.setOptions([], "");
-        clusterDropdown.setDisabled(true);
-      } else {
-        clusterDropdown.setDisabled(false);
-        const opts = clusters.map((c) => ({
-          value: c.clusterId,
-          label: c.name,
-          shortLabel: c.name,
-          sub: c.role === "db" ? "Database" : c.role === "worker" ? "Worker" : "Web node",
-        }));
-        clusterDropdown.setOptions(opts, st.activeClusterId || clusters[0].clusterId);
-      }
+      clusterDropdown.setDisabled(clusters.length === 0);
+      clusterDropdown.setOptions(
+        clusters.map((c) => ({ value: c.clusterId, label: c.name, shortLabel: c.name, sub: roleDisplayLabel(c.role) })),
+        clusters.length > 0 ? st.activeClusterId || clusters[0].clusterId : ""
+      );
     }
 
-    // Status pill & connect button
     const connState = st.connectionState || "offline";
     const liveCount = Array.isArray(st.nodes) && st.nodes.length > 0 ? st.nodes.length : 1;
-    const badgeClass =
-      connState === "connected"
-        ? "state-live"
-        : connState === "connecting"
-          ? "state-starting"
-          : connState === "error"
-            ? "state-error"
-            : "state-off";
+    const badgeClass = { connected: "state-live", connecting: "state-starting", error: "state-error" }[connState] || "state-off";
     statusPill.className = `p2p-status-badge ${badgeClass}`;
     statusDot.className = `p2p-status-dot ${badgeClass}`;
-    statusText.textContent =
-      connState === "connected"
-        ? `Online (${liveCount} ${liveCount === 1 ? "node" : "nodes"})`
-        : connState === "connecting"
-          ? "Connecting"
-          : connState === "error"
-            ? "Error"
-            : "Offline (0 nodes)";
+    statusText.textContent = {
+      connected: `Online (${plural(liveCount, "node")})`,
+      connecting: "Connecting",
+      error: "Error",
+    }[connState] || "Offline (0 nodes)";
 
     btnConnectToggle.disabled = !active || inFlightActions.has("connect-toggle");
     btnConnectToggle.textContent =
@@ -493,133 +260,59 @@ export function createClusterConsole({
         ? "Disconnect"
         : connState === "connecting"
           ? "Cancel"
-          : !active?.isEphemeral && isVaultSaved
-            ? "Resume"
-            : "Connect";
+          : !active?.isEphemeral && isVaultSaved ? "Resume" : "Connect";
     btnConnectToggle.classList.toggle("primary", connState === "offline" || connState === "error");
 
-    for (const [key, btn] of tabButtons.entries()) {
-      const isAct = key === activeTab;
-      btn.classList.toggle("is-active", isAct);
-      btn.setAttribute("aria-selected", isAct ? "true" : "false");
-    }
-    if (nodesPendingBadge) {
-      nodesPendingBadge.textContent = String(pendingCount);
-      nodesPendingBadge.classList.toggle("hidden", pendingCount === 0);
-    }
+    for (const [key, b] of tabButtons.entries()) setActiveAttr(b, key === activeTab, "is-active", "aria-selected");
+    nodesPendingBadge.textContent = String(pendingCount);
+    show(nodesPendingBadge, pendingCount > 0);
 
     const showEmpty = !hasCluster && !showOnboardingKeys;
     const showKeys = hasCluster ? activeTab === "keys" : showOnboardingKeys;
     onboarding.render({ showCreateForm, showEmpty, isVaultLocked, tainted });
+    keysTab.renderSections({ state: st, hasCluster, isController, isVaultLocked, showOnboardingKeys, permanentClusters, tainted });
+    nodesTab.renderDbHint({ state: st, liveDb: typeof getDbInfo === "function" ? getDbInfo() : dbInfo, hasCluster, isController, activeTab, showEmpty });
 
-    keysTab.renderSections({
-      state: st,
-      hasCluster,
-      isController,
-      isVaultLocked,
-      showOnboardingKeys,
-      permanentClusters,
-      tainted,
-    });
-
-    const liveDb = typeof getDbInfo === "function" ? getDbInfo() : dbInfo;
-    nodesTab.renderDbHint({
-      state: st,
-      liveDb,
-      hasCluster,
-      isController,
-      activeTab,
-      showEmpty,
-    });
-
-    nodesTab.pane.classList.toggle("hidden", !hasCluster || activeTab !== "nodes");
-    trafficTab.pane.classList.toggle("hidden", !hasCluster || activeTab !== "traffic");
-    keysTab.pane.classList.toggle("hidden", !showKeys);
-    nodesTab.renderOfflineVisibility({
-      showOffline: !(showKeys || (hasCluster && activeTab !== "nodes")),
-      isController: Boolean(active && isController),
-    });
-
+    show(nodesTab.pane, hasCluster && activeTab === "nodes");
+    show(trafficTab.pane, hasCluster && activeTab === "traffic");
+    show(keysTab.pane, showKeys);
+    nodesTab.renderOfflineVisibility({ showOffline: !(showKeys || (hasCluster && activeTab !== "nodes")), isController: Boolean(active && isController) });
     nodesTab.renderPendingApprovals(st);
 
-    if (!active) {
-      nodesTab.stopInviteTimer();
-      syncStallTickTimer();
-      return;
-    }
-
-    const canManageTraffic = Boolean(isController || st.canControlCluster);
+    if (!active) { nodesTab.stopInviteTimer(); return syncStallTickTimer(); }
     nodesTab.renderActive(st, { isController, isVaultSaved, tainted });
-    trafficTab.render(st, { isController, canManageTraffic });
+    trafficTab.render(st, { isController, canManageTraffic: Boolean(isController || st.canControlCluster) });
     syncStallTickTimer();
   }
 
-  function isOpen() {
-    return !modalEl.classList.contains("hidden");
-  }
-
-  function updateState(nextState) {
-    currentState = nextState || manager.getState();
-    syncTopbarButton();
-    if (!isOpen()) {
-      return;
-    }
-    if (currentState.lastError && currentState.connectionState === "error") {
-      setNotice(currentState.lastError, true);
-    }
-    render();
-  }
-
-  function updateDbInfo(nextDbInfo) {
-    dbInfo = nextDbInfo || null;
-    if (isOpen()) {
-      render();
-    }
-  }
-
-  function open() {
-    if (typeof getDbInfo === "function") {
-      dbInfo = getDbInfo();
-    }
-    modalEl.classList.remove("hidden");
-    render();
-  }
-
-  function close() {
-    clearSyncStatusTickTimer();
-    closeAllDropdowns();
-    modalEl.classList.add("hidden");
-    onClose?.();
-  }
-
-  modalEl.addEventListener("click", (ev) => {
-    if (ev.target === modalEl) close();
-  });
-
-  function destroy() {
-    clearSyncStatusTickTimer();
-    closeAllDropdowns();
-    clusterDropdown.destroy();
-    nodesTab.destroy();
-    trafficTab.destroy();
-    keysTab.destroy();
-    if (feedbackTimer) {
-      clearTimeout(feedbackTimer);
-      feedbackTimer = null;
-    }
-  }
-
+  const isOpen = () => !modalEl.classList.contains("hidden");
+  function close() { clearSyncTimer(); closeAllDropdowns(); show(modalEl, false); onClose?.(); }
+  modalEl.addEventListener("click", (ev) => { if (ev.target === modalEl) close(); });
   syncTopbarButton();
 
   return {
-    open,
+    open() { if (typeof getDbInfo === "function") dbInfo = getDbInfo(); show(modalEl, true); render(); },
     close,
     isOpen,
-    updateState,
-    updateDbInfo,
+    updateState(nextState) {
+      currentState = nextState || manager.getState();
+      syncTopbarButton();
+      if (!isOpen()) return;
+      if (currentState.lastError && currentState.connectionState === "error") setNotice(currentState.lastError, true);
+      render();
+    },
+    updateDbInfo(nextDbInfo) { dbInfo = nextDbInfo || null; if (isOpen()) render(); },
     switchTab,
     getActiveTab: () => activeTab,
     getRenderCount: () => renderCount,
-    destroy,
+    destroy() {
+      clearSyncTimer();
+      closeAllDropdowns();
+      clusterDropdown.destroy();
+      nodesTab.destroy();
+      trafficTab.destroy();
+      keysTab.destroy();
+      if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
+    },
   };
 }

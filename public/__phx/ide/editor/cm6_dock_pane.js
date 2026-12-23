@@ -7,6 +7,11 @@ import {
   basenameOf,
 } from "./editor_helpers.js";
 import { makeLanguageExtensions, updateCursorStatus, createCmState } from "./cm6_theme_and_state.js";
+import {
+  createHistoryCompartment,
+  bindEditorToYjsBuffer,
+  loadYjsAndCm6,
+} from "./cm6_yjs_binding.js";
 
 export function populateExtraStatusSlot(paneRef, { customStatusSlots, renderStatusSlot, savePath, getDocText }) {
   if (!paneRef?.extraSlotEl) return;
@@ -45,6 +50,7 @@ export function buildDockFilePane(
     primitives,
     fontCtrlApi,
     docs,
+    localEditedPaths = null,
     dockPanes,
     getLspFactory,
     getDocText,
@@ -100,6 +106,10 @@ export function buildDockFilePane(
 
   const langComp = cm?.Compartment ? new cm.Compartment() : null;
   const lspComp = cm?.Compartment ? new cm.Compartment() : null;
+  const historyComp =
+    cm?.Compartment && cm?.history && cm?.keymap && cm?.historyKeymap
+      ? createHistoryCompartment(cm)
+      : null;
   const paneRef = {
     panelId,
     path,
@@ -115,6 +125,10 @@ export function buildDockFilePane(
     view: null,
     langCompartment: langComp,
     lspCompartment: lspComp,
+    historyCompartment: historyComp,
+    yjsBinding: null,
+    crdtBindSeq: 0,
+    crdtBindPromise: null,
   };
 
   if (cm?.EditorView && primitives && langComp && lspComp) {
@@ -126,8 +140,10 @@ export function buildDockFilePane(
       content: getDocText(path, doc),
       langComp,
       lspComp,
+      historyComp,
       getLspFactory,
       docs,
+      localEditedPaths,
       onSave: (p) => savePath(p).catch((e) => onSaveMetric(`Save failed (${e.message})`, "err")),
       onDirtyChange: (p) => updateDirtyVisuals(p),
       forEachPane,
@@ -248,6 +264,7 @@ export function applyRenamedPathToHost({
   newPath,
   isDir,
   docs,
+  localEditedPaths = null,
   customStatusSlots,
   dockPanes,
   dock,
@@ -257,6 +274,7 @@ export function applyRenamedPathToHost({
   getDocText,
   populateSlot,
   callbacks,
+  onPaneRenamed = null,
   activeFilePath,
 }) {
   const matchPath = (p) =>
@@ -267,6 +285,13 @@ export function applyRenamedPathToHost({
     if (!matchPath(p)) continue;
     docs.delete(p);
     docs.set(mapPath(p), doc);
+  }
+  if (localEditedPaths) {
+    for (const p of Array.from(localEditedPaths)) {
+      if (!matchPath(p)) continue;
+      localEditedPaths.delete(p);
+      localEditedPaths.add(mapPath(p));
+    }
   }
 
   for (const [p, val] of Array.from(customStatusSlots.entries())) {
@@ -315,6 +340,9 @@ export function applyRenamedPathToHost({
     if (movedDoc && !movedDoc.loading) {
       callbacks.onDocOpened(nextP, getDocText(nextP, movedDoc));
     }
+    if (typeof onPaneRenamed === "function") {
+      onPaneRenamed(prevP, nextP, paneRef);
+    }
   }
 
   if (activeFilePath && matchPath(activeFilePath)) {
@@ -339,6 +367,7 @@ export function applyDeletedPathToHost({
   isDir,
   loadPromises,
   docs,
+  localEditedPaths = null,
   customStatusSlots,
   codeSyncConflicts,
   dockPanes,
@@ -353,6 +382,11 @@ export function applyDeletedPathToHost({
   }
   for (const p of Array.from(docs.keys())) {
     if (matchPath(p)) docs.delete(p);
+  }
+  if (localEditedPaths) {
+    for (const p of Array.from(localEditedPaths)) {
+      if (matchPath(p)) localEditedPaths.delete(p);
+    }
   }
   for (const p of Array.from(customStatusSlots.keys())) {
     if (matchPath(p)) customStatusSlots.delete(p);
@@ -370,4 +404,211 @@ export function applyDeletedPathToHost({
     return { activeChanged: true, nextActiveFilePath: nextPane ? nextPane.path : null };
   }
   return { activeChanged: false, nextActiveFilePath: activeFilePath };
+}
+
+export function createPaneCrdtLifecycle({
+  cm,
+  tm,
+  primitives,
+  docs,
+  localEditedPaths,
+  dockPanes,
+  getLspFactory,
+  getDocText,
+  savePath,
+  updateDirtyVisuals,
+  forEachPane,
+  onSaveMetric,
+  getCacheGen,
+  isDestroyed,
+}) {
+  let crdtBridge = null;
+
+  function unbindPane(paneRef) {
+    if (!paneRef) return;
+    paneRef.crdtBindSeq = (paneRef.crdtBindSeq || 0) + 1;
+    paneRef.crdtBindPromise = null;
+    if (paneRef.yjsBinding) {
+      try { paneRef.yjsBinding.unbind(); } catch {}
+      paneRef.yjsBinding = null;
+    }
+  }
+
+  function rebuildPaneState(paneRef, content) {
+    if (!paneRef?.view || !cm?.EditorState || !primitives || !paneRef.langCompartment || !paneRef.lspCompartment) {
+      return false;
+    }
+    unbindPane(paneRef);
+    const nextState = createCmState({
+      cm,
+      tm,
+      primitives,
+      paneRef,
+      content,
+      langComp: paneRef.langCompartment,
+      lspComp: paneRef.lspCompartment,
+      historyComp: paneRef.historyCompartment,
+      getLspFactory,
+      docs,
+      localEditedPaths,
+      onSave: (p) => savePath(p).catch((e) => onSaveMetric(`Save failed (${e.message})`, "err")),
+      onDirtyChange: (p) => updateDirtyVisuals(p),
+      forEachPane,
+    });
+    paneRef.view.setState(nextState);
+    updateCursorStatus(paneRef, nextState);
+    return true;
+  }
+
+  async function bindPane(paneRef, { existingDocKey = null, bufferHandle = null } = {}) {
+    if (!paneRef?.view || !paneRef.historyCompartment || isDestroyed()) return null;
+    if (!bufferHandle && typeof crdtBridge?.openBuffer !== "function") return null;
+
+    const myGen = getCacheGen();
+    const mySeq = (paneRef.crdtBindSeq || 0) + 1;
+    paneRef.crdtBindSeq = mySeq;
+
+    const isStale = () =>
+      isDestroyed() ||
+      myGen !== getCacheGen() ||
+      paneRef.crdtBindSeq !== mySeq ||
+      !paneRef.view ||
+      dockPanes.get(paneRef.panelId) !== paneRef;
+
+    let handle = bufferHandle;
+    if (!handle) {
+      const initialText = getDocText(paneRef.path);
+      try {
+        handle = await crdtBridge.openBuffer({
+          path: paneRef.path,
+          rawBytes: initialText,
+          text: initialText,
+          existingDocKey,
+        });
+      } catch {
+        return null;
+      }
+      if (isStale()) return null;
+    }
+    const yText = handle?.ytext || handle?.yText || null;
+    const docKey = typeof handle?.docKey === "string" && handle.docKey ? handle.docKey : null;
+    if (!yText || !yText.doc || !docKey) return null;
+
+    if (paneRef.yjsBinding?.docKey === docKey && paneRef.yjsBinding.isBound?.()) {
+      paneRef.yjsBinding.buffer = handle;
+      return paneRef.yjsBinding;
+    }
+
+    let resolvedY = crdtBridge?.Y || handle?.Y || null;
+    let resolvedCm = cm?.yCollab ? cm : crdtBridge?.cm || null;
+    if (!resolvedY?.UndoManager || !resolvedCm?.yCollab) {
+      try {
+        const mods = await loadYjsAndCm6();
+        if (!resolvedY?.UndoManager) resolvedY = mods.Y;
+        if (!resolvedCm?.yCollab) resolvedCm = mods.cm;
+      } catch {
+        return null;
+      }
+      if (isStale()) return null;
+    }
+    if (!resolvedY?.UndoManager || !resolvedCm?.yCollab) return null;
+
+    if (paneRef.yjsBinding) {
+      try { paneRef.yjsBinding.unbind(); } catch {}
+      paneRef.yjsBinding = null;
+    }
+
+    const binding = bindEditorToYjsBuffer({
+      Y: resolvedY,
+      cm: resolvedCm,
+      view: paneRef.view,
+      historyCompartment: paneRef.historyCompartment,
+      yText,
+      syncAnnotation: primitives?.syncAnnotation || null,
+      onLocalDirtyChange: () => {
+        const curPath = paneRef.path;
+        const d = docs.get(curPath);
+        if (!d) return;
+        d.contentStale = true;
+        const prevDirty = Boolean(d.dirty);
+        const curText = paneRef.view ? paneRef.view.state.doc.toString() : yText.toString();
+        const nextDirty = curText !== d.savedContent;
+        d.dirty = nextDirty;
+        if (nextDirty) localEditedPaths.add(curPath);
+        else localEditedPaths.delete(curPath);
+        if (nextDirty !== prevDirty) updateDirtyVisuals(curPath);
+      },
+    });
+    paneRef.yjsBinding = {
+      docKey,
+      buffer: handle,
+      undoManager: binding.undoManager,
+      unbind: binding.unbind,
+      isBound: binding.isBound,
+    };
+    return paneRef.yjsBinding;
+  }
+
+  function setBridge(bridge) {
+    for (const ref of dockPanes.values()) {
+      unbindPane(ref);
+    }
+    crdtBridge = bridge || null;
+    if (crdtBridge && typeof crdtBridge.openBuffer === "function") {
+      for (const ref of dockPanes.values()) {
+        ref.crdtBindPromise = bindPane(ref);
+      }
+    }
+  }
+
+  function rebindPath(path, bufferHandle) {
+    const paneRef = dockPanes.get(filePanelId(path));
+    if (!paneRef || !paneRef.view || !bufferHandle) return false;
+    const yText = bufferHandle.ytext || bufferHandle.yText || null;
+    const nextText =
+      typeof bufferHandle.getText === "function"
+        ? bufferHandle.getText()
+        : yText
+          ? yText.toString()
+          : getDocText(path);
+    const d = docs.get(path);
+    if (d && !d.loading) {
+      d.content = nextText;
+      d.savedContent = nextText;
+      d.dirty = false;
+      d.contentStale = false;
+    }
+    localEditedPaths.delete(path);
+    rebuildPaneState(paneRef, nextText);
+    updateDirtyVisuals(path);
+    paneRef.crdtBindPromise = bindPane(paneRef, { bufferHandle });
+    return true;
+  }
+
+  return {
+    hasBridge: () => Boolean(crdtBridge && typeof crdtBridge.openBuffer === "function"),
+    setBridge,
+    bindPane,
+    unbindPane,
+    rebuildPaneState,
+    rebindPath,
+    closePath: (path) => {
+      try { crdtBridge?.closeBuffer?.(path); } catch {}
+    },
+    renamePath: (oldPath, newPath) => {
+      try { crdtBridge?.renameBuffer?.(oldPath, newPath); } catch {}
+    },
+    checkpointSave: async (path, text, paneRef) => {
+      if (typeof crdtBridge?.checkpointSave !== "function") return null;
+      try {
+        return await crdtBridge.checkpointSave({
+          path,
+          text,
+          docKey: paneRef?.yjsBinding?.docKey || null,
+        });
+      } catch {
+        return null;
+      }
+    },
+  };
 }

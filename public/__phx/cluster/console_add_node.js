@@ -3,601 +3,323 @@
 
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
 import {
-  el,
-  clearChildren,
-  formatCountdown,
-  capitalizeWord,
-  copyText,
-  renderClusterQrSvg,
-  rolePlaceholderLabel,
-  getDisplayNodes,
-  makeSelectWidget,
-  INVITE_ROLE_OPTIONS,
-  SIGN_CSR_ROLE_OPTIONS,
+  clearChildren, formatCountdown, capitalizeWord, rolePlaceholderLabel,
+  makeSelectWidget, INVITE_ROLE_OPTIONS, SIGN_CSR_ROLE_OPTIONS,
 } from "./ui_helpers.js";
+import {
+  createDom, webNodesOf, getSlotPair, makeAct, show, renderQrInto,
+} from "./console_onboarding.js";
 
 export function createAddNodeControls({
-  doc,
-  manager,
-  getState,
-  getDbInfo = null,
-  inFlightActions,
-  runExclusive,
-  setNotice,
-  requestRender,
-  topStripEl = null,
+  doc, manager, getState, getDbInfo = null, inFlightActions,
+  runExclusive, setNotice, requestRender, topStripEl = null,
 }) {
+  const d = createDom(doc);
+  const act = makeAct(runExclusive, setNotice);
   let selectedInvitePool = null; // null (auto) | "live" | "standby"
   let inviteCountdownTimer = null;
   let lastRenderedInviteId = null;
   let lastPendingApprovalsFp = "";
 
-  // --------------------------------------------------------------------------
   // 1. Pending Approval Banner (Mandatory SAS Secondary Confirmation)
-  // --------------------------------------------------------------------------
-  const approvalSection = el(doc, "section", "cc-approval-banner hidden");
-  approvalSection.setAttribute("aria-live", "polite");
+  const approvalSection = d.h("section", "cc-approval-banner hidden", { attrs: { "aria-live": "polite" } });
 
   function renderPendingApprovals(state) {
     const pending = state.pendingEnrollments || [];
-    const fp = JSON.stringify(
-      pending.map((r) => [
-        r.enrollId,
-        r.sasCode,
-        r.nodeId,
-        r.requestedRole,
-        r.requestedVariant,
-        r.requestedLabel,
-        inFlightActions.has(`approve:${r.enrollId}`),
-        inFlightActions.has(`reject:${r.enrollId}`),
-      ])
-    );
+    const fp = JSON.stringify(pending.map((r) => [
+      r.enrollId, r.sasCode, r.nodeId, r.requestedRole, r.requestedVariant, r.requestedLabel,
+      inFlightActions.has(`approve:${r.enrollId}`), inFlightActions.has(`reject:${r.enrollId}`),
+    ]));
     if (fp === lastPendingApprovalsFp) return;
     lastPendingApprovalsFp = fp;
 
     clearChildren(approvalSection);
-    if (pending.length === 0) {
-      approvalSection.classList.add("hidden");
-      return;
-    }
-    approvalSection.classList.remove("hidden");
-
+    show(approvalSection, pending.length > 0);
     for (const req of pending) {
-      const card = el(doc, "div", "cc-approval-card");
-      const top = el(doc, "div", "cc-approval-top");
-      const titleGroup = el(doc, "div", "cc-approval-title-group");
-      titleGroup.appendChild(el(doc, "span", "cc-approval-badge", "Approval Required"));
-      titleGroup.appendChild(
-        el(doc, "span", "cc-approval-title", `Node ${req.requestedLabel} wants to join`)
-      );
-      top.appendChild(titleGroup);
-
-      const sasBox = el(doc, "div", "cc-sas-box");
-      sasBox.appendChild(el(doc, "span", "cc-sas-caption", "SAS Code"));
-      sasBox.appendChild(el(doc, "span", "cc-sas-code", req.sasCode));
-      top.appendChild(sasBox);
-      card.appendChild(top);
-
-      const meta = el(doc, "div", "cc-approval-meta");
-      meta.appendChild(el(doc, "span", "cc-mono-pill", `Node ${req.nodeId}`));
-      meta.appendChild(el(doc, "span", "cc-role-badge", req.requestedRole));
-      if (req.requestedVariant && req.requestedVariant !== "primary") {
-        meta.appendChild(
-          el(doc, "span", `cc-var-badge is-${req.requestedVariant}`, req.requestedVariant)
-        );
-      }
-      card.appendChild(meta);
-
-      card.appendChild(
-        el(
-          doc,
-          "p",
-          "cc-note",
-          "Confirm this 6-character SAS code matches the joining tab before approving."
+      const busy = inFlightActions.has(`approve:${req.enrollId}`) || inFlightActions.has(`reject:${req.enrollId}`);
+      approvalSection.appendChild(
+        d.h(
+          "div",
+          "cc-approval-card",
+          d.h(
+            "div",
+            "cc-approval-top",
+            d.h(
+              "div",
+              "cc-approval-title-group",
+              d.h("span", "cc-approval-badge", "Approval Required"),
+              d.h("span", "cc-approval-title", `Node ${req.requestedLabel} wants to join`)
+            ),
+            d.h("div", "cc-sas-box", d.h("span", "cc-sas-caption", "SAS Code"), d.h("span", "cc-sas-code", req.sasCode))
+          ),
+          d.h(
+            "div",
+            "cc-approval-meta",
+            d.h("span", "cc-mono-pill", `Node ${req.nodeId}`),
+            d.h("span", "cc-role-badge", req.requestedRole),
+            req.requestedVariant && req.requestedVariant !== "primary" &&
+              d.h("span", `cc-var-badge is-${req.requestedVariant}`, req.requestedVariant)
+          ),
+          d.h("p", "cc-note", "Confirm this 6-character SAS code matches the joining tab before approving."),
+          d.h(
+            "div",
+            "cc-inline-actions",
+            d.btn(
+              "btn sm primary",
+              "Approve Node",
+              () => act(`approve:${req.enrollId}`, () => manager.approvePendingEnrollment(req.enrollId), `Approved ${req.requestedLabel}`, "Approval failed"),
+              { disabled: busy }
+            ),
+            d.btn(
+              "btn sm ai-delete-btn",
+              "Reject",
+              () => act(`reject:${req.enrollId}`, () => manager.rejectPendingEnrollment(req.enrollId), `Rejected join request from node ${req.nodeId}`, "Reject failed"),
+              { disabled: busy }
+            )
+          )
         )
       );
-
-      const busy =
-        inFlightActions.has(`approve:${req.enrollId}`) ||
-        inFlightActions.has(`reject:${req.enrollId}`);
-      const btns = el(doc, "div", "cc-inline-actions");
-      const btnApprove = el(doc, "button", "btn sm primary", "Approve Node");
-      btnApprove.type = "button";
-      btnApprove.disabled = busy;
-      btnApprove.addEventListener("click", () => {
-        setNotice("");
-        void runExclusive(`approve:${req.enrollId}`, async () => {
-          try {
-            await manager.approvePendingEnrollment(req.enrollId);
-            setNotice(`Approved ${req.requestedLabel}`);
-          } catch (err) {
-            setNotice(err?.message || "Approval failed", true);
-          }
-        });
-      });
-      const btnReject = el(doc, "button", "btn sm ai-delete-btn", "Reject");
-      btnReject.type = "button";
-      btnReject.disabled = busy;
-      btnReject.addEventListener("click", () => {
-        setNotice("");
-        void runExclusive(`reject:${req.enrollId}`, async () => {
-          try {
-            await manager.rejectPendingEnrollment(req.enrollId);
-            setNotice(`Rejected join request from node ${req.nodeId}`);
-          } catch (err) {
-            setNotice(err?.message || "Reject failed", true);
-          }
-        });
-      });
-      btns.appendChild(btnApprove);
-      btns.appendChild(btnReject);
-      card.appendChild(btns);
-      approvalSection.appendChild(card);
     }
   }
 
-  // --------------------------------------------------------------------------
   // 2. Add Node Card (Online Invite Link & QR + Optional Local Join Strip)
-  // --------------------------------------------------------------------------
-  const addNodeSection = el(doc, "section", "cc-panel");
-  const addNodeHead = el(doc, "div", "cc-panel-head");
-  addNodeHead.appendChild(el(doc, "span", "cc-panel-title", "Add Node"));
-  addNodeHead.appendChild(el(doc, "span", "cc-muted", "Verified with 6-character SAS code"));
-  addNodeSection.appendChild(addNodeHead);
-
-  if (topStripEl) {
-    addNodeSection.appendChild(topStripEl);
-  }
-
-  const ephemeralAddNodeNote = el(
-    doc,
+  const ephemeralAddNodeNote = d.h(
     "p",
     "cc-note hidden",
     "Temporary link stays in this tab's memory. Save it as permanent in Live Preview to unlock same-browser Join as Node 2 and keep the URL across reloads."
   );
-  addNodeSection.appendChild(ephemeralAddNodeNote);
 
-  const inviteForm = el(doc, "div", "cc-form-grid is-two");
-  const invLabelInput = el(doc, "input", "ai-field-input");
-  invLabelInput.type = "text";
-  invLabelInput.maxLength = 64;
-  invLabelInput.placeholder = "node-2";
-  invLabelInput.value = "";
-  invLabelInput.setAttribute("aria-label", "Optional node name");
-
+  const invLabelInput = d.input("ai-field-input", "text", "node-2", {
+    maxLength: 64, value: "", attrs: { "aria-label": "Optional node name" },
+  });
   const invRoleDropdown = makeSelectWidget({
-    doc,
-    value: "web",
-    options: INVITE_ROLE_OPTIONS,
-    ariaLabel: "Node role",
-    onChange: (nextRole) => {
-      invLabelInput.placeholder = rolePlaceholderLabel(nextRole);
-      requestRender();
-    },
+    doc, value: "web", options: INVITE_ROLE_OPTIONS, ariaLabel: "Node role",
+    onChange: (nextRole) => { invLabelInput.placeholder = rolePlaceholderLabel(nextRole); requestRender(); },
   });
 
-  inviteForm.appendChild(invRoleDropdown.el);
-  inviteForm.appendChild(invLabelInput);
-  addNodeSection.appendChild(inviteForm);
-
-  const invitePoolWrap = el(doc, "div", "cc-invite-pool-wrap");
-  const invitePoolSeg = el(doc, "div", "mp-seg cc-pool-seg");
-  invitePoolSeg.setAttribute("role", "radiogroup");
-  invitePoolSeg.setAttribute("aria-label", "Target deployment pool");
-
-  const btnPoolLive = el(doc, "button", "mp-seg-btn", "Scale live (Blue)");
-  btnPoolLive.type = "button";
-  btnPoolLive.dataset.pool = "live";
-  btnPoolLive.addEventListener("click", () => {
-    selectedInvitePool = "live";
-    requestRender();
+  const poolSeg = d.segGroup("mp-seg cc-pool-seg", {
+    ariaLabel: "Target deployment pool",
+    items: [
+      { key: "live", label: "Scale live (Blue)", data: { pool: "live" }, onClick: () => { selectedInvitePool = "live"; requestRender(); } },
+      { key: "standby", label: "Stage standby (Green)", data: { pool: "standby" }, onClick: () => { selectedInvitePool = "standby"; requestRender(); } },
+    ],
   });
-
-  const btnPoolStandby = el(doc, "button", "mp-seg-btn", "Stage standby (Green)");
-  btnPoolStandby.type = "button";
-  btnPoolStandby.dataset.pool = "standby";
-  btnPoolStandby.addEventListener("click", () => {
-    selectedInvitePool = "standby";
-    requestRender();
-  });
-
-  invitePoolSeg.appendChild(btnPoolLive);
-  invitePoolSeg.appendChild(btnPoolStandby);
-  invitePoolWrap.appendChild(invitePoolSeg);
-  const invitePoolNote = el(
-    doc,
-    "p",
-    "cc-note cc-compact-note",
-    "Joins active Blue pool and shares live visitors automatically."
-  );
-  invitePoolWrap.appendChild(invitePoolNote);
-  addNodeSection.appendChild(invitePoolWrap);
+  const invitePoolNote = d.h("p", "cc-note cc-compact-note", "Joins active Blue pool and shares live visitors automatically.");
+  const invitePoolWrap = d.h("div", "cc-invite-pool-wrap", poolSeg.el, invitePoolNote);
 
   function resolveInvitePoolIntent(state) {
-    const pol = state.routingPolicy?.payload || {};
-    const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
-    const standbySlot = activeSlot === "green" ? "blue" : "green";
-    if (selectedInvitePool === "live" || selectedInvitePool === "standby") {
-      return {
-        intent: selectedInvitePool,
-        activeSlot,
-        standbySlot,
-        targetSlot: selectedInvitePool === "live" ? activeSlot : standbySlot,
-      };
+    const [activeSlot, standbySlot] = getSlotPair(state.routingPolicy?.payload);
+    let intent = selectedInvitePool;
+    if (intent !== "live" && intent !== "standby") {
+      const webNodes = webNodesOf(state);
+      const countIn = (slot) => webNodes.filter((n) => getEffectiveNodeVariant(n, state.routingPolicy) === slot).length;
+      intent = countIn(activeSlot) >= 1 && countIn(standbySlot) === 0 ? "standby" : "live";
     }
-    const active = state.activeCluster;
-    const webNodes = getDisplayNodes(state, active).filter((n) => {
-      const r = n.role || "web";
-      return r === "web" || r === "control";
-    });
-    const activeCount = webNodes.filter(
-      (n) => getEffectiveNodeVariant(n, state.routingPolicy) === activeSlot
-    ).length;
-    const standbyCount = webNodes.filter(
-      (n) => getEffectiveNodeVariant(n, state.routingPolicy) === standbySlot
-    ).length;
-    const defaultIntent = activeCount >= 1 && standbyCount === 0 ? "standby" : "live";
-    return {
-      intent: defaultIntent,
-      activeSlot,
-      standbySlot,
-      targetSlot: defaultIntent === "live" ? activeSlot : standbySlot,
-    };
+    return { intent, activeSlot, standbySlot, targetSlot: intent === "live" ? activeSlot : standbySlot };
   }
 
-  const invActionRow = el(doc, "div", "cc-inline-actions");
-  const btnGenInvite = el(doc, "button", "btn primary", "+ Add Node");
-  btnGenInvite.type = "button";
-  btnGenInvite.addEventListener("click", () => {
-    setNotice("");
-    const stNow = getState();
+  const btnGenInvite = d.btn("btn primary", "+ Add Node", () => {
+    const st = getState();
     const role = invRoleDropdown.getValue() || "web";
-    const poolInfo = resolveInvitePoolIntent(stNow);
-    const explicitVariant = role === "web" ? poolInfo.targetSlot : undefined;
+    const p = resolveInvitePoolIntent(st);
     const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
-    const clusterUsesPg = Boolean(
-      stNow?.mesh?.pg?.providing ||
-        (Array.isArray(stNow?.mesh?.pg?.providers) && stNow.mesh.pg.providers.length > 0) ||
-        (stNow?.mesh?.pg?.remote && stNow.mesh.pg.remote.active !== false) ||
-        liveDb?.engine === "postgres" ||
-        liveDb?.remoteClusterPg
+    const usesPg = Boolean(
+      st?.mesh?.pg?.providing || st?.mesh?.pg?.providers?.length > 0 ||
+      (st?.mesh?.pg?.remote && st.mesh.pg.remote.active !== false) ||
+      liveDb?.engine === "postgres" || liveDb?.remoteClusterPg
     );
-    void runExclusive("gen-invite", async () => {
-      try {
-        await manager.startEnrollmentInvite({
-          role,
-          variant: explicitVariant,
-          label: invLabelInput.value.trim() || undefined,
-          db: role === "db" || clusterUsesPg ? "pg" : null,
-        });
-        const slotHint =
-          role === "web"
-            ? ` (targets ${capitalizeWord(poolInfo.targetSlot)} ${poolInfo.intent === "live" ? "live" : "standby"} pool)`
-            : "";
-        setNotice(`1-time join invite ready${slotHint}. Share link or QR with the joining tab.`);
-      } catch (err) {
-        setNotice(err?.message || "Failed to generate enrollment invite", true);
-      }
-    });
+    const hint = role === "web" ? ` (targets ${capitalizeWord(p.targetSlot)} ${p.intent === "live" ? "live" : "standby"} pool)` : "";
+    void act("gen-invite", () => manager.startEnrollmentInvite({
+      role, variant: role === "web" ? p.targetSlot : undefined,
+      label: invLabelInput.value.trim() || undefined, db: role === "db" || usesPg ? "pg" : null,
+    }), `1-time join invite ready${hint}. Share link or QR with the joining tab.`, "Failed to generate enrollment invite");
   });
-  invActionRow.appendChild(btnGenInvite);
-  addNodeSection.appendChild(invActionRow);
 
-  const activeInviteBox = el(doc, "div", "cc-invite-box hidden");
-  const invMetaRow = el(doc, "div", "cc-inline-actions cc-spread");
-  const invCountdownText = el(doc, "span", "cc-mono-pill", "");
-  const btnCancelInvite = el(doc, "button", "btn sm ai-delete-btn", "Cancel");
-  btnCancelInvite.type = "button";
-  btnCancelInvite.addEventListener("click", () => {
-    const eid = getState().activeInvite?.enrollId;
-    if (eid) manager.cancelEnrollmentInvite(eid);
-    requestRender();
-  });
-  invMetaRow.appendChild(invCountdownText);
-  invMetaRow.appendChild(btnCancelInvite);
-  activeInviteBox.appendChild(invMetaRow);
-
-  const invUrlRow = el(doc, "div", "p2p-url-row cc-url-row");
-  const invUrlInput = el(doc, "input", "ai-field-input p2p-url-input");
-  invUrlInput.type = "text";
-  invUrlInput.readOnly = true;
-  invUrlInput.spellcheck = false;
-  invUrlInput.setAttribute("aria-label", "1-Time Node Join Link");
-  invUrlInput.addEventListener("click", () => {
-    if (invUrlInput.value) invUrlInput.select();
-  });
-  const btnCopyJoinLink = el(doc, "button", "btn primary", "Copy Join Link");
-  btnCopyJoinLink.type = "button";
-  btnCopyJoinLink.addEventListener("click", async () => {
-    const url = invUrlInput.value;
-    if (!url) return;
-    const ok = await copyText(url, invUrlInput);
-    btnCopyJoinLink.textContent = ok ? "Copied" : "Copy Join Link";
-    setTimeout(() => {
-      btnCopyJoinLink.textContent = "Copy Join Link";
-    }, 1800);
-  });
-  invUrlRow.appendChild(invUrlInput);
-  invUrlRow.appendChild(btnCopyJoinLink);
-  activeInviteBox.appendChild(invUrlRow);
-
-  const invQrWrap = el(doc, "div", "cc-invite-qr-wrap");
-  const invQrBox = el(doc, "div", "p2p-qr-box cc-qr-box");
-  invQrWrap.appendChild(invQrBox);
-  invQrWrap.appendChild(
-    el(
-      doc,
-      "p",
-      "cc-note",
-      "Scan QR or open the 1-time Join Link on another browser tab or device, then verify the 6-character SAS code."
+  const invCountdownText = d.h("span", "cc-mono-pill", "");
+  const invUrlInput = d.readonlyUrlInput("1-Time Node Join Link");
+  const invQrBox = d.h("div", "p2p-qr-box cc-qr-box");
+  const activeInviteBox = d.h(
+    "div",
+    "cc-invite-box hidden",
+    d.h("div", "cc-inline-actions cc-spread", invCountdownText, d.btn("btn sm ai-delete-btn", "Cancel", () => {
+      const eid = getState().activeInvite?.enrollId;
+      if (eid) manager.cancelEnrollmentInvite(eid);
+      requestRender();
+    })),
+    d.h(
+      "div",
+      "p2p-url-row cc-url-row",
+      invUrlInput,
+      d.copyBtn("btn primary", "Copy Join Link", () => invUrlInput.value, { fallbackInput: invUrlInput, copiedLabel: "Copied" })
+    ),
+    d.h(
+      "div",
+      "cc-invite-qr-wrap",
+      invQrBox,
+      d.h("p", "cc-note", "Scan QR or open the 1-time Join Link on another browser tab or device, then verify the 6-character SAS code.")
     )
   );
-  activeInviteBox.appendChild(invQrWrap);
-  addNodeSection.appendChild(activeInviteBox);
 
-  // --------------------------------------------------------------------------
+  const addNodeSection = d.panel("Add Node", {
+    right: d.h("span", "cc-muted", "Verified with 6-character SAS code"),
+    children: [
+      topStripEl, ephemeralAddNodeNote,
+      d.h("div", "cc-form-grid is-two", invRoleDropdown.el, invLabelInput),
+      invitePoolWrap, d.h("div", "cc-inline-actions", btnGenInvite), activeInviteBox,
+    ],
+  });
+
   // 3. Collapsed Manual Offline Pairing (CSR Gen / Sign / Import)
-  // --------------------------------------------------------------------------
-  const offlineDetails = el(doc, "details", "ai-advanced-protocol cc-offline-details");
-  const offlineSummary = el(doc, "summary", "ai-advanced-summary");
-  offlineSummary.appendChild(el(doc, "span", "ai-advanced-chevron", "▸"));
-  offlineSummary.appendChild(el(doc, "span", "", "Manual offline pairing (no signaling)"));
-  offlineDetails.appendChild(offlineSummary);
+  const offlineBlock = (title, ...children) => d.h("div", "cc-offline-block", d.h("div", "cc-offline-title", title), ...children);
 
-  const offlineBody = el(doc, "div", "ai-advanced-body cc-offline-body");
-
-  const csrGenBlock = el(doc, "div", "cc-offline-block");
-  csrGenBlock.appendChild(el(doc, "div", "cc-offline-title", "Generate CSR on Joining Tab"));
-  const csrGenRow = el(doc, "div", "cc-form-grid is-two");
-  const csrLabelIn = el(doc, "input", "ai-field-input");
-  csrLabelIn.type = "text";
-  csrLabelIn.maxLength = 64;
-  csrLabelIn.placeholder = "node-2";
-  csrLabelIn.value = "";
-  csrLabelIn.setAttribute("aria-label", "Offline node name");
-
+  const csrLabelIn = d.input("ai-field-input", "text", "node-2", { maxLength: 64, value: "", attrs: { "aria-label": "Offline node name" } });
   const csrRoleDropdown = makeSelectWidget({
-    doc,
-    value: "web",
-    options: INVITE_ROLE_OPTIONS,
-    ariaLabel: "Offline node role",
-    onChange: (nextRole) => {
-      csrLabelIn.placeholder = rolePlaceholderLabel(nextRole);
-    },
+    doc, value: "web", options: INVITE_ROLE_OPTIONS, ariaLabel: "Offline node role",
+    onChange: (nextRole) => { csrLabelIn.placeholder = rolePlaceholderLabel(nextRole); },
   });
-  csrGenRow.appendChild(csrRoleDropdown.el);
-  csrGenRow.appendChild(csrLabelIn);
-  csrGenBlock.appendChild(csrGenRow);
+  const csrOutArea = d.textarea("cc-textarea", "Generated public CSR JSON appears here", { readOnly: true });
+  const btnGenCsr = d.btn("btn sm", "Generate CSR", () => act("gen-csr", async () => {
+    const res = await manager.generateManualCsr({ role: csrRoleDropdown.getValue() || "web", label: csrLabelIn.value.trim() || undefined });
+    csrOutArea.value = res.csrJson;
+    return res;
+  }, (r) => `Generated offline CSR for node ${r.nodeId}`, "Failed to generate CSR"));
 
-  const csrOutArea = el(doc, "textarea", "cc-textarea");
-  csrOutArea.rows = 3;
-  csrOutArea.readOnly = true;
-  csrOutArea.placeholder = "Generated public CSR JSON appears here";
+  const csrGenBlock = offlineBlock(
+    "Generate CSR on Joining Tab",
+    d.h("div", "cc-form-grid is-two", csrRoleDropdown.el, csrLabelIn),
+    d.h(
+      "div",
+      "cc-inline-actions",
+      btnGenCsr,
+      d.copyBtn("btn sm", "Copy CSR", () => csrOutArea.value, { fallbackInput: csrOutArea, setNotice, noticeOk: "Copied public CSR JSON" })
+    ),
+    csrOutArea
+  );
 
-  const csrGenBtns = el(doc, "div", "cc-inline-actions");
-  const btnGenCsr = el(doc, "button", "btn sm", "Generate CSR");
-  btnGenCsr.type = "button";
-  btnGenCsr.addEventListener("click", () => {
-    setNotice("");
-    void runExclusive("gen-csr", async () => {
-      try {
-        const res = await manager.generateManualCsr({
-          role: csrRoleDropdown.getValue() || "web",
-          label: csrLabelIn.value.trim() || undefined,
-        });
-        csrOutArea.value = res.csrJson;
-        setNotice(`Generated offline CSR for node ${res.nodeId}`);
-      } catch (err) {
-        setNotice(err?.message || "Failed to generate CSR", true);
-      }
-    });
-  });
-  const btnCopyCsr = el(doc, "button", "btn sm", "Copy CSR");
-  btnCopyCsr.type = "button";
-  btnCopyCsr.addEventListener("click", async () => {
-    if (!csrOutArea.value) return;
-    const ok = await copyText(csrOutArea.value, csrOutArea);
-    if (ok) setNotice("Copied public CSR JSON");
-  });
-  csrGenBtns.appendChild(btnGenCsr);
-  csrGenBtns.appendChild(btnCopyCsr);
-  csrGenBlock.appendChild(csrGenBtns);
-  csrGenBlock.appendChild(csrOutArea);
-  offlineBody.appendChild(csrGenBlock);
-
-  const csrSignBlock = el(doc, "div", "cc-offline-block");
-  csrSignBlock.appendChild(el(doc, "div", "cc-offline-title", "Sign CSR (Controller)"));
-
-  const csrSignPolicyRow = el(doc, "div", "cc-form-row");
-  const csrSignRoleDropdown = makeSelectWidget({
-    doc,
-    value: "web",
-    options: SIGN_CSR_ROLE_OPTIONS,
-    ariaLabel: "Signed certificate role",
-  });
-  csrSignPolicyRow.appendChild(csrSignRoleDropdown.el);
-  csrSignBlock.appendChild(csrSignPolicyRow);
-
-  const csrInArea = el(doc, "textarea", "cc-textarea");
-  csrInArea.rows = 3;
-  csrInArea.placeholder = "Paste Joiner CSR JSON here to sign";
-  const signedCertOutArea = el(doc, "textarea", "cc-textarea");
-  signedCertOutArea.rows = 3;
-  signedCertOutArea.readOnly = true;
-  signedCertOutArea.placeholder = "Signed certificate bundle JSON appears here";
-  const csrSignBtns = el(doc, "div", "cc-inline-actions");
-  const btnSignCsr = el(doc, "button", "btn sm primary", "Sign CSR");
-  btnSignCsr.type = "button";
-  btnSignCsr.addEventListener("click", () => {
-    setNotice("");
+  const csrSignRoleDropdown = makeSelectWidget({ doc, value: "web", options: SIGN_CSR_ROLE_OPTIONS, ariaLabel: "Signed certificate role" });
+  const csrInArea = d.textarea("cc-textarea", "Paste Joiner CSR JSON here to sign");
+  const signedCertOutArea = d.textarea("cc-textarea", "Signed certificate bundle JSON appears here", { readOnly: true });
+  const btnSignCsr = d.btn("btn sm primary", "Sign CSR", () => {
     const raw = csrInArea.value.trim();
-    if (!raw) {
-      setNotice("Paste a CSR JSON payload first", true);
-      return;
-    }
-    void runExclusive("sign-csr", async () => {
-      try {
-        const res = await manager.signManualCsr(getState().activeClusterId, raw, {
-          role: csrSignRoleDropdown.getValue() || "web",
-        });
-        signedCertOutArea.value = res.certBundleJson;
-        setNotice(`Signed offline certificate for node ${res.cert.payload.nodeId}`);
-      } catch (err) {
-        setNotice(err?.message || "Failed to sign CSR", true);
-      }
-    });
+    if (!raw) return setNotice("Paste a CSR JSON payload first", true);
+    void act("sign-csr", async () => {
+      const res = await manager.signManualCsr(getState().activeClusterId, raw, { role: csrSignRoleDropdown.getValue() || "web" });
+      signedCertOutArea.value = res.certBundleJson;
+      return res;
+    }, (r) => `Signed offline certificate for node ${r.cert.payload.nodeId}`, "Failed to sign CSR");
   });
-  const btnCopySignedCert = el(doc, "button", "btn sm", "Copy Signed Cert");
-  btnCopySignedCert.type = "button";
-  btnCopySignedCert.addEventListener("click", async () => {
-    if (!signedCertOutArea.value) return;
-    const ok = await copyText(signedCertOutArea.value, signedCertOutArea);
-    if (ok) setNotice("Copied signed certificate bundle JSON");
-  });
-  csrSignBtns.appendChild(btnSignCsr);
-  csrSignBtns.appendChild(btnCopySignedCert);
-  csrSignBlock.appendChild(csrInArea);
-  csrSignBlock.appendChild(csrSignBtns);
-  csrSignBlock.appendChild(signedCertOutArea);
-  offlineBody.appendChild(csrSignBlock);
 
-  const certImportBlock = el(doc, "div", "cc-offline-block");
-  certImportBlock.appendChild(el(doc, "div", "cc-offline-title", "Import Signed Cert on Joining Tab"));
-  const certImportArea = el(doc, "textarea", "cc-textarea");
-  certImportArea.rows = 3;
-  certImportArea.placeholder = "Paste signed certificate bundle JSON from your cluster";
-  const certImportBtns = el(doc, "div", "cc-inline-actions");
-  const btnImportCert = el(doc, "button", "btn sm primary", "Import Signed Cert");
-  btnImportCert.type = "button";
-  btnImportCert.addEventListener("click", () => {
-    setNotice("");
+  const csrSignBlock = offlineBlock(
+    "Sign CSR (Controller)",
+    d.h("div", "cc-form-row", csrSignRoleDropdown.el),
+    csrInArea,
+    d.h(
+      "div",
+      "cc-inline-actions",
+      btnSignCsr,
+      d.copyBtn("btn sm", "Copy Signed Cert", () => signedCertOutArea.value, {
+        fallbackInput: signedCertOutArea, setNotice, noticeOk: "Copied signed certificate bundle JSON",
+      })
+    ),
+    signedCertOutArea
+  );
+
+  const certImportArea = d.textarea("cc-textarea", "Paste signed certificate bundle JSON from your cluster");
+  const btnImportCert = d.btn("btn sm primary", "Import Signed Cert", () => {
     const raw = certImportArea.value.trim();
-    if (!raw) {
-      setNotice("Paste a signed certificate bundle JSON first", true);
-      return;
-    }
-    void runExclusive("import-cert", async () => {
-      try {
-        const res = await manager.importManualCert(raw, { autoConnect: true });
-        certImportArea.value = "";
-        setNotice(`Imported certificate for node ${res.nodeId} and connected`);
-      } catch (err) {
-        setNotice(err?.message || "Failed to import signed certificate", true);
-      }
-    });
+    if (!raw) return setNotice("Paste a signed certificate bundle JSON first", true);
+    void act("import-cert", async () => {
+      const res = await manager.importManualCert(raw, { autoConnect: true });
+      certImportArea.value = "";
+      return res;
+    }, (r) => `Imported certificate for node ${r.nodeId} and connected`, "Failed to import signed certificate");
   });
-  certImportBtns.appendChild(btnImportCert);
-  certImportBlock.appendChild(certImportArea);
-  certImportBlock.appendChild(certImportBtns);
-  offlineBody.appendChild(certImportBlock);
 
-  offlineDetails.appendChild(offlineBody);
+  const offlineDetails = d.h(
+    "details",
+    "ai-advanced-protocol cc-offline-details",
+    d.h("summary", "ai-advanced-summary", d.h("span", "ai-advanced-chevron", "▸"), d.h("span", "", "Manual offline pairing (no signaling)")),
+    d.h(
+      "div",
+      "ai-advanced-body cc-offline-body",
+      csrGenBlock,
+      csrSignBlock,
+      offlineBlock("Import Signed Cert on Joining Tab", certImportArea, d.h("div", "cc-inline-actions", btnImportCert))
+    )
+  );
 
-  function stopInviteTimer() {
-    if (inviteCountdownTimer) {
-      clearInterval(inviteCountdownTimer);
-      inviteCountdownTimer = null;
-    }
-  }
-
-  function renderInviteCountdown() {
+  const stopInviteTimer = () => {
+    if (inviteCountdownTimer) { clearInterval(inviteCountdownTimer); inviteCountdownTimer = null; }
+  };
+  const renderInviteCountdown = () => {
     const inv = getState().activeInvite;
-    if (!inv) {
-      stopInviteTimer();
-      return;
-    }
+    if (!inv) return stopInviteTimer();
     invCountdownText.textContent = `Expires in ${formatCountdown(inv.expiresAt)}`;
-  }
-
-  function renderOfflineVisibility({ showOffline, isController }) {
-    offlineDetails.classList.toggle("hidden", !showOffline);
-    csrSignBlock.classList.toggle("hidden", !isController);
+  };
+  const syncOfflineBusy = () => {
     btnGenCsr.disabled = inFlightActions.has("gen-csr");
     btnSignCsr.disabled = inFlightActions.has("sign-csr");
     btnImportCert.disabled = inFlightActions.has("import-cert");
-  }
-
-  function renderAddNode(state, { isController }) {
-    const active = state.activeCluster;
-    addNodeSection.classList.toggle("hidden", !isController);
-    ephemeralAddNodeNote.classList.toggle("hidden", !active?.isEphemeral);
-
-    const invRole = invRoleDropdown.getValue() || "web";
-    invitePoolWrap.classList.toggle("hidden", invRole !== "web");
-    if (invRole === "web") {
-      const poolInfo = resolveInvitePoolIntent(state);
-      btnPoolLive.textContent = `Scale live (${capitalizeWord(poolInfo.activeSlot)})`;
-      btnPoolStandby.textContent = `Stage standby (${capitalizeWord(poolInfo.standbySlot)})`;
-      btnPoolLive.classList.toggle("active", poolInfo.intent === "live");
-      btnPoolStandby.classList.toggle("active", poolInfo.intent === "standby");
-      btnPoolLive.setAttribute("aria-checked", poolInfo.intent === "live" ? "true" : "false");
-      btnPoolStandby.setAttribute("aria-checked", poolInfo.intent === "standby" ? "true" : "false");
-      invitePoolNote.textContent =
-        poolInfo.intent === "live"
-          ? `Joins active ${capitalizeWord(poolInfo.activeSlot)} pool and shares live visitors automatically.`
-          : `Joins standby ${capitalizeWord(poolInfo.standbySlot)} pool at 0% traffic until you switch in Traffic.`;
-    }
-
-    btnGenInvite.disabled = inFlightActions.has("gen-invite");
-    btnGenCsr.disabled = inFlightActions.has("gen-csr");
-    btnSignCsr.disabled = inFlightActions.has("sign-csr");
-    btnImportCert.disabled = inFlightActions.has("import-cert");
-
-    const inv = state.activeInvite;
-    if (isController && inv) {
-      activeInviteBox.classList.remove("hidden");
-      invUrlInput.value = inv.joinUrl || "";
-      if (lastRenderedInviteId !== inv.enrollId) {
-        clearChildren(invQrBox);
-        try {
-          const svg = renderClusterQrSvg(inv.joinUrl, {
-            size: 184,
-            doc,
-            ariaLabel: "Cluster node enrollment QR code",
-          });
-          if (svg) invQrBox.appendChild(svg);
-        } catch {}
-        lastRenderedInviteId = inv.enrollId;
-      }
-      renderInviteCountdown();
-      if (!inviteCountdownTimer) {
-        inviteCountdownTimer = setInterval(renderInviteCountdown, 1000);
-        inviteCountdownTimer.unref?.();
-      }
-    } else {
-      activeInviteBox.classList.add("hidden");
-      lastRenderedInviteId = null;
-      stopInviteTimer();
-    }
-  }
-
-  function prepareForPool(poolIntent) {
-    selectedInvitePool = poolIntent === "standby" ? "standby" : "live";
-    invRoleDropdown.setValue("web", true);
-    invLabelInput.placeholder = rolePlaceholderLabel("web");
-  }
-
-  function focusLabelInput() {
-    invLabelInput.focus();
-  }
-
-  function destroy() {
-    stopInviteTimer();
-    invRoleDropdown.destroy();
-    csrRoleDropdown.destroy();
-    csrSignRoleDropdown.destroy();
-  }
+  };
 
   return {
     approvalSection,
     addNodeSection,
     offlineDetails,
     renderPendingApprovals,
-    renderOfflineVisibility,
-    renderAddNode,
-    prepareForPool,
-    focusLabelInput,
+    renderOfflineVisibility({ showOffline, isController }) {
+      show(offlineDetails, showOffline);
+      show(csrSignBlock, isController);
+      syncOfflineBusy();
+    },
+    renderAddNode(state, { isController }) {
+      show(addNodeSection, isController);
+      show(ephemeralAddNodeNote, Boolean(state.activeCluster?.isEphemeral));
+      const isWeb = (invRoleDropdown.getValue() || "web") === "web";
+      show(invitePoolWrap, isWeb);
+      if (isWeb) {
+        const p = resolveInvitePoolIntent(state);
+        poolSeg.buttons.get("live").textContent = `Scale live (${capitalizeWord(p.activeSlot)})`;
+        poolSeg.buttons.get("standby").textContent = `Stage standby (${capitalizeWord(p.standbySlot)})`;
+        poolSeg.setActive(p.intent);
+        invitePoolNote.textContent = p.intent === "live"
+          ? `Joins active ${capitalizeWord(p.activeSlot)} pool and shares live visitors automatically.`
+          : `Joins standby ${capitalizeWord(p.standbySlot)} pool at 0% traffic until you switch in Traffic.`;
+      }
+      btnGenInvite.disabled = inFlightActions.has("gen-invite");
+      syncOfflineBusy();
+
+      const inv = state.activeInvite;
+      if (isController && inv) {
+        show(activeInviteBox, true);
+        invUrlInput.value = inv.joinUrl || "";
+        if (lastRenderedInviteId !== inv.enrollId) {
+          renderQrInto(doc, invQrBox, inv.joinUrl, 184, "Cluster node enrollment QR code");
+          lastRenderedInviteId = inv.enrollId;
+        }
+        renderInviteCountdown();
+        if (!inviteCountdownTimer) {
+          inviteCountdownTimer = setInterval(renderInviteCountdown, 1000);
+          inviteCountdownTimer.unref?.();
+        }
+      } else {
+        show(activeInviteBox, false);
+        lastRenderedInviteId = null;
+        stopInviteTimer();
+      }
+    },
+    prepareForPool(poolIntent) {
+      selectedInvitePool = poolIntent === "standby" ? "standby" : "live";
+      invRoleDropdown.setValue("web", true);
+      invLabelInput.placeholder = rolePlaceholderLabel("web");
+    },
+    focusLabelInput: () => invLabelInput.focus(),
     stopInviteTimer,
-    destroy,
+    destroy() {
+      stopInviteTimer();
+      invRoleDropdown.destroy();
+      csrRoleDropdown.destroy();
+      csrSignRoleDropdown.destroy();
+    },
   };
 }

@@ -5,16 +5,36 @@
 // parses stat/sha256 output with mtime/hash cache eviction, and constructs
 // POSIX sh symlink-guard scripts for safe guest apply execution.
 
-import { isPlainObject } from "../shared/bytes.js";
+import { isPlainObject, concatUint8Arrays } from "../shared/bytes.js";
 import {
+  BUILTIN_TAGS,
+  isValidTag,
   EMPTY_CODE_HASH,
   MAX_SYNC_FILE_BYTES,
+  SYNC_CHUNK_BYTES,
+  TC_JSON_MAX,
+  TC_FLAG_FINAL,
   HEX64_RE,
+  NODE_ID_SYNC_RE,
+  MAX_CODE_EPOCH,
+  MAX_REBASE_EPOCH,
+  MAX_FILES_REQ_WANT,
 } from "./code_sync_constants.js";
 import {
+  utf8Enc,
+  utf8Dec,
+  toBytesOrEmpty,
+  sha256HexSync,
   isSyncablePath,
+  validateBatch,
   compareUtf8Bytes,
+  compareCodeVersion,
   computeCodeHash,
+  diffManifests,
+  isVmNotReadyError,
+  MAX_MANIFEST_BYTES,
+  MAX_MANIFEST_SEQS,
+  MAX_BLOB_CACHE_BYTES,
 } from "./code_sync_paths.js";
 
 function shellSingleQuote(str) {
@@ -227,4 +247,391 @@ export async function scanLocalManifestFromVm(
       : await computeCodeHash(entries, sha256 ? hashBytes : null);
   const skippedOversize = Array.isArray(res?.skippedOversize) ? res.skippedOversize : [];
   return { entries, codeHash, skippedOversize };
+}
+
+export function applyOpfsGuardAfterCodeSync({
+  isPersistentOpfsActive,
+  myGen,
+  getBootGen,
+  touchedPaths = [],
+  onCheckStoragePressure = null,
+  scheduleSyncToOpfs = null,
+} = {}) {
+  const persistent =
+    typeof isPersistentOpfsActive === "function"
+      ? Boolean(isPersistentOpfsActive())
+      : Boolean(isPersistentOpfsActive);
+  const currentGen = typeof getBootGen === "function" ? getBootGen() : myGen;
+  const cleanPaths = Array.isArray(touchedPaths)
+    ? touchedPaths.filter((p) => typeof p === "string" && p.length > 0)
+    : [];
+  if (!persistent || myGen !== currentGen || cleanPaths.length === 0) {
+    return { synced: false, paths: [] };
+  }
+  if (typeof onCheckStoragePressure === "function") {
+    onCheckStoragePressure();
+  }
+  if (typeof scheduleSyncToOpfs === "function") {
+    scheduleSyncToOpfs(cleanPaths);
+  }
+  return { synced: true, paths: cleanPaths };
+}
+
+const isNonNegInt = (n) => Number.isSafeInteger(n) && n >= 0;
+
+export function hydratePersistedTagStates(rawStates, onRebaseEpoch = null) {
+  const out = new Map();
+  if (!rawStates || typeof rawStates !== "object") return out;
+  const pairs = rawStates instanceof Map ? Array.from(rawStates.entries()) : Object.entries(rawStates);
+  for (const [t, raw] of pairs) {
+    if (!isValidTag(t) || !isPlainObject(raw) || !isNonNegInt(raw.rebaseEpoch) || raw.rebaseEpoch > MAX_REBASE_EPOCH) continue;
+    if (!isNonNegInt(raw.codeEpoch) || raw.codeEpoch > MAX_CODE_EPOCH || !HEX64_RE.test(raw.codeHash || "") || !NODE_ID_SYNC_RE.test(raw.updatedByNodeId || "")) continue;
+    const clean = {
+      tag: t, rebaseEpoch: raw.rebaseEpoch, codeEpoch: raw.codeEpoch, codeHash: raw.codeHash,
+      baseCodeHash: HEX64_RE.test(raw.baseCodeHash || "") ? raw.baseCodeHash : null,
+      updatedByNodeId: raw.updatedByNodeId, updatedAtMs: isNonNegInt(raw.updatedAtMs) ? raw.updatedAtMs : 0,
+      lastRebaseFromTag: isValidTag(raw.lastRebaseFromTag) ? raw.lastRebaseFromTag : null,
+    };
+    out.set(t, clean);
+    if (clean.rebaseEpoch > 0) onRebaseEpoch?.(t, clean.rebaseEpoch);
+  }
+  return out;
+}
+
+export function createBoundedBlobCache(maxBytes = MAX_BLOB_CACHE_BYTES) {
+  const map = new Map();
+  let usedBytes = 0;
+  return {
+    get: (sha) => map.get(sha),
+    has: (sha) => map.has(sha),
+    set(sha, bytes) {
+      if (!HEX64_RE.test(sha) || !(bytes instanceof Uint8Array) || bytes.byteLength > maxBytes) return;
+      const prev = map.get(sha);
+      if (prev) { usedBytes -= prev.byteLength; map.delete(sha); }
+      while (usedBytes + bytes.byteLength > maxBytes && map.size > 0) {
+        const k = map.keys().next().value;
+        usedBytes -= map.get(k).byteLength;
+        map.delete(k);
+      }
+      map.set(sha, bytes.slice());
+      usedBytes += bytes.byteLength;
+    },
+    clear() { map.clear(); usedBytes = 0; },
+  };
+}
+
+export function entriesToRegister(entries, lamport, nodeId, prevReg = null) {
+  const map = new Map();
+  for (const e of entries || []) {
+    map.set(e.path, { lamport, nodeId, sha256: e.sha256, size: e.size, kind: prevReg?.get(e.path)?.kind || "text" });
+  }
+  return map;
+}
+
+export function registerToEntries(reg) {
+  const out = [];
+  for (const [p, e] of reg.entries()) if (e && e.deleted !== true) out.push({ path: p, size: e.size, sha256: e.sha256 });
+  return out.sort((a, b) => compareUtf8Bytes(a.path, b.path));
+}
+
+export function maxLamportOf(reg) {
+  let m = 0;
+  for (const e of reg.values()) if (e.lamport > m) m = e.lamport;
+  return m;
+}
+
+export function getKnownValidTags(localTag, routingPolicy, peers) {
+  const known = new Set(BUILTIN_TAGS);
+  if (isValidTag(localTag)) known.add(localTag);
+  const p = isPlainObject(routingPolicy?.payload) ? routingPolicy.payload : routingPolicy;
+  if (p && typeof p === "object") {
+    if (isValidTag(p.activeVariant)) known.add(p.activeVariant);
+    if (isPlainObject(p.weights)) for (const t of Object.keys(p.weights)) if (isValidTag(t)) known.add(t);
+    if (isPlainObject(p.nodeSlots)) for (const t of Object.values(p.nodeSlots)) if (isValidTag(t)) known.add(t);
+  }
+  for (const peer of peers || []) if (isValidTag(peer.effectiveTag)) known.add(peer.effectiveTag);
+  return known;
+}
+
+export function buildCodeSyncMemberViews({
+  localTag, selfNodeId, isSyncEnabled, localCodeHash, localSyncState, localSyncProgress,
+  lastError, tagMeta, peers, peerAnnounces, mismatchSince, nowMs,
+}) {
+  const viewsByTag = {}, activeKeys = new Set();
+  const addView = (tag, view) => {
+    if (!isValidTag(tag)) return;
+    if (!Object.hasOwn(viewsByTag, tag)) viewsByTag[tag] = [];
+    const st = tagMeta.get(tag) || null, key = `${tag}|${view.nodeId}`;
+    const ok = Boolean(st && view.appliedCodeHash === st.codeHash);
+    if (ok) mismatchSince.delete(key);
+    else if (!mismatchSince.has(key)) mismatchSince.set(key, nowMs);
+    viewsByTag[tag].push({ ...view, mismatchSinceMs: ok ? null : mismatchSince.get(key) });
+  };
+  if (isSyncEnabled && selfNodeId && isValidTag(localTag)) {
+    activeKeys.add(`${localTag}|${selfNodeId}`);
+    addView(localTag, {
+      nodeId: selfNodeId, appliedCodeHash: localCodeHash,
+      syncing: localSyncState === "syncing" ? (localSyncProgress || { targetCodeHash: tagMeta.get(localTag)?.codeHash || "", pct: 0 }) : null,
+      error: lastError ? { ...lastError } : null,
+    });
+  }
+  for (const p of peers || []) {
+    if (!isValidTag(p.effectiveTag)) continue;
+    activeKeys.add(`${p.effectiveTag}|${p.nodeId}`);
+    const ann = peerAnnounces.get(p.nodeId);
+    addView(p.effectiveTag, ann && ann.tag === p.effectiveTag
+      ? { nodeId: p.nodeId, appliedCodeHash: ann.applied ? ann.digest : ann.appliedCodeHash, syncing: ann.syncing, error: ann.error }
+      : { nodeId: p.nodeId, appliedCodeHash: null, syncing: null, error: null });
+  }
+  for (const k of Array.from(mismatchSince.keys())) if (!activeKeys.has(k)) mismatchSince.delete(k);
+  return viewsByTag;
+}
+
+export function parsePeerAnnounceHeader(peerId, h, res, nowMs) {
+  return {
+    tag: res.tag, rebaseEpoch: res.rebaseEpoch, digest: res.digest,
+    codeEpoch: Math.max(isNonNegInt(h.v?.codeEpoch) ? h.v.codeEpoch : 0, isNonNegInt(h.maxLamport) ? h.maxLamport : 0),
+    applied: h.applied !== false,
+    appliedCodeHash: HEX64_RE.test(h.appliedCodeHash || "") ? h.appliedCodeHash : (h.applied === false ? null : res.digest),
+    baseCodeHash: HEX64_RE.test(h.baseCodeHash || "") ? h.baseCodeHash : null,
+    lastRebaseFromTag: isValidTag(h.lastRebaseFromTag) ? h.lastRebaseFromTag : null,
+    updatedByNodeId: NODE_ID_SYNC_RE.test(h.v?.updatedByNodeId || "") ? h.v.updatedByNodeId : peerId,
+    updatedAtMs: isNonNegInt(h.updatedAtMs) ? h.updatedAtMs : nowMs,
+    syncing: isPlainObject(h.syncing) ? h.syncing : null,
+    error: isPlainObject(h.error) ? h.error : null,
+    dirtyOpenCount: isNonNegInt(h.dirtyOpenCount) ? h.dirtyOpenCount : 0,
+  };
+}
+
+export function computeLocalRegisterChanges(scanEntries, curReg) {
+  const nextByPath = new Map(scanEntries.map((e) => [e.path, e]));
+  const changes = [];
+  for (const e of scanEntries) {
+    const old = curReg.get(e.path);
+    if (!old || old.deleted === true || old.sha256 !== e.sha256 || old.size !== e.size) {
+      changes.push({ path: e.path, sha256: e.sha256, size: e.size, kind: old?.kind || "text" });
+    }
+  }
+  for (const [p, old] of curReg.entries()) if (old && old.deleted !== true && !nextByPath.has(p)) changes.push({ path: p, deleted: true });
+  return changes;
+}
+
+export function encodeRegisterManifestFrames(reg, digest, tag, rebaseEpoch) {
+  const bodyBytes = utf8Enc.encode(JSON.stringify(Object.fromEntries(Array.from(reg.entries()).sort(([a], [b]) => compareUtf8Bytes(a, b)))));
+  const totalChunks = Math.max(1, Math.ceil(bodyBytes.byteLength / SYNC_CHUNK_BYTES));
+  const frames = [];
+  for (let seq = 0; seq < totalChunks; seq++) {
+    const s = seq * SYNC_CHUNK_BYTES, final = seq === totalChunks - 1;
+    frames.push({
+      flags: final ? TC_FLAG_FINAL : 0,
+      header: { tag, rebaseEpoch, digest, seq, totalChunks, final },
+      body: bodyBytes.subarray(s, Math.min(bodyBytes.byteLength, s + SYNC_CHUNK_BYTES)),
+    });
+  }
+  return frames;
+}
+
+export function assembleRegisterManifestChunk(streams, key, h, rawBody) {
+  const seq = h.seq ?? 0, total = h.totalChunks ?? 1;
+  if (!isNonNegInt(seq) || seq > MAX_MANIFEST_SEQS || !isNonNegInt(total) || total < 1 || seq >= total) return null;
+  let st = streams.get(key);
+  if (!st || st.total !== total) { st = { total, chunks: new Map(), bytes: 0 }; streams.set(key, st); }
+  const body = toBytesOrEmpty(rawBody);
+  if (st.chunks.has(seq) || st.bytes + body.byteLength > MAX_MANIFEST_BYTES) { streams.delete(key); return null; }
+  st.chunks.set(seq, body); st.bytes += body.byteLength;
+  if (st.chunks.size < st.total) return null;
+  streams.delete(key);
+  try {
+    return JSON.parse(utf8Dec.decode(concatUint8Arrays(Array.from({ length: st.total }, (_, i) => st.chunks.get(i)), st.bytes)));
+  } catch { return null; }
+}
+
+export function packBlobWantChunks(wants = [], maxCount = MAX_FILES_REQ_WANT, maxJsonBytes = TC_JSON_MAX - 512) {
+  const chunks = [];
+  let cur = [], curBytes = 128;
+  for (const w of wants) {
+    const est = utf8Enc.encode(JSON.stringify(w)).byteLength + 2;
+    if (cur.length > 0 && (cur.length >= maxCount || curBytes + est > maxJsonBytes)) {
+      chunks.push(cur);
+      cur = [];
+      curBytes = 128;
+    }
+    cur.push(w);
+    curBytes += est;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+export function wrapCrdtBufferHandle(b, closeFn) {
+  if (!b) return null;
+  return {
+    get docKey() { return b.docKey; }, get ydoc() { return b.doc; }, get doc() { return b.doc; },
+    get ytext() { return b.yText; }, get yText() { return b.yText; }, get path() { return b.path; },
+    get tag() { return b.tag; }, get rebaseEpoch() { return b.rebaseEpoch; }, get dirty() { return b.dirty; },
+    isDirty: () => b.isDirty(), getText: () => b.getText(), destroy: () => closeFn(b.path),
+  };
+}
+
+export function computeDirtyOpenCountByTag(isSyncEnabled, localTag, crdtSync, peers, peerAnnounces) {
+  const out = {};
+  if (isSyncEnabled && isValidTag(localTag)) out[localTag] = crdtSync.getDirtyOpenCount(localTag);
+  for (const p of peers || []) {
+    const ann = peerAnnounces.get(p.nodeId);
+    if (ann && ann.tag === p.effectiveTag) out[p.effectiveTag] = (out[p.effectiveTag] || 0) + (ann.dirtyOpenCount || 0);
+  }
+  return out;
+}
+
+export function pickBestPeerForTag(peers, peerAnnounces, tag) {
+  let best = null, bestId = null;
+  for (const p of peers || []) {
+    if (p.effectiveTag !== tag) continue;
+    const ann = peerAnnounces.get(p.nodeId);
+    if (!ann || ann.tag !== tag || !ann.applied) continue;
+    const v = {
+      tag, rebaseEpoch: ann.rebaseEpoch, codeEpoch: ann.codeEpoch, updatedByNodeId: ann.updatedByNodeId,
+      codeHash: ann.digest, baseCodeHash: ann.baseCodeHash, updatedAtMs: ann.updatedAtMs,
+      lastRebaseFromTag: ann.lastRebaseFromTag,
+    };
+    if (!best || compareCodeVersion(v, best) > 0) { best = v; bestId = p.nodeId; }
+  }
+  return { best, bestId };
+}
+
+export function buildAnnounceHeaderObj({
+  localTag, cur, base, localCodeHash, localSyncState, localSyncProgress, lastError,
+  dirtyCount, nowMs, allowUnsettled, crdt2Cap,
+}) {
+  if (!cur && !allowUnsettled) return null;
+  if (!cur) return { ...base, applied: false, appliedCodeHash: localCodeHash, baseCodeHash: null, dirtyOpenCount: dirtyCount, caps: [crdt2Cap] };
+  return {
+    ...base, digest: cur.codeHash, codeHash: cur.codeHash, maxLamport: Math.max(base.maxLamport, cur.codeEpoch),
+    v: { rebaseEpoch: cur.rebaseEpoch, codeEpoch: cur.codeEpoch, updatedByNodeId: cur.updatedByNodeId, codeHash: cur.codeHash },
+    baseCodeHash: cur.baseCodeHash ?? null, updatedAtMs: cur.updatedAtMs || nowMs,
+    lastRebaseFromTag: cur.lastRebaseFromTag ?? null,
+    applied: Boolean(localCodeHash && localCodeHash === cur.codeHash && localSyncState !== "syncing"),
+    appliedCodeHash: localCodeHash, dirtyOpenCount: dirtyCount,
+    syncing: localSyncState === "syncing" ? (localSyncProgress || { targetCodeHash: cur.codeHash, pct: 0 }) : null,
+    error: lastError ? { code: lastError.code, atMs: lastError.atMs } : null, caps: [crdt2Cap],
+  };
+}
+
+export async function fetchMissingBlobsFromPeers({
+  localManifest, liveEntries, reg, blobCache, crdtSync, candidates, blobFetch,
+  blobTag, blobEpoch, setAbort,
+}) {
+  const diff = diffManifests(localManifest, liveEntries), fetched = new Map(), missingWants = [];
+  for (const sha of diff.need) {
+    if (blobCache.has(sha)) { fetched.set(sha, blobCache.get(sha)); continue; }
+    const pe = liveEntries.find((e) => e.sha256 === sha), ob = pe ? crdtSync.getOpenBuffer(pe.path) : null;
+    if (ob && reg.get(pe.path)?.docKey === ob.docKey) {
+      const b = utf8Enc.encode(ob.getText());
+      if (sha256HexSync(b) === sha) { fetched.set(sha, b); blobCache.set(sha, b); continue; }
+    }
+    if (pe) missingWants.push({ path: pe.path, sha256: sha, size: pe.size });
+  }
+  if (!missingWants.length) return { ok: true, fetched, neededNetwork: false };
+  if (!candidates.length) return { ok: false, noCandidates: true, fetched };
+  const chunks = packBlobWantChunks(missingWants);
+  let lastErr = null;
+  for (const cand of candidates) {
+    lastErr = null;
+    const ac = new AbortController();
+    setAbort?.(ac);
+    try {
+      for (const chunk of chunks) {
+        const resMap = await blobFetch.fetchBlobs({ peerId: cand.nodeId, tag: blobTag, rebaseEpoch: blobEpoch, wants: chunk, signal: ac.signal });
+        for (const [h, b] of resMap.entries()) { fetched.set(h, b); blobCache.set(h, b); }
+      }
+      return { ok: true, fetched, neededNetwork: true };
+    } catch (err) { lastErr = err; } finally { setAbort?.(null); }
+  }
+  return { ok: false, error: lastErr, fetched };
+}
+
+export async function resolveAndApplyDiskBatch({
+  vm, hashBytes, localManifest, curEntries, curReg, fetched, blobCache, crdtSync,
+  targetTag, version, hintPeerId, onBeginApply, onEndApply,
+}) {
+  const freshDiff = diffManifests(localManifest, curEntries), applyFiles = [], crdtCheckpointedPaths = [];
+  for (const op of freshDiff.localCopyOps) {
+    if (!fetched.has(op.sha256) && vm.readFileBytes) {
+      try { const b = toBytesOrEmpty(await vm.readFileBytes(op.fromPath)); if ((await hashBytes(b)) === op.sha256) fetched.set(op.sha256, b); } catch {}
+    }
+  }
+  for (const p of freshDiff.put) {
+    const b = fetched.get(p.sha256) || blobCache.get(p.sha256);
+    if (!b) return { status: "requeue" };
+    applyFiles.push({ path: p.path, sha256: p.sha256, size: b.byteLength, bytes: b });
+    if (crdtSync.getOpenBuffer(p.path)?.docKey === curReg.get(p.path)?.docKey && curReg.get(p.path)?.docKey) {
+      crdtCheckpointedPaths.push(p.path);
+    }
+  }
+  const chk = validateBatch(applyFiles, freshDiff.deleted);
+  if (!chk.ok) return { status: "error", code: chk.code, detail: chk.detail };
+  let applyRes = null;
+  onBeginApply?.();
+  try {
+    applyRes = await vm.applyRemoteCodeBatch({ tag: targetTag, version: { ...version }, files: applyFiles, deleted: freshDiff.deleted, crdtCheckpointedPaths });
+  } catch (err) {
+    if (isVmNotReadyError(err)) return { status: "vm_not_ready" };
+    return { status: "error", code: "apply_failed", detail: String(err?.message || err) };
+  } finally { onEndApply?.(); }
+  if (applyRes?.aborted) return { status: "aborted" };
+  if (applyRes?.ok === false) return { status: "error", code: applyRes.code || "apply_failed", detail: String(applyRes.error || "Remote apply failed") };
+  for (const f of applyFiles) {
+    const re = curReg.get(f.path);
+    crdtSync.checkpointSave(f.path, {
+      committedSha256: f.sha256, committedNormalizedSha: re?.committedNormalizedSha,
+      docKey: re?.docKey || null, rawBytes: f.bytes, peerId: hintPeerId || null,
+    });
+  }
+  for (const d of freshDiff.deleted) {
+    const ob = crdtSync.getOpenBuffer(d);
+    if (ob && !ob.dirty) crdtSync.closeBuffer(d);
+  }
+  return { status: "applied", postApply: applyRes?.postApply || null };
+}
+
+export function restampLiveRegisterEntries(srcRegister, lamport, nodeId) {
+  const liveOnly = new Map();
+  for (const [p, e] of srcRegister.entries()) {
+    if (e && e.deleted !== true) {
+      liveOnly.set(p, { lamport, nodeId, sha256: e.sha256, size: e.size, kind: e.kind });
+    }
+  }
+  return liveOnly;
+}
+
+export function buildTagStateFromAnnounce(tag, ann) {
+  return {
+    tag, rebaseEpoch: ann.rebaseEpoch, codeEpoch: ann.codeEpoch, codeHash: ann.digest,
+    baseCodeHash: ann.baseCodeHash, updatedByNodeId: ann.updatedByNodeId,
+    updatedAtMs: ann.updatedAtMs, lastRebaseFromTag: ann.lastRebaseFromTag,
+  };
+}
+
+export function buildEngineSnapshotObj({
+  localTag, localCodeHash, localSyncState, localSyncProgress, lastError, skippedOversize,
+  tagCodeState, tagReleaseStatus, tagCodeOrphans, controllerRebaseEpoch, dirtyOpenCount,
+  dirtyOpenCountByTag, protocolMismatch,
+}) {
+  return {
+    localTag, localCodeHash, localSyncState,
+    localSyncProgress: localSyncProgress ? { ...localSyncProgress } : null,
+    lastError: lastError ? { ...lastError } : null,
+    skippedOversize: skippedOversize.map((x) => ({ ...x })),
+    tagCodeState, tagReleaseStatus,
+    tagCodeOrphans: Object.fromEntries(Array.from(tagCodeOrphans.entries(), ([t, l]) => [t, l.map((x) => ({ ...x }))])),
+    controllerRebaseEpoch, dirtyOpenCount, dirtyOpenCountByTag, protocolMismatch,
+  };
+}
+
+export function pushOrphanRecord(tagCodeOrphans, maxPerTag, tag, state, snap, reason, nowMs) {
+  if (!tag || !state) return;
+  const ring = tagCodeOrphans.get(tag) || [];
+  ring.push({ codeHash: state.codeHash, codeEpoch: state.codeEpoch, rebaseEpoch: state.rebaseEpoch, atMs: nowMs, reason, fileCount: snap?.length || 0 });
+  while (ring.length > maxPerTag) ring.shift();
+  tagCodeOrphans.set(tag, ring);
 }

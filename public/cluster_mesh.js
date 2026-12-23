@@ -14,6 +14,7 @@ export {
   MESH_MSG_TAG_CODE_FILES_REQ,
   MESH_MSG_TAG_CODE_FILES_CHUNK,
   MESH_MSG_TAG_CODE_REBASE_CMD,
+  MESH_MSG_TAG_CODE_CRDT,
   TAG_CODE_PORT,
 } from "./__phx/cluster/code_sync_constants.js";
 

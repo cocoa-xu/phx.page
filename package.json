@@ -38,6 +38,8 @@
     "@shikijs/langs": "^4.6.1",
     "@shikijs/themes": "^4.6.1",
     "codemirror-lang-elixir": "^4.0.1",
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "y-codemirror.next": "^0.3.6",
+    "yjs": "^13.6.33"
   }
 }

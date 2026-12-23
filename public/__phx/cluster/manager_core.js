@@ -233,8 +233,8 @@ export function createClusterManagerCore({
       slotEnvConfig: adapters.getSlotEnvProjection(activeClusterId, meshStatus),
       appliedEnvEpoch: meshStatus?.appliedEnvEpoch ?? 0,
       localStale: Boolean(meshStatus?.localStale),
-      tagCodeState: codeSyncProj.tagCodeState,
-      tagReleaseStatus: codeSyncProj.tagReleaseStatus,
+      tagCodeState: codeSyncProj.tagCodeState, tagReleaseStatus: codeSyncProj.tagReleaseStatus,
+      dirtyOpenCountByTag: codeSyncProj.dirtyOpenCountByTag, dirtyOpenCount: codeSyncProj.dirtyOpenCount,
       vaultStatus,
     };
   }
@@ -305,7 +305,7 @@ export function createClusterManagerCore({
         : enrollCtrl.rejectPendingEnrollment(enrollId, "Rejected by cluster node");
       void Promise.resolve(op).catch((err) => log(`[cluster] Remote enroll ${action} failed (${err?.message || err})`));
     },
-    onRemoteAdminCmd: async ({ cmd, args = {} }) => {
+    onRemoteAdminCmd: async ({ fromRole = "", cmd, args = {} }) => {
       if (cmd === "setBlueGreen") return await policyCtrl.setBlueGreen(args.variant);
       if (cmd === "setAbWeights") return await policyCtrl.setAbWeights(args);
       if (cmd === "setManualPin") return await policyCtrl.setManualPin(args.nodeId);
@@ -313,6 +313,10 @@ export function createClusterManagerCore({
       if (cmd === "assignNodeSlot") return await policyCtrl.assignNodeSlot(args.nodeId, args.slot);
       if (cmd === "triggerRerouteViewers") return policyCtrl.triggerRerouteViewers();
       if (cmd === "syncTagFrom") return await adapters.syncTagFrom(args.targetTag, args.sourceTag);
+      if (cmd === "save_pool") {
+        const fanOut = getActiveRecordCached()?.nodeCert?.payload?.role === "control" && fromRole !== "control" && args.localOnly !== true;
+        return await (fanOut ? adapters.savePoolDirtyFiles(args.targetTag) : adapters.handleLocalSavePool(args.targetTag));
+      }
       throw new Error("Unsupported cluster command");
     },
   });
@@ -571,25 +575,18 @@ export function createClusterManagerCore({
 
     await vault.saveCluster(
       {
-        clusterId,
-        name: rootRec.name || `Cluster ${clusterId.slice(0, 8)}`,
-        isController: isCtrlTab,
-        rootKeypair: isCtrlTab ? rootRec.rootKeypair : null,
+        clusterId, name: rootRec.name || `Cluster ${clusterId.slice(0, 8)}`,
+        isController: isCtrlTab, rootKeypair: isCtrlTab ? rootRec.rootKeypair : null,
         viewerKey: webAllowed ? rootRec.viewerKey : null,
         viewerKeyEpoch: webAllowed ? rootRec.viewerKeyEpoch || rootRec.viewerKeyPolicy?.payload?.keyEpoch || 1 : 0,
         viewerKeyPolicy: webAllowed ? rootRec.viewerKeyPolicy || null : null,
-        nodeIdentity: pickNodeIdentity(nodeIdentity),
-        nodeCert: cert,
-        routingPolicy: rootRec.routingPolicy || null,
-        revocationList: rootRec.revocationList || null,
+        nodeIdentity: pickNodeIdentity(nodeIdentity), nodeCert: cert,
+        routingPolicy: rootRec.routingPolicy || null, revocationList: rootRec.revocationList || null,
         knownNodes: {
           ...(rootRec.knownNodes || {}),
-          [nodeIdentity.nodeId]: makeKnownNodeEntry(
-            nodeIdentity.nodeId, cleanLabel, role, resolvedVariant, cert.payload.expiresAt
-          ),
+          [nodeIdentity.nodeId]: makeKnownNodeEntry(nodeIdentity.nodeId, cleanLabel, role, resolvedVariant, cert.payload.expiresAt),
         },
-        createdAt: tsNow,
-        updatedAt: tsNow,
+        createdAt: tsNow, updatedAt: tsNow,
       },
       { pinTab: false }
     );
@@ -607,11 +604,11 @@ export function createClusterManagerCore({
 
   const runOrRelay = (cmd, args, localFn) =>
     getActiveRecordCached()?.isController ? localFn() : adapters.sendAdminCmd(cmd, args);
-  function destroy() {
+  const destroy = () => {
     signalTransport.disconnectCluster();
     adapters.resetMeshAndCache();
     enrollCtrl.cancelAllInvites();
-  }
+  };
 
   return {
     init, getState, selectCluster, createCluster, promoteClusterToPermanent, isEphemeralCluster,
@@ -621,9 +618,13 @@ export function createClusterManagerCore({
     setVm: adapters.setVm, notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
     notifyCodeSyncVmReady: adapters.notifyCodeSyncVmReady, setLocalPgProvider: adapters.setLocalPgProvider,
     setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter, notifyViewersReload: adapters.notifyViewersReload,
-    syncTagFrom: (targetTag, sourceTag) =>
-      runOrRelay("syncTagFrom", { targetTag, sourceTag }, () => adapters.syncTagFrom(targetTag, sourceTag)),
-    notifyLocalCodeChange: adapters.notifyLocalCodeChange, refreshCodeSyncManifest: adapters.refreshCodeSyncManifest, flushLocalCodeSync: adapters.flushLocalCodeSync,
+    syncTagFrom: (targetTag, sourceTag) => runOrRelay("syncTagFrom", { targetTag, sourceTag }, () => adapters.syncTagFrom(targetTag, sourceTag)),
+    savePoolDirtyFiles: (targetTag) => runOrRelay("save_pool", { targetTag }, () => adapters.savePoolDirtyFiles(targetTag)),
+    openCrdtBuffer: adapters.openCrdtBuffer, closeCrdtBuffer: adapters.closeCrdtBuffer,
+    renameCrdtBuffer: adapters.renameCrdtBuffer, checkpointCrdtSave: adapters.checkpointCrdtSave,
+    getOpenCrdtBuffer: adapters.getOpenCrdtBuffer, getDirtyOpenCount: adapters.getDirtyOpenCount,
+    getCodeSyncEngine: adapters.getCodeSyncEngine, notifyLocalCodeChange: adapters.notifyLocalCodeChange,
+    refreshCodeSyncManifest: adapters.refreshCodeSyncManifest, flushLocalCodeSync: adapters.flushLocalCodeSync,
     getTagCodeState: adapters.getTagCodeState, getTagReleaseStatus: adapters.getTagReleaseStatus,
     retryTagCodeSync: adapters.retryTagCodeSync, stageSlotEnv: adapters.stageSlotEnv,
     applySlotEnv: adapters.applySlotEnv, updateSlotEnv: adapters.updateSlotEnv,
@@ -631,8 +632,7 @@ export function createClusterManagerCore({
     kickPeer: adapters.kickPeer, getActivePeers: adapters.getActivePeers, getPendingPeers: adapters.getPendingPeers,
     connectCluster: signalTransport.connectCluster, disconnectCluster: signalTransport.disconnectCluster,
     stopSharing: signalTransport.stopSharing, resumeSignaling: signalTransport.resumeSignaling,
-    acquireFirstAvailableNodeLock: nodeLock.acquireFirstAvailableNodeLock,
-    releaseNodeLock: nodeLock.releaseActiveNodeLock,
+    acquireFirstAvailableNodeLock: nodeLock.acquireFirstAvailableNodeLock, releaseNodeLock: nodeLock.releaseActiveNodeLock,
     setBlueGreen: (variant, opts) => runOrRelay("setBlueGreen", { variant }, () => policyCtrl.setBlueGreen(variant, opts)),
     setAbWeights: (w, opts) => runOrRelay("setAbWeights", w, () => policyCtrl.setAbWeights(w, opts)),
     setManualPin: (nodeId, opts) => runOrRelay("setManualPin", { nodeId }, () => policyCtrl.setManualPin(nodeId, opts)),

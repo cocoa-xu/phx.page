@@ -12,7 +12,9 @@ import { createClusterConsole } from "../../public/cluster_console.js";
 import * as codeSync from "../../public/cluster_code_sync.js";
 import {
   MESH_MSG_TAG_CODE_ANNOUNCE,
+  MESH_MSG_TAG_CODE_DELTA,
   MESH_MSG_TAG_CODE_MANIFEST_REQ,
+  MESH_MSG_TAG_CODE_CRDT,
 } from "../../public/cluster_mesh.js";
 import {
   ROOT,
@@ -61,6 +63,7 @@ function createInteractiveMockDoc() {
       getAttribute: (k) => (attrs.has(String(k)) ? attrs.get(String(k)) : null),
       removeAttribute: (k) => attrs.delete(String(k)),
       appendChild: (ch) => { if (ch) { ch.parentNode = el; children.push(ch); } return ch; },
+      append: (...nodes) => { for (const ch of nodes) if (ch && typeof ch === "object") el.appendChild(ch); },
       removeChild: (ch) => {
         const i = children.indexOf(ch);
         if (i >= 0) { children.splice(i, 1); ch.parentNode = null; }
@@ -392,7 +395,7 @@ test("Stage A.2 console_nodes_tab renders inline active/standby selector, dynami
   ui.destroy();
 });
 
-test("Stage A.3 code_sync_serve advertises proto1 while preserving deflate-raw compression", async () => {
+test("Stage A.3 Stage B manifest_sync advertises crdt2 while preserving deflate-raw compression", async () => {
   const sentFrames = [];
   const engine = codeSync.createCodeSyncEngine({
     clusterId: "cluster_caps_1234567890123",
@@ -415,7 +418,10 @@ test("Stage A.3 code_sync_serve advertises proto1 while preserving deflate-raw c
     },
     vm: {
       async scanManifest() {
-        return [{ path: "lib/demo.ex", size: 12, sha256: "a".repeat(64) }];
+        return {
+          entries: [{ path: "lib/demo.ex", size: 12, sha256: "a".repeat(64) }],
+          codeHash: codeSync.computeCodeHash([{ path: "lib/demo.ex", size: 12, sha256: "a".repeat(64) }]),
+        };
       },
       async readFileBytes() {
         return new TextEncoder().encode("defmodule A\n");
@@ -432,14 +438,14 @@ test("Stage A.3 code_sync_serve advertises proto1 while preserving deflate-raw c
   const decoded = await codeSync.decodeTagCodeFrame(announceFrame.payload);
   assert.deepEqual(
     decoded.header.caps,
-    ["deflate-raw", "delta1", "proto1"],
-    "Stage A ANNOUNCE must emit deflate-raw, delta1, and proto1"
+    ["crdt2"],
+    "Stage B ANNOUNCE must advertise crdt2 capability"
   );
   assert.equal(engine.getProtocolMismatch(), null);
   assert.equal(engine.getSnapshot().protocolMismatch, null);
   engine.destroy();
 
-  // Verify deflate-raw compression stays enabled end-to-end between two Stage A nodes
+  // Verify deflate-raw compression remains active end-to-end between two Stage B crdt2 nodes
   let compressCalls = 0;
   let decompressCalls = 0;
   const sim = createSimulatedCodeSyncCluster({
@@ -454,7 +460,7 @@ test("Stage A.3 code_sync_serve advertises proto1 while preserving deflate-raw c
       },
     },
   });
-  const bigBody = "hello-stage-a-compression-".repeat(3000);
+  const bigBody = "hello-stage-b-compression-".repeat(3000);
   const n1 = sim.addNode({
     nodeId: "1111111111111111",
     role: "control",
@@ -482,11 +488,14 @@ test("Stage A.3 code_sync_serve advertises proto1 while preserving deflate-raw c
   sim.destroyAll();
 });
 
-test("Stage A.4 ANNOUNCE.caps protocol version gate intercepts crdt2-only peers before parseVersionHeader or startPull", async () => {
+test("Stage A.4 Stage B manifest_sync crdt2 version gate intercepts proto1-only peers and blocks non-ANNOUNCE frames", async () => {
   const sentFrames = [];
   const mismatchEvents = [];
   const snapshots = [];
   const logs = [];
+  const appSha = "b".repeat(64);
+  const appEntries = [{ path: "lib/app.ex", size: 5, sha256: appSha }];
+  const appHash = codeSync.computeCodeHash(appEntries);
 
   const engine = codeSync.createCodeSyncEngine({
     clusterId: "cluster_gate_1234567890123",
@@ -516,7 +525,7 @@ test("Stage A.4 ANNOUNCE.caps protocol version gate intercepts crdt2-only peers 
     },
     vm: {
       async scanManifest() {
-        return [{ path: "lib/app.ex", size: 5, sha256: "b".repeat(64) }];
+        return { entries: appEntries, codeHash: appHash };
       },
       async readFileBytes() {
         return new TextEncoder().encode("hello");
@@ -530,12 +539,12 @@ test("Stage A.4 ANNOUNCE.caps protocol version gate intercepts crdt2-only peers 
   await engine.start();
   assert.equal(await waitUntil(() => Boolean(engine.getTagCodeState().blue)), true);
   const initialHash = engine.getLocalCodeHash();
-  const expectedMsg = "Cluster peer is running a newer sync version, reload this tab";
+  const expectedMsg = "Cluster peer is running an incompatible sync version, reload that tab";
 
-  // 1. db role peer sending crdt2 must still be dropped before decoding per role ACL
-  const dbCrdt2Frame = await codeSync.encodeTagCodeFrame({
+  // 1. db role peer sending proto1 must still be dropped before decoding per role ACL
+  const dbProto1Frame = await codeSync.encodeTagCodeFrame({
     flags: codeSync.TC_FLAG_FINAL,
-    header: { caps: ["crdt2"] },
+    header: { caps: ["deflate-raw", "delta1", "proto1"] },
   });
   await engine.handleIncomingFrame({
     peerId: "5555555555555555",
@@ -543,15 +552,20 @@ test("Stage A.4 ANNOUNCE.caps protocol version gate intercepts crdt2-only peers 
     peerVariant: "primary",
     msgType: MESH_MSG_TAG_CODE_ANNOUNCE,
     streamId: 0,
-    payload: dbCrdt2Frame,
+    payload: dbProto1Frame,
   });
   assert.equal(engine.getProtocolMismatch(), null, "db role frames must be dropped before version gate");
   assert.equal(mismatchEvents.length, 0);
 
-  // 2. Stage B peer with caps ["crdt2"] and NO Stage A v header (would fail parseVersionHeader)
-  const stageBMinimalFrame = await codeSync.encodeTagCodeFrame({
+  // 2. Stage A proto1-only peer without crdt2 triggers protocol mismatch
+  const stageAFrame = await codeSync.encodeTagCodeFrame({
     flags: codeSync.TC_FLAG_FINAL,
-    header: { tag: "blue", caps: ["crdt2"] },
+    header: {
+      tag: "blue",
+      rebaseEpoch: 0,
+      codeHash: "f".repeat(64),
+      caps: ["deflate-raw", "delta1", "proto1"],
+    },
   });
   await engine.handleIncomingFrame({
     peerId: "2222222222222222",
@@ -559,86 +573,40 @@ test("Stage A.4 ANNOUNCE.caps protocol version gate intercepts crdt2-only peers 
     peerVariant: "blue",
     msgType: MESH_MSG_TAG_CODE_ANNOUNCE,
     streamId: 0,
-    payload: stageBMinimalFrame,
+    payload: stageAFrame,
   });
 
   assert.deepEqual(engine.getProtocolMismatch(), {
     peerId: "2222222222222222",
-    peerCaps: ["crdt2"],
+    peerCaps: ["deflate-raw", "delta1", "proto1"],
     message: expectedMsg,
   });
-  assert.deepEqual(engine.getSnapshot().protocolMismatch, {
-    peerId: "2222222222222222",
-    peerCaps: ["crdt2"],
-    message: expectedMsg,
-  });
+  assert.deepEqual(engine.getSnapshot().protocolMismatch, mismatchEvents[0]);
   assert.equal(mismatchEvents.length, 1);
-  assert.deepEqual(mismatchEvents[0], {
-    peerId: "2222222222222222",
-    peerCaps: ["crdt2"],
-    message: expectedMsg,
-  });
-  assert.deepEqual(snapshots[snapshots.length - 1].protocolMismatch, mismatchEvents[0]);
+  assert.equal(logs.filter((l) => l.includes("Protocol mismatch")).length, 1);
 
-  const mismatchLogsBefore = logs.filter((l) => l.includes("Protocol mismatch")).length;
-  assert.equal(mismatchLogsBefore, 1);
-
-  // 3. Repeat ANNOUNCE from same peer (even with valid higher codeEpoch and applied true) logs once and NEVER pulls
-  const stageBWithHigherEpoch = await codeSync.encodeTagCodeFrame({
-    flags: codeSync.TC_FLAG_FINAL,
-    header: {
-      tag: "blue",
-      v: {
-        rebaseEpoch: 0,
-        codeEpoch: 99,
-        updatedByNodeId: "2222222222222222",
-        codeHash: "f".repeat(64),
-      },
-      baseCodeHash: null,
-      applied: true,
-      caps: ["crdt2"],
-    },
-  });
+  // 3. Repeat proto1 ANNOUNCE logs once, never mutates tagCodeState, and NEVER sends non-ANNOUNCE frames
   await engine.handleIncomingFrame({
     peerId: "2222222222222222",
     peerRole: "web",
     peerVariant: "blue",
     msgType: MESH_MSG_TAG_CODE_ANNOUNCE,
     streamId: 0,
-    payload: stageBWithHigherEpoch,
+    payload: stageAFrame,
   });
-
+  assert.equal(logs.filter((l) => l.includes("Protocol mismatch")).length, 1);
+  assert.equal(mismatchEvents.length, 1);
+  assert.equal(engine.getTagCodeState().blue?.codeHash, initialHash);
   assert.equal(
-    logs.filter((l) => l.includes("Protocol mismatch")).length,
-    1,
-    "Repeat crdt2 ANNOUNCE from same peer must log only once"
-  );
-  assert.equal(mismatchEvents.length, 1, "Repeat crdt2 ANNOUNCE from same peer must not spam callback");
-  assert.equal(
-    engine.getTagCodeState().blue?.codeHash,
-    initialHash,
-    "crdt2 ANNOUNCE must not mutate tagCodeState"
-  );
-  assert.equal(
-    sentFrames.some((f) => f.msgType === MESH_MSG_TAG_CODE_MANIFEST_REQ),
+    sentFrames.some((f) => f.peerId === "2222222222222222" && f.msgType !== MESH_MSG_TAG_CODE_ANNOUNCE),
     false,
-    "crdt2 ANNOUNCE must never fall through to startPull"
+    "Stage B must NEVER send non-ANNOUNCE frames (0x0b..0x11) to proto1-only peer"
   );
 
-  // 4. Cross-tag / high-rebaseEpoch crdt2 peer is ALSO caught before tag/epoch drop checks
-  const stageBCrossTagFrame = await codeSync.encodeTagCodeFrame({
+  // 4. Cross-tag proto1 peer is ALSO caught before tag/epoch drop checks
+  const stageACrossTag = await codeSync.encodeTagCodeFrame({
     flags: codeSync.TC_FLAG_FINAL,
-    header: {
-      tag: "wrong-tag",
-      v: {
-        rebaseEpoch: 42,
-        codeEpoch: 50,
-        updatedByNodeId: "3333333333333333",
-        codeHash: "e".repeat(64),
-      },
-      applied: true,
-      caps: ["crdt2"],
-    },
+    header: { tag: "wrong-tag", rebaseEpoch: 42, caps: ["proto1"] },
   });
   await engine.handleIncomingFrame({
     peerId: "3333333333333333",
@@ -646,22 +614,39 @@ test("Stage A.4 ANNOUNCE.caps protocol version gate intercepts crdt2-only peers 
     peerVariant: "green",
     msgType: MESH_MSG_TAG_CODE_ANNOUNCE,
     streamId: 0,
-    payload: stageBCrossTagFrame,
+    payload: stageACrossTag,
   });
   assert.equal(mismatchEvents.length, 2);
   assert.equal(mismatchEvents[1].peerId, "3333333333333333");
-  assert.equal(logs.filter((l) => l.includes("Protocol mismatch")).length, 2);
 
-  // 5. Dual-mode peer advertising both proto1 and crdt2 does NOT trigger mismatch
+  // 5. Local CRDT open/edit and checkpoint NEVER send 0x0b..0x11 to proto1 peer
+  sentFrames.length = 0;
+  const buf = await engine.openCrdtBuffer({ path: "lib/app.ex", rawBytes: "hello" });
+  assert.ok(buf);
+  buf.ydoc.transact(() => buf.ytext.insert(5, "!"), "local");
+  await engine.checkpointCrdtSave({ path: "lib/app.ex", rawBytes: "hello!" });
+  const badOutbound = sentFrames.filter(
+    (f) =>
+      f.peerId === "2222222222222222" &&
+      (f.msgType === MESH_MSG_TAG_CODE_DELTA ||
+        f.msgType === MESH_MSG_TAG_CODE_MANIFEST_REQ ||
+        f.msgType === MESH_MSG_TAG_CODE_CRDT)
+  );
+  assert.equal(badOutbound.length, 0, "Non-ANNOUNCE Stage B frames must never be sent to proto1 peer");
+
+  // 6. Dual-mode peer advertising both proto1 and crdt2 does NOT trigger mismatch
   const dualModeFrame = await codeSync.encodeTagCodeFrame({
     flags: codeSync.TC_FLAG_FINAL,
     header: {
       tag: "blue",
+      rebaseEpoch: 0,
+      digest: engine.getLocalCodeHash(),
+      codeHash: engine.getLocalCodeHash(),
       v: {
         rebaseEpoch: 0,
         codeEpoch: 1,
         updatedByNodeId: "4444444444444444",
-        codeHash: initialHash,
+        codeHash: engine.getLocalCodeHash(),
       },
       applied: true,
       caps: ["deflate-raw", "delta1", "proto1", "crdt2"],
@@ -680,12 +665,16 @@ test("Stage A.4 ANNOUNCE.caps protocol version gate intercepts crdt2-only peers 
   engine.destroy();
 });
 
-test("Stage A.5 Owned Workstream 1 files remain <= 650 LOC with zero banned punctuation", () => {
+test("Stage A.5 Owned Stage A/B cluster sync files remain <= 650 LOC with zero banned punctuation", () => {
   const ownedFiles = [
     "public/__phx/cluster/policy_controller.js",
     "public/__phx/cluster/console_nodes_tab.js",
-    "public/__phx/cluster/code_sync_serve.js",
-    "public/__phx/cluster/code_sync_apply.js",
+    "public/__phx/cluster/manifest_sync.js",
+    "public/__phx/cluster/blob_fetch.js",
+    "public/__phx/cluster/crdt_buffer_sync.js",
+    "public/__phx/cluster/code_sync_rebase.js",
+    "public/__phx/cluster/code_sync_codec.js",
+    "public/__phx/cluster/code_sync_scan.js",
     "public/__phx/cluster/code_sync_engine.js",
   ];
   const bannedPunct = /[\u2014\u2013\u00B7\uFF1A]/;

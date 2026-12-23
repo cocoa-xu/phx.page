@@ -24,11 +24,7 @@ function buildOfflineSlotEnvBase(savedConfig) {
   const base = savedConfig || { epoch: 0, slots: {} };
   return {
     epoch: Number.isSafeInteger(base.epoch) && base.epoch >= 0 ? base.epoch : 0,
-    slots: {
-      blue: cloneSlotEntry(base.slots?.blue),
-      green: cloneSlotEntry(base.slots?.green),
-      canary: cloneSlotEntry(base.slots?.canary),
-    },
+    slots: { blue: cloneSlotEntry(base.slots?.blue), green: cloneSlotEntry(base.slots?.green), canary: cloneSlotEntry(base.slots?.canary) },
   };
 }
 
@@ -37,8 +33,7 @@ function snapshotMeshLocalApplied(meshStatus, fallback = null) {
   return {
     slot: meshStatus.localSlot || "blue",
     epoch: Number.isSafeInteger(meshStatus.appliedEnvEpoch) ? meshStatus.appliedEnvEpoch : 0,
-    pgProviderNodeId:
-      typeof meshStatus.appliedPgProviderNodeId === "string" ? meshStatus.appliedPgProviderNodeId : "",
+    pgProviderNodeId: typeof meshStatus.appliedPgProviderNodeId === "string" ? meshStatus.appliedPgProviderNodeId : "",
     env: meshStatus.appliedEnv && typeof meshStatus.appliedEnv === "object" ? { ...meshStatus.appliedEnv } : {},
   };
 }
@@ -105,6 +100,7 @@ export function createManagerAdapters(ctx) {
     try { codeSyncEngine.destroy(); } catch {}
     codeSyncEngine = null;
     codeSyncScopeKey = "";
+    try { codeSyncVmAdapter?.onCodeSyncEngineChanged?.(null); } catch {}
   }
 
   function ensureCodeSyncEngine(rec, meshInst) {
@@ -212,6 +208,9 @@ export function createManagerAdapters(ctx) {
         try { codeSyncVmAdapter?.onProtocolMismatch?.(info); } catch {}
         try { onProtocolMismatch?.(info); } catch {}
       },
+      onCrdtBufferRebound: (path, buf) => { try { codeSyncVmAdapter?.onCrdtBufferRebound?.(path, buf); } catch {} },
+      onCrdtExternalConflict: (path, info) => { try { codeSyncVmAdapter?.onCrdtExternalConflict?.(path, info); } catch {} },
+      onCrdtRemoteRename: (ev) => { try { codeSyncVmAdapter?.onCrdtRemoteRename?.(ev); } catch {} },
       onLog: (line) => log(line),
     });
 
@@ -222,6 +221,7 @@ export function createManagerAdapters(ctx) {
     });
     codeSyncEngine = engine;
     codeSyncScopeKey = scopeKey;
+    try { codeSyncVmAdapter?.onCodeSyncEngineChanged?.(engine); } catch {}
     return engine;
   }
 
@@ -315,24 +315,16 @@ export function createManagerAdapters(ctx) {
       const alreadyActive = Boolean(meshInst.isActiveFor?.(clusterId, record.nodeIdentity.nodeId));
       if (!alreadyActive) {
         meshInst.start({
-          clusterId,
-          nodeId: record.nodeIdentity.nodeId,
-          role: record.nodeCert?.payload?.role || "web",
-          nodeCert: record.nodeCert,
-          nodeSecretKeyB64: record.nodeIdentity.nodeSecretKeyB64,
-          rootPubHash: resolveRecordRootPubHash(record),
-          revocationList: record.revocationList || null,
-          iceServers,
-          initialApprovalMode: approvalMode,
-          initialApprovalEpoch: record.isController ? 1 : 0,
+          clusterId, nodeId: record.nodeIdentity.nodeId, role: record.nodeCert?.payload?.role || "web",
+          nodeCert: record.nodeCert, nodeSecretKeyB64: record.nodeIdentity.nodeSecretKeyB64,
+          rootPubHash: resolveRecordRootPubHash(record), revocationList: record.revocationList || null,
+          iceServers, initialApprovalMode: approvalMode, initialApprovalEpoch: record.isController ? 1 : 0,
         });
       } else {
         meshInst.updateLocalCert?.(record.nodeCert);
       }
       meshInst.publishLocalGuestRoster?.(readP2pHostSnapshot());
-      if (desiredLocalPgProvider?.active) {
-        try { meshInst.setLocalPgProvider?.(desiredLocalPgProvider); } catch {}
-      }
+      if (desiredLocalPgProvider?.active) { try { meshInst.setLocalPgProvider?.(desiredLocalPgProvider); } catch {} }
       // Apply ONLY already-verified cached policy synchronously; incoming msg.routingPolicy
       // is ML-DSA-87 verified via applyIncomingPolicyIfNewer immediately afterwards.
       syncLocalSlotToMesh(record, record.routingPolicy);
@@ -341,9 +333,7 @@ export function createManagerAdapters(ctx) {
         try {
           if (typeof meshInst.restoreSlotEnvConfig === "function") {
             meshInst.restoreSlotEnvConfig(savedSlotEntry.config, savedSlotEntry.localApplied);
-          } else {
-            meshInst.setSlotEnvConfig?.(savedSlotEntry.config);
-          }
+          } else meshInst.setSlotEnvConfig?.(savedSlotEntry.config);
         } catch {}
         offlineSlotEnvByCluster.delete(clusterId);
       }
@@ -357,26 +347,17 @@ export function createManagerAdapters(ctx) {
 
   function mutateSlotEnv(slot, { actionLabel, meshMethod, mode, patchSlot }) {
     const activeRec = getActiveRecordCached();
-    if (!activeRec || !activeRec.isController) {
-      throw new Error(`Only the control node can ${actionLabel} slot environment settings`);
-    }
+    if (!activeRec || !activeRec.isController) throw new Error(`Only the control node can ${actionLabel} slot environment settings`);
     const cid = activeRec.clusterId;
     const cleanSlot = ["blue", "green", "canary"].includes(slot) ? slot : "green";
-    const meshActive = Boolean(
-      clusterMesh &&
-        getConnectionState() === "connected" &&
-        clusterMesh.isActiveFor?.(cid, activeRec.nodeIdentity?.nodeId)
-    );
+    const meshActive = Boolean(clusterMesh && getConnectionState() === "connected" && clusterMesh.isActiveFor?.(cid, activeRec.nodeIdentity?.nodeId));
     if (meshActive && typeof clusterMesh[meshMethod] === "function") {
-      meshMethod === "stageSlotEnv"
-        ? clusterMesh.stageSlotEnv(cleanSlot, patchSlot.stageArgs)
-        : clusterMesh.applySlotEnv(cleanSlot);
+      meshMethod === "stageSlotEnv" ? clusterMesh.stageSlotEnv(cleanSlot, patchSlot.stageArgs) : clusterMesh.applySlotEnv(cleanSlot);
       offlineSlotEnvByCluster.delete(cid);
       const updatedCfg = clusterMesh.getStatus?.()?.slotEnvConfig || null;
       emitState();
       return updatedCfg;
     }
-
     const prevSaved = offlineSlotEnvByCluster.get(cid) || null;
     const meshSlotCfg = meshActive ? clusterMesh.getStatus?.()?.slotEnvConfig : null;
     const nextConfig = buildOfflineSlotEnvBase(meshSlotCfg || prevSaved?.config);
@@ -397,32 +378,18 @@ export function createManagerAdapters(ctx) {
     const cleanProv = typeof pgProviderNodeId === "string" ? pgProviderNodeId.trim() : "";
     const cleanEnv = env && typeof env === "object" && !Array.isArray(env) ? { ...env } : {};
     return mutateSlotEnv(slot, {
-      actionLabel: "stage",
-      meshMethod: "stageSlotEnv",
-      mode: "stage",
+      actionLabel: "stage", meshMethod: "stageSlotEnv", mode: "stage",
       patchSlot: {
         stageArgs: { pgProviderNodeId: cleanProv, env: cleanEnv },
-        build: (prevSlot, epoch) => ({
-          pgProviderNodeId: cleanProv,
-          env: cleanEnv,
-          stagedEpoch: epoch,
-          applyEpoch: prevSlot.applyEpoch || 0,
-        }),
+        build: (prevSlot, epoch) => ({ pgProviderNodeId: cleanProv, env: cleanEnv, stagedEpoch: epoch, applyEpoch: prevSlot.applyEpoch || 0 }),
       },
     });
   }
 
   function applySlotEnv(slot) {
     return mutateSlotEnv(slot, {
-      actionLabel: "apply",
-      meshMethod: "applySlotEnv",
-      mode: "apply",
-      patchSlot: {
-        build: (prevSlot, epoch) => {
-          const appliedEp = Math.max(prevSlot.stagedEpoch || 0, epoch);
-          return { ...prevSlot, stagedEpoch: appliedEp, applyEpoch: appliedEp };
-        },
-      },
+      actionLabel: "apply", meshMethod: "applySlotEnv", mode: "apply",
+      patchSlot: { build: (prevSlot, epoch) => { const appliedEp = Math.max(prevSlot.stagedEpoch || 0, epoch); return { ...prevSlot, stagedEpoch: appliedEp, applyEpoch: appliedEp }; } },
     });
   }
 
@@ -542,41 +509,60 @@ export function createManagerAdapters(ctx) {
     return Boolean(hostId && clusterMesh?.sendGuestDecision?.(hostId, peerId, "kick"));
   }
 
+  function resolveLocalEffectiveTag() {
+    const engineTag = codeSyncEngine?.getLocalTag?.();
+    if (isValidTag(engineTag)) return engineTag;
+    const rec = getActiveRecordCached();
+    if (!rec?.nodeCert?.payload) return "";
+    return getEffectiveNodeVariant(
+      { nodeId: rec.nodeIdentity?.nodeId, variant: rec.nodeCert.payload.variant || "blue" },
+      rec.routingPolicy || null
+    );
+  }
+
+  async function handleLocalSavePool(targetTag) {
+    if (!isValidTag(targetTag)) throw new Error("Invalid target tag for save_pool");
+    if (resolveLocalEffectiveTag() !== targetTag) return { ok: true, skipped: true, savedPaths: [] };
+    const res =
+      typeof codeSyncVmAdapter?.savePoolDirtyFiles === "function"
+        ? await codeSyncVmAdapter.savePoolDirtyFiles(targetTag)
+        : { ok: true, savedPaths: [] };
+    if (typeof codeSyncEngine?.flushLocal === "function") await codeSyncEngine.flushLocal();
+    return { ok: true, targetTag, savedPaths: res?.savedPaths || [] };
+  }
+
+  async function savePoolDirtyFiles(targetTag) {
+    if (!isValidTag(targetTag)) throw new Error("Invalid target tag for save_pool");
+    const local = await handleLocalSavePool(targetTag);
+    const remote =
+      clusterMesh && typeof clusterMesh.sendAdminCmd === "function"
+        ? await clusterMesh.sendAdminCmd("save_pool", { targetTag })
+        : { ok: true, ackedPeers: [] };
+    return { ok: true, targetTag, local, remote };
+  }
+
   return {
-    readP2pHostSnapshot,
-    clearFallbackHostSnapshot,
+    readP2pHostSnapshot, clearFallbackHostSnapshot,
     getLocalViewerCount: () => readP2pHostSnapshot().viewerCount,
     getActivePeers: () => getMergedPeers("active", "connectedAt"),
     getPendingPeers: () => getMergedPeers("pending", "requestedAt"),
-    getMergedPendingEnrollments,
-    findRemoteEnrollInviter,
+    getMergedPendingEnrollments, findRemoteEnrollInviter,
     startP2pHostClusterMode: (opts) => ensureP2pHostInstance()?.startClusterNodeMode(opts),
     stopP2pHostWithBye: async (reason, opts) => {
       if (!p2pHost) return;
-      try {
-        if (typeof p2pHost.stopWithBye === "function") await p2pHost.stopWithBye(reason, opts);
-        else p2pHost.stop();
-      } catch {}
+      try { if (typeof p2pHost.stopWithBye === "function") await p2pHost.stopWithBye(reason, opts); else p2pHost.stop(); } catch {}
     },
     stopP2pHostWithByeSync: (reason, opts) => {
       if (!p2pHost) return;
-      try {
-        if (typeof p2pHost.stopWithByeSync === "function") p2pHost.stopWithByeSync(reason, opts);
-        else p2pHost.stop();
-      } catch {}
+      try { if (typeof p2pHost.stopWithByeSync === "function") p2pHost.stopWithByeSync(reason, opts); else p2pHost.stop(); } catch {}
     },
     setP2pApprovalMode: (mode) => p2pHost?.setApprovalMode?.(mode),
     publishApprovalMode: (mode) => clusterMesh?.publishApprovalMode?.(mode),
     publishLocalEnrollApprovals: (list) => clusterMesh?.publishLocalEnrollApprovals?.(list),
-    sendEnrollDecision: (inviterId, enrollId, action) =>
-      clusterMesh?.sendEnrollDecision?.(inviterId, enrollId, action) ?? false,
+    sendEnrollDecision: (inviterId, enrollId, action) => clusterMesh?.sendEnrollDecision?.(inviterId, enrollId, action) ?? false,
     hasOnlineControlPeer: () => Boolean(clusterMesh?.hasOnlineControlPeer?.()),
-    sendAdminCmd: (cmd, args) =>
-      clusterMesh?.sendAdminCmd?.(cmd, args) ?? Promise.reject(new Error("No cluster control peer online")),
-    admitPeer: admitPeerCluster,
-    denyPeer: denyPeerCluster,
-    admitAllPending: admitAllPendingCluster,
-    kickPeer: kickPeerCluster,
+    sendAdminCmd: (cmd, args) => clusterMesh?.sendAdminCmd?.(cmd, args) ?? Promise.reject(new Error("No cluster control peer online")),
+    admitPeer: admitPeerCluster, denyPeer: denyPeerCluster, admitAllPending: admitAllPendingCluster, kickPeer: kickPeerCluster,
     disconnectAllPeers: (reason) => p2pHost?.disconnectAllPeers?.(reason),
     notifyViewersReload: (reason) => p2pHost?.notifyViewersReload?.(reason),
     updateClusterSecret: (secret, opts) => p2pHost?.updateClusterSecret?.(secret, opts),
@@ -589,30 +575,33 @@ export function createManagerAdapters(ctx) {
     updateMeshRevocations: (revList) => clusterMesh?.updateRevocations?.(revList),
     syncLocalSlotToMesh,
     handleRoutingPolicyUpdate: (policy) => codeSyncEngine?.handleRoutingPolicyUpdate?.(policy),
-    bindLiveRuntimeOnReady,
-    stopRuntime,
-    setVm,
-    notifyGuestBeamRestarted: () => {
-      if (clusterMesh && getConnectionState() === "connected") void clusterMesh.rebootstrapGuestBeam?.();
-    },
+    bindLiveRuntimeOnReady, stopRuntime, setVm, setLocalPgProvider,
+    notifyGuestBeamRestarted: () => { if (clusterMesh && getConnectionState() === "connected") void clusterMesh.rebootstrapGuestBeam?.(); },
     notifyCodeSyncVmReady: () => { void codeSyncEngine?.notifyVmReady?.(); },
-    setLocalPgProvider,
     setCodeSyncVmAdapter: (adapter) => {
       codeSyncVmAdapter = adapter || null;
       codeSyncEngine?.setVmAdapter?.(codeSyncVmAdapter);
+      try { codeSyncVmAdapter?.onCodeSyncEngineChanged?.(codeSyncEngine); } catch {}
     },
     syncTagFrom: async (targetTag, sourceTag) => {
       if (!codeSyncEngine) throw new Error("Code sync engine is not active");
       return await codeSyncEngine.syncTagFrom(targetTag, sourceTag);
     },
+    savePoolDirtyFiles, handleLocalSavePool,
+    openCrdtBuffer: (opts) => codeSyncEngine?.openCrdtBuffer?.(opts) ?? null,
+    closeCrdtBuffer: (path) => codeSyncEngine?.closeCrdtBuffer?.(path) ?? false,
+    renameCrdtBuffer: (oldPath, newPath) => codeSyncEngine?.renameCrdtBuffer?.(oldPath, newPath) ?? false,
+    checkpointCrdtSave: (opts) => codeSyncEngine?.checkpointCrdtSave?.(opts) ?? null,
+    getOpenCrdtBuffer: (path) => codeSyncEngine?.getOpenCrdtBuffer?.(path) ?? null,
+    getDirtyOpenCount: (tag) => codeSyncEngine?.getDirtyOpenCount?.(tag) ?? 0,
+    getCodeSyncEngine: () => codeSyncEngine,
     notifyLocalCodeChange: (relPaths = []) => codeSyncEngine?.noteLocalChange?.(relPaths),
     refreshCodeSyncManifest: () => codeSyncEngine?.rescanLocalManifestSilently?.(),
     flushLocalCodeSync: async (opts = {}) => (codeSyncEngine ? await codeSyncEngine.flushLocal(opts) : null),
     getTagCodeState: () => (codeSyncEngine ? codeSyncEngine.getTagCodeState() : {}),
     getTagReleaseStatus: () => (codeSyncEngine ? codeSyncEngine.getTagReleaseStatus() : {}),
     retryTagCodeSync: () => codeSyncEngine?.retrySync?.(),
-    stageSlotEnv,
-    applySlotEnv,
+    stageSlotEnv, applySlotEnv,
     updateSlotEnv: (slot, { pgProviderNodeId = "", env = {}, apply = false } = {}) => {
       const res = stageSlotEnv(slot, { pgProviderNodeId, env });
       return apply ? applySlotEnv(slot) : res;
@@ -620,19 +609,19 @@ export function createManagerAdapters(ctx) {
     deleteClusterSlotEnv: (cid) => offlineSlotEnvByCluster.delete(cid),
     getMeshStatus: () => (clusterMesh ? clusterMesh.getStatus() : null),
     getSlotEnvProjection: (activeClusterId, meshStatus) => {
-      const activeMeshSlotEnv =
-        meshStatus && meshStatus.clusterId === activeClusterId ? meshStatus.slotEnvConfig : null;
+      const activeMeshSlotEnv = meshStatus && meshStatus.clusterId === activeClusterId ? meshStatus.slotEnvConfig : null;
       const offlineEntry = activeClusterId ? offlineSlotEnvByCluster.get(activeClusterId) : null;
       return activeMeshSlotEnv || offlineEntry?.config || null;
     },
-    getCodeSyncProjection: () => ({
-      tagCodeState: pendingCodeSyncSnapshot
-        ? pendingCodeSyncSnapshot.tagCodeState
-        : codeSyncEngine ? codeSyncEngine.getTagCodeState() : {},
-      tagReleaseStatus: pendingCodeSyncSnapshot
-        ? pendingCodeSyncSnapshot.tagReleaseStatus
-        : codeSyncEngine ? codeSyncEngine.getTagReleaseStatus() : {},
-    }),
+    getCodeSyncProjection: () => {
+      const snap = pendingCodeSyncSnapshot || codeSyncEngine?.getSnapshot?.() || null;
+      return {
+        tagCodeState: snap?.tagCodeState || (codeSyncEngine ? codeSyncEngine.getTagCodeState() : {}),
+        tagReleaseStatus: snap?.tagReleaseStatus || (codeSyncEngine ? codeSyncEngine.getTagReleaseStatus() : {}),
+        dirtyOpenCountByTag: snap?.dirtyOpenCountByTag ? { ...snap.dirtyOpenCountByTag } : {},
+        dirtyOpenCount: Number(snap?.dirtyOpenCount) || 0,
+      };
+    },
     hasCodeSyncEngine: () => codeSyncEngine !== null,
     resetMeshAndCache: () => {
       destroyCodeSyncEngine();

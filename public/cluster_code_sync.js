@@ -1,8 +1,8 @@
 // ============================================================================
 // phx.page Generic Tag-Scoped Multi-Tab Code Sync & Blue/Green Release Engine
 // ============================================================================
-// Thin facade re-exporting the orthogonal code-sync modules under
-// ./__phx/cluster/code_sync_*.js and ./__phx/ide/editor/sync_conflict.js.
+// Thin facade re-exporting Stage B manifest, blob, CRDT, and code-sync modules
+// under ./__phx/cluster/ and editor binding helpers under ./__phx/ide/editor/.
 
 export {
   TAG_RE,
@@ -34,6 +34,7 @@ export {
   MESH_MSG_TAG_CODE_FILES_REQ,
   MESH_MSG_TAG_CODE_FILES_CHUNK,
   MESH_MSG_TAG_CODE_REBASE_CMD,
+  MESH_MSG_TAG_CODE_CRDT,
   TAG_CODE_PORT,
   LOCAL_DEBOUNCE_MS,
   LOCAL_MAX_WAIT_MS,
@@ -61,19 +62,15 @@ export {
 export {
   encodeTagCodeFrame,
   decodeTagCodeFrame,
-  encodeManifestBinary,
-  decodeManifestBinary,
 } from "./__phx/cluster/code_sync_codec.js";
 
 export {
   buildManifestScanCommand,
   parseManifestScanOutput,
   buildGuestPathGuardSh,
+  applyOpfsGuardAfterCodeSync,
 } from "./__phx/cluster/code_sync_scan.js";
 
 export { createCodeSyncEngine } from "./__phx/cluster/code_sync_engine.js";
 
-export {
-  applyOpfsGuardAfterCodeSync,
-  createEditorCodeSyncConflictHelper,
-} from "./__phx/ide/editor/sync_conflict.js";
+export { createEditorCodeSyncConflictHelper } from "./__phx/ide/editor/cm6_yjs_binding.js";

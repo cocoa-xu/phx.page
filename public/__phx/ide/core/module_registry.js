@@ -227,6 +227,7 @@ export function createModuleRegistry(ctx) {
               slotEl.appendChild(btn);
             },
           });
+          ctx.actions.syncWorkbenchCrdtBridge?.(ctx.state.workbenchInstance);
           return ctx.state.workbenchInstance;
         })
         .catch((err) => {

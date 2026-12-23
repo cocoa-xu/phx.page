@@ -1,8 +1,179 @@
-// ============================================================================
-// OPFS Persistence Guard & Dirty-Safe Editor Conflict Banner Helper
-// ============================================================================
-// Browser-side IDE editor helper for reconciling remote code-sync updates
-// with open/dirty editor buffers and scheduling OPFS writeback safely.
+// CodeMirror 6 Yjs binding helpers with zero top-level DOM, storage, or vendor
+// imports. Accepts { Y, cm } or loads them lazily via loadYjsAndCm6().
+
+let cachedModules = null;
+let loadingPromise = null;
+let lastCm = null;
+let lastY = null;
+
+export async function loadYjsAndCm6() {
+  if (cachedModules) return cachedModules;
+  if (!loadingPromise) {
+    loadingPromise = Promise.all([
+      import("../../../vendor/yjs.min.mjs"),
+      import("../../../vendor/cm6.min.mjs"),
+    ])
+      .then(([Y, cm]) => {
+        cachedModules = { Y, cm };
+        lastY = Y;
+        lastCm = cm;
+        return cachedModules;
+      })
+      .catch((err) => {
+        loadingPromise = null;
+        throw err;
+      });
+  }
+  return loadingPromise;
+}
+
+function resolveCm(cmArg) {
+  const cm = cmArg?.Compartment ? cmArg : cmArg?.cm || cachedModules?.cm || lastCm;
+  if (cm) lastCm = cm;
+  return cm || null;
+}
+
+function resolveY(yArg) {
+  const Y = yArg?.UndoManager ? yArg : yArg?.Y || cachedModules?.Y || lastY;
+  if (Y) lastY = Y;
+  return Y || null;
+}
+
+export function createSoloHistoryExtensions(cmArg = null) {
+  const cm = resolveCm(cmArg);
+  if (!cm?.history || !cm?.keymap || !cm?.historyKeymap) {
+    throw new TypeError("Valid CM6 module is required");
+  }
+  return [cm.history(), cm.keymap.of(cm.historyKeymap)];
+}
+
+export function createHistoryCompartment(cmArg = null) {
+  const cm = resolveCm(cmArg);
+  if (!cm?.Compartment) {
+    throw new TypeError("Valid CM6 module with Compartment is required");
+  }
+  const compartment = new cm.Compartment();
+  const initialExtension = compartment.of(createSoloHistoryExtensions(cm));
+  compartment.initialExtension = initialExtension;
+  compartment.extension = initialExtension;
+  return compartment;
+}
+
+export function isRemoteYjsTransaction(tr, cmArg = null) {
+  const cm = resolveCm(cmArg);
+  if (!tr || typeof tr.annotation !== "function" || !cm?.ySyncAnnotation) {
+    return false;
+  }
+  return Boolean(tr.annotation(cm.ySyncAnnotation));
+}
+
+export function isRemoteYjsUpdate(update, cmArg = null) {
+  if (!update || !Array.isArray(update.transactions)) return false;
+  return update.transactions.some((tr) => isRemoteYjsTransaction(tr, cmArg));
+}
+
+function resolveCompartment(historyCompartment) {
+  if (historyCompartment && typeof historyCompartment.reconfigure === "function") {
+    return historyCompartment;
+  }
+  if (
+    historyCompartment?.compartment &&
+    typeof historyCompartment.compartment.reconfigure === "function"
+  ) {
+    return historyCompartment.compartment;
+  }
+  throw new TypeError("Valid CM6 historyCompartment is required");
+}
+
+export function bindEditorToYjsBuffer({
+  Y: yArg = null,
+  cm: cmArg = null,
+  view,
+  historyCompartment,
+  yText,
+  onLocalDirtyChange = null,
+  captureTimeout = undefined,
+  syncAnnotation = null,
+} = {}) {
+  const Y = resolveY(yArg);
+  const cm = resolveCm(cmArg);
+  if (!Y?.UndoManager) {
+    throw new TypeError("Valid Yjs module is required");
+  }
+  if (!cm?.yCollab || !cm?.yUndoManagerKeymap || !cm?.ySyncAnnotation || !cm?.keymap) {
+    throw new TypeError("Valid CM6 module with yCollab exports is required");
+  }
+  if (!view || typeof view.dispatch !== "function" || !view.state) {
+    throw new TypeError("Valid CM6 view is required");
+  }
+  const comp = resolveCompartment(historyCompartment);
+  if (!yText || !yText.doc || typeof yText.toString !== "function") {
+    throw new TypeError("Valid Y.Text bound to a Y.Doc is required");
+  }
+
+  const doc = yText.doc;
+  const umOpts = { trackedOrigins: new Set() };
+  if (typeof captureTimeout === "number" && Number.isFinite(captureTimeout) && captureTimeout >= 0) {
+    umOpts.captureTimeout = captureTimeout;
+  }
+  const undoManager = new Y.UndoManager(yText, umOpts);
+
+  const curText = view.state.doc.toString();
+  const yContent = yText.toString();
+  if (curText !== yContent) {
+    const annotations = [cm.ySyncAnnotation.of(true)];
+    if (syncAnnotation && typeof syncAnnotation.of === "function") {
+      annotations.push(syncAnnotation.of(true));
+    }
+    view.dispatch({
+      changes: { from: 0, to: curText.length, insert: yContent },
+      annotations,
+    });
+  }
+
+  const collabExtensions = cm.yCollab(yText, null, { undoManager });
+  view.dispatch({
+    effects: comp.reconfigure([collabExtensions, cm.keymap.of(cm.yUndoManagerKeymap)]),
+  });
+
+  let unbound = false;
+  const onDocUpdate = (update, origin, _doc, tr) => {
+    if (unbound || !tr || tr.local !== true) return;
+    if (typeof onLocalDirtyChange === "function") {
+      onLocalDirtyChange({
+        yText,
+        doc,
+        origin,
+        isUndoRedo: origin === undoManager,
+        update,
+      });
+    }
+  };
+  doc.on("update", onDocUpdate);
+
+  function unbind() {
+    if (unbound) return;
+    unbound = true;
+    doc.off("update", onDocUpdate);
+    if (!view.destroyed && typeof view.dispatch === "function") {
+      try {
+        view.dispatch({
+          effects: comp.reconfigure(createSoloHistoryExtensions(cm)),
+        });
+      } catch {}
+    }
+    undoManager.destroy();
+  }
+
+  return {
+    undoManager,
+    yText,
+    doc,
+    collabExtensions,
+    isBound: () => !unbound,
+    unbind,
+  };
+}
 
 export function applyOpfsGuardAfterCodeSync({
   isPersistentOpfsActive,
@@ -23,12 +194,8 @@ export function applyOpfsGuardAfterCodeSync({
   if (!persistent || myGen !== currentGen || cleanPaths.length === 0) {
     return { synced: false, paths: [] };
   }
-  if (typeof onCheckStoragePressure === "function") {
-    onCheckStoragePressure();
-  }
-  if (typeof scheduleSyncToOpfs === "function") {
-    scheduleSyncToOpfs(cleanPaths);
-  }
+  if (typeof onCheckStoragePressure === "function") onCheckStoragePressure();
+  if (typeof scheduleSyncToOpfs === "function") scheduleSyncToOpfs(cleanPaths);
   return { synced: true, paths: cleanPaths };
 }
 
@@ -59,15 +226,11 @@ export function createEditorCodeSyncConflictHelper({
     const path = normalizeConflictPath(rawPath);
     if (!path) return "not_open";
     if (!isPathOpen(path)) {
-      if (typeof evictClosedDoc === "function") {
-        evictClosedDoc(path);
-      }
+      if (typeof evictClosedDoc === "function") evictClosedDoc(path);
       return "not_open";
     }
     const existing = getDoc(path);
-    if (existing && existing.dirty && !force) {
-      return "skipped_dirty";
-    }
+    if (existing && existing.dirty && !force) return "skipped_dirty";
     applyExternalContent(path, content);
     if (conflicts.has(path)) {
       conflicts.delete(path);
@@ -118,21 +281,20 @@ export function createEditorCodeSyncConflictHelper({
       onConflictVisualsChange();
       return true;
     }
-    const entries =
-      !targetPath || targetPath === "*"
-        ? Array.from(conflicts.values())
-        : conflicts.has(normalizeConflictPath(targetPath))
-          ? [conflicts.get(normalizeConflictPath(targetPath))]
-          : [];
+    const norm = targetPath && targetPath !== "*" ? normalizeConflictPath(targetPath) : "";
+    const entries = !norm
+      ? Array.from(conflicts.values())
+      : conflicts.has(norm)
+        ? [conflicts.get(norm)]
+        : [];
     if (entries.length === 0) return false;
 
     if (act === "reload") {
       for (const entry of entries) {
         conflicts.delete(entry.path);
         dismissedPaths.delete(entry.path);
-        if (entry.kind === "deleted") {
-          deleteOpenPath(entry.path);
-        } else if (entry.remoteContent === null && typeof closeNonTextPath === "function") {
+        if (entry.kind === "deleted") deleteOpenPath(entry.path);
+        else if (entry.remoteContent === null && typeof closeNonTextPath === "function") {
           closeNonTextPath(entry.path);
         } else {
           syncExternalFile(entry.path, entry.remoteContent ?? "", { force: true });
@@ -155,7 +317,6 @@ export function createEditorCodeSyncConflictHelper({
       onConflictVisualsChange();
       return true;
     }
-
     return false;
   }
 
@@ -190,19 +351,14 @@ export function createEditorCodeSyncConflictHelper({
   function formatBannerSummary(entries) {
     const count = entries.length;
     const fileWord = count === 1 ? "open file" : "open files";
-    const allDeleted = entries.every((e) => e.kind === "deleted");
-    const verb = allDeleted ? "removed" : "updated";
+    const verb = entries.every((e) => e.kind === "deleted") ? "removed" : "updated";
     let tag = "";
     let maxEpoch = 0;
     for (const e of entries) {
       if (e.tag) tag = e.tag;
-      if (Number.isSafeInteger(e.codeEpoch) && e.codeEpoch > maxEpoch) {
-        maxEpoch = e.codeEpoch;
-      }
+      if (Number.isSafeInteger(e.codeEpoch) && e.codeEpoch > maxEpoch) maxEpoch = e.codeEpoch;
     }
-    const tagPart = tag ? ` on ${tag}` : "";
-    const revPart = maxEpoch > 0 ? ` (rev ${maxEpoch})` : "";
-    return `${count} ${fileWord} ${verb}${tagPart}${revPart}`;
+    return `${count} ${fileWord} ${verb}${tag ? ` on ${tag}` : ""}${maxEpoch > 0 ? ` (rev ${maxEpoch})` : ""}`;
   }
 
   function isBannerVisible(rawPath = null) {
@@ -219,13 +375,12 @@ export function createEditorCodeSyncConflictHelper({
 
   function buildBannerElement(doc, { targetPath = "*" } = {}) {
     if (!doc || dismissedAll || conflicts.size === 0) return null;
-    const entries =
-      targetPath && targetPath !== "*"
-        ? (() => {
-            const p = normalizeConflictPath(targetPath);
-            return p && conflicts.has(p) && !dismissedPaths.has(p) ? [conflicts.get(p)] : [];
-          })()
-        : Array.from(conflicts.values()).filter((e) => !dismissedPaths.has(e.path));
+    const norm = targetPath && targetPath !== "*" ? normalizeConflictPath(targetPath) : "";
+    const entries = norm
+      ? conflicts.has(norm) && !dismissedPaths.has(norm)
+        ? [conflicts.get(norm)]
+        : []
+      : Array.from(conflicts.values()).filter((e) => !dismissedPaths.has(e.path));
     if (entries.length === 0) return null;
 
     const banner = doc.createElement("div");
@@ -236,13 +391,10 @@ export function createEditorCodeSyncConflictHelper({
     textEl.className = "ed-sync-conflict-text";
     textEl.textContent = formatBannerSummary(entries);
     const fileNames = entries.map((e) => e.path).join(", ");
-    if (fileNames) {
-      textEl.title = fileNames;
-    }
+    if (fileNames) textEl.title = fileNames;
 
     const actionsEl = doc.createElement("div");
     actionsEl.className = "ed-sync-conflict-actions";
-
     const btnDefs = [
       { action: "reload", label: "Reload from Tag", cls: "btn xs primary ed-sync-conflict-btn" },
       { action: "keep", label: "Keep My Version", cls: "btn xs ed-sync-conflict-btn" },
@@ -260,7 +412,6 @@ export function createEditorCodeSyncConflictHelper({
       });
       actionsEl.appendChild(btn);
     }
-
     banner.appendChild(textEl);
     banner.appendChild(actionsEl);
     return banner;
