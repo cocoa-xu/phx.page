@@ -644,6 +644,19 @@ test("22.10 Enrollment db=pg hint round-trips cleanly and resolveBootPresetConfi
     },
   };
 
+  // Fresh Incognito / 2nd device joiner (owns fresh OPFS, lastDbPref null, db=pg) preboots PG 17 snapshot -> zero compile!
+  const incognitoJoinerPlan = resolveBootPresetConfig({
+    presetKey: "4c-1g",
+    manifest: fakeManifest,
+    crossOriginIsolated: true,
+    usePersistentOpfsDisk: true,
+    effectiveForceTemporary: false,
+    sandboxStorageLocked: false,
+    lastDbPref: null,
+    clusterJoinPrefersPg: true,
+  });
+  assert.equal(incognitoJoinerPlan.usePgPreboot, true, "Fresh Incognito / 2nd device PG joiner must preboot PG 17 snapshot");
+
   // Joiner with db=pg (no OPFS disk) preboots PG 17 snapshot -> zero compile!
   const joinerPlan = resolveBootPresetConfig({
     presetKey: "4c-1g",

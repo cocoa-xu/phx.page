@@ -140,8 +140,7 @@ export function resolveBootPresetConfig({
   const usePgPreboot = Boolean(
     !effectiveForceTemporary &&
       !sandboxStorageLocked &&
-      ((usePersistentOpfsDisk && lastDbPref === "postgres") ||
-        (!usePersistentOpfsDisk && (clusterJoinPrefersPg || lastDbPref === "postgres"))) &&
+      (clusterJoinPrefersPg || lastDbPref === "postgres") &&
       pgCfg?.url &&
       preset.postgres &&
       typeof preset.postgres.url === "string" &&

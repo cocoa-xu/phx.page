@@ -340,8 +340,8 @@ export function createClusterPgEnvSync(ctx) {
       Boolean(st.mesh?.pg?.remote) ||
       (Array.isArray(st.mesh?.pg?.providers) && st.mesh.pg.providers.some((p) => !p.isSelf));
     const isEphemeralSecondaryPgTab = Boolean(
-      !storageState.opfsMountedInVm &&
-        (storageState.opfsHeldByOtherTab || ctx.state.joinPrefersPgPreboot)
+      ctx.state.joinPrefersPgPreboot ||
+        (!storageState.opfsMountedInVm && storageState.opfsHeldByOtherTab)
     );
     const liveNodeCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
     if (

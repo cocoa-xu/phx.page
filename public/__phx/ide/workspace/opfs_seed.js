@@ -59,7 +59,7 @@ export function createOpfsSeeder(ctx) {
     const initialSlug = sanitizeSlug(sourceMeta?.slug || DEFAULT_PROJECT.slug);
     const initialEngine =
       sourceMeta?.dbEngine === "postgres" ||
-      (!ctx.state.opfsMounted && ctx.bootedEngine === "postgres")
+      ((!ctx.state.opfsMounted || !sourceMeta?.dbEngine) && ctx.bootedEngine === "postgres")
         ? "postgres"
         : "sqlite";
     let initialCustomDbName =
