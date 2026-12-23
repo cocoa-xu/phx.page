@@ -52,6 +52,8 @@ export const MSG = Object.freeze({
   PONG: 0x06,
   // In-band terminal or reroute notice flushed before closing peer connection
   BYE: 0x07,
+  // Host-initiated preview reload signal (streamId = 0 on "ctrl" DataChannel)
+  PREVIEW_RELOAD: 0x0B,
 
   // HTTP Multiplexing (streamId >= 1 on "http" DataChannel)
   HTTP_REQ_HEAD: 0x10,

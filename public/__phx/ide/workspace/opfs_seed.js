@@ -19,10 +19,21 @@ import {
   shQuote,
 } from "./validators.js";
 
+let pendingOpfsPgDeferralHint = null;
+
+export function setNextOpfsPgDeferralHint(hint) {
+  pendingOpfsPgDeferralHint = hint && typeof hint === "object" ? { ...hint } : null;
+}
+
 export function createOpfsSeeder(ctx) {
   async function _initOpfsWorkspaceInternal(options = {}) {
     ctx.assertNotDisposed("initOpfsWorkspace");
     const { callerManagesRollback = false, targetProjectOverride = null } = options || {};
+    const deferralHint =
+      !callerManagesRollback && !targetProjectOverride ? pendingOpfsPgDeferralHint : null;
+    if (!callerManagesRollback && !targetProjectOverride) {
+      pendingOpfsPgDeferralHint = null;
+    }
     if (!callerManagesRollback) {
       ctx.state.workspaceInitOk = false;
     }
@@ -426,6 +437,69 @@ export function createOpfsSeeder(ctx) {
       !supervisionChanged &&
       !reconciledToSqlite;
 
+    const enrollmentPending =
+      typeof options?.clusterPgEnrollmentPending === "boolean"
+        ? options.clusterPgEnrollmentPending
+        : typeof options?.isClusterPgEnrollmentPending === "function"
+          ? Boolean(options.isClusterPgEnrollmentPending())
+          : typeof ctx.state?.clusterPgEnrollmentPending === "boolean"
+            ? ctx.state.clusterPgEnrollmentPending
+            : typeof deferralHint?.isClusterPgEnrollmentPending === "function"
+              ? Boolean(deferralHint.isClusterPgEnrollmentPending())
+              : Boolean(deferralHint?.clusterPgEnrollmentPending);
+    const usePgPreboot =
+      typeof options?.usePgPreboot === "boolean"
+        ? options.usePgPreboot
+        : typeof options?.bootPlan?.usePgPreboot === "boolean"
+          ? options.bootPlan.usePgPreboot
+          : typeof ctx.bootPlan?.usePgPreboot === "boolean"
+            ? ctx.bootPlan.usePgPreboot
+            : typeof ctx.state?.usePgPreboot === "boolean"
+              ? ctx.state.usePgPreboot
+              : typeof deferralHint?.usePgPreboot === "boolean"
+                ? deferralHint.usePgPreboot
+                : bootedEngine === "postgres";
+
+    if (
+      !callerManagesRollback &&
+      !targetProjectOverride &&
+      enrollmentPending === true &&
+      usePgPreboot === true &&
+      canHotRebindPg &&
+      (!ctx.state.opfsMounted || !sourceMeta?.dbEngine)
+    ) {
+      ctx.state.localPgDaemonStarted = false;
+      ctx.state.deferredClusterPgActive = true;
+      const dbInfo = await ctx.inspectDatabaseInternal().catch(() => null);
+      ctx.state.workspaceInitOk = true;
+      ctx.log(
+        `Deferring local PostgreSQL 17 startup for pending cluster enrollment (project=${ctx.state.activeProject.slug}, opfs=${ctx.state.opfsMounted})`
+      );
+      return {
+        deferredClusterPg: true,
+        restoredExisting,
+        opfsMounted: ctx.state.opfsMounted,
+        detectedPostgresRepo,
+        isNonPhoenixRepo,
+        needsRecompile: false,
+        needsRestart: false,
+        appBuildCached,
+        bootedEngine,
+        mixExsChanged,
+        mixFilesChanged,
+        configChanged,
+        codeChanged,
+        supervisionChanged,
+        stoppedPhoenixBeforeRestore,
+        dbRebound: false,
+        project: { ...ctx.state.activeProject },
+        db: dbInfo,
+      };
+    }
+
+    ctx.state.deferredClusterPgActive = false;
+    ctx.state.localPgDaemonStarted = false;
+
     if (
       !isNonPhoenixRepo &&
       (restoredExisting || detectedPostgresRepo || !ctx.state.opfsMounted) &&
@@ -451,6 +525,7 @@ export function createOpfsSeeder(ctx) {
           dbName: ctx.getDbName(ctx.state.activeProject),
           ensureDb: !ctx.state.activeProject.dbDeleted,
         });
+        ctx.state.localPgDaemonStarted = true;
         if (canHotRebindPg) {
           if (ctx.state.activeProject.dbDeleted) {
             dbRebound = true;
@@ -476,6 +551,7 @@ export function createOpfsSeeder(ctx) {
           }
         }
       } catch (err) {
+        ctx.state.localPgDaemonStarted = false;
         if (err?.code === "WORKSPACE_DISPOSED") throw err;
         ctx.log(`PostgreSQL auto-start warning (${err.message})`);
       }
@@ -518,6 +594,7 @@ export function createOpfsSeeder(ctx) {
     );
 
     return {
+      deferredClusterPg: false,
       restoredExisting,
       opfsMounted: ctx.state.opfsMounted,
       detectedPostgresRepo,

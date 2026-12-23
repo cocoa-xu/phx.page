@@ -89,9 +89,21 @@ export function createClusterPgBridge(ctx) {
 
   async function _attachRemoteClusterPostgresInternal(
     pgInfo,
-    { onOutput = null, onStep = null, rollbackTimeoutMs = 25000 } = {}
+    {
+      onOutput = null,
+      onStep = null,
+      rollbackTimeoutMs = 25000,
+      deferredClusterPgActive = undefined,
+      localPgDaemonStarted = undefined,
+    } = {}
   ) {
     ctx.assertNotDisposed("attachRemoteClusterPostgres");
+    if (typeof deferredClusterPgActive === "boolean") {
+      ctx.state.deferredClusterPgActive = deferredClusterPgActive;
+    }
+    if (typeof localPgDaemonStarted === "boolean") {
+      ctx.state.localPgDaemonStarted = localPgDaemonStarted;
+    }
     if (!pgInfo || typeof pgInfo !== "object") {
       throw new Error("Remote cluster PostgreSQL info is required");
     }
@@ -132,6 +144,7 @@ export function createClusterPgBridge(ctx) {
       ctx.state.clusterEffectiveSlot === nextSlot &&
       ctx.state.activeProject.dbEngine === "postgres"
     ) {
+      ctx.state.deferredClusterPgActive = false;
       const db = await ctx.inspectDatabaseInternal();
       return { ok: true, switched: false, alreadyActive: true, changedFiles: [], db };
     }
@@ -170,9 +183,6 @@ export function createClusterPgBridge(ctx) {
             .catch(() => ({ ok: false }));
           hotRebound = Boolean(hotRes?.ok);
         }
-        if (!ctx.state.manualPostgresMode) {
-          await ctx.stopPostgresInternal().catch(() => {});
-        }
         let restartRes = null;
         if (!hotRebound) {
           emitStep("Restarting Phoenix on shared PostgreSQL 17");
@@ -188,7 +198,26 @@ export function createClusterPgBridge(ctx) {
             );
           }
         }
+        const shouldStopLocalPg =
+          !ctx.state.manualPostgresMode &&
+          (ctx.state.localPgDaemonStarted === true ||
+            (ctx.state.localPgDaemonStarted === undefined && !ctx.state.deferredClusterPgActive));
+        if (shouldStopLocalPg) {
+          await ctx.stopPostgresInternal().catch(() => {});
+          ctx.state.localPgDaemonStarted = false;
+        }
+        const wasDeferredAttach = Boolean(ctx.state.deferredClusterPgActive);
+        ctx.state.deferredClusterPgActive = false;
         const db = await ctx.inspectDatabaseInternal();
+        if (wasDeferredAttach && typeof ctx.actions?.completeDeferredClusterPgAttach === "function") {
+          queueMicrotask(() => {
+            if (!ctx.isControllerDisposed?.()) {
+              try {
+                ctx.actions.completeDeferredClusterPgAttach(nextRemote);
+              } catch {}
+            }
+          });
+        }
         return {
           ok: true,
           switched: true,
@@ -207,7 +236,12 @@ export function createClusterPgBridge(ctx) {
         await ctx
           .writePhxEnvFile(prevProject, { includePostgres: ctx.state.manualPostgresMode })
           .catch(() => {});
-        await ctx.restartPhoenixInternal({ fetchDeps: false, needCompile: false }).catch(() => {});
+        const skipDeferredRollbackRestart = Boolean(
+          ctx.state.deferredClusterPgActive && !ctx.state.localPgDaemonStarted
+        );
+        if (!skipDeferredRollbackRestart) {
+          await ctx.restartPhoenixInternal({ fetchDeps: false, needCompile: false }).catch(() => {});
+        }
         await ctx.inspectDatabaseInternal().catch(() => {});
         throw err;
       }
@@ -497,6 +531,21 @@ export function createClusterPgBridge(ctx) {
       .catch(() => {});
     let restartRes = null;
     if (revertToLocal) {
+      if (
+        ctx.state.activeProject.dbEngine === "postgres" &&
+        ctx.state.localPgDaemonStarted === false &&
+        typeof ctx.startPostgresInternal === "function"
+      ) {
+        await ctx
+          .startPostgresInternal({
+            dbName: ctx.getDbName(ctx.state.activeProject),
+            ensureDb: !ctx.state.activeProject.dbDeleted,
+          })
+          .then(() => {
+            ctx.state.localPgDaemonStarted = true;
+          })
+          .catch(() => {});
+      }
       if (typeof onStep === "function") {
         try {
           onStep("Restarting Phoenix on local database");

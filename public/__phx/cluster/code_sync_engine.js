@@ -56,6 +56,7 @@ export function createCodeSyncEngine({
   random = () => Math.random(),
   onStateChange = null,
   onLog = null,
+  onProtocolMismatch = null,
   onRebaseEpochAdvance = null,
   onPersistTagCodeState = null,
   initialRebaseEpoch = 0,
@@ -82,6 +83,26 @@ export function createCodeSyncEngine({
     return defaultSha256HexAsync(arr);
   };
 
+  let st = null;
+
+  function getProtocolMismatch() {
+    const pm = st?.protocolMismatch;
+    return pm
+      ? {
+          peerId: pm.peerId,
+          peerCaps: [...pm.peerCaps],
+          message: pm.message,
+        }
+      : null;
+  }
+
+  function getSnapshot() {
+    return {
+      ...st.getSnapshot(),
+      protocolMismatch: getProtocolMismatch(),
+    };
+  }
+
   const cfg = {
     clusterId,
     selfNodeId,
@@ -100,8 +121,12 @@ export function createCodeSyncEngine({
     setTimeoutFn,
     clearTimeoutFn,
     random,
-    onStateChange,
+    onStateChange:
+      typeof onStateChange === "function"
+        ? (snap) => onStateChange({ ...snap, protocolMismatch: getProtocolMismatch() })
+        : null,
     onLog,
+    onProtocolMismatch,
     onRebaseEpochAdvance,
     onPersistTagCodeState,
     joinSettleMs,
@@ -118,7 +143,7 @@ export function createCodeSyncEngine({
     heartbeatMs,
   };
 
-  const st = createCodeSyncState(cfg, {
+  st = createCodeSyncState(cfg, {
     initialLocalTag,
     initialRoutingPolicy,
     initialVm,
@@ -126,6 +151,8 @@ export function createCodeSyncEngine({
     initialTagCodeState,
     initialVerifiedRebaseCmds,
   });
+  st.protocolMismatch = null;
+  st.protocolMismatchPeers = new Set();
 
   async function scanLocalManifest({ rescan = true } = {}) {
     const scan = await scanLocalManifestFromVm(st.vm, {
@@ -267,7 +294,7 @@ export function createCodeSyncEngine({
   }
 
   async function start() {
-    if (st.destroyed || !st.isSyncEnabledRole()) return st.getSnapshot();
+    if (st.destroyed || !st.isSyncEnabledRole()) return getSnapshot();
     st.started = true;
     st.engineGen += 1;
 
@@ -292,18 +319,18 @@ export function createCodeSyncEngine({
     }
     scheduleHeartbeat();
     st.emitState();
-    return st.getSnapshot();
+    return getSnapshot();
   }
 
   async function notifyVmReady() {
-    if (st.destroyed || !st.started || !st.isSyncEnabledRole() || !st.vm) return st.getSnapshot();
-    if (st.vmReadyInFlight) return st.getSnapshot();
-    if (st.localCodeHash !== null && !st.vmReadyDeferred) return st.getSnapshot();
+    if (st.destroyed || !st.started || !st.isSyncEnabledRole() || !st.vm) return getSnapshot();
+    if (st.vmReadyInFlight) return getSnapshot();
+    if (st.localCodeHash !== null && !st.vmReadyDeferred) return getSnapshot();
     const myGen = st.engineGen;
     st.vmReadyInFlight = true;
     try {
       const scan = await scanLocalManifest({ rescan: true });
-      if (st.destroyed || myGen !== st.engineGen) return st.getSnapshot();
+      if (st.destroyed || myGen !== st.engineGen) return getSnapshot();
       st.localManifest = scan.entries;
       st.localCodeHash = scan.codeHash;
       st.vmReadyDeferred = false;
@@ -313,11 +340,11 @@ export function createCodeSyncEngine({
       } else {
         st.log(`[code-sync] VM-ready manifest scan deferred (${err?.message || err})`);
       }
-      return st.getSnapshot();
+      return getSnapshot();
     } finally {
       st.vmReadyInFlight = false;
     }
-    if (st.destroyed || myGen !== st.engineGen) return st.getSnapshot();
+    if (st.destroyed || myGen !== st.engineGen) return getSnapshot();
 
     if (!st.joinSettled) {
       ctx.rebase.beginJoinSettle();
@@ -325,11 +352,11 @@ export function createCodeSyncEngine({
         void ctx.serve.broadcastAnnounce();
       }
       st.emitState();
-      return st.getSnapshot();
+      return getSnapshot();
     }
     if (st.waitingLiveUnknown) {
       ctx.rebase.evaluateJoinDecision();
-      return st.getSnapshot();
+      return getSnapshot();
     }
     const target = st.tagCodeState.get(st.localTag);
     if (target) {
@@ -349,10 +376,10 @@ export function createCodeSyncEngine({
       ) {
         ctx.pullWorker.startPull(target, { sourceTagHint: target.lastRebaseFromTag || st.localTag });
       }
-      return st.getSnapshot();
+      return getSnapshot();
     }
     ctx.rebase.evaluateJoinDecision();
-    return st.getSnapshot();
+    return getSnapshot();
   }
 
   ctx.notifyVmReady = notifyVmReady;
@@ -478,6 +505,7 @@ export function createCodeSyncEngine({
     ctx.serve.cancelAllOutboundStreams();
     ctx.pullWorker.clearInboundStreams();
     st.peerFrameChains.clear();
+    st.protocolMismatchPeers.clear();
     st.clearBlobCache();
   }
 
@@ -503,7 +531,8 @@ export function createCodeSyncEngine({
     getTagCodeState: st.buildTagCodeStateObj,
     getTagReleaseStatus: st.getTagReleaseStatus,
     getMemberViews: st.buildMemberViews,
-    getSnapshot: st.getSnapshot,
+    getSnapshot,
+    getProtocolMismatch,
     isApplyingRemoteCodeSync: () => st.applyingRemoteCodeSync > 0,
   };
 }

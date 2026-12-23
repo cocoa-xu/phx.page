@@ -32,7 +32,13 @@ import {
   prepareConditionalRequestHeaders,
   finalizeCachedHttpResponse,
 } from "./etag_cache.js";
+import {
+  PREVIEW_RELOAD_MIN_INTERVAL_MS,
+  dispatchPreviewReload,
+  createPreviewReloadThrottler,
+} from "./sw_bridge.js";
 
+export { PREVIEW_RELOAD_MIN_INTERVAL_MS };
 export const HTTP_TIMEOUT_MS = 30000;
 export const STATS_POLL_MS = 2000;
 
@@ -57,6 +63,10 @@ export function createViewerChannelIO({
   clearLivenessProbe,
   triggerClusterFailover,
   teardown,
+  onPreviewReload = null,
+  isFailoverActive = null,
+  minReloadIntervalMs = PREVIEW_RELOAD_MIN_INTERVAL_MS,
+  now = () => Date.now(),
 }) {
   let pendingAuth = null;
   let byeHandled = false;
@@ -69,7 +79,21 @@ export function createViewerChannelIO({
   const activeWsCleanups = new Set();
   const etagCache = new EtagCache();
 
+  const reloadThrottler = createPreviewReloadThrottler({
+    minIntervalMs: minReloadIntervalMs,
+    now,
+    isBlocked: () => {
+      if (session.closed || byeHandled || !session.authenticated || session.state === "reconnecting") return true;
+      try { return typeof isFailoverActive === "function" && Boolean(isFailoverActive()); } catch { return false; }
+    },
+    onReload: (payload) => {
+      if (typeof onPreviewReload === "function") { onPreviewReload(payload); return true; }
+      return dispatchPreviewReload(effectiveRoomId, payload);
+    },
+  });
+
   function failAllPending(reason) {
+    reloadThrottler.clear();
     for (const [streamId, entry] of Array.from(pendingHttp.entries())) {
       clearTimeout(entry.timer);
       pendingHttp.delete(streamId);
@@ -90,6 +114,7 @@ export function createViewerChannelIO({
 
   function resetAttemptState() {
     stopStatsPolling();
+    reloadThrottler.clear();
     byeHandled = false;
     pendingAuth = null;
     ctrlReassemblers.clear();
@@ -188,7 +213,7 @@ export function createViewerChannelIO({
       ) {
         throw new Error(`Unexpected pre-auth ctrl frame type (${frame.type})`);
       }
-    } else if (frame.type !== MSG.PONG && frame.type !== MSG.BYE) {
+    } else if (frame.type !== MSG.PONG && frame.type !== MSG.BYE && frame.type !== MSG.PREVIEW_RELOAD) {
       throw new Error(`Unexpected post-auth ctrl frame type (${frame.type})`);
     }
 
@@ -240,6 +265,7 @@ export function createViewerChannelIO({
         type: "auth-response",
         viewerNonce,
         proof: viewerProof,
+        caps: ["preview-reload"],
       });
       await sendFramesWithBackpressure(session.ctrlDc, respFrames);
       return;
@@ -302,6 +328,11 @@ export function createViewerChannelIO({
 
     if (frame.type === MSG.BYE) {
       handleInBandBye(payload?.reason);
+      return;
+    }
+
+    if (frame.type === MSG.PREVIEW_RELOAD) {
+      reloadThrottler.push(payload);
     }
   }
 

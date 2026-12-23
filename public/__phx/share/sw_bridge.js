@@ -6,6 +6,101 @@ import { rejectWsClientPort } from "./etag_cache.js";
 export const SW_CLAIM_TIMEOUT_MS = 1500;
 export const SW_CLAIM_RELOAD_KEY = "phx_share_sw_claim_reload_ts";
 export const SW_CLAIM_RELOAD_WINDOW_MS = 10000;
+export const PREVIEW_RELOAD_MIN_INTERVAL_MS = 1000;
+
+const previewReloadListeners = new Map();
+
+export function registerPreviewReloadListener(roomId, listener) {
+  if (!roomId || typeof listener !== "function") return () => {};
+  let set = previewReloadListeners.get(roomId);
+  if (!set) {
+    set = new Set();
+    previewReloadListeners.set(roomId, set);
+  }
+  set.add(listener);
+  return () => {
+    set.delete(listener);
+    if (set.size === 0) previewReloadListeners.delete(roomId);
+  };
+}
+
+export function dispatchPreviewReload(roomId, payload) {
+  const set = roomId ? previewReloadListeners.get(roomId) : null;
+  if (!set) return false;
+  let called = false;
+  for (const fn of Array.from(set)) {
+    called = true;
+    try { fn(payload); } catch {}
+  }
+  return called;
+}
+
+export function createPreviewReloadThrottler({
+  isBlocked,
+  onReload,
+  minIntervalMs = PREVIEW_RELOAD_MIN_INTERVAL_MS,
+  now = () => Date.now(),
+} = {}) {
+  let lastReloadAt = -Infinity;
+  let timer = null;
+  let pendingPayload = null;
+
+  function clear() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    pendingPayload = null;
+  }
+
+  function fire(payload) {
+    if (typeof isBlocked === "function" && isBlocked()) return false;
+    lastReloadAt = now();
+    try {
+      return onReload?.(payload) !== false;
+    } catch {
+      return false;
+    }
+  }
+
+  function push(rawPayload) {
+    if (typeof isBlocked === "function" && isBlocked()) {
+      clear();
+      return;
+    }
+    const payload = {
+      reason:
+        typeof rawPayload?.reason === "string" && rawPayload.reason.trim()
+          ? rawPayload.reason.trim().slice(0, 64)
+          : "code-updated",
+      ts:
+        typeof rawPayload?.ts === "number" && Number.isFinite(rawPayload.ts)
+          ? rawPayload.ts
+          : now(),
+    };
+    const minGap =
+      Number.isFinite(minIntervalMs) && minIntervalMs >= 0
+        ? minIntervalMs
+        : PREVIEW_RELOAD_MIN_INTERVAL_MS;
+    const elapsed = now() - lastReloadAt;
+    if (elapsed >= minGap && !timer) {
+      fire(payload);
+      return;
+    }
+    pendingPayload = payload;
+    if (timer) return;
+    const waitMs = Math.max(0, minGap - Math.max(0, elapsed));
+    timer = setTimeout(() => {
+      timer = null;
+      const queued = pendingPayload;
+      pendingPayload = null;
+      if (queued) fire(queued);
+    }, waitMs);
+    timer.unref?.();
+  }
+
+  return { push, clear };
+}
 
 export function captureFrameRelativePath(viewerFrame) {
   try {
@@ -119,10 +214,13 @@ export async function ensureServiceWorkerReady(swUrl = "/sw.js") {
 export function createShareSwBridge({
   viewerHostToken,
   viewerFrame,
+  roomId = null,
   getActiveClient,
   onGuestTitle,
+  onPreviewReload = null,
 }) {
   let swPingTimer = null;
+  let unsubPreviewReload = null;
 
   // Wire Service Worker bridge messages (port 4000 ONLY!)
   const onSwMessage = async (event) => {
@@ -271,6 +369,10 @@ export function createShareSwBridge({
     navigator.serviceWorker.startMessages?.();
     window.addEventListener("message", onWindowMessage);
     navigator.serviceWorker.addEventListener("controllerchange", registerHost);
+    if (roomId && typeof onPreviewReload === "function") {
+      unsubPreviewReload?.();
+      unsubPreviewReload = registerPreviewReloadListener(roomId, onPreviewReload);
+    }
     registerHost();
     swPingTimer = setInterval(registerHost, 15000);
   }
@@ -279,6 +381,10 @@ export function createShareSwBridge({
     if (swPingTimer) {
       clearInterval(swPingTimer);
       swPingTimer = null;
+    }
+    if (unsubPreviewReload) {
+      unsubPreviewReload();
+      unsubPreviewReload = null;
     }
   }
 

@@ -430,8 +430,13 @@ export function bootShareViewerPage() {
   const swBridge = createShareSwBridge({
     viewerHostToken,
     viewerFrame,
+    roomId,
     getActiveClient: () => activeClient,
     onGuestTitle: applyGuestTitle,
+    onPreviewReload: () => {
+      if (!frameBooted || pendingFailoverReloadPath !== null || activeClient?.getState?.().state !== "live") return;
+      loadPreviewFrame(captureFrameRelativePath(viewerFrame), { forceReload: true });
+    },
   });
 
   function loadPreviewFrame(pathWithQueryAndHash = "/", opts = {}) {

@@ -3,6 +3,7 @@
 // and Add Node / SAS / Offline CSR controls.
 
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
+import { pickAutoEnrollmentVariant, pickAutoEnrollmentLabel } from "./policy_controller.js";
 import {
   el,
   clearChildren,
@@ -35,7 +36,54 @@ export function createNodesTab({
   let showShareQr = false;
   let lastRenderedShareUrl = null;
   let lastNodesListFp = "";
+  let localJoinPreferred = null;
+  let lastLocalJoinClusterId = null;
   const activeNodeSyncPills = [];
+
+  function resolveLocalJoinInfo(state) {
+    const active = state?.activeCluster || null;
+    const routingPolicy = state?.routingPolicy || active?.routingPolicy || null;
+    const activeSlot = routingPolicy?.payload?.activeVariant === "green" ? "green" : "blue";
+    const standbySlot = activeSlot === "green" ? "blue" : "green";
+    if (!active) {
+      return {
+        activeSlot,
+        standbySlot,
+        targetSlot: activeSlot,
+        selectedIntent: "active",
+        nextLabel: "node-2",
+        nodeDisplay: "Node 2",
+      };
+    }
+    const joinRecord = {
+      ...active,
+      routingPolicy,
+      revocationList:
+        active.revocationList ||
+        (Array.isArray(active.revokedNodeIds)
+          ? { payload: { revokedNodeIds: active.revokedNodeIds } }
+          : null),
+    };
+    const autoCtx = {
+      activeClusterId: state?.activeClusterId || active.clusterId || null,
+      liveNodes: Array.isArray(state?.nodes) ? state.nodes : [],
+    };
+    const targetSlot = pickAutoEnrollmentVariant("control", joinRecord, autoCtx, {
+      preferred: localJoinPreferred,
+    });
+    const selectedIntent = targetSlot === standbySlot ? "standby" : "active";
+    const nextLabel = pickAutoEnrollmentLabel("control", joinRecord, autoCtx);
+    const labelMatch = /^node-(\d+)$/i.exec(String(nextLabel || "").trim());
+    const nodeDisplay = labelMatch ? `Node ${labelMatch[1]}` : nextLabel || "Node 2";
+    return {
+      activeSlot,
+      standbySlot,
+      targetSlot,
+      selectedIntent,
+      nextLabel,
+      nodeDisplay,
+    };
+  }
 
   // --------------------------------------------------------------------------
   // Restrained SQLite -> PostgreSQL 17 recommendation strip (mounted in scrollBody)
@@ -61,7 +109,7 @@ export function createNodesTab({
   dbHintBar.appendChild(btnSwitchPg17);
 
   // --------------------------------------------------------------------------
-  // Local Same-Browser Join as Node 2 Strip (mounted inside Add Node card)
+  // Local Same-Browser Join Strip (mounted inside Add Node card)
   // --------------------------------------------------------------------------
   const localJoinStrip = el(doc, "div", "cc-local-join-strip hidden");
   const localJoinCopy = el(doc, "div", "cc-local-join-copy");
@@ -74,6 +122,39 @@ export function createNodesTab({
   );
   localJoinCopy.appendChild(localJoinTitle);
   localJoinCopy.appendChild(localJoinSub);
+
+  const localJoinActions = el(doc, "div", "cc-inline-actions cc-local-join-actions");
+  const localJoinPoolSeg = el(doc, "div", "mp-seg mp-seg-2 cc-pool-seg cc-local-join-seg");
+  localJoinPoolSeg.setAttribute("role", "radiogroup");
+  localJoinPoolSeg.setAttribute("aria-label", "Target deployment slot");
+
+  const btnLocalPoolActive = el(doc, "button", "mp-seg-btn", "Blue (Live)");
+  btnLocalPoolActive.type = "button";
+  btnLocalPoolActive.setAttribute("role", "radio");
+  btnLocalPoolActive.dataset.slotPreference = "active";
+  btnLocalPoolActive.style.padding = "0 8px";
+  btnLocalPoolActive.style.whiteSpace = "nowrap";
+  btnLocalPoolActive.addEventListener("click", () => {
+    if (btnLocalPoolActive.disabled) return;
+    localJoinPreferred = "active";
+    requestRender();
+  });
+
+  const btnLocalPoolStandby = el(doc, "button", "mp-seg-btn", "Green (Standby)");
+  btnLocalPoolStandby.type = "button";
+  btnLocalPoolStandby.setAttribute("role", "radio");
+  btnLocalPoolStandby.dataset.slotPreference = "standby";
+  btnLocalPoolStandby.style.padding = "0 8px";
+  btnLocalPoolStandby.style.whiteSpace = "nowrap";
+  btnLocalPoolStandby.addEventListener("click", () => {
+    if (btnLocalPoolStandby.disabled) return;
+    localJoinPreferred = "standby";
+    requestRender();
+  });
+
+  localJoinPoolSeg.appendChild(btnLocalPoolActive);
+  localJoinPoolSeg.appendChild(btnLocalPoolStandby);
+
   const btnJoinNode2 = el(doc, "button", "btn sm primary cc-join-node2-btn", "Join as Node 2");
   btnJoinNode2.type = "button";
   btnJoinNode2.addEventListener("click", () => {
@@ -85,6 +166,7 @@ export function createNodesTab({
     const st = getState();
     const activeCid = st.activeClusterId;
     if (!activeCid || typeof manager.joinLocalClusterAsMember !== "function") return;
+    const joinInfo = resolveLocalJoinInfo(st);
     const controllerApproval =
       st.activeCluster?.approvalMode === "approval" ||
       st.activeCluster?.approvalMode === "open"
@@ -96,17 +178,20 @@ export function createNodesTab({
       try {
         const res = await manager.joinLocalClusterAsMember(activeCid, {
           role: "control",
+          variant: joinInfo.targetSlot,
           autoConnect: true,
           approvalMode: controllerApproval,
         });
         setNotice(`Connected this tab as ${res.label} (${capitalizeWord(res.variant)})`);
       } catch (err) {
-        setNotice(err?.message || "Failed to join as Node 2", true);
+        setNotice(err?.message || `Failed to join as ${joinInfo.nodeDisplay}`, true);
       }
     });
   });
+  localJoinActions.appendChild(localJoinPoolSeg);
+  localJoinActions.appendChild(btnJoinNode2);
   localJoinStrip.appendChild(localJoinCopy);
-  localJoinStrip.appendChild(btnJoinNode2);
+  localJoinStrip.appendChild(localJoinActions);
 
   // --------------------------------------------------------------------------
   // Add Node / SAS Approval / Offline CSR Controls
@@ -489,6 +574,10 @@ export function createNodesTab({
 
     renderNodesList(state);
 
+    if (lastLocalJoinClusterId !== active.clusterId) {
+      lastLocalJoinClusterId = active.clusterId;
+      localJoinPreferred = null;
+    }
     const canJoinNode2 = Boolean(
       isController &&
         !active.isEphemeral &&
@@ -499,8 +588,22 @@ export function createNodesTab({
     );
     localJoinStrip.classList.toggle("hidden", !canJoinNode2);
     if (canJoinNode2) {
-      localJoinTitle.textContent = `Join "${active.name}" as Node 2`;
-      btnJoinNode2.disabled = inFlightActions.has("join-node-2");
+      const joinInfo = resolveLocalJoinInfo(state);
+      const activeSelected = joinInfo.selectedIntent === "active";
+      const joinBusy = inFlightActions.has("join-node-2");
+      localJoinTitle.textContent = `Join "${active.name}" as ${joinInfo.nodeDisplay}`;
+      btnJoinNode2.textContent = `Join as ${joinInfo.nodeDisplay}`;
+      btnLocalPoolActive.textContent = `${capitalizeWord(joinInfo.activeSlot)} (Live)`;
+      btnLocalPoolStandby.textContent = `${capitalizeWord(joinInfo.standbySlot)} (Standby)`;
+      btnLocalPoolActive.dataset.slot = joinInfo.activeSlot;
+      btnLocalPoolStandby.dataset.slot = joinInfo.standbySlot;
+      btnLocalPoolActive.classList.toggle("active", activeSelected);
+      btnLocalPoolStandby.classList.toggle("active", !activeSelected);
+      btnLocalPoolActive.setAttribute("aria-checked", activeSelected ? "true" : "false");
+      btnLocalPoolStandby.setAttribute("aria-checked", activeSelected ? "false" : "true");
+      btnLocalPoolActive.disabled = joinBusy;
+      btnLocalPoolStandby.disabled = joinBusy;
+      btnJoinNode2.disabled = joinBusy;
     }
 
     addNodeControls.renderAddNode(state, { isController });

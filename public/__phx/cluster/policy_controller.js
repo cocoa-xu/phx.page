@@ -104,16 +104,32 @@ export function collectActiveClusterNodes(record, { activeClusterId = null, live
   return Array.from(byId.values());
 }
 
-export function pickAutoEnrollmentVariant(role, record, ctx = {}) {
+export function pickAutoEnrollmentVariant(role, record, ctx = {}, { preferred = null } = {}) {
   if (!canRoleServeWeb(role)) return "primary";
   const policy = record?.routingPolicy || null;
   const activeSlot = policy?.payload?.activeVariant === "green" ? "green" : "blue";
   const standbySlot = activeSlot === "green" ? "blue" : "green";
+  if (preferred === "active") return activeSlot;
+  if (preferred === "standby") return standbySlot;
+  if (
+    preferred === activeSlot ||
+    preferred === standbySlot ||
+    preferred === "blue" ||
+    preferred === "green"
+  ) {
+    return preferred;
+  }
   const webNodes = collectActiveClusterNodes(record, ctx).filter((n) =>
     canRoleServeWeb(n.role || "web")
   );
-  const activeOccupied = webNodes.some((n) => getEffectiveNodeVariant(n, policy) === activeSlot);
-  return activeOccupied ? standbySlot : activeSlot;
+  let activeCount = 0;
+  let standbyCount = 0;
+  for (const n of webNodes) {
+    const slot = getEffectiveNodeVariant(n, policy);
+    if (slot === activeSlot) activeCount += 1;
+    else if (slot === standbySlot) standbyCount += 1;
+  }
+  return activeCount >= 1 && standbyCount === 0 ? standbySlot : activeSlot;
 }
 
 export function pickAutoEnrollmentLabel(role, record, ctx = {}) {

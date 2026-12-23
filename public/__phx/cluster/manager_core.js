@@ -95,7 +95,7 @@ export function createClusterManagerCore({
   store = null, createP2pHost = null, createClusterMesh = null, createCodeSyncEngine = null,
   WebSocketImpl = null, RTCPeerConnectionImpl = null, locksImpl = null,
   onStateChange = null, onEnrollmentApprovalRequest = null, onClusterPgChange = null,
-  onSlotEnvChange = null, onStatusLog = null, doc = null, useSubdomain = false,
+  onSlotEnvChange = null, onProtocolMismatch = null, onStatusLog = null, doc = null, useSubdomain = false,
   approvalMode = "open", deferBeamBootstrap = false,
   controlCertTtlMs = CONTROL_CERT_TTL_MS, controlCertRenewWindowMs = CONTROL_CERT_RENEW_WINDOW_MS,
   certRenewRetryDelayMs = CERT_RENEW_RETRY_BACKOFF_MS, certUpdateAckTimeoutMs = CERT_UPDATE_ACK_TIMEOUT_MS,
@@ -297,7 +297,7 @@ export function createClusterManagerCore({
   });
   adapters = createManagerAdapters({
     ...shared, createP2pHost, createClusterMesh, createCodeSyncEngine, deferBeamBootstrap,
-    onLastViewerLeft: () => signalTransport.handleLastViewerLeft(), onClusterPgChange, onSlotEnvChange,
+    onLastViewerLeft: () => signalTransport.handleLastViewerLeft(), onClusterPgChange, onSlotEnvChange, onProtocolMismatch,
     onRemoteApprovalMode: (mode) => setApprovalMode(mode, { broadcast: false }),
     onRemoteEnrollDecision: ({ enrollId, action }) => {
       const op = action === "approve"
@@ -620,7 +620,7 @@ export function createClusterManagerCore({
     unlockEncryptedVault, resetEncryptedVault, lockEncryptedVault, hasEncryptedVault, getVaultStatus, destroy,
     setVm: adapters.setVm, notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
     notifyCodeSyncVmReady: adapters.notifyCodeSyncVmReady, setLocalPgProvider: adapters.setLocalPgProvider,
-    setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter,
+    setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter, notifyViewersReload: adapters.notifyViewersReload,
     syncTagFrom: (targetTag, sourceTag) =>
       runOrRelay("syncTagFrom", { targetTag, sourceTag }, () => adapters.syncTagFrom(targetTag, sourceTag)),
     notifyLocalCodeChange: adapters.notifyLocalCodeChange, refreshCodeSyncManifest: adapters.refreshCodeSyncManifest, flushLocalCodeSync: adapters.flushLocalCodeSync,

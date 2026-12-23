@@ -84,6 +84,10 @@ async function drainBytesStream(stream) {
   return out;
 }
 
+export function isCompileResponseOk(r) {
+  return Boolean(r && (r.type === "opaqueredirect" || (r.status > 0 && r.status < 500)));
+}
+
 export function createVmFileOpsController(ctx) {
   const { fileBus } = ctx.stores;
   const pendingFileWrites = new Map();
@@ -293,9 +297,12 @@ export function createVmFileOpsController(ctx) {
     let compileDt = 0;
     if (triggerReload) {
       const tCompile0 = performance.now();
-      await fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => {});
+      const r = await fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => null);
       compileDt = Math.round(performance.now() - tCompile0);
       ctx.actions.reloadPreviewFramePreservingPath?.();
+      if (isCompileResponseOk(r)) {
+        ctx.state.clusterManagerInstance?.notifyViewersReload?.("file-saved");
+      }
     }
 
     const dt = Math.round(performance.now() - t0);
@@ -389,8 +396,11 @@ export function createVmFileOpsController(ctx) {
     if (isMixConfigPath(cleanOld) || isMixConfigPath(cleanNew)) {
       ctx.actions.showMixDepsBanner?.("mix.exs changed");
     } else if (isDir || isReloadableCodePath(cleanOld) || isReloadableCodePath(cleanNew)) {
-      await fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => {});
+      const r = await fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => null);
       ctx.actions.reloadPreviewFramePreservingPath?.();
+      if (isCompileResponseOk(r)) {
+        ctx.state.clusterManagerInstance?.notifyViewersReload?.("file-renamed");
+      }
     }
     ctx.actions.setSaveMetric?.(`Renamed to ${cleanNew}`, "ok");
     return { ok: true, oldPath: cleanOld, newPath: cleanNew };
@@ -437,8 +447,11 @@ export function createVmFileOpsController(ctx) {
     if (isMixConfigPath(cleanRel)) {
       ctx.actions.showMixDepsBanner?.("mix.exs changed");
     } else if (isDir || isReloadableCodePath(cleanRel)) {
-      await fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => {});
+      const r = await fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => null);
       ctx.actions.reloadPreviewFramePreservingPath?.();
+      if (isCompileResponseOk(r)) {
+        ctx.state.clusterManagerInstance?.notifyViewersReload?.("file-deleted");
+      }
     }
     ctx.actions.setSaveMetric?.(`Deleted ${cleanRel}`, "ok");
     return { ok: true, path: cleanRel };

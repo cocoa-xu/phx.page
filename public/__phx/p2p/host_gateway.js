@@ -30,6 +30,7 @@ import {
 } from "./standalone_signal_adapter.js";
 
 const APPROVAL_WAIT_TIMEOUT_MS = 5 * 60 * 1000;
+export const PREVIEW_RELOAD_DEBOUNCE_MS = 200;
 
 export function createP2pHost({
   vm = null,
@@ -48,6 +49,7 @@ export function createP2pHost({
   approvalWaitTimeoutMs = APPROVAL_WAIT_TIMEOUT_MS,
   httpStreamTimeoutMs = HTTP_STREAM_TIMEOUT_MS,
   guestHttpTimeoutMs = GUEST_HTTP_TIMEOUT_MS,
+  previewReloadDebounceMs = PREVIEW_RELOAD_DEBOUNCE_MS,
 } = {}) {
   let currentVm = vm;
   const resolveVm = () => (typeof getVm === "function" ? getVm() : currentVm);
@@ -68,6 +70,8 @@ export function createP2pHost({
   let stopping = false;
   let stopWithByePromise = null;
   let sessionGen = 0;
+  let previewReloadTimer = null;
+  let pendingPreviewReloadReason = "code-updated";
 
   const peers = new Map(); // peerId -> PeerSession
   const pendingPeers = new Map(); // peerId -> { peerId, shortId, iceServers, requestedAt, waitTimer }
@@ -94,6 +98,41 @@ export function createP2pHost({
       }
     }
     pendingPeers.clear();
+  }
+
+  function clearPreviewReloadTimer() {
+    if (previewReloadTimer) {
+      clearTimeout(previewReloadTimer);
+      previewReloadTimer = null;
+    }
+  }
+
+  function flushPreviewReload() {
+    previewReloadTimer = null;
+    if (stopping || state !== "live") return 0;
+    const reason = pendingPreviewReloadReason || "code-updated";
+    let sent = 0;
+    for (const peer of peers.values()) {
+      if (!peer.closed && peer.authenticated && peer.supportsPreviewReload === true) {
+        sent += 1;
+        void peer.sendPreviewReload(reason);
+      }
+    }
+    return sent;
+  }
+
+  function notifyViewersReload(reason = "code-updated") {
+    if (stopping || state !== "live") return false;
+    pendingPreviewReloadReason =
+      typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 64) : "code-updated";
+    clearPreviewReloadTimer();
+    const delay =
+      Number.isFinite(previewReloadDebounceMs) && previewReloadDebounceMs >= 0
+        ? previewReloadDebounceMs
+        : PREVIEW_RELOAD_DEBOUNCE_MS;
+    previewReloadTimer = setTimeout(flushPreviewReload, delay);
+    previewReloadTimer.unref?.();
+    return true;
   }
 
   function getState() {
@@ -295,6 +334,7 @@ export function createP2pHost({
         emitState();
       },
       onStartFailed: (errMsg) => {
+        clearPreviewReloadTimer();
         clearAllPendingPeers();
         peerSessions.closeAllPeers("Start failed");
         state = "error";
@@ -314,6 +354,7 @@ export function createP2pHost({
     stopping = true;
     stopWithByePromise = null;
     externalTransport = null;
+    clearPreviewReloadTimer();
     const rej = standaloneSignal.closeForStop();
     clearAllPendingPeers();
     peerSessions.closeAllPeers("Host stopped sharing");
@@ -378,6 +419,7 @@ export function createP2pHost({
     const byeReason = normalizeByeReason(reason);
     if (stopping && state === "off") return;
     stopping = true;
+    clearPreviewReloadTimer();
     flushPendingAndUnauthPeersOnStop(resolveStopPendingReason(byeReason, denyPendingReason));
     const closeReason = byeReason === "reroute" ? "Rerouting viewer" : "Host stopped sharing";
     for (const peer of Array.from(peers.values())) {
@@ -392,6 +434,7 @@ export function createP2pHost({
     if (stopping && state === "off") return Promise.resolve();
     const myGen = sessionGen;
     stopping = true;
+    clearPreviewReloadTimer();
     flushPendingAndUnauthPeersOnStop(resolveStopPendingReason(byeReason, denyPendingReason));
     const closeReason = byeReason === "reroute" ? "Rerouting viewer" : "Host stopped sharing";
     const activeList = Array.from(peers.values());
@@ -561,6 +604,7 @@ export function createP2pHost({
   }
 
   function disconnectAllPeers(reason = "Cluster peer disconnect") {
+    clearPreviewReloadTimer();
     clearAllPendingPeers();
     peerSessions.closeAllPeers(reason);
     emitState();
@@ -589,6 +633,7 @@ export function createP2pHost({
     updateIceServers,
     updateClusterSecret,
     disconnectAllPeers,
+    notifyViewersReload,
     getState,
   };
 }

@@ -25,6 +25,9 @@ import {
   isVmNotReadyError,
 } from "./code_sync_paths.js";
 
+const PROTOCOL_MISMATCH_MESSAGE =
+  "Cluster peer is running a newer sync version, reload this tab";
+
 export function createCodeSyncApply(ctx) {
   const { st, cfg } = ctx;
 
@@ -260,6 +263,36 @@ export function createCodeSyncApply(ctx) {
   }
 
   async function handleAnnounce(peerId, peerRole, peerVariant, frame) {
+    const rawCaps = frame?.header?.caps;
+    const caps = Array.isArray(rawCaps)
+      ? rawCaps.filter((c) => typeof c === "string")
+      : [];
+    if (caps.includes("crdt2") && !caps.includes("proto1")) {
+      const info = {
+        peerId,
+        peerCaps: [...caps],
+        message: PROTOCOL_MISMATCH_MESSAGE,
+      };
+      if (!st.protocolMismatchPeers) {
+        st.protocolMismatchPeers = new Set();
+      }
+      const firstForPeer = !st.protocolMismatchPeers.has(peerId);
+      st.protocolMismatchPeers.add(peerId);
+      st.protocolMismatch = info;
+      if (firstForPeer) {
+        st.log(`[code-sync] Protocol mismatch from ${peerId} (caps ${caps.join(",")})`);
+        try {
+          cfg.onProtocolMismatch?.({
+            peerId: info.peerId,
+            peerCaps: [...info.peerCaps],
+            message: info.message,
+          });
+        } catch {}
+        st.emitState();
+      }
+      return;
+    }
+
     const ver = parseVersionHeader(frame.header);
     if (!ver) return;
 
@@ -289,9 +322,6 @@ export function createCodeSyncApply(ctx) {
 
     const prevAnn = st.peerAnnounces.get(peerId);
     const applied = Boolean(frame.header.applied);
-    const caps = Array.isArray(frame.header.caps)
-      ? frame.header.caps.filter((c) => typeof c === "string")
-      : [];
     st.peerCaps.set(peerId, caps);
     st.peerAnnounces.set(peerId, {
       tag: ver.tag,

@@ -73,7 +73,7 @@ export function createCodeSyncServe(ctx) {
       applied,
       fileCount: st.localManifest.length,
       totalBytes,
-      caps: ["deflate-raw", "delta1"],
+      caps: ["deflate-raw", "delta1", "proto1"],
       syncing:
         st.localSyncState === "syncing"
           ? st.localSyncProgress || { targetCodeHash: curState.codeHash, pct: 0 }

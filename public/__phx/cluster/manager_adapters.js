@@ -48,7 +48,7 @@ export function createManagerAdapters(ctx) {
     vault, createP2pHost = null, createClusterMesh = null, createCodeSyncEngine = null,
     PcCtor, deferBeamBootstrap = false, getApprovalMode, getActiveClusterId, getActiveNodeId = null,
     getConnectionState, getCachedClusters, getActiveRecordCached, refreshClustersCache, sendClusterWs,
-    onLastViewerLeft, onClusterPgChange = null, onSlotEnvChange = null,
+    onLastViewerLeft, onClusterPgChange = null, onSlotEnvChange = null, onProtocolMismatch = null,
     onRemoteApprovalMode = null, onRemoteEnrollDecision = null, onRemoteAdminCmd = null, emitState, log,
   } = ctx;
 
@@ -207,6 +207,10 @@ export function createManagerAdapters(ctx) {
       onStateChange: (snap) => {
         pendingCodeSyncSnapshot = snap || null;
         try { emitState(); } finally { pendingCodeSyncSnapshot = null; }
+      },
+      onProtocolMismatch: (info) => {
+        try { codeSyncVmAdapter?.onProtocolMismatch?.(info); } catch {}
+        try { onProtocolMismatch?.(info); } catch {}
       },
       onLog: (line) => log(line),
     });
@@ -574,6 +578,7 @@ export function createManagerAdapters(ctx) {
     admitAllPending: admitAllPendingCluster,
     kickPeer: kickPeerCluster,
     disconnectAllPeers: (reason) => p2pHost?.disconnectAllPeers?.(reason),
+    notifyViewersReload: (reason) => p2pHost?.notifyViewersReload?.(reason),
     updateClusterSecret: (secret, opts) => p2pHost?.updateClusterSecret?.(secret, opts),
     handleClusterPeerJoined: (peerId, opts) => p2pHost?.handleClusterPeerJoined?.(peerId, opts),
     handleClusterPeerLeft: (peerId) => p2pHost?.handleClusterPeerLeft?.(peerId),

@@ -188,7 +188,11 @@ function buildAtomicSwapScript(stageDir, pathGuards) {
   ].join("\n");
 }
 
-export function createClusterCodeSyncAdapter(ctx) {
+export function isCompileResponseOk(r) {
+  return Boolean(r && (r.type === "opaqueredirect" || (r.status > 0 && r.status < 500)));
+}
+
+export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } = {}) {
   const fileBus = ctx.stores.fileBus;
   const codeSyncHashCache = fileBus.codeSyncHashCache;
   const suppressedLocalWritePaths = fileBus.suppressedLocalWritePaths;
@@ -196,6 +200,18 @@ export function createClusterCodeSyncAdapter(ctx) {
   const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
 
   const adapter = {
+    onProtocolMismatch(info = {}) {
+      const message =
+        typeof info?.message === "string" && info.message.trim()
+          ? info.message.trim()
+          : "Cluster peer is running a newer sync version, reload this tab";
+      ctx.actions.setSaveMetric?.(message, "err");
+      ctx.actions.logVm?.(`[code-sync] ${message}`);
+      if (typeof onProtocolMismatch === "function") {
+        try { onProtocolMismatch({ ...info, message }); } catch {}
+      }
+    },
+
     runExclusive(kind, fn) {
       return fileBus.runWorkspaceExclusive(kind, fn);
     },
@@ -564,6 +580,9 @@ export function createClusterCodeSyncAdapter(ctx) {
               ctx.actions.setSaveMetric?.(msg, "err");
             } else if (myGen === ctx.state.bootGen) {
               ctx.actions.reloadPreviewFramePreservingPath?.();
+              if (isCompileResponseOk(r)) {
+                ctx.state.clusterManagerInstance?.notifyViewersReload?.("code-synced");
+              }
             }
           }
         } else if (plan.tier === "preview") {
@@ -572,6 +591,7 @@ export function createClusterCodeSyncAdapter(ctx) {
           }
           if (myGen === ctx.state.bootGen) {
             ctx.actions.reloadPreviewFramePreservingPath?.();
+            ctx.state.clusterManagerInstance?.notifyViewersReload?.("preview-synced");
           }
         } else if (doMigrate && myGen === ctx.state.bootGen) {
           await runWorkspaceMigrations();

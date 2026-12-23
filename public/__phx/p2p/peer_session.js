@@ -194,6 +194,8 @@ export function createPeerSessionManager({
         peer.authTimer = null;
       }
       peer.authenticated = true;
+      peer.supportsPreviewReload =
+        Array.isArray(payload?.caps) && payload.caps.includes("preview-reload");
       peer.connectedAt = Date.now();
       const hostProof = await computeAuthProof(secret, { ...authParamsBase, role: "host" });
       if (peer.closed) return;
@@ -231,6 +233,7 @@ export function createPeerSessionManager({
       closed: false,
       closingBye: false,
       authenticated: false,
+      supportsPreviewReload: false,
       authAttempted: false,
       answerReceived: false,
       authNonceHex: randomHex(32),
@@ -249,11 +252,39 @@ export function createPeerSessionManager({
       activeHttpCount: 0,
       activeWsChannels: new Set(),
       activeGuestCleanups: new Set(),
+      async sendPreviewReload(reason = "code-updated") {
+        if (
+          peer.closed ||
+          peer.closingBye ||
+          !peer.authenticated ||
+          peer.supportsPreviewReload !== true ||
+          !peer.ctrlDc ||
+          peer.ctrlDc.readyState !== "open"
+        ) {
+          return false;
+        }
+        const cleanReason =
+          typeof reason === "string" && reason.trim()
+            ? reason.trim().slice(0, 64)
+            : "code-updated";
+        try {
+          const frames = encodeJsonFrames(MSG.PREVIEW_RELOAD, 0, {
+            type: "preview-reload",
+            reason: cleanReason,
+            ts: Date.now(),
+          });
+          await sendFramesWithBackpressure(peer.ctrlDc, frames);
+          return true;
+        } catch {
+          return false;
+        }
+      },
       close(reason = "Peer closed") {
         if (peer.closed) return;
         const wasAuthenticated = peer.authenticated;
         peer.closed = true;
         peer.authenticated = false;
+        peer.supportsPreviewReload = false;
         peers.delete(peerId);
 
         if (peer.connectTimer) {
@@ -543,6 +574,7 @@ export function createPeerSessionManager({
     handleIncomingSignal,
     sendByeAndClosePeer,
     sendByeSyncAndClosePeer,
+    sendPreviewReload: (peer, reason) => peer?.sendPreviewReload?.(reason) ?? Promise.resolve(false),
     closeAllPeers,
   };
 }
