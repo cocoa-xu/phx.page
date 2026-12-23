@@ -88,6 +88,9 @@ export function createMcpRelayClient({
   let hostProof = "";
   let expiresAt = 0;
   let lastError = "";
+  let sessionTtlMs = 3_600_000;
+  let registered = false;
+  let missedPongs = 0;
   let pingTimer = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
@@ -160,7 +163,8 @@ export function createMcpRelayClient({
       dropChunkFrame(frameId);
       return null;
     }
-    const approx = Math.ceil((data.length * 3) / 4);
+    const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    const approx = Math.max(0, Math.floor((data.length * 3) / 4) - pad);
     if (entry.bytes + approx > MAX_REASSEMBLED_BYTES || totalChunkBytes + approx > MAX_REASSEMBLED_BYTES) {
       dropChunkFrame(frameId);
       return null;
@@ -180,10 +184,11 @@ export function createMcpRelayClient({
     }
   }
 
-  async function handleIncoming(raw) {
+  async function handleIncoming(socket, raw) {
     let msg;
     try { msg = JSON.parse(String(raw || "")); } catch { return; }
     if (!msg || typeof msg !== "object") return;
+    missedPongs = 0;
     if (msg.type === "chunk") {
       const merged = pushChunk(msg);
       if (!merged) return;
@@ -192,6 +197,7 @@ export function createMcpRelayClient({
 
     if (msg.type === "pong" || msg.type === "host_policy_ack") return;
     if (msg.type === "host_registered" || msg.type === "host_reconnected") {
+      registered = true;
       expiresAt = Number(msg.expiresAt || expiresAt || 0);
       reconnectAttempt = 0;
       state = "active";
@@ -217,6 +223,10 @@ export function createMcpRelayClient({
       dispatcher.cancelCall(msg.callId);
       return;
     }
+    if (msg.type === "mcp_client_closed") {
+      dispatcher.cancelSession?.(msg.mcpSessionId, "Client session closed");
+      return;
+    }
     if (msg.type === "mcp_notify") {
       void dispatcher.dispatchPayload(msg.payload, { mcpSessionId: msg.mcpSessionId });
       return;
@@ -227,17 +237,30 @@ export function createMcpRelayClient({
         callId,
         mcpSessionId: msg.mcpSessionId,
         onProgress: (progress, total, message) => {
-          sendChunked(ws, { type: "mcp_progress", callId, progress, total, message });
+          if (ws === socket) sendChunked(socket, { type: "mcp_progress", callId, progress, total, message });
         },
       });
-      if (responsePayload !== null) {
-        sendChunked(ws, { type: "mcp_response", callId, payload: responsePayload });
+      if (ws !== socket) return;
+      if (responsePayload === null) {
+        sendChunked(socket, { type: "mcp_response", callId, payload: null });
+        return;
+      }
+      const sent = sendChunked(socket, { type: "mcp_response", callId, payload: responsePayload });
+      if (!sent) {
+        const reqItems = Array.isArray(msg.payload) ? msg.payload : [msg.payload];
+        const fallback = Array.isArray(msg.payload)
+          ? reqItems
+              .filter((it) => it && typeof it === "object" && it.id !== undefined)
+              .map((it) => ({ jsonrpc: "2.0", id: it.id, error: { code: -32000, message: "MCP tool response exceeds 16 MiB relay ceiling" } }))
+          : { jsonrpc: "2.0", id: msg.payload?.id ?? null, error: { code: -32000, message: "MCP tool response exceeds 16 MiB relay ceiling" } };
+        sendChunked(socket, { type: "mcp_response", callId, payload: fallback });
       }
     }
   }
 
   function openSocket({ isReconnect, ttlMs }) {
     clearTimers();
+    missedPongs = 0;
     const socket = new WebSocketImpl(wsUrlForSession(sessionId));
     ws = socket;
 
@@ -255,7 +278,13 @@ export function createMcpRelayClient({
           sendChunked(socket, { type: "host_register", clientSecretHash, hostProofHash, ttlMs });
         }
         pingTimer = setInterval(() => {
-          if (ws === socket && socket.readyState === 1) sendChunked(socket, { type: "ping" });
+          if (ws !== socket || socket.readyState !== 1) return;
+          if (missedPongs >= 2) {
+            try { socket.close(4000, "Ping timeout"); } catch {}
+            return;
+          }
+          missedPongs += 1;
+          sendChunked(socket, { type: "ping" });
         }, HEARTBEAT_MS);
         pingTimer.unref?.();
       } catch (err) {
@@ -266,20 +295,22 @@ export function createMcpRelayClient({
 
     socket.addEventListener("message", (ev) => {
       if (ws !== socket) return;
-      void handleIncoming(ev.data);
+      void handleIncoming(socket, ev.data);
     });
 
-    socket.addEventListener("close", () => {
+    socket.addEventListener("close", (ev) => {
       if (ws !== socket) return;
       ws = null;
       clearTimers();
       clearChunkFrames();
+      dispatcher.cancelAllCalls("Relay connection interrupted");
       if (intentionallyClosed || !sessionId || !hostProof) return;
-      if (expiresAt && Date.now() >= expiresAt) {
+      const closeCode = Number(ev?.code || 0);
+      if (closeCode === 1000 || closeCode === 4010 || (expiresAt && Date.now() >= expiresAt)) {
         stopInternal("stopped");
         return;
       }
-      if (reconnectAttempt >= 3) {
+      if (reconnectAttempt >= 4) {
         lastError = "Lost connection to MCP relay";
         stopInternal("error");
         return;
@@ -289,9 +320,9 @@ export function createMcpRelayClient({
       emit();
       reconnectTimer = setTimeout(() => {
         if (!intentionallyClosed && sessionId && hostProof) {
-          openSocket({ isReconnect: true, ttlMs: 0 });
+          openSocket({ isReconnect: registered, ttlMs: sessionTtlMs });
         }
-      }, 1500 * reconnectAttempt);
+      }, 1000 * reconnectAttempt);
       reconnectTimer.unref?.();
     });
 
@@ -313,6 +344,8 @@ export function createMcpRelayClient({
     clientSecret = "";
     hostProof = "";
     expiresAt = 0;
+    registered = false;
+    missedPongs = 0;
     reconnectAttempt = 0;
     state = nextState;
     dispatcher.cancelAllCalls("MCP session stopped");
@@ -324,6 +357,9 @@ export function createMcpRelayClient({
     revoke();
     intentionallyClosed = false;
     lastError = "";
+    sessionTtlMs = ttlMs;
+    registered = false;
+    missedPongs = 0;
     sessionId = randomBase64Url(16); // 22 base64url chars
     clientSecret = randomBase64Url(32); // 43 base64url chars (256-bit)
     hostProof = randomBase64Url(32); // 43 base64url chars (browser-only)

@@ -21,7 +21,8 @@ import {
 
 const MAX_READ_BYTES = 2 * 1024 * 1024; // 2 MiB regular-file read cap
 const LIVEVIEW_PID_RE = /^(?:\d{1,8}\.\d{1,8}\.\d{1,8}|<\d{1,8}\.\d{1,8}\.\d{1,8}>)$/;
-const SAFE_CDP_4000_RE = /^http:\/\/127\.0\.0\.1:4000(?:\/[^\s#]*)?$/;
+const MCP_CDP_ALLOWED_PORTS = Object.freeze(new Set(["4000"]));
+const utf8Enc = new TextEncoder();
 
 function decodeCdpUrlPathFully(rawUrl) {
   let cur = String(rawUrl || "");
@@ -35,6 +36,57 @@ function decodeCdpUrlPathFully(rawUrl) {
     }
   }
   return cur;
+}
+
+function normalizeMcpCdpUrl(rawInput) {
+  let raw = typeof rawInput === "string" && rawInput.trim() ? rawInput.trim() : "http://127.0.0.1:4000/";
+  if (raw.startsWith("/") && !raw.startsWith("//")) raw = `http://127.0.0.1:4000${raw}`;
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("MCP cdp_screenshot requires a valid http://127.0.0.1:4000/ URL or relative path");
+  }
+  if (parsed.protocol !== "http:" || parsed.username || parsed.password) {
+    throw new Error("MCP cdp_screenshot is restricted to http://127.0.0.1:4000/ application pages");
+  }
+  if (parsed.hostname === "localhost" && parsed.port === "4000") {
+    parsed.hostname = "127.0.0.1";
+  }
+  if (parsed.hostname !== "127.0.0.1" || parsed.port !== "4000") {
+    throw new Error("MCP cdp_screenshot is restricted to http://127.0.0.1:4000/ application pages");
+  }
+  const decodedPath = decodeCdpUrlPathFully(parsed.pathname);
+  if (
+    !decodedPath ||
+    decodedPath.includes("..") ||
+    decodedPath.includes("\\") ||
+    decodedPath.toLowerCase().includes("tidewave")
+  ) {
+    throw new Error("MCP cdp_screenshot path is blocked");
+  }
+  return parsed.href;
+}
+
+function sliceLines(text, startLine, endLine) {
+  const hasStart = startLine !== undefined && startLine !== null;
+  const hasEnd = endLine !== undefined && endLine !== null;
+  if (!hasStart && !hasEnd) return text;
+  if (hasStart && (typeof startLine !== "number" || !Number.isInteger(startLine) || startLine < 1)) {
+    throw new Error("start_line must be a positive integer");
+  }
+  if (hasEnd && (typeof endLine !== "number" || !Number.isInteger(endLine) || endLine < 1)) {
+    throw new Error("end_line must be a positive integer");
+  }
+  const s = hasStart ? startLine : 1;
+  const e = hasEnd ? endLine : Number.MAX_SAFE_INTEGER;
+  if (e < s) throw new Error("end_line must be greater than or equal to start_line");
+  const lines = text.split("\n");
+  return lines.slice(s - 1, e).join("\n");
+}
+
+function assertNotAborted(signal) {
+  if (signal?.aborted) throw new Error("Cancelled by MCP client");
 }
 
 function buildAllowlistedTidewaveArgs(rawName, args) {
@@ -148,41 +200,52 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     return { code: r.exitCode ?? r.code ?? 0, stdout: r.stdout || "", stderr: r.stderr || "" };
   }
 
-  async function readJailedFile(rawPath) {
+  async function readJailedFile(rawPath, { startLine, endLine, signal } = {}) {
+    assertNotAborted(signal);
     const cleanRel = assertJailedMcpWorkspacePath(rawPath);
     const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
     const guard = buildGuestPathGuardSh("$1", abs);
-    // Reject intermediate directory symlinks (realpath -e must match lexical path),
-    // reject hardlinks (nlink must be 1), and enforce fail-closed streaming byte cap via head -c.
+    // Resolve canonical workspace root so bind/symlinked /workspace/app still works while
+    // blocking any intermediate symlinked component, hardlinks (nlink > 1), and >2 MiB reads in O(1).
     const cmd = [
-      `set -- ${shellQuote(abs)}`,
+      `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
       guard,
       `[ -f "$1" ] || { echo "Not a regular file" >&2; exit 2; }`,
+      `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || { echo "Workspace root error" >&2; exit 2; }`,
       `_mcp_real=$(realpath -e -- "$1" 2>/dev/null) || { echo "Path resolution failed" >&2; exit 2; }`,
-      `[ "$_mcp_real" = "$1" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
+      `[ "$_mcp_real" = "$_mcp_root/$2" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
       `_mcp_nlink=$(stat -c '%h' "$1" 2>/dev/null || echo 2)`,
       `[ "$_mcp_nlink" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }`,
-      `_mcp_sz=$(wc -c < "$1") || { echo "File size check failed" >&2; exit 3; }`,
+      `_mcp_sz=$(stat -c '%s' "$1" 2>/dev/null) || _mcp_sz=$(wc -c < "$1") || { echo "File size check failed" >&2; exit 3; }`,
       `[ "$_mcp_sz" -le ${MAX_READ_BYTES} ] || { echo "File exceeds 2 MiB MCP read cap" >&2; exit 3; }`,
       `head -c ${MAX_READ_BYTES} -- "$1"`,
     ].join("\n");
     const r = await execInVm(cmd);
+    assertNotAborted(signal);
     if (r.code !== 0) throw new Error((r.stderr || `Failed to read ${cleanRel}`).trim());
-    return { path: cleanRel, content: r.stdout };
+    return { path: cleanRel, content: sliceLines(r.stdout, startLine, endLine) };
   }
 
-  async function writeJailedFile(rawPath, content, { overwriteDirty = false } = {}) {
+  async function writeJailedFile(rawPath, content, { overwriteDirty = false, signal } = {}) {
+    assertNotAborted(signal);
     const cleanRel = assertJailedMcpWorkspacePath(rawPath);
     if (typeof content !== "string") throw new Error("content must be a string");
     const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
     const runExclusive = ctx.stores?.fileBus?.runWorkspaceExclusive;
     const doWrite = async () => {
-      // Reject intermediate symlinked parent directories before writing
-      const dirAbs = abs.slice(0, abs.lastIndexOf("/")) || "/workspace/app";
-      const dirCheck = await execInVm(
-        `set -- ${shellQuote(dirAbs)}; if [ -e "$1" ]; then _r=$(realpath -e -- "$1" 2>/dev/null) || exit 2; [ "$_r" = "$1" ] || { echo "Symlinked directory blocked in MCP" >&2; exit 2; }; fi`
-      );
-      if (dirCheck.code !== 0) throw new Error((dirCheck.stderr || "Symlinked target directory blocked in MCP").trim());
+      assertNotAborted(signal);
+      // Unconditionally reject symlinked ancestor directories (even for non-existent new subdirs),
+      // existing directories, symlinks, and hardlinks before writing.
+      const guardCheck = await execInVm([
+        `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
+        `[ ! -L "$1" ] && [ ! -d "$1" ] || { echo "Target is a symlink or directory" >&2; exit 2; }`,
+        `if [ -e "$1" ]; then _nl=$(stat -c '%h' "$1" 2>/dev/null || echo 2); [ "$_nl" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }; fi`,
+        `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || exit 2`,
+        `_mcp_norm=$(realpath -m -- "$1" 2>/dev/null) || exit 2`,
+        `[ "$_mcp_norm" = "$_mcp_root/$2" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
+      ].join("\n"));
+      assertNotAborted(signal);
+      if (guardCheck.code !== 0) throw new Error((guardCheck.stderr || "Target path blocked in MCP").trim());
 
       const wb = ctx.state.workbenchInstance;
       const rawDirty = wb?.getDirtyOpenPaths?.() ?? wb?.getLocalEditedPaths?.();
@@ -203,34 +266,47 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       const triggerReload = cleanRel !== "mix.exs" && cleanRel !== "mix.lock";
       const res = await ctx.state.vmFileOps.writeFile(cleanRel, content, {
         allowLocalMount: false,
-        syncWorkbench: !overwriteDirty,
+        syncWorkbench: true,
         triggerReload,
         notifyCodeSync: true,
       });
-      if (wb && dirtyPaths.has(cleanRel) && overwriteDirty) {
+      if (wb && overwriteDirty) {
         wb.syncExternalFile?.(cleanRel, content, { force: true });
       }
       ctx.state.expertLspInstance?.syncExternalWrites?.([{ path: cleanRel, content }]);
       if (!existed) void ctx.actions.refreshFileTree?.()?.catch?.(() => {});
       void ctx.state.clusterManagerInstance?.flushLocalCodeSync?.({ rescan: true })?.catch?.(() => {});
-      return { ok: true, path: cleanRel, reloaded: triggerReload, bytes: content.length, detail: res || null };
+      return { ok: true, path: cleanRel, reloaded: triggerReload, bytes: utf8Enc.encode(content).byteLength, detail: res || null };
     };
     return typeof runExclusive === "function" ? runExclusive("mcp-write", doWrite) : doWrite();
   }
 
-  function collectHealth() {
+  async function collectHealth() {
     const vm = ctx.state.vm;
     const presetKey = ctx.state.presetDropdown?.getValue?.() || "";
     const presetCfg = presetKey && ctx.state.manifest?.presets?.[presetKey];
     const presetMem = Number(presetCfg?.memoryMiB || presetCfg?.ramMiB || ctx.state.activePresetMemMiB || 1024);
-    const usedMiB = Number.isFinite(ctx.state.lastVmRamUsedMiB) ? Math.round(ctx.state.lastVmRamUsedMiB) : null;
-    const totalMiB = Number.isFinite(ctx.state.lastVmRamTotalMiB) ? Math.round(ctx.state.lastVmRamTotalMiB) : presetMem;
+    let usedMiB = Number.isFinite(ctx.state.lastVmRamUsedMiB) ? Math.round(ctx.state.lastVmRamUsedMiB) : null;
+    let totalMiB = Number.isFinite(ctx.state.lastVmRamTotalMiB) ? Math.round(ctx.state.lastVmRamTotalMiB) : presetMem;
+    if (vm && typeof vm.exec === "function" && usedMiB === null) {
+      try {
+        const memRes = await vm.exec("sh", ["-c", "free -m 2>/dev/null | awk 'NR==2{print $3\" \"$2}'"], { user: "root", timeout: 2000 });
+        const parts = String(memRes?.stdout || "").trim().split(/\s+/);
+        const u = Number(parts[0]);
+        const t = Number(parts[1]);
+        if (Number.isFinite(u) && Number.isFinite(t) && t > 0) {
+          usedMiB = Math.round(u);
+          totalMiB = Math.round(t);
+        }
+      } catch {}
+    }
     let pressure = "low";
     if (usedMiB !== null && totalMiB > 0) {
       const ratio = usedMiB / totalMiB;
       if (ratio >= 0.85) pressure = "high";
       else if (ratio >= 0.65) pressure = "moderate";
     }
+    const tabVisible = typeof ctx.doc?.visibilityState === "string" ? ctx.doc.visibilityState === "visible" : true;
     const dbSnap = ctx.stores?.dbStore?.getSnapshot?.() || ctx.stores?.dbStore?.getState?.() || {};
     const mgr = ctx.state.clusterManagerInstance;
     return {
@@ -240,8 +316,8 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       vmMemoryPressure: pressure,
       phoenixStatus: mapPhoenixStatus(ctx.state.phoenixServerState),
       inflightMcpCalls: getInflightCount(),
-      eventLoopLagMs: Math.round(getEventLoopLagMs()),
-      tabVisible: typeof ctx.doc?.visibilityState === "string" ? ctx.doc.visibilityState === "visible" : true,
+      eventLoopLagMs: tabVisible ? Math.round(getEventLoopLagMs()) : null,
+      tabVisible,
       dbEngine: String(dbSnap.activeDbEngine || dbSnap.activeEngine || dbSnap.engine || "sqlite"),
       clusterOnline: Boolean(mgr?.getState?.()?.connectionState === "connected"),
     };
@@ -258,21 +334,26 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
   }
 
   async function execute(name, args, { signal } = {}) {
+    assertNotAborted(signal);
     const a = args && typeof args === "object" ? args : {};
 
     if (name === "vm_get_health") {
-      return { kind: "json", source: "vm_health", data: collectHealth() };
+      return { kind: "json", source: "vm_health", data: await collectHealth() };
     }
     if (name === "vm_list_files") {
       const files = await ctx.state.vmFileOps.listFiles({ includeLocalMount: false });
       return { kind: "json", source: "workspace_files", data: { files: filterMcpListedFiles(files) } };
     }
     if (name === "vm_read_file") {
-      const { path, content } = await readJailedFile(a.path);
+      const { path, content } = await readJailedFile(a.path, {
+        startLine: a.start_line,
+        endLine: a.end_line,
+        signal,
+      });
       return { kind: "text", source: `file:${path}`, text: content };
     }
     if (name === "vm_write_file") {
-      const res = await writeJailedFile(a.path, a.content, { overwriteDirty: Boolean(a.overwrite_dirty) });
+      const res = await writeJailedFile(a.path, a.content, { overwriteDirty: Boolean(a.overwrite_dirty), signal });
       return { kind: "json", source: `write:${res.path}`, data: res };
     }
     if (name === "phoenix_restart") {
@@ -309,8 +390,13 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       const pid = typeof a.pid === "string" ? a.pid.trim() : "";
       if (!LIVEVIEW_PID_RE.test(pid)) throw new Error("Invalid LiveView PID format (expected e.g. 0.512.0)");
       if (name === "live_debugger_get_state") {
-        const cid = a.cid === undefined || a.cid === null ? null : Number(a.cid);
-        if (cid !== null && (!Number.isSafeInteger(cid) || cid < 0)) throw new Error("Invalid component CID");
+        let cid = null;
+        if (a.cid !== undefined && a.cid !== null) {
+          if (typeof a.cid !== "number" || !Number.isSafeInteger(a.cid) || a.cid < 0) {
+            throw new Error("Invalid component CID");
+          }
+          cid = a.cid;
+        }
         const res = await ldBridge.getState(pid, cid);
         return { kind: "json", source: `live_debugger:state:${pid}`, data: res };
       }
@@ -320,8 +406,10 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
         return { kind: "json", source: `live_debugger:traces:${pid}`, data: res };
       }
       if (name === "live_debugger_get_trace_detail") {
-        const tid = Number(a.trace_id);
-        if (!Number.isSafeInteger(tid) || tid > 0) throw new Error("trace_id must be a non-positive integer");
+        if (typeof a.trace_id !== "number" || !Number.isSafeInteger(a.trace_id) || a.trace_id > 0) {
+          throw new Error("trace_id must be a non-positive integer");
+        }
+        const tid = a.trace_id;
         // Positional boolean false (live_debugger_bridge.js takes boolean, NOT options object!)
         const res = await ldBridge.getTraceDetail(pid, tid, false);
         return { kind: "json", source: `live_debugger:trace:${pid}:${tid}`, data: res };
@@ -333,7 +421,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       const page = typeof a.page === "string" ? a.page.trim() : "";
       if (!pkg || pkg.length > 64 || page.length > 160) throw new Error("Invalid HexDocs package or page");
       const exportMod = await ctx.modules.getExportImport();
-      const res = await exportMod.fetchHexDocsLlmsTxt(pkg, page);
+      const res = await exportMod.fetchHexDocsLlmsTxt(pkg, page, { signal });
       const text = typeof res === "string" ? res : String(res?.content ?? JSON.stringify(res));
       return { kind: "text", source: `hexdocs:${pkg}`, text };
     }
@@ -344,16 +432,13 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
         throw new Error("Headless Chromium CDP is not enabled or not ready in this tab");
       }
       if (name === "cdp_screenshot") {
-        const targetUrl = typeof a.url === "string" && a.url.trim() ? a.url.trim() : "http://127.0.0.1:4000/";
-        const decoded = decodeCdpUrlPathFully(targetUrl);
-        if (!decoded || !SAFE_CDP_4000_RE.test(targetUrl) || decoded.toLowerCase().includes("tidewave") || decoded.includes("..")) {
-          throw new Error("MCP cdp_screenshot is restricted to http://127.0.0.1:4000/ application pages");
-        }
+        const targetUrl = normalizeMcpCdpUrl(a.url);
         const shot = await cdp.captureScreenshot({
           url: targetUrl,
           width: Math.max(320, Math.min(1920, Math.trunc(Number(a.width) || 1280))),
           height: Math.max(240, Math.min(1600, Math.trunc(Number(a.height) || 800))),
           fullPage: Boolean(a.full_page),
+          allowedPorts: MCP_CDP_ALLOWED_PORTS,
         });
         const rawB64 = String(shot?.dataUrl || "").replace(/^data:image\/png;base64,/i, "");
         if (!rawB64) throw new Error("CDP screenshot returned empty image");

@@ -423,6 +423,75 @@ test("M1.4 Red-team regressions: pre-auth chunk ban, ALLOWED_HOSTS fail-closed, 
   const cancelRes = await handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json", "Mcp-Session-Id": mcpSid }, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 42 } }) }), env);
   assert.equal(cancelRes.status, 202);
   const slowRes = await slowP;
-  assert.equal(slowRes.status, 410);
+  assert.equal(slowRes.status, 204);
   assert.ok(hostWs.sent.some((s) => JSON.parse(s).type === "mcp_cancel"), "DO must emit mcp_cancel on notifications/cancelled");
+});
+
+test("M1.5 Dogfood + Opus audit regressions: proof-first reconnect, eviction recovery, 503 transient disconnect, batch ID correlation, response-only 202, base64 padding", async () => {
+  let clock = 1_780_000_000_000;
+  const ctx = makeMockDoCtx();
+  const room = createMcpRelayRoom(ctx, {}, { now: () => clock });
+  const env = makeRoomEnv(room);
+  const url = `https://mcp-staging.phx.page/v1/mcp/${VALID_SID}`;
+  const bearer = `Bearer phx_mcp_${VALID_SID}.${VALID_SECRET}`;
+  const secretHash = await sha256Base64Url(VALID_SECRET);
+  const proof = "host_proof_secret_value_0123456789abcdef0123456789";
+  const proofHash = await sha256Base64Url(proof);
+
+  // Register host
+  const ws1 = ctx._makeSocket();
+  ctx.acceptWebSocket(ws1);
+  ws1.serializeAttachment({ role: "host", sessionId: VALID_SID, origin: "https://staging.phx.page", registered: false });
+  await room.webSocketMessage(ws1, JSON.stringify({ type: "host_register", clientSecretHash: secretHash, hostProofHash: proofHash, ttlMs: 60_000 }));
+
+  // Simulate DO eviction (socket disappeared WITHOUT webSocketClose -> graceUntil is 0)
+  ws1.close(1006, "Evicted");
+
+  // Attacker with wrong hostProof MUST NOT tombstone the session when graceUntil === 0!
+  const badReconn = ctx._makeSocket();
+  ctx.acceptWebSocket(badReconn);
+  badReconn.serializeAttachment({ role: "host", sessionId: VALID_SID, origin: "https://staging.phx.page", registered: false });
+  await room.webSocketMessage(badReconn, JSON.stringify({ type: "host_reconnect", hostProof: "wrong_proof" }));
+  assert.equal(badReconn.closed?.code, 4003);
+  assert.equal((await ctx.storage.get("session_meta")).tombstoned, false, "Wrong proof must never tombstone live session");
+
+  // Legitimate host with valid proof recovers seamlessly even when graceUntil === 0 (deploy/eviction recovery)
+  const ws2 = ctx._makeSocket();
+  ctx.acceptWebSocket(ws2);
+  ws2.serializeAttachment({ role: "host", sessionId: VALID_SID, origin: "https://staging.phx.page", registered: false });
+  await room.webSocketMessage(ws2, JSON.stringify({ type: "host_reconnect", hostProof: proof }));
+  assert.equal(JSON.parse(ws2.sent.at(-1)).type, "host_reconnected");
+
+  // Initialize client session
+  const initP = handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }) }), env);
+  await new Promise((r) => setTimeout(r, 10));
+  const fInit = JSON.parse(ws2.sent.at(-1));
+  await room.webSocketMessage(ws2, JSON.stringify({ type: "mcp_response", callId: fInit.callId, payload: { jsonrpc: "2.0", id: 1, result: {} } }));
+  const mcpSid = (await initP).headers.get("mcp-session-id");
+
+  // JSON-RPC response-only POST body returns 202 Accepted
+  const respOnly = await handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json", "Mcp-Session-Id": mcpSid }, body: JSON.stringify({ jsonrpc: "2.0", id: 9, result: {} }) }), env);
+  assert.equal(respOnly.status, 202);
+
+  // Transient host disconnect during a batch JSON request returns 503 + Retry-After + per-ID errors (NOT 410 id:null!)
+  const batchP = handleWorkerFetch(new Request(url, { method: "POST", headers: { Authorization: bearer, "Content-Type": "application/json", "Mcp-Session-Id": mcpSid }, body: JSON.stringify([{ jsonrpc: "2.0", id: 10, method: "ping" }, { jsonrpc: "2.0", id: 11, method: "ping" }]) }), env);
+  await new Promise((r) => setTimeout(r, 10));
+  ws2.close(1006, "Transient drop");
+  await room.webSocketClose(ws2);
+  const batchRes = await batchP;
+  assert.equal(batchRes.status, 503);
+  assert.equal(batchRes.headers.get("retry-after"), "2");
+  const batchBody = await batchRes.json();
+  assert.equal(Array.isArray(batchBody), true);
+  assert.deepEqual(batchBody.map((x) => x.id), [10, 11]);
+
+  // Base64 padding off-by-2 check: exact maxBytes=4 payload with "==" padding must succeed
+  const r = createChunkReassembler({ maxBytes: 4 });
+  const padded = Buffer.from('{"a":1}'.slice(0, 4)).toString("base64"); // 4 bytes -> 8 b64 chars with "=="
+  assert.equal(padded.endsWith("=="), true);
+  const exact = createChunkReassembler({ maxBytes: 7 });
+  const b7 = Buffer.from('{"a":1}').toString("base64"); // 7 bytes -> 12 b64 chars with "==" (ceil(12*3/4)=9 > 7!)
+  const pRes = exact.push({ frameId: "pad7", idx: 0, total: 1, data: b7 });
+  assert.equal(pRes.ok, true);
+  assert.deepEqual(pRes.message, { a: 1 });
 });

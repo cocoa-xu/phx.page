@@ -181,8 +181,13 @@ export function createIdeContext({
     return trustStore.isApiKeysLocked();
   }
 
+  function isMcpDevActive() {
+    const ms = state.mcpHostInstance?.getState?.();
+    return Boolean(ms?.dispatcher?.effectiveScopes?.dev);
+  }
+
   function isLlmProxyDisabled() {
-    return trustStore.isLlmProxyDisabled();
+    return trustStore.isLlmProxyDisabled() || isMcpDevActive();
   }
 
   const ctx = {
@@ -207,6 +212,7 @@ export function createIdeContext({
     isPersistentOpfsActive,
     isSandboxLocked,
     isApiKeysLocked,
+    isMcpDevActive,
     isLlmProxyDisabled,
   };
 

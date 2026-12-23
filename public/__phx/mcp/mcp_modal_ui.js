@@ -30,7 +30,14 @@ function formatClock(ts) {
 function buildSnippet(kind, endpointUrl, token) {
   if (!endpointUrl || !token) return "";
   if (kind === "claude") {
-    return `claude mcp add --transport http phx-page ${endpointUrl} --header "Authorization: Bearer ${token}"`;
+    return `claude mcp remove phx-page 2>/dev/null; claude mcp add --transport http phx-page ${endpointUrl} --header "Authorization: Bearer ${token}"`;
+  }
+  if (kind === "codex") {
+    return [
+      `[mcp_servers.phx-page]`,
+      `url = ${JSON.stringify(endpointUrl)}`,
+      `http_headers = { Authorization = ${JSON.stringify(`Bearer ${token}`)} }`,
+    ].join("\n");
   }
   if (kind === "json") {
     return JSON.stringify(
@@ -75,9 +82,13 @@ export function createBrowserMcpHost({
   let noticeText = "";
   let noticeIsErr = false;
   let browserOnlyInvite = null;
+  let lastRenderedInviteUrl = "";
+  let lastNotifiedApprovalId = "";
+  let prevRelayState = "stopped";
   let lastEventLoopLagMs = 0;
   let lagTimer = null;
   let armTickTimer = null;
+  let apprTickTimer = null;
 
   function startLagSampler() {
     if (lagTimer) return;
@@ -148,6 +159,13 @@ export function createBrowserMcpHost({
     getClusterSnapshot,
     onStateChange: () => {
       syncArmTimer();
+      const curAppr = dispatcher.getSnapshot().currentApproval;
+      if (curAppr && curAppr.id !== lastNotifiedApprovalId) {
+        lastNotifiedApprovalId = curAppr.id;
+        modalEl.classList.remove("hidden");
+      } else if (!curAppr) {
+        lastNotifiedApprovalId = "";
+      }
       render();
     },
   });
@@ -163,6 +181,11 @@ export function createBrowserMcpHost({
         browserOnlyInvite = null;
         revealToken = false;
       }
+      if (rs.state === "active" && prevRelayState !== "active") {
+        noticeText = "MCP session active";
+        noticeIsErr = false;
+      }
+      prevRelayState = rs.state;
       render();
     },
     onAuthWarning: (fails) => {
@@ -170,31 +193,52 @@ export function createBrowserMcpHost({
     },
   });
 
-  // Subscribe live to trustStore so importing untrusted code mid-session IMMEDIATELY downgrades MCP
-  let prevTainted = getTrustState().isSessionTainted;
+  // Subscribe live to all 3 trustStore flags independently so any false->true taint immediately downgrades MCP
+  function readTaintFlags(st) {
+    return {
+      tainted: Boolean(st?.sessionTaintedByUntrustedImport),
+      storage: Boolean(st?.sandboxStorageLocked),
+      keys: Boolean(st?.apiKeysLockedByUntrusted),
+    };
+  }
+  let prevFlags = readTaintFlags(ctx.stores?.trustStore?.getState?.());
   const unsubscribeTrust = ctx.stores?.trustStore?.subscribe?.((st) => {
-    const nextTainted = Boolean(
-      st?.sessionTaintedByUntrustedImport || st?.sandboxStorageLocked || st?.apiKeysLockedByUntrusted
-    );
-    if (nextTainted && !prevTainted) {
-      prevTainted = true;
+    const next = readTaintFlags(st);
+    const newlyTainted =
+      (next.tainted && !prevFlags.tainted) ||
+      (next.storage && !prevFlags.storage) ||
+      (next.keys && !prevFlags.keys);
+    prevFlags = next;
+    if (newlyTainted) {
       dispatcher.handleTrustChanged();
       relay.notifyPolicyUpdate();
       setNotice("External code imported. MCP automatically downgraded to Inspect (read-only).", true);
-    } else {
-      prevTainted = nextTainted;
     }
   });
 
   function syncArmTimer() {
     if (armTickTimer) { clearTimeout(armTickTimer); armTickTimer = null; }
     const appr = dispatcher.getSnapshot().currentApproval;
-    if (!appr) return;
+    if (!appr) {
+      if (apprTickTimer) { clearInterval(apprTickTimer); apprTickTimer = null; }
+      return;
+    }
     const wait = appr.armedAt - Date.now();
     if (wait > 0) {
       armTickTimer = setTimeout(() => { armTickTimer = null; render(); }, wait + 20);
       armTickTimer.unref?.();
     }
+    if (!apprTickTimer) {
+      apprTickTimer = setInterval(() => render(), 1000);
+      apprTickTimer.unref?.();
+    }
+  }
+
+  async function enforceDevIsolation() {
+    if (ctx.state.activeMount || ctx.state.activeMountInfo) {
+      await ctx.actions.unmountLocalFolder?.({ refreshTree: true, throwOnError: true });
+    }
+    ctx.actions.detachLlmProxy?.();
   }
 
   function requireTrustedClick(ev) {
@@ -278,14 +322,20 @@ export function createBrowserMcpHost({
   // ---- Panel 1: Permissions & Session Controls ----
   const chkInspect = d.input("", "checkbox", "", { checked: true, disabled: true });
   const chkDev = d.input("", "checkbox");
-  chkDev.addEventListener("change", (ev) => {
+  chkDev.addEventListener("change", async (ev) => {
     if (!requireTrustedClick(ev)) { chkDev.checked = !chkDev.checked; return; }
-    if (chkDev.checked) {
-      // Detach BYOK LLM proxy whenever MCP Dev is enabled so external agents cannot spend host API keys
-      ctx.actions.detachLlmProxy?.();
+    const wantDev = chkDev.checked;
+    if (wantDev) {
+      try {
+        await enforceDevIsolation();
+      } catch (err) {
+        chkDev.checked = false;
+        setNotice(err?.message || "Could not unmount /mnt/local before enabling Dev scope", true);
+        return;
+      }
     }
     const snap = dispatcher.getSnapshot();
-    dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, dev: chkDev.checked } });
+    dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, dev: wantDev } });
     relay.notifyPolicyUpdate();
   });
   const chkOps = d.input("", "checkbox");
@@ -323,13 +373,20 @@ export function createBrowserMcpHost({
     })),
   });
 
-  const btnStart = d.btn("btn primary", "Start MCP Session", (ev) => {
+  const btnStart = d.btn("btn primary", "Start MCP Session", async (ev) => {
     if (!requireTrustedClick(ev)) return;
     revealToken = false;
-    if (dispatcher.getSnapshot().effectiveScopes.dev) ctx.actions.detachLlmProxy?.();
+    if (dispatcher.getSnapshot().effectiveScopes.dev) {
+      try {
+        await enforceDevIsolation();
+      } catch (err) {
+        setNotice(err?.message || "Could not unmount /mnt/local before starting Dev session", true);
+        return;
+      }
+    }
     const ttlObj = TTL_OPTIONS.find((o) => o.key === selectedTtlKey) || TTL_OPTIONS[1];
-    void relay.start({ ttlMs: ttlObj.ms }).then(
-      () => setNotice("MCP session started"),
+    setNotice("Connecting to MCP relay...");
+    void relay.start({ ttlMs: ttlObj.ms }).catch(
       (err) => setNotice(err?.message || "Failed to start MCP session", true)
     );
   });
@@ -357,7 +414,8 @@ export function createBrowserMcpHost({
     ariaLabel: "MCP client config format",
     items: [
       { key: "claude", label: "Claude Code", onClick: () => { selectedSnippetKind = "claude"; render(); } },
-      { key: "json", label: "Cursor / Codex JSON", onClick: () => { selectedSnippetKind = "json"; render(); } },
+      { key: "json", label: "Cursor JSON", onClick: () => { selectedSnippetKind = "json"; render(); } },
+      { key: "codex", label: "Codex TOML", onClick: () => { selectedSnippetKind = "codex"; render(); } },
       { key: "raw", label: "Raw HTTP", onClick: () => { selectedSnippetKind = "raw"; render(); } },
     ],
   });
@@ -407,12 +465,21 @@ export function createBrowserMcpHost({
     browserOnlyInvite = null;
     render();
   });
+  const btnCopyInvite = d.btn("btn sm primary", "Copy Invite", async (ev) => {
+    if (!requireTrustedClick(ev)) return;
+    const url = browserOnlyInvite?.joinUrl || "";
+    if (!url) return;
+    if (await copyText(url)) {
+      btnCopyInvite.textContent = "Copied";
+      setTimeout(() => { btnCopyInvite.textContent = "Copy Invite"; }, 1800);
+    }
+  });
   const invitePanel = d.panel("Node Invite (Browser Tab Only)", {
     cls: "cc-panel hidden",
     right: d.h("span", "cc-mono-pill", "SAS approval required"),
     children: [
       d.h("p", "cc-note", "Created via MCP. The invite secret stays strictly inside this browser tab and was not returned over MCP."),
-      d.h("div", "cc-form-row", inviteUrlInput, d.copyBtn("btn sm primary", "Copy Invite", () => browserOnlyInvite?.joinUrl || "", { copiedLabel: "Copied" }), btnDismissInvite),
+      d.h("div", "cc-form-row", inviteUrlInput, btnCopyInvite, btnDismissInvite),
       d.h("div", "cc-qr-drawer", inviteQrBox),
     ],
   });
@@ -468,8 +535,9 @@ export function createBrowserMcpHost({
     const curAppr = ds.currentApproval;
     show(apprCard, Boolean(curAppr));
     if (curAppr) {
+      const remSec = Math.max(0, Math.ceil((curAppr.expiresAt - Date.now()) / 1000));
       apprTitle.textContent = `Allow ${curAppr.toolName}?`;
-      apprMeta.textContent = [curAppr.summary, curAppr.clusterId ? `cluster ${curAppr.clusterId}` : ""].filter(Boolean).join(" | ");
+      apprMeta.textContent = [curAppr.summary, curAppr.clusterId ? `cluster ${curAppr.clusterId}` : "", `${remSec}s left`].filter(Boolean).join(" | ");
       const armed = Date.now() >= curAppr.armedAt;
       btnApprApprove.disabled = !armed;
       btnApprApprove.textContent = armed ? "Approve" : "Wait...";
@@ -509,16 +577,24 @@ export function createBrowserMcpHost({
       expiryPill.textContent = rs.expiresAt ? `Expires ${formatClock(rs.expiresAt)}` : "Active";
     }
 
-    // Clear stale browser-only invite if expired or cluster disconnected
+    // Clear stale browser-only invite and scrub DOM secrets whenever hidden
     if (browserOnlyInvite) {
       const mgrSt = ctx.state.clusterManagerInstance?.getState?.();
       const expired = browserOnlyInvite.expiresAt && Date.now() >= browserOnlyInvite.expiresAt;
       if (expired || mgrSt?.connectionState !== "connected") browserOnlyInvite = null;
     }
-    show(invitePanel, Boolean(browserOnlyInvite?.joinUrl));
-    if (browserOnlyInvite?.joinUrl) {
-      inviteUrlInput.value = browserOnlyInvite.joinUrl;
-      renderQrInto(doc, inviteQrBox, browserOnlyInvite.joinUrl, 136, "Node enrollment QR code");
+    const nextInviteUrl = browserOnlyInvite?.joinUrl || "";
+    show(invitePanel, Boolean(nextInviteUrl));
+    if (nextInviteUrl) {
+      if (nextInviteUrl !== lastRenderedInviteUrl) {
+        lastRenderedInviteUrl = nextInviteUrl;
+        inviteUrlInput.value = nextInviteUrl;
+        renderQrInto(doc, inviteQrBox, nextInviteUrl, 136, "Node enrollment QR code");
+      }
+    } else if (lastRenderedInviteUrl) {
+      lastRenderedInviteUrl = "";
+      inviteUrlInput.value = "";
+      clearChildren(inviteQrBox);
     }
 
     // Audit log
@@ -560,6 +636,7 @@ export function createBrowserMcpHost({
     getState: () => ({ relay: relay.getState(), dispatcher: dispatcher.getSnapshot() }),
     destroy() {
       if (armTickTimer) clearTimeout(armTickTimer);
+      if (apprTickTimer) clearInterval(apprTickTimer);
       stopLagSampler();
       unsubscribeTrust?.();
       relay.destroy();

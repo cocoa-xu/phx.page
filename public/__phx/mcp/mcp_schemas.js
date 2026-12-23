@@ -49,7 +49,7 @@ const EXTRA_TOOL_SCHEMAS = Object.freeze([
       properties: { code: { type: "string", description: "Elixir expression to evaluate" } },
       required: ["code"],
     },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "tidewave__execute_sql_query",
@@ -100,7 +100,7 @@ const EXTRA_TOOL_SCHEMAS = Object.freeze([
       },
       required: ["mode"],
     },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
   {
     name: "cluster_set_node_slot",
@@ -142,13 +142,13 @@ const EXTRA_TOOL_SCHEMAS = Object.freeze([
   {
     name: "db_ha_move_primary",
     description:
-      "Perform a zero-loss planned Replicated HA primary switchover to a healthy streaming replica node.",
+      "Perform a zero-loss planned Replicated HA primary switchover to a healthy streaming replica node (must be called from the current Primary tab).",
     inputSchema: {
       type: "object",
       properties: { target_node_id: { type: "string", description: "16-char node ID of healthy replica" } },
       required: ["target_node_id"],
     },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "db_ha_set_durability",
@@ -167,6 +167,21 @@ const EXTRA_TOOL_SCHEMAS = Object.freeze([
 ]);
 
 function annotateLocalTool(t) {
+  if (t.name === "vm_read_file") {
+    return {
+      ...t,
+      inputSchema: {
+        type: "object",
+        properties: {
+          path: { type: "string", description: "Relative path inside /workspace/app" },
+          start_line: { type: "integer", description: "Optional 1-indexed first line to return" },
+          end_line: { type: "integer", description: "Optional 1-indexed last line to return (inclusive)" },
+        },
+        required: ["path"],
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    };
+  }
   if (t.name === "vm_write_file") {
     return {
       ...t,
@@ -182,7 +197,15 @@ function annotateLocalTool(t) {
         },
         required: ["path", "content"],
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+    };
+  }
+  if (t.name === "hexdocs_llms_txt") {
+    return {
+      ...t,
+      description:
+        "Fetch official ExDoc v0.40+ llms.txt or Markdown doc page from <package>.hexdocs.pm/llms.txt.",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     };
   }
   if (t.name === "live_debugger_get_trace_detail") {

@@ -89,7 +89,7 @@ export async function decodeReproHash(hashToken, maxBytes = MAX_REPRO_DECOMPRESS
 
 // ---- ExDoc v0.40+ HexDocs llms.txt fetcher ----
 
-export async function fetchHexDocsLlmsTxt(pkgName, page = "") {
+export async function fetchHexDocsLlmsTxt(pkgName, page = "", { signal } = {}) {
   const cleanPkg = String(pkgName || "").trim().toLowerCase();
   if (!/^[a-z0-9_]+$/.test(cleanPkg)) {
     throw new Error("Invalid Hex package name");
@@ -112,23 +112,29 @@ export async function fetchHexDocsLlmsTxt(pkgName, page = "") {
     suffix = stripped.endsWith(".md") || stripped === "llms.txt" ? stripped : `${stripped}.md`;
   }
 
-  const url = `https://hexdocs.pm/${cleanPkg}/${suffix}`;
-  const res = await fetch(url, { credentials: "omit", redirect: "follow" });
+  // HexDocs serves per-package subdomains directly with CORS headers (hexdocs.pm/<pkg> 301s without CORS)
+  const subdomain = cleanPkg.replace(/_/g, "-");
+  const expectedOrigin = `https://${subdomain}.hexdocs.pm`;
+  const url = `${expectedOrigin}/${suffix}`;
+  const res = await fetch(url, { credentials: "omit", redirect: "follow", ...(signal ? { signal } : {}) });
   if (res.type === "opaque" || res.type === "opaqueredirect") {
     throw new Error("Blocked opaque HexDocs response");
   }
-  if (res.url) {
-    let finalOrigin = "";
-    try {
-      finalOrigin = new URL(res.url).origin;
-    } catch {
-      try { await res.body?.cancel(); } catch {}
-      throw new Error("Invalid HexDocs response URL");
-    }
-    if (finalOrigin !== "https://hexdocs.pm") {
-      try { await res.body?.cancel(); } catch {}
-      throw new Error(`Blocked HexDocs redirect to disallowed origin: ${finalOrigin}`);
-    }
+  if (res.redirected && !res.url) {
+    try { await res.body?.cancel(); } catch {}
+    throw new Error("Blocked HexDocs redirect with empty final URL");
+  }
+  const finalUrl = res.url || url;
+  let finalOrigin = "";
+  try {
+    finalOrigin = new URL(finalUrl).origin;
+  } catch {
+    try { await res.body?.cancel(); } catch {}
+    throw new Error("Invalid HexDocs response URL");
+  }
+  if (finalOrigin !== expectedOrigin && finalOrigin !== "https://hexdocs.pm") {
+    try { await res.body?.cancel(); } catch {}
+    throw new Error(`Blocked HexDocs redirect to disallowed origin (${finalOrigin})`);
   }
   if (!res.ok) {
     try { await res.body?.cancel(); } catch {}

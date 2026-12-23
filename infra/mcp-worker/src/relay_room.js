@@ -34,6 +34,8 @@ const MAX_PENDING_CALLS = 32;
 const MAX_BATCH_LEN = 16;
 const MAX_UNREGISTERED_SOCKETS = 2;
 const SSE_KEEPALIVE_MS = 12_000;
+const CALL_DEADLINE_MS = 300_000; // 5-min safety-net ceiling (> 120s Ops approval TTL)
+const HOST_STALE_MS = 75_000; // Treat silent half-open host socket as dead after ~3 missed pings
 
 const textEnc = new TextEncoder();
 
@@ -50,18 +52,51 @@ function safeSend(ws, obj) {
   }
 }
 
+function isJsonRpcResponseObj(item) {
+  return Boolean(
+    item &&
+      typeof item === "object" &&
+      item.method === undefined &&
+      (Object.hasOwn(item, "result") || Object.hasOwn(item, "error"))
+  );
+}
+
 function isPureNotificationPayload(parsed) {
   if (Array.isArray(parsed)) {
-    return parsed.length > 0 && parsed.every((item) => item && typeof item === "object" && item.id === undefined);
+    return (
+      parsed.length > 0 &&
+      parsed.every((item) => item && typeof item === "object" && (item.id === undefined || isJsonRpcResponseObj(item)))
+    );
   }
-  return Boolean(parsed && typeof parsed === "object" && parsed.id === undefined);
+  return Boolean(parsed && typeof parsed === "object" && (parsed.id === undefined || isJsonRpcResponseObj(parsed)));
 }
 
 function isInitializeRequest(parsed) {
   if (Array.isArray(parsed)) {
-    return parsed.some((item) => item && typeof item === "object" && item.method === "initialize" && item.id !== undefined);
+    return parsed.some(
+      (item) => item && typeof item === "object" && item.jsonrpc === "2.0" && item.method === "initialize" && item.id !== undefined
+    );
   }
-  return Boolean(parsed && typeof parsed === "object" && parsed.method === "initialize" && parsed.id !== undefined);
+  return Boolean(
+    parsed && typeof parsed === "object" && parsed.jsonrpc === "2.0" && parsed.method === "initialize" && parsed.id !== undefined
+  );
+}
+
+function buildFailurePayload(parsed, reason) {
+  if (Array.isArray(parsed)) {
+    const out = [];
+    for (const item of parsed) {
+      if (item && typeof item === "object" && item.id !== undefined) {
+        out.push({ jsonrpc: "2.0", id: item.id, error: { code: -32000, message: reason } });
+      }
+    }
+    return out.length > 0 ? out : { jsonrpc: "2.0", id: null, error: { code: -32000, message: reason } };
+  }
+  return {
+    jsonrpc: "2.0",
+    id: parsed && typeof parsed === "object" && parsed.id !== undefined ? parsed.id : null,
+    error: { code: -32000, message: reason },
+  };
 }
 
 function containsMethod(parsed, methodName) {
@@ -120,19 +155,34 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
 
   function getActiveHostWs(excludeWs = null) {
     const sockets = ctx.getWebSockets();
+    const ts = now();
     for (const ws of sockets) {
       if (ws === excludeWs) continue;
       const att = ws.deserializeAttachment?.();
-      if (att && att.role === "host" && att.registered) return ws;
+      if (att && att.role === "host" && att.registered) {
+        // Detect dead half-open sockets via Cloudflare auto-response ping timestamp when available
+        const autoTs = typeof ctx.getWebSocketAutoResponseTimestamp === "function"
+          ? ctx.getWebSocketAutoResponseTimestamp(ws)
+          : null;
+        const lastAlive = Math.max(
+          autoTs instanceof Date ? autoTs.getTime() : (Number.isFinite(autoTs) ? autoTs : 0),
+          Number(att.lastSeenAt || att.connectedAt || 0)
+        );
+        if (autoTs && lastAlive > 0 && ts - lastAlive > HOST_STALE_MS) {
+          safeClose(ws, 4000, "Stale host socket");
+          continue;
+        }
+        return ws;
+      }
     }
     return null;
   }
 
-  function abortPendingCalls(reason, { filterMcpSessionId = null } = {}) {
+  function abortPendingCalls(reason, { filterMcpSessionId = null, transient = false } = {}) {
     for (const [callId, entry] of pendingCalls.entries()) {
       if (filterMcpSessionId && entry.mcpSessionId !== filterMcpSessionId) continue;
       pendingCalls.delete(callId);
-      entry.fail(reason);
+      entry.fail(reason, { transient });
     }
   }
 
@@ -253,7 +303,7 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
       };
       await saveMeta(meta);
       await scheduleCleanupAlarm(expiresAt);
-      ws.serializeAttachment({ ...att, connId, registered: true });
+      ws.serializeAttachment({ ...att, connId, registered: true, lastSeenAt: ts });
       safeSend(ws, { type: "host_registered", sessionId: att.sessionId, expiresAt });
       return;
     }
@@ -273,15 +323,8 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
         safeClose(ws, 4010, "Session gone");
         return;
       }
-      if (getActiveHostWs(ws)) {
-        safeSend(ws, { type: "host_error", code: "host_active", message: "Host already connected" });
-        safeClose(ws, 4009, "Host already connected");
-        return;
-      }
-      if (!meta.graceUntil || ts > meta.graceUntil) {
-        await tombstoneSession(meta, "Reconnect window expired");
-        return;
-      }
+      // Verify hostProof FIRST before checking or tombstoning graceUntil so unauthenticated probes
+      // or deploy-time eviction races can never burn a live session.
       const proof = typeof msg.hostProof === "string" ? msg.hostProof.trim() : "";
       const proofHash = proof ? await sha256Base64Url(proof) : "";
       if (!constantTimeEqual(proofHash, meta.hostProofHash)) {
@@ -293,9 +336,14 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
       // Re-read fresh meta AFTER non-storage sha256 await so concurrent revoke/alarm/reconnect cannot be overwritten
       const fresh = await loadMeta();
       const afterTs = now();
-      if (!fresh || fresh.tombstoned || afterTs >= fresh.expiresAt || !fresh.graceUntil || afterTs > fresh.graceUntil) {
+      if (!fresh || fresh.tombstoned || afterTs >= fresh.expiresAt) {
         safeSend(ws, { type: "host_error", code: "session_gone", message: "Session expired or revoked" });
         safeClose(ws, 4010, "Session gone");
+        return;
+      }
+      if (fresh.graceUntil > 0 && afterTs > fresh.graceUntil) {
+        safeSend(ws, { type: "host_error", code: "session_gone", message: "Reconnect window expired" });
+        await tombstoneSession(fresh, "Reconnect window expired");
         return;
       }
       if (getActiveHostWs(ws)) {
@@ -309,7 +357,7 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
       fresh.activeConnId = connId;
       await saveMeta(fresh);
       await scheduleCleanupAlarm(fresh.expiresAt);
-      ws.serializeAttachment({ ...att, connId, registered: true });
+      ws.serializeAttachment({ ...att, connId, registered: true, lastSeenAt: afterTs });
       safeSend(ws, { type: "host_reconnected", sessionId: att.sessionId, expiresAt: fresh.expiresAt });
       return;
     }
@@ -355,7 +403,7 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
       return;
     }
     reassembler.clear();
-    abortPendingCalls("Browser tab disconnected");
+    abortPendingCalls("Browser tab disconnected", { transient: true });
     const ts = now();
     if (ts >= meta.expiresAt) {
       await tombstoneSession(meta, "Session expired");
@@ -474,18 +522,30 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
       return jsonErrorResponse(400, "initialize must be sent as a standalone request");
     }
 
-    // Re-read fresh meta AFTER body read await so revoke/tombstone cannot be clobbered
+    // Re-read fresh meta and active host socket AFTER body read await so revoke/reconnect is never missed
     const fresh = await loadMeta();
     if (!fresh || fresh.tombstoned || now() >= fresh.expiresAt) {
       return jsonErrorResponse(410, "MCP session has been revoked");
+    }
+    const liveHostWs = getActiveHostWs();
+    if (!liveHostWs) {
+      return jsonErrorResponse(503, "Browser tab is temporarily reconnecting", { "Retry-After": "2" });
     }
     let mcpSid = (request.headers.get("mcp-session-id") || "").trim();
     const sessions = Array.isArray(fresh.mcpSessions) ? fresh.mcpSessions : [];
 
     if (isInit) {
       mcpSid = randomBase64Url(16);
-      fresh.mcpSessions = [...sessions.filter((s) => s !== mcpSid), mcpSid].slice(-MAX_MCP_CLIENT_SESSIONS);
+      const nextList = [...sessions.filter((s) => s !== mcpSid), mcpSid];
+      const evicted = nextList.length > MAX_MCP_CLIENT_SESSIONS
+        ? nextList.slice(0, nextList.length - MAX_MCP_CLIENT_SESSIONS)
+        : [];
+      fresh.mcpSessions = nextList.slice(-MAX_MCP_CLIENT_SESSIONS);
       await saveMeta(fresh);
+      for (const oldSid of evicted) {
+        abortPendingCalls("Client session evicted", { filterMcpSessionId: oldSid });
+        safeSend(liveHostWs, { type: "mcp_client_closed", mcpSessionId: oldSid });
+      }
     } else {
       if (!mcpSid) {
         return jsonErrorResponse(400, "Missing Mcp-Session-Id header; call initialize first");
@@ -495,19 +555,20 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
       }
     }
 
-    // Pure JSON-RPC notifications (notifications/initialized, notifications/cancelled): 202 empty body
+    // Pure JSON-RPC notifications or client responses: 202 empty body
     if (isPureNotificationPayload(parsed)) {
       const cancelIds = extractCancelledRequestIds(parsed);
       for (const reqId of cancelIds) {
         for (const [cid, entry] of pendingCalls.entries()) {
-          if (entry.mcpSessionId === mcpSid && entry.rpcIds?.includes(reqId)) {
+          // Only terminate a single-request pendingCall here; mixed batches handle per-id cancel on host
+          if (entry.mcpSessionId === mcpSid && entry.rpcIds?.length === 1 && entry.rpcIds[0] === reqId) {
             pendingCalls.delete(cid);
-            safeSend(auth.hostWs, { type: "mcp_cancel", callId: cid, mcpSessionId: mcpSid });
-            entry.fail("Cancelled by client");
+            safeSend(liveHostWs, { type: "mcp_cancel", callId: cid, mcpSessionId: mcpSid });
+            entry.cancelQuietly?.();
           }
         }
       }
-      safeSend(auth.hostWs, { type: "mcp_notify", mcpSessionId: mcpSid, payload: parsed });
+      safeSend(liveHostWs, { type: "mcp_notify", mcpSessionId: mcpSid, payload: parsed });
       return new Response(null, {
         status: 202,
         headers: { ...NO_STORE_HEADERS, "Mcp-Session-Id": mcpSid },
@@ -527,16 +588,20 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
       const { readable, writable } = new TransformStream();
       const writer = writable.getWriter();
       let closed = false;
+      let finishing = false;
       let progressSeq = 0;
 
       const sseTask = new Promise((resolveDone) => {
         let keepaliveTimer = null;
+        let deadlineTimer = null;
         let onAbort = null;
 
         const cleanup = async ({ closeWriter = true } = {}) => {
           if (closed) return;
           closed = true;
+          finishing = true;
           if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
+          if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
           if (onAbort) request.signal?.removeEventListener?.("abort", onAbort);
           pendingCalls.delete(callId);
           if (closeWriter) {
@@ -551,21 +616,24 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
             await writer.write(textEnc.encode(chunk));
             return true;
           } catch {
-            safeSend(auth.hostWs, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
+            const curHost = getActiveHostWs();
+            if (curHost) safeSend(curHost, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
             await cleanup({ closeWriter: false });
             return false;
           }
         };
 
         keepaliveTimer = setInterval(() => {
-          void writeSse(": keepalive\n\n");
+          if (!finishing && !closed) void writeSse(": keepalive\n\n");
         }, SSE_KEEPALIVE_MS);
         keepaliveTimer.unref?.();
 
         const finish = async (finalPayload) => {
-          if (closed) return;
+          if (closed || finishing) return;
+          finishing = true;
           if (keepaliveTimer) { clearInterval(keepaliveTimer); keepaliveTimer = null; }
-          if (finalPayload !== undefined) {
+          if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
+          if (finalPayload !== undefined && finalPayload !== null) {
             const items = Array.isArray(finalPayload) ? finalPayload : [finalPayload];
             for (const item of items) {
               const ok = await writeSse(`event: message\ndata: ${JSON.stringify(item)}\n\n`);
@@ -575,9 +643,18 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
           await cleanup({ closeWriter: true });
         };
 
+        deadlineTimer = setTimeout(() => {
+          if (closed || finishing) return;
+          const curHost = getActiveHostWs();
+          if (curHost) safeSend(curHost, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
+          void finish(buildFailurePayload(parsed, "MCP call exceeded relay safety deadline"));
+        }, CALL_DEADLINE_MS);
+        deadlineTimer.unref?.();
+
         onAbort = () => {
-          if (closed) return;
-          safeSend(auth.hostWs, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
+          if (closed || finishing) return;
+          const curHost = getActiveHostWs();
+          if (curHost) safeSend(curHost, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
           void cleanup({ closeWriter: true });
         };
         request.signal?.addEventListener?.("abort", onAbort, { once: true });
@@ -586,7 +663,7 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
           mcpSessionId: mcpSid,
           rpcIds,
           onProgress: (progress, total, message) => {
-            if (progressToken === null || closed) return;
+            if (progressToken === null || closed || finishing) return;
             progressSeq += 1;
             const note = {
               jsonrpc: "2.0",
@@ -603,15 +680,17 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
           complete: (payload) => {
             void finish(payload);
           },
+          cancelQuietly: () => {
+            void cleanup({ closeWriter: true });
+          },
           fail: (reason) => {
-            const id = !Array.isArray(parsed) && parsed.id !== undefined ? parsed.id : null;
-            void finish({ jsonrpc: "2.0", id, error: { code: -32000, message: reason } });
+            void finish(buildFailurePayload(parsed, reason));
           },
         });
 
-        const sent = safeSend(auth.hostWs, { type: "mcp_request", callId, mcpSessionId: mcpSid, payload: parsed });
+        const sent = safeSend(liveHostWs, { type: "mcp_request", callId, mcpSessionId: mcpSid, payload: parsed });
         if (!sent) {
-          void finish({ jsonrpc: "2.0", id: parsed.id ?? null, error: { code: -32000, message: "Browser host unreachable" } });
+          void finish(buildFailurePayload(parsed, "Browser host unreachable"));
         }
       });
 
@@ -628,20 +707,46 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
 
     // Standard single JSON response path
     return await new Promise((resolve) => {
-      const onAbort = () => {
-        if (!pendingCalls.has(callId)) return;
+      let settled = false;
+      let deadlineTimer = null;
+      const done = (resp) => {
+        if (settled) return;
+        settled = true;
+        if (deadlineTimer) { clearTimeout(deadlineTimer); deadlineTimer = null; }
         pendingCalls.delete(callId);
-        safeSend(auth.hostWs, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
-        resolve(jsonErrorResponse(499, "Client aborted request"));
+        request.signal?.removeEventListener?.("abort", onAbort);
+        resolve(resp);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        const curHost = getActiveHostWs();
+        if (curHost) safeSend(curHost, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
+        done(jsonErrorResponse(499, "Client aborted request"));
       };
       request.signal?.addEventListener?.("abort", onAbort, { once: true });
+
+      deadlineTimer = setTimeout(() => {
+        if (settled) return;
+        const curHost = getActiveHostWs();
+        if (curHost) safeSend(curHost, { type: "mcp_cancel", callId, mcpSessionId: mcpSid });
+        done(
+          new Response(JSON.stringify(buildFailurePayload(parsed, "MCP call exceeded relay safety deadline")), {
+            status: 200,
+            headers: { ...NO_STORE_HEADERS, "Content-Type": "application/json; charset=utf-8", "Mcp-Session-Id": mcpSid },
+          })
+        );
+      }, CALL_DEADLINE_MS);
+      deadlineTimer.unref?.();
 
       pendingCalls.set(callId, {
         mcpSessionId: mcpSid,
         rpcIds,
         complete: (payload) => {
-          request.signal?.removeEventListener?.("abort", onAbort);
-          resolve(
+          if (payload === null || payload === undefined) {
+            done(new Response(null, { status: 202, headers: { ...NO_STORE_HEADERS, "Mcp-Session-Id": mcpSid } }));
+            return;
+          }
+          done(
             new Response(JSON.stringify(payload), {
               status: 200,
               headers: {
@@ -652,17 +757,27 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
             })
           );
         },
-        fail: (reason) => {
-          request.signal?.removeEventListener?.("abort", onAbort);
-          resolve(jsonErrorResponse(410, reason));
+        cancelQuietly: () => {
+          done(new Response(null, { status: 204, headers: { ...NO_STORE_HEADERS, "Mcp-Session-Id": mcpSid } }));
+        },
+        fail: (reason, { transient = false } = {}) => {
+          done(
+            new Response(JSON.stringify(buildFailurePayload(parsed, reason)), {
+              status: transient ? 503 : 200,
+              headers: {
+                ...NO_STORE_HEADERS,
+                "Content-Type": "application/json; charset=utf-8",
+                "Mcp-Session-Id": mcpSid,
+                ...(transient ? { "Retry-After": "2" } : {}),
+              },
+            })
+          );
         },
       });
 
-      const sent = safeSend(auth.hostWs, { type: "mcp_request", callId, mcpSessionId: mcpSid, payload: parsed });
+      const sent = safeSend(liveHostWs, { type: "mcp_request", callId, mcpSessionId: mcpSid, payload: parsed });
       if (!sent) {
-        pendingCalls.delete(callId);
-        request.signal?.removeEventListener?.("abort", onAbort);
-        resolve(jsonErrorResponse(503, "Browser host unreachable"));
+        done(jsonErrorResponse(503, "Browser host unreachable", { "Retry-After": "2" }));
       }
     });
   }
@@ -721,7 +836,7 @@ export function createMcpRelayRoom(ctx, env, { now = () => Date.now() } = {}) {
     fetch,
     webSocketMessage: handleHostMessage,
     webSocketClose: handleHostClose,
-    webSocketError: handleHostClose,
+    webSocketError: (ws) => { safeClose(ws, 1011, "WebSocket error"); },
     alarm: handleAlarm,
   };
 }

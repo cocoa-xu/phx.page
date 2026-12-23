@@ -64,7 +64,7 @@ function assertSafeCdpPath(pathStr) {
   );
 }
 
-function validateCdpScreenshotUrl(rawUrl) {
+function validateCdpScreenshotUrl(rawUrl, { allowedPorts = ALLOWED_CDP_PORTS } = {}) {
   if (typeof rawUrl !== "string") {
     throw new Error("Disallowed CDP screenshot URL (expected a URL string)");
   }
@@ -88,15 +88,15 @@ function validateCdpScreenshotUrl(rawUrl) {
     throw new Error("Disallowed CDP screenshot URL (embedded credentials are not allowed)");
   }
   if (parsed.protocol !== "http:") {
-    throw new Error(`Disallowed CDP screenshot URL protocol "${parsed.protocol}" (only http: is allowed)`);
+    throw new Error(`Disallowed CDP screenshot URL protocol "${parsed.protocol}" (only http is allowed)`);
   }
   const rawHost = authorityMatch ? authorityMatch[1].split(":")[0] : "";
   if (parsed.hostname !== "127.0.0.1" || rawHost !== "127.0.0.1") {
     throw new Error(`Disallowed CDP screenshot URL host "${parsed.hostname}" (only 127.0.0.1 is allowed)`);
   }
-  if (!ALLOWED_CDP_PORTS.has(parsed.port)) {
+  if (!allowedPorts.has(parsed.port)) {
     throw new Error(
-      `Disallowed CDP screenshot URL port "${parsed.port || "80"}" (only ports 4000 and 4007 are allowed)`
+      `Disallowed CDP screenshot URL port "${parsed.port || "80"}" (disallowed loopback port)`
     );
   }
 
@@ -379,8 +379,15 @@ export function createHeadlessCdpManager({
     if (!preserveError && myStopGen === gen) setState("off", "Off");
   }
 
-  async function captureScreenshot({ url = "http://127.0.0.1:4000/", width = 1280, height = 800, fullPage = false } = {}) {
-    const validatedUrl = url === null || url === "" ? null : validateCdpScreenshotUrl(url);
+  async function captureScreenshot({
+    url = "http://127.0.0.1:4000/",
+    width = 1280,
+    height = 800,
+    fullPage = false,
+    allowedPorts = ALLOWED_CDP_PORTS,
+  } = {}) {
+    const portSet = allowedPorts instanceof Set ? allowedPorts : new Set(Array.isArray(allowedPorts) ? allowedPorts.map(String) : ALLOWED_CDP_PORTS);
+    const validatedUrl = url === null || url === "" ? null : validateCdpScreenshotUrl(url, { allowedPorts: portSet });
     const clampedWidth = clampCdpDimension(width, 1280);
     const clampedHeight = clampCdpDimension(height, 800);
     if (state !== "ready") throw new Error("Enable Headless Chromium CDP first");
@@ -394,17 +401,15 @@ export function createHeadlessCdpManager({
     if (validatedUrl) {
       await sendCdp("Page.navigate", { url: validatedUrl });
       await new Promise((r) => setTimeout(r, 700));
-      // Post-redirect URL verification: abort if app redirected off allowed loopback origin or onto /tidewave
-      const locRes = await sendCdp("Runtime.evaluate", {
-        expression: "String(window.location && window.location.href || '')",
-        returnByValue: true,
-      });
-      const landedUrl = String(locRes?.result?.value || "");
-      if (landedUrl) {
-        const landedCheck = validateCdpScreenshotUrl(landedUrl);
-        if (!landedCheck.ok) {
-          throw new Error(`Screenshot aborted after disallowed redirect (${landedCheck.reason})`);
-        }
+      // Browser-process post-redirect URL verification (cannot be spoofed by guest JS overrides)
+      const hist = await sendCdp("Page.getNavigationHistory", {});
+      const idx = Number.isInteger(hist?.currentIndex) ? hist.currentIndex : -1;
+      const landedUrl = idx >= 0 && Array.isArray(hist?.entries) ? String(hist.entries[idx]?.url || "") : "";
+      try {
+        validateCdpScreenshotUrl(landedUrl, { allowedPorts: portSet });
+      } catch (err) {
+        await sendCdp("Page.navigate", { url: "about:blank" }).catch(() => {});
+        throw new Error(`Screenshot aborted after disallowed redirect (${err?.message || "invalid URL"})`);
       }
     }
     const res = await sendCdp("Page.captureScreenshot", {

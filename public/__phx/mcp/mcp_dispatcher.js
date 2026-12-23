@@ -74,7 +74,9 @@ export function createMcpDispatcher({
   let requireOpsConfirm = true;
   let auditLog = [];
   let approvalSeq = 1;
+  let sessionEpoch = 1;
   const activeCalls = new Map(); // key -> { ctrl, tier, callId, mcpSessionId, rpcId }
+  const batchCtrls = new Map(); // callId -> { ctrl, mcpSessionId }
   const approvalQueue = []; // [{ id, key, callId, mcpSessionId, rpcId, toolName, summary, args, clusterId, armedAt, expiresAt, timer, resolve }]
 
   function getPosture() {
@@ -91,7 +93,8 @@ export function createMcpDispatcher({
     return computeEffectiveScopes(requestedScopes, getPosture());
   }
 
-  function pushAudit(entry) {
+  function pushAudit(entry, expectedEpoch = sessionEpoch) {
+    if (expectedEpoch !== sessionEpoch) return;
     auditLog = [{ ts: now(), ...entry }, ...auditLog].slice(0, MAX_AUDIT_ENTRIES);
     onStateChange();
   }
@@ -166,6 +169,8 @@ export function createMcpDispatcher({
   }
 
   function cancelCall(callId) {
+    const batch = batchCtrls.get(callId);
+    if (batch) batch.ctrl.abort();
     for (const [k, entry] of activeCalls.entries()) {
       if (k === callId || entry.callId === callId) entry.ctrl.abort();
     }
@@ -173,6 +178,25 @@ export function createMcpDispatcher({
       if (approvalQueue[i].callId === callId || approvalQueue[i].key === callId) {
         const [item] = approvalQueue.splice(i, 1);
         rejectApprovalItem(item, "Cancelled by MCP client");
+      }
+    }
+    armCurrentApproval();
+    onStateChange();
+  }
+
+  function cancelSession(mcpSessionId, reason = "Client session closed") {
+    const sid = String(mcpSessionId || "");
+    if (!sid) return;
+    for (const batch of batchCtrls.values()) {
+      if (batch.mcpSessionId === sid) batch.ctrl.abort();
+    }
+    for (const entry of activeCalls.values()) {
+      if (entry.mcpSessionId === sid) entry.ctrl.abort();
+    }
+    for (let i = approvalQueue.length - 1; i >= 0; i -= 1) {
+      if (approvalQueue[i].mcpSessionId === sid) {
+        const [item] = approvalQueue.splice(i, 1);
+        rejectApprovalItem(item, reason);
       }
     }
     armCurrentApproval();
@@ -197,10 +221,12 @@ export function createMcpDispatcher({
   }
 
   function cancelAllCalls(reason = "Session revoked", { filterTier = null } = {}) {
-    for (const [k, entry] of activeCalls.entries()) {
+    if (!filterTier) {
+      for (const batch of batchCtrls.values()) batch.ctrl.abort();
+    }
+    for (const entry of activeCalls.values()) {
       if (filterTier && entry.tier !== filterTier) continue;
       entry.ctrl.abort();
-      if (!filterTier) activeCalls.delete(k);
     }
     if (!filterTier || filterTier === "ops") cancelAllApprovals(reason);
   }
@@ -248,10 +274,24 @@ export function createMcpDispatcher({
   }
 
   function resetSession() {
+    sessionEpoch += 1;
     cancelAllCalls("Session reset");
     boundaryNonce = generateBoundaryNonce();
     auditLog = [];
     onStateChange();
+  }
+
+  function raceWithAbort(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(new Error("Cancelled by MCP client"));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(new Error("Cancelled by MCP client"));
+      signal.addEventListener("abort", onAbort, { once: true });
+      Promise.resolve(promise).then(
+        (v) => { signal.removeEventListener("abort", onAbort); resolve(v); },
+        (e) => { signal.removeEventListener("abort", onAbort); reject(e); }
+      );
+    });
   }
 
   function listPermittedTools() {
@@ -259,17 +299,21 @@ export function createMcpDispatcher({
     return ALL_MCP_TOOLS.filter((t) => isToolPermitted(t.name, eff));
   }
 
-  async function handleSingleRpc(msg, { callId, mcpSessionId = "", batchIdx = 0, onProgress } = {}) {
+  async function handleSingleRpc(msg, { callId, mcpSessionId = "", batchIdx = 0, batchSignal = null, onProgress } = {}) {
+    const myEpoch = sessionEpoch;
     if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") {
+      if (msg && typeof msg === "object" && msg.id === undefined) return null;
       return { jsonrpc: "2.0", id: msg?.id ?? null, error: { code: -32600, message: "Invalid Request" } };
     }
     const id = msg.id;
     const isNotification = id === undefined;
 
-    if (msg.method === "notifications/initialized") return null;
+    if (msg.method === "notifications/initialized") {
+      return isNotification ? null : { jsonrpc: "2.0", id, error: { code: -32600, message: "Notifications must not include an id" } };
+    }
     if (msg.method === "notifications/cancelled") {
       if (msg.params?.requestId !== undefined) cancelByRpcId(mcpSessionId, msg.params.requestId);
-      return null;
+      return isNotification ? null : { jsonrpc: "2.0", id, error: { code: -32600, message: "Notifications must not include an id" } };
     }
     if (isNotification) return null;
 
@@ -304,7 +348,7 @@ export function createMcpDispatcher({
       const startedAt = now();
 
       if (isToolHardBlocked(toolName)) {
-        pushAudit({ tool: stripBidiAndControl(toolName || "unknown", 64), tier: "blocked", summary: "Hard blocked", status: "denied", durationMs: 0 });
+        pushAudit({ tool: stripBidiAndControl(toolName || "unknown", 64), tier: "blocked", summary: "Hard blocked", status: "denied", durationMs: 0 }, myEpoch);
         return {
           jsonrpc: "2.0",
           id,
@@ -315,11 +359,14 @@ export function createMcpDispatcher({
       const tier = getToolTier(toolName);
       const eff = getEffectiveScopes();
       if (!isToolPermitted(toolName, eff)) {
-        pushAudit({ tool: toolName, tier, summary: `Scope ${tier} disabled`, status: "denied", durationMs: 0 });
+        pushAudit({ tool: toolName, tier, summary: `Scope ${tier} disabled`, status: "denied", durationMs: 0 }, myEpoch);
         return {
           jsonrpc: "2.0",
           id,
-          error: { code: -32602, message: `Tool "${toolName}" requires "${tier}" scope to be enabled in the browser tab` },
+          error: {
+            code: -32602,
+            message: `Tool "${toolName}" requires "${tier}" scope to be enabled in the browser tab MCP modal`,
+          },
         };
       }
 
@@ -332,6 +379,9 @@ export function createMcpDispatcher({
       }
 
       const ctrl = new AbortController();
+      if (batchSignal?.aborted) ctrl.abort();
+      const onBatchAbort = () => ctrl.abort();
+      batchSignal?.addEventListener?.("abort", onBatchAbort, { once: true });
       const baseCallId = callId || String(id);
       const key = `${baseCallId}:${batchIdx}`;
       activeCalls.set(key, { ctrl, tier, callId: baseCallId, mcpSessionId: String(mcpSessionId || ""), rpcId: String(id) });
@@ -340,6 +390,7 @@ export function createMcpDispatcher({
       let summary = summarizeNonOpsArgs(toolName, rawArgs);
 
       try {
+        if (ctrl.signal.aborted) throw new Error("Cancelled by MCP client");
         if (tier === "ops") {
           const validated = normalizeAndValidateOpsArgs(toolName, rawArgs);
           execArgs = validated.args;
@@ -361,7 +412,7 @@ export function createMcpDispatcher({
               throw new Error("Cancelled by MCP client");
             }
             if (!decision.approved) {
-              pushAudit({ tool: toolName, tier, summary, status: "denied", durationMs: now() - startedAt });
+              pushAudit({ tool: toolName, tier, summary, status: "denied", durationMs: now() - startedAt }, myEpoch);
               return {
                 jsonrpc: "2.0",
                 id,
@@ -383,14 +434,15 @@ export function createMcpDispatcher({
           }
         }
 
-        const out = await executor.execute(toolName, execArgs, { signal: ctrl.signal });
+        if (ctrl.signal.aborted) throw new Error("Cancelled by MCP client");
+        const out = await raceWithAbort(executor.execute(toolName, execArgs, { signal: ctrl.signal }), ctrl.signal);
         pushAudit({
           tool: toolName,
           tier,
           summary,
           status: "ok",
           durationMs: now() - startedAt,
-        });
+        }, myEpoch);
 
         if (out.kind === "image") {
           return {
@@ -428,7 +480,7 @@ export function createMcpDispatcher({
           summary,
           status: "error",
           durationMs: now() - startedAt,
-        });
+        }, myEpoch);
         return {
           jsonrpc: "2.0",
           id,
@@ -438,6 +490,7 @@ export function createMcpDispatcher({
           },
         };
       } finally {
+        batchSignal?.removeEventListener?.("abort", onBatchAbort);
         activeCalls.delete(key);
       }
     }
@@ -450,10 +503,18 @@ export function createMcpDispatcher({
       if (payload.length === 0) {
         return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
       }
+      const bCtrl = new AbortController();
+      const bKey = ctxOpts.callId ? String(ctxOpts.callId) : "";
+      if (bKey) batchCtrls.set(bKey, { ctrl: bCtrl, mcpSessionId: String(ctxOpts.mcpSessionId || "") });
       const results = [];
-      for (let i = 0; i < payload.length; i += 1) {
-        const res = await handleSingleRpc(payload[i], { ...ctxOpts, batchIdx: i });
-        if (res !== null) results.push(res);
+      try {
+        for (let i = 0; i < payload.length; i += 1) {
+          if (bCtrl.signal.aborted) break;
+          const res = await handleSingleRpc(payload[i], { ...ctxOpts, batchIdx: i, batchSignal: bCtrl.signal });
+          if (res !== null) results.push(res);
+        }
+      } finally {
+        if (bKey) batchCtrls.delete(bKey);
       }
       return results.length > 0 ? results : null;
     }
@@ -489,6 +550,7 @@ export function createMcpDispatcher({
   return {
     dispatchPayload,
     cancelCall,
+    cancelSession,
     cancelAllCalls,
     resolveApproval,
     setPolicy,

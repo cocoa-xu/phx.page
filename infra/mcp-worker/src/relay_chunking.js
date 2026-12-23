@@ -111,7 +111,8 @@ export function createChunkReassembler({
       dropFrame(frameId);
       return { ok: false, error: "Conflicting or duplicate chunk index" };
     }
-    const approxBytes = Math.ceil((data.length * 3) / 4);
+    const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    const approxBytes = Math.max(0, Math.floor((data.length * 3) / 4) - pad);
     if (entry.bytes + approxBytes > maxBytes || totalBufferedBytes + approxBytes > maxBytes) {
       dropFrame(frameId);
       return { ok: false, error: "Reassembled frame exceeds global byte limit" };

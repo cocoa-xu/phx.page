@@ -35,8 +35,32 @@ async function evalJson(tidewave, code, args = []) {
 }
 
 const ELIXIR_LIST_VIEWS = `
-if Code.ensure_loaded?(LiveDebugger.API.LiveViewDiscovery) do
-  LiveDebugger.API.LiveViewDiscovery.debugged_lv_processes()
+lv_views =
+  if Code.ensure_loaded?(LiveDebugger.API.LiveViewDiscovery) do
+    LiveDebugger.API.LiveViewDiscovery.debugged_lv_processes()
+    |> Enum.map(fn lv ->
+      pid_str = lv.pid |> :erlang.pid_to_list() |> List.to_string() |> String.trim_leading("<") |> String.trim_trailing(">")
+      trace_count =
+        case :ets.lookup(:lvdbg_traces_processes, lv.pid) do
+          [{_, ref}] -> :ets.info(ref, :size) || 0
+          _ -> 0
+        end
+      %{
+        pid: pid_str,
+        module: inspect(lv.module),
+        socket_id: lv.socket_id,
+        alive: lv.alive?,
+        trace_count: trace_count
+      }
+    end)
+  else
+    []
+  end
+
+if lv_views != [] do
+  lv_views
+else
+  Phoenix.LiveView.Debug.list_liveviews()
   |> Enum.map(fn lv ->
     pid_str = lv.pid |> :erlang.pid_to_list() |> List.to_string() |> String.trim_leading("<") |> String.trim_trailing(">")
     trace_count =
@@ -44,19 +68,7 @@ if Code.ensure_loaded?(LiveDebugger.API.LiveViewDiscovery) do
         [{_, ref}] -> :ets.info(ref, :size) || 0
         _ -> 0
       end
-    %{
-      pid: pid_str,
-      module: inspect(lv.module),
-      socket_id: lv.socket_id,
-      alive: lv.alive?,
-      trace_count: trace_count
-    }
-  end)
-else
-  Phoenix.LiveView.Debug.list_liveviews()
-  |> Enum.map(fn lv ->
-    pid_str = lv.pid |> :erlang.pid_to_list() |> List.to_string() |> String.trim_leading("<") |> String.trim_trailing(">")
-    %{pid: pid_str, module: inspect(lv.view), socket_id: lv.id, alive: Process.alive?(lv.pid), trace_count: 0}
+    %{pid: pid_str, module: inspect(lv.view), socket_id: lv.id, alive: Process.alive?(lv.pid), trace_count: trace_count}
   end)
 end
 `;
@@ -160,10 +172,17 @@ case :ets.lookup(:lvdbg_traces_processes, pid) do
           execution_time_us: t.execution_time,
           timestamp: t.timestamp,
           has_error: not is_nil(t.error),
-          args_preview: inspect(Enum.map(t.args || [], fn
-            %Phoenix.LiveView.Socket{view: v} -> "<Socket #{inspect(v)}>"
-            other -> other
-          end), limit: 12, printable_limit: 160)
+          args_preview: inspect(
+            (t.args || [])
+            |> Enum.with_index()
+            |> Enum.map(fn
+              {_val, 1} when t.function == :mount and t.arity == 3 -> "<Session omitted>"
+              {%Phoenix.LiveView.Socket{view: v}, _} -> "<Socket #{inspect(v)}>"
+              {other, _} -> other
+            end),
+            limit: 12,
+            printable_limit: 160
+          )
         }
       %LiveDebugger.Structs.Trace.DiffTrace{} = d ->
         %{
@@ -185,8 +204,10 @@ const ELIXIR_GET_TRACE_DETAIL = `
 pid = :erlang.list_to_pid(String.to_charlist("<" <> String.trim(pid_str, "<>") <> ">"))
 inspect_opts = [pretty: true, limit: 60, printable_limit: 4096, width: 100]
 
-strip_socket = fn
-  %Phoenix.LiveView.Socket{} = s when not include_private ->
+strip_socket_rec = fn
+  _self, val, depth when include_private or depth > 12 ->
+    val
+  _self, %Phoenix.LiveView.Socket{} = s, _depth ->
     %{
       __struct__: Phoenix.LiveView.Socket,
       id: s.id,
@@ -198,9 +219,21 @@ strip_socket = fn
       transport_pid: s.transport_pid,
       private: "<omitted for brevity; pass include_private: true to inspect>"
     }
-  other ->
+  self, list, depth when is_list(list) ->
+    Enum.map(list, &self.(self, &1, depth + 1))
+  self, tuple, depth when is_tuple(tuple) ->
+    tuple |> Tuple.to_list() |> Enum.map(&self.(self, &1, depth + 1)) |> List.to_tuple()
+  self, %_{} = struct_val, depth ->
+    struct_val
+    |> Map.from_struct()
+    |> Map.new(fn {k, v} -> {k, self.(self, v, depth + 1)} end)
+    |> Map.put(:__struct__, struct_val.__struct__)
+  self, map, depth when is_map(map) ->
+    Map.new(map, fn {k, v} -> {k, self.(self, v, depth + 1)} end)
+  _self, other, _depth ->
     other
 end
+strip_socket = fn val -> strip_socket_rec.(strip_socket_rec, val, 0) end
 
 extract_socket_assigns = fn
   %Phoenix.LiveView.Socket{assigns: a} -> {:ok, a}
@@ -275,10 +308,18 @@ case :ets.lookup(:lvdbg_traces_processes, pid) do
           execution_time_us: t.execution_time,
           timestamp: t.timestamp,
           source: source,
-          args: Enum.map(t.args || [], fn a -> inspect(strip_socket.(a), inspect_opts) end),
+          args:
+            (t.args || [])
+            |> Enum.with_index()
+            |> Enum.map(fn
+              {_a, 1} when not include_private and t.function == :mount and t.arity == 3 ->
+                inspect("<Session omitted>", inspect_opts)
+              {a, _} ->
+                inspect(strip_socket.(a), inspect_opts)
+            end),
           return_value: return_preview,
           assigns_diff: assigns_diff,
-          error: if(t.error, do: inspect(t.error, inspect_opts), else: nil)
+          error: if(t.error, do: inspect(strip_socket.(t.error), inspect_opts), else: nil)
         }
 
       %LiveDebugger.Structs.Trace.DiffTrace{} = d ->

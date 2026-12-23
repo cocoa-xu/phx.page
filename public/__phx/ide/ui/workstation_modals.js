@@ -348,14 +348,21 @@ export function createWorkstationModalsController(ctx) {
 
   btnMountConfirm?.addEventListener("click", async () => {
     if (!ctx.state.vm || btnMountConfirm.disabled) return;
-    if (ctx.isSandboxLocked()) {
+    if (ctx.isSandboxLocked() || ctx.isMcpDevActive?.()) {
       closeMountModal({ restoreFocus: false });
-      ctx.actions.logVm?.("[mount] Blocked local folder mount confirmation in isolated sandbox mode.");
+      const blockedByMcp = Boolean(!ctx.isSandboxLocked() && ctx.isMcpDevActive?.());
+      ctx.actions.logVm?.(
+        blockedByMcp
+          ? "[mount] Blocked local folder mount while Browser-Tab MCP Dev scope is enabled."
+          : "[mount] Blocked local folder mount confirmation in isolated sandbox mode."
+      );
       ctx.actions.addAgentLog?.(
         "status",
-        runtimeEnv?.IS_DEDICATED_SANDBOX_ORIGIN
-          ? "Local folder mounting is disabled in the isolated sandbox origin."
-          : "Reload this tab to leave isolated sandbox mode before mounting a local folder."
+        blockedByMcp
+          ? "Disable Browser-Tab MCP Dev scope before mounting a local folder."
+          : runtimeEnv?.IS_DEDICATED_SANDBOX_ORIGIN
+            ? "Local folder mounting is disabled in the isolated sandbox origin."
+            : "Reload this tab to leave isolated sandbox mode before mounting a local folder."
       );
       return;
     }
@@ -369,12 +376,12 @@ export function createWorkstationModalsController(ctx) {
         win.showDirectoryPicker({ mode: readOnly ? "read" : "readwrite" }),
         ctx.modules.getBrowserFs(),
       ]);
-      if (myGen !== ctx.state.bootGen || !ctx.state.vm || ctx.isSandboxLocked()) return;
+      if (myGen !== ctx.state.bootGen || !ctx.state.vm || ctx.isSandboxLocked() || ctx.isMcpDevActive?.()) return;
       if (ctx.state.activeMount) {
         await ctx.state.activeMount.unmount().catch(() => {});
         ctx.state.activeMount = null;
       }
-      if (myGen !== ctx.state.bootGen || !ctx.state.vm || ctx.isSandboxLocked()) return;
+      if (myGen !== ctx.state.bootGen || !ctx.state.vm || ctx.isSandboxLocked() || ctx.isMcpDevActive?.()) return;
       ctx.actions.logVm?.(
         `Mounting local folder "${handle.name}" at /mnt/local (${readOnly ? "RO" : "RW"})...`
       );
@@ -383,7 +390,7 @@ export function createWorkstationModalsController(ctx) {
         browserFs(handle, { readOnly }),
         { readOnly }
       );
-      if (myGen !== ctx.state.bootGen || !ctx.state.vm || ctx.isSandboxLocked()) {
+      if (myGen !== ctx.state.bootGen || !ctx.state.vm || ctx.isSandboxLocked() || ctx.isMcpDevActive?.()) {
         await mounted?.unmount?.().catch(() => {});
         return;
       }
