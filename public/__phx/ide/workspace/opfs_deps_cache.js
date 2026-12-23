@@ -121,7 +121,7 @@ export function createOpfsDepsCache(ctx) {
       fi`
       : "";
 
-    const updateMixShaBlock = copyDeps
+    const updateMixShaBlock = copyDeps || includeAppBuild
       ? `if [ ! -L "$PROJ_DIR/.opfs_deps/.mix_sha" ] && _mix_sha="$(compute_mix_sha "$WORKSPACE_APP" 2>/dev/null)" && [ -n "$_mix_sha" ]; then
         printf '%s\\n' "$_mix_sha" > "$PROJ_DIR/.opfs_deps/.mix_sha.tmp.$$" && mv -f -- "$PROJ_DIR/.opfs_deps/.mix_sha.tmp.$$" "$PROJ_DIR/.opfs_deps/.mix_sha"
       fi`

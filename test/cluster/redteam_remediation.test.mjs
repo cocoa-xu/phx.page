@@ -309,3 +309,120 @@ test("RT-6 (RT2 P2-5 / RT2 P3) Malformed RelativePosition cursor frames rejected
   doc.destroy();
   evilDoc.destroy();
 });
+
+test("RT-7 Temporary-storage control node shares PG 17 cleanly while joinedAsLocalMember OPFS tab never hijacks PG", () => {
+  const sharedCalls = [];
+  const makeEnvCtx = ({ opfsMountedInVm, opfsHeldByOtherTab }) => ({
+    state: {
+      bootGen: 1, vm: {}, opfsWorkspaceInitDone: true, joinPrefersPgPreboot: false, activeBootJoinPrefersPg: false,
+      clusterManagerInstance: { setLocalPgProvider: (info) => sharedCalls.push(info) },
+    },
+    stores: {
+      storageStore: { getState: () => ({ opfsMountedInVm, opfsHeldByOtherTab }) },
+      dbStore: { getLastDbInfo: () => ({ engine: "postgres", postgresRunning: true, remoteClusterPg: null, dbName: "example_task_board_dev" }) },
+      fileBus: createFileBus(),
+    },
+    actions: { logVm: () => {} },
+    modules: {},
+  });
+
+  // Tab 1 (Temp memory 4C/1G orange dot, cluster creator control node) MUST share its PG 17!
+  const tempCtrl = createClusterPgEnvSync(makeEnvCtx({ opfsMountedInVm: false, opfsHeldByOtherTab: true }));
+  tempCtrl.syncClusterPgWithCurrentState({
+    connectionState: "connected",
+    activeCluster: { clusterId: "c1", nodeId: "node-1", role: "control", joinedAsLocalMember: false, startedAsClusterHost: true },
+    joinedAsLocalMember: false,
+    startedAsClusterHost: true,
+    nodes: [{ nodeId: "node-1", role: "control" }, { nodeId: "node-2", role: "control" }],
+    mesh: { pg: { providing: false, remote: null, providers: [] } },
+  });
+  assert.deepEqual(sharedCalls, [{ active: true, dbName: "example_task_board_dev" }]);
+
+  // Temp sole control node with only web peers MUST also share its PG 17 even after reload!
+  sharedCalls.length = 0;
+  const tempSoleCtrl = createClusterPgEnvSync(makeEnvCtx({ opfsMountedInVm: false, opfsHeldByOtherTab: true }));
+  tempSoleCtrl.syncClusterPgWithCurrentState({
+    connectionState: "connected",
+    activeCluster: { clusterId: "c1", nodeId: "node-1", role: "control" },
+    nodes: [{ nodeId: "node-1", role: "control" }, { nodeId: "node-2", role: "web" }],
+    mesh: { pg: { providing: false, remote: null, providers: [] } },
+  });
+  assert.deepEqual(sharedCalls, [{ active: true, dbName: "example_task_board_dev" }]);
+
+  // Temp control node that unlocked an existing permanent cluster as the sole online node (liveNodeCount === 1)
+  // and is later joined by a second control node (Join as Node 2) MUST still share its PG 17!
+  sharedCalls.length = 0;
+  const tempUnlockedHost = createClusterPgEnvSync(makeEnvCtx({ opfsMountedInVm: false, opfsHeldByOtherTab: true }));
+  tempUnlockedHost.syncClusterPgWithCurrentState({
+    connectionState: "connected",
+    activeCluster: { clusterId: "c1", nodeId: "node-1", role: "control" },
+    nodes: [{ nodeId: "node-1", role: "control" }],
+    mesh: { pg: { providing: false, remote: null, providers: [] } },
+  });
+  assert.equal(sharedCalls.length, 0);
+  tempUnlockedHost.syncClusterPgWithCurrentState({
+    connectionState: "connected",
+    activeCluster: { clusterId: "c1", nodeId: "node-1", role: "control" },
+    nodes: [{ nodeId: "node-1", role: "control" }, { nodeId: "node-2", role: "control" }],
+    mesh: { pg: { providing: false, remote: null, providers: [] } },
+  });
+  assert.deepEqual(sharedCalls, [{ active: true, dbName: "example_task_board_dev" }]);
+
+  // Tab 2 (OPFS 4C/1G, joined via Join as Node 2) MUST NOT hijack cluster PG!
+  sharedCalls.length = 0;
+  const opfsJoiner = createClusterPgEnvSync(makeEnvCtx({ opfsMountedInVm: true, opfsHeldByOtherTab: false }));
+  opfsJoiner.syncClusterPgWithCurrentState({
+    connectionState: "connected",
+    activeCluster: { clusterId: "c1", nodeId: "node-2", role: "control", joinedAsLocalMember: true },
+    joinedAsLocalMember: true,
+    nodes: [{ nodeId: "node-1" }, { nodeId: "node-2" }],
+    mesh: { pg: { providing: false, remote: null, providers: [] } },
+  });
+  assert.equal(sharedCalls.length, 0, "Joining local member tab must NOT advertise its own local OPFS PG");
+});
+
+test("RT-8 Stale .opfs_deps/.mix_sha NEVER forces 55s mix compile when restored mix.exs/mix.lock match booted PG 17 snapshot", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { buildOpfsSeedOrRestoreSh } = await import("../../public/__phx/ide/workspace/opfs_seed_sh.js");
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "phx-mixsha-"));
+  try {
+    const ws = path.join(tmp, "ws_app");
+    const proj = path.join(tmp, "proj");
+    fs.mkdirSync(ws, { recursive: true });
+    fs.mkdirSync(path.join(proj, ".opfs_deps"), { recursive: true });
+    fs.writeFileSync(path.join(ws, "mix.exs"), "defmodule Demo.MixProject do end\n");
+    fs.writeFileSync(path.join(ws, "mix.lock"), "%{\"postgrex\" => {:hex, :postgrex, \"0.20.0\"}}\n");
+    fs.writeFileSync(path.join(proj, "mix.exs"), "defmodule Demo.MixProject do end\n");
+    fs.writeFileSync(path.join(proj, "mix.lock"), "%{\"postgrex\" => {:hex, :postgrex, \"0.20.0\"}}\n");
+    fs.writeFileSync(path.join(proj, ".seed_complete"), "");
+    // Plant stale .mix_sha from an earlier session / SQLite switch
+    fs.writeFileSync(path.join(proj, ".opfs_deps", ".mix_sha"), "0".repeat(64) + "\n");
+
+    const script =
+      'realpath() { while [ "$#" -gt 1 ]; do shift; done; printf "%s\\n" "$1"; }\n' +
+      buildOpfsSeedOrRestoreSh({
+        projDir: proj,
+        sqlitePath: path.join(tmp, "demo_dev.db"),
+        engine: "postgres",
+        bootedEngine: "postgres",
+        stoppedPhoenixBeforeRestore: false,
+        dbDeletedFlag: "0",
+        isNonDefaultTemplate: false,
+        isNonPhoenixRepo: false,
+      }).replaceAll("WORKSPACE_APP='/workspace/app'", `WORKSPACE_APP='${ws}'`);
+
+    const stdout = execFileSync("sh", ["-c", script], { encoding: "utf8" });
+    assert.ok(stdout.includes("MODE=RESTORED"), stdout);
+    assert.ok(stdout.includes("MIX_CHANGED=0"), `Expected MIX_CHANGED=0 on snapshot-matched PG workspace, got:\n${stdout}`);
+    assert.ok(stdout.includes("MIX_FILES_CHANGED=0"), stdout);
+    // Verify stale .mix_sha was self-healed
+    const healed = fs.readFileSync(path.join(proj, ".opfs_deps", ".mix_sha"), "utf8").trim();
+    assert.notEqual(healed, "0".repeat(64), "Stale .mix_sha must be self-healed to current mix sha");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

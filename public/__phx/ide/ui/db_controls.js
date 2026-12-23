@@ -413,11 +413,14 @@ export function createDbControlsController(ctx) {
           }
           state.clusterCtrlPgAutoShareKey = "";
           actions.resetClusterCtrlPgAutoShareKey?.();
-          state.clusterManagerInstance?.setLocalPgProvider?.(
-            targetEngine === "postgres"
-              ? { active: true, dbName: res?.db?.dbName || updatedDbInfo.dbName || "demo_dev" }
-              : { active: false }
-          );
+          if (targetEngine === "sqlite") {
+            state.clusterManagerInstance?.setLocalPgProvider?.({ active: false });
+          } else {
+            const cSt = state.clusterManagerInstance?.getState?.();
+            if (cSt?.connectionState === "connected") {
+              actions.syncClusterPgWithCurrentState?.(cSt);
+            }
+          }
         }
         if (typeof res?.configSnippet === "string" && res.configSnippet && targetEngine === "postgres") {
           actions.setCachedDbConfigSnippet?.(res.configSnippet);

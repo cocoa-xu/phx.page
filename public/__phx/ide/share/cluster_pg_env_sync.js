@@ -29,6 +29,7 @@ export function createClusterPgEnvSync(ctx) {
   let clusterDbAutoStartInFlight = false;
   let clusterDbAutoStartAttemptedKey = "";
   let clusterCtrlPgAutoShareKey = "";
+  let incumbentHostClusterKey = "";
 
   function reconcilePgMutation(res, changedFlag, okMetric) {
     const skippedDirty =
@@ -374,6 +375,7 @@ export function createClusterPgEnvSync(ctx) {
     if (st.connectionState !== "connected") {
       clusterDbAutoStartAttemptedKey = "";
       clusterCtrlPgAutoShareKey = "";
+      incumbentHostClusterKey = "";
       if (!clusterEnvSyncBusy && wdb && !wdb.isDisposed?.() && wdb.getClusterSlot?.()) {
         void wdb.setClusterSlot?.("", { restartIfChanged: false })?.catch?.(() => {});
       }
@@ -411,12 +413,38 @@ export function createClusterPgEnvSync(ctx) {
         hasProvider: hasRemotePgProvider,
       });
     }
-    const isEphemeralSecondaryPgTab = Boolean(
+    const selfNodeId = st.activeCluster?.nodeId || "";
+    const liveNodeCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
+    const joinedAsMember = Boolean(
       ctx.state.joinPrefersPgPreboot ||
         ctx.state.activeBootJoinPrefersPg ||
-        (!storageState.opfsMountedInVm && storageState.opfsHeldByOtherTab)
+        st.joinedAsLocalMember ||
+        st.activeCluster?.joinedAsLocalMember
     );
-    const liveNodeCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
+    const currentHostKey =
+      selfNodeId && st.activeCluster?.clusterId
+        ? `${ctx.state.bootGen}:${st.activeCluster.clusterId}:${selfNodeId}`
+        : "";
+    if (
+      currentHostKey &&
+      st.activeCluster?.role === "control" &&
+      liveNodeCount === 1 &&
+      !joinedAsMember
+    ) {
+      incumbentHostClusterKey = currentHostKey;
+    }
+    const otherNodes = Array.isArray(st.nodes) ? st.nodes.filter((n) => n && n.nodeId !== selfNodeId) : [];
+    const soleEligiblePgHost =
+      otherNodes.length > 0 && otherNodes.every((n) => n.role && n.role !== "control" && n.role !== "db");
+    const startedAsHost = Boolean(
+      st.startedAsClusterHost ||
+        st.activeCluster?.startedAsClusterHost ||
+        (currentHostKey && incumbentHostClusterKey === currentHostKey)
+    );
+    const isJoiningSecondaryPgTab = Boolean(
+      joinedAsMember ||
+        (!storageState.opfsMountedInVm && storageState.opfsHeldByOtherTab && !startedAsHost && !soleEligiblePgHost)
+    );
     if (
       liveNodeCount >= 2 &&
       st.activeCluster?.role === "control" &&
@@ -425,7 +453,7 @@ export function createClusterPgEnvSync(ctx) {
       !lastDbInfo.remoteClusterPg &&
       !st.mesh?.pg?.providing &&
       !hasRemotePgProvider &&
-      !isEphemeralSecondaryPgTab
+      !isJoiningSecondaryPgTab
     ) {
       const dbName = lastDbInfo.dbName || "demo_dev";
       const key = `${ctx.state.bootGen}:${st.activeCluster.clusterId || ""}:${st.activeCluster.nodeId || ""}:${dbName}`;
@@ -447,6 +475,7 @@ export function createClusterPgEnvSync(ctx) {
   function resetClusterPgAutoKeys() {
     clusterDbAutoStartAttemptedKey = "";
     clusterCtrlPgAutoShareKey = "";
+    incumbentHostClusterKey = "";
   }
 
   function resetClusterCtrlPgAutoShareKey() {

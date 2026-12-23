@@ -512,6 +512,11 @@ export function createBeamBootstrapController({
     tidewaveEval?.reset?.();
     beamBootstrapped = false;
     beamBootstrapPromise = null;
+    beamRetryAttempt = 0;
+    if (beamRetryTimer) {
+      clearTimeout(beamRetryTimer);
+      beamRetryTimer = null;
+    }
     onBeforeRebootstrap?.();
     const hasActivePeers = Array.from(getPeers().values()).some(
       (peer) => !peer.closed && (peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked")

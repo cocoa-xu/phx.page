@@ -131,16 +131,10 @@ export function createClusterManagerCore({
   }
 
   // Sync projection of durable records from `vault` (refreshed on every store write)
-  let cachedClusters = [];
-  let activeClusterId = null;
-  let activeNodeId = null;
+  let cachedClusters = [], activeClusterId = null, activeNodeId = null;
   let currentApprovalMode = approvalMode === "approval" ? "approval" : "open";
-
-  let signalTransport = null;
-  let adapters = null;
-  let certRenewer = null;
-  let policyCtrl = null;
-  let enrollCtrl = null;
+  const joinedLocalMemberIds = new Set(), startedHostNodeIds = new Set();
+  let signalTransport = null, adapters = null, certRenewer = null, policyCtrl = null, enrollCtrl = null;
 
   const log = (msg) => { try { onStatusLog?.(msg); } catch {} };
   const isEphemeralCluster = (clusterId = activeClusterId) =>
@@ -205,24 +199,21 @@ export function createClusterManagerCore({
           : connectionState === "error" && hostSnap.viewerCount === 0 ? "error" : "off";
     const liveViewerSum = liveNodes.reduce((acc, n) => acc + (Number(n?.viewerCount) || 0), 0);
 
+    const joinedAsLocalMember = Boolean(activeNodeId && joinedLocalMemberIds.has(activeNodeId));
+    const startedAsClusterHost = Boolean(activeNodeId && startedHostNodeIds.has(activeNodeId));
     return {
       clusters: cachedClusters.map(summarizeCluster),
       activeClusterId,
-      activeCluster: activeSummary,
+      activeCluster: activeSummary ? { ...activeSummary, joinedAsLocalMember, startedAsClusterHost } : null,
+      joinedAsLocalMember,
+      startedAsClusterHost,
       canControlCluster: Boolean(activeSummary?.isController || adapters.hasOnlineControlPeer()),
-      connectionState,
-      shareState,
+      connectionState, shareState,
       signalingOffline: Boolean(connectionState === "error" && hostSnap.viewerCount > 0),
-      isEphemeral,
-      isPinnedPermanent,
-      lastError: signalTransport.getLastError(),
-      serveWeb,
-      draining: signalTransport.getLocalDraining(),
-      approvalMode: currentApprovalMode,
-      activePeers: adapters.getActivePeers(),
-      pendingPeers: adapters.getPendingPeers(),
-      localViewerCount: hostSnap.viewerCount,
-      clusterViewerCount: Math.max(liveViewerSum, hostSnap.viewerCount),
+      isEphemeral, isPinnedPermanent, lastError: signalTransport.getLastError(),
+      serveWeb, draining: signalTransport.getLocalDraining(), approvalMode: currentApprovalMode,
+      activePeers: adapters.getActivePeers(), pendingPeers: adapters.getPendingPeers(),
+      localViewerCount: hostSnap.viewerCount, clusterViewerCount: Math.max(liveViewerSum, hostSnap.viewerCount),
       nodes: liveNodes.map((n) => ({ ...n })),
       routingPolicy: activeRec?.routingPolicy || null,
       revocationEpoch: activeSummary?.revocationEpoch || 0,
@@ -486,6 +477,7 @@ export function createClusterManagerCore({
     if (!isEphem) await vault.setActiveClusterId(saved.clusterId);
     activeClusterId = saved.clusterId;
     activeNodeId = saved.nodeIdentity.nodeId;
+    startedHostNodeIds.add(activeNodeId);
     await refreshCacheFromStore();
     log(`[cluster] Created cluster ${saved.name} (${saved.clusterId})`);
     return saved;
@@ -590,6 +582,8 @@ export function createClusterManagerCore({
       },
       { pinTab: false }
     );
+    joinedLocalMemberIds.add(nodeIdentity.nodeId);
+    adapters.setLocalPgProvider({ active: false });
     await refreshCacheFromStore();
     log(`[cluster] Created local member node ${nodeIdentity.nodeId} (${cleanLabel}) for cluster ${clusterId}`);
 

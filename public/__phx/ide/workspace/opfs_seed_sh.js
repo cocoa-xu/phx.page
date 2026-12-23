@@ -334,10 +334,17 @@ export function buildOpfsSeedOrRestoreSh({
           rm -f -- "$_list_file"
           trap - EXIT
 
-          # Check cached .mix_sha fingerprint first to avoid redundant dependency fetches on reload
+          # Snapshot-matched mix.exs and mix.lock always win over stale .opfs_deps/.mix_sha
           MIX_CHANGED=0
           _MIX_SHA_FILE="$PROJ_DIR/.opfs_deps/.mix_sha"
-          if [ ! -L "$PROJ_DIR/.opfs_deps" ] && [ -f "$_MIX_SHA_FILE" ] && [ ! -L "$_MIX_SHA_FILE" ] && [ -f "$WORKSPACE_APP/mix.exs" ]; then
+          if [ "$ENGINE" = "$BOOTED_ENGINE" ] && [ "$_PRE_RESTORE_MIX_DIFF" = "0" ] && [ "$MIX_FILES_CHANGED" = "0" ]; then
+            MIX_CHANGED=0
+            if [ ! -L "$PROJ_DIR/.opfs_deps" ] && [ -f "$_MIX_SHA_FILE" ] && [ ! -L "$_MIX_SHA_FILE" ]; then
+              if _cur_mix_sha="$(compute_mix_sha "$WORKSPACE_APP" 2>/dev/null)" && [ -n "$_cur_mix_sha" ]; then
+                printf '%s\\n' "$_cur_mix_sha" > "$_MIX_SHA_FILE.tmp.$$" && mv -f -- "$_MIX_SHA_FILE.tmp.$$" "$_MIX_SHA_FILE" 2>/dev/null || true
+              fi
+            fi
+          elif [ ! -L "$PROJ_DIR/.opfs_deps" ] && [ -f "$_MIX_SHA_FILE" ] && [ ! -L "$_MIX_SHA_FILE" ] && [ -f "$WORKSPACE_APP/mix.exs" ]; then
             _cur_mix_sha="$(compute_mix_sha "$WORKSPACE_APP" 2>/dev/null || true)"
             _saved_mix_sha="$(tr -d '[:space:]' < "$_MIX_SHA_FILE" 2>/dev/null || true)"
             if [ -n "$_cur_mix_sha" ] && [ "$_cur_mix_sha" = "$_saved_mix_sha" ]; then
@@ -345,8 +352,6 @@ export function buildOpfsSeedOrRestoreSh({
             else
               MIX_CHANGED=1
             fi
-          elif [ ${shQuote(bootedEngine)} = "postgres" ] && [ "$_PRE_RESTORE_MIX_DIFF" = "0" ] && [ "$MIX_FILES_CHANGED" = "0" ]; then
-            MIX_CHANGED=0
           elif [ -f "$WORKSPACE_APP/mix.exs" ] && [ ! -L "$WORKSPACE_APP/mix.exs" ] && [ -f /opt/phx/app/mix.exs ]; then
             if ! cmp -s "$WORKSPACE_APP/mix.exs" /opt/phx/app/mix.exs; then
               MIX_CHANGED=1
