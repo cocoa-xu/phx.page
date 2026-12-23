@@ -234,8 +234,9 @@ test("21.5 Helium and Neon security and correctness regressions across OPFS snap
     "reseedSessionEntropy must be serialized via runExclusive"
   );
   assert.ok(
-    wsSrc.includes("Ecto.Migrator.run(Demo.Repo, migrations_dir, :up, all: true)"),
-    "resumeDemoRepoPg must run pending migrations safely"
+    wsSrc.includes("Application.get_env(otp_app, :ecto_repos") &&
+      wsSrc.includes("Ecto.Migrator.run(repo_mod, migrations_dir, :up, all: true)"),
+    "resumeDemoRepoPg must discover ecto_repos dynamically and run pending migrations safely"
   );
   assert.ok(
     wsSrc.includes("mktemp /tmp/phx_app_sha.XXXXXX") &&

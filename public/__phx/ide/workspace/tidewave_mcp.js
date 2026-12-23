@@ -248,72 +248,77 @@ pg_db = ${dbLiteral}
 pg_port = "${port}"
 cluster_slot = ${slotExpr}
 payload =
-  if is_nil(Process.whereis(Demo.Supervisor)) or not Code.ensure_loaded?(Demo.Repo) do
-    %{ok: false, reason: "no_supervisor"}
-  else
-    adapter = try do Demo.Repo.__adapter__() rescue _ -> nil end
-    if adapter != Ecto.Adapters.Postgres do
-      %{ok: false, reason: "wrong_adapter"}
+  (fn ->
+    otp_app = try do Mix.Project.config()[:app] rescue _ -> :demo end || :demo
+    repos = Application.get_env(otp_app, :ecto_repos, [Demo.Repo])
+    repo_mod = List.first(repos) || Demo.Repo
+    sup_mod =
+      [Module.concat([Macro.camelize(to_string(otp_app)), "Supervisor"]), Demo.Supervisor]
+      |> Enum.find(&(not is_nil(Process.whereis(&1))))
+    if is_nil(sup_mod) or not Code.ensure_loaded?(repo_mod) do
+      %{ok: false, reason: "no_supervisor"}
     else
-      System.put_env("DATABASE_URL", pg_url)
-      System.put_env("PGHOST", "127.0.0.1")
-      System.put_env("PGPORT", pg_port)
-      System.put_env("PGDATABASE", pg_db)
-      System.put_env("PHX_PG_DATABASE", pg_db)
-      System.put_env("POSTGRES_HOST", "127.0.0.1")
-      System.put_env("POSTGRES_PORT", pg_port)
-      System.put_env("POSTGRES_DB", pg_db)
-      cond do
-        is_binary(cluster_slot) and cluster_slot != "" -> System.put_env("PHX_CLUSTER_SLOT", cluster_slot)
-        cluster_slot == "" -> System.delete_env("PHX_CLUSTER_SLOT")
-        true -> :ok
-      end
-      cfg = Application.get_env(:demo, Demo.Repo, [])
-      next_cfg =
-        cfg
-        |> Keyword.delete(:database)
-        |> Keyword.delete(:hostname)
-        |> Keyword.delete(:port)
-        |> Keyword.delete(:username)
-        |> Keyword.delete(:password)
-        |> Keyword.put(:url, pg_url)
-      Application.put_env(:demo, Demo.Repo, next_cfg)
-      _ = Supervisor.terminate_child(Demo.Supervisor, Demo.Repo)
-      after_start = fn ->
-        ${
-          port === 15432
-            ? `ping = fn self, left ->
-          case (try do Ecto.Adapters.SQL.query(Demo.Repo, "SELECT 1", []) rescue e -> {:error, e} end) do
-            {:ok, _} -> %{ok: true, status: "restarted", url: pg_url}
-            {:error, _} when left > 1 ->
-              Process.sleep(150)
-              self.(self, left - 1)
-            {:error, err} -> %{ok: false, reason: inspect(err)}
-          end
+      adapter = try do repo_mod.__adapter__() rescue _ -> nil end
+      if adapter != Ecto.Adapters.Postgres do
+        %{ok: false, reason: "wrong_adapter"}
+      else
+        System.put_env("DATABASE_URL", pg_url)
+        System.put_env("PGHOST", "127.0.0.1")
+        System.put_env("PGPORT", pg_port)
+        System.put_env("PGDATABASE", pg_db)
+        System.put_env("PHX_PG_DATABASE", pg_db)
+        System.put_env("POSTGRES_HOST", "127.0.0.1")
+        System.put_env("POSTGRES_PORT", pg_port)
+        System.put_env("POSTGRES_DB", pg_db)
+        cond do
+          is_binary(cluster_slot) and cluster_slot != "" -> System.put_env("PHX_CLUSTER_SLOT", cluster_slot)
+          cluster_slot == "" -> System.delete_env("PHX_CLUSTER_SLOT")
+          true -> :ok
         end
-        ping.(ping, 4)`
-            : `${
-                runMigrations
-                  ? `migrations_dir = Path.join(to_string(:code.priv_dir(:demo)), "repo/migrations")
-        if File.dir?(migrations_dir) do
-          try do
-            Ecto.Migrator.run(Demo.Repo, migrations_dir, :up, all: true)
-          rescue
-            _ -> :ok
+        cfg = Application.get_env(otp_app, repo_mod, [])
+        next_cfg =
+          cfg
+          |> Keyword.delete(:database)
+          |> Keyword.delete(:hostname)
+          |> Keyword.delete(:port)
+          |> Keyword.delete(:username)
+          |> Keyword.delete(:password)
+          |> Keyword.put(:url, pg_url)
+        Application.put_env(otp_app, repo_mod, next_cfg)
+        _ = Supervisor.terminate_child(sup_mod, repo_mod)
+        run_migs = fn ->
+          ${
+            runMigrations
+              ? `migrations_dir = Path.join(to_string(:code.priv_dir(otp_app)), "repo/migrations")
+          if File.dir?(migrations_dir) do
+            try do Ecto.Migrator.run(repo_mod, migrations_dir, :up, all: true) rescue _ -> :ok end
+          end`
+              : ":ok"
+          }
+        end
+        after_start = fn ->
+          ${
+            port === 15432
+              ? `ping = fn self, left ->
+            case (try do Ecto.Adapters.SQL.query(repo_mod, "SELECT 1", []) rescue e -> {:error, e} end) do
+              {:ok, _} -> run_migs.(); %{ok: true, status: "restarted", url: pg_url}
+              {:error, _} when left > 1 -> Process.sleep(150); self.(self, left - 1)
+              {:error, err} -> %{ok: false, reason: inspect(err)}
+            end
           end
-        end`
-                  : ""
-              }
-        %{ok: true, status: "restarted", url: pg_url}`
-        }
-      end
-      case Supervisor.restart_child(Demo.Supervisor, Demo.Repo) do
-        {:ok, _pid} -> after_start.()
-        {:ok, _pid, _info} -> after_start.()
-        {:error, reason} -> %{ok: false, reason: inspect(reason)}
+          ping.(ping, 4)`
+              : `run_migs.()
+          %{ok: true, status: "restarted", url: pg_url}`
+          }
+        end
+        case Supervisor.restart_child(sup_mod, repo_mod) do
+          {:ok, _pid} -> after_start.()
+          {:ok, _pid, _info} -> after_start.()
+          {:error, reason} -> %{ok: false, reason: inspect(reason)}
+        end
       end
     end
-  end
+  end).()
 encode_json.(payload)
 `;
     const res = await evalViaTidewave(code);

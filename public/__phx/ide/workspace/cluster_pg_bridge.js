@@ -181,7 +181,7 @@ export function createClusterPgBridge(ctx) {
             .resumeDemoRepoPg(targetPgDbName, {
               host: nextRemote.host,
               port: nextRemote.port,
-              runMigrations: false,
+              runMigrations: pgInfo.mode === "external",
               slot: nextSlot,
             })
             .catch(() => ({ ok: false }));

@@ -27,6 +27,8 @@ import {
   isValidClusterPgDbName,
 } from "./mesh_codec.js";
 import { createPgHaExecutor } from "./pg_ha_executor.js";
+import { createSqliteHaController } from "./sqlite_ha_controller.js";
+import { createExternalPgBridge } from "./external_pg_bridge.js";
 import { generateRandomSecretHex } from "./pg_wire_scram.js";
 
 const STATUS_POLL_MS = 2000;
@@ -88,16 +90,17 @@ export function createPgHaController({
   }
 
   const executor = createPgHaExecutor({
-    getVm,
-    getMesh,
-    getLiveNodes,
-    sendSignal,
-    getClusterId: () => clusterId,
-    getLocalNodeId: () => localNodeId,
-    getReplSecret: () => replSecret,
-    setAppPassword: (pw) => { phxAppPassword = pw; },
-    dispatch,
-    log,
+    getVm, getMesh, getLiveNodes, sendSignal,
+    getClusterId: () => clusterId, getLocalNodeId: () => localNodeId,
+    getReplSecret: () => replSecret, setAppPassword: (pw) => { phxAppPassword = pw; },
+    dispatch, log,
+  });
+  sqliteHandler = createSqliteHaController({
+    getVm, getMesh, getClusterId: () => clusterId, onFreezeBeforeCutover, dispatch, log,
+  });
+  externalHandler = createExternalPgBridge({
+    getClusterId: () => clusterId, getCharter: () => getFsmState()?.charter || null,
+    getMesh, onStateChange: () => emitState(), log,
   });
 
   function emitState() {
@@ -421,6 +424,8 @@ export function createPgHaController({
     stopBackgroundDrivers();
     router.destroy();
     executor.resetAll();
+    sqliteHandler?.stop?.();
+    externalHandler?.clear?.();
     mailbox = null;
     clusterId = "";
     localNodeId = "";
@@ -604,7 +609,12 @@ export function createPgHaController({
     promoteSelf: ({ forceDataLoss = false } = {}) => dispatch({ type: "operator_promote", forceDataLoss: Boolean(forceDataLoss) }),
     setLocalReplicaEnabled: (enabled) => dispatch({ type: "toggle_replica_enabled", enabled: Boolean(enabled) }),
     retryReplicaSeed: () => dispatch({ type: "operator_retry_seed" }),
-    confirmExternalHost: () => dispatch({ type: "external_host_confirmed" }),
+    confirmExternalHost: () => { externalHandler?.confirmHost?.(); dispatch({ type: "external_host_confirmed" }); },
+    configureExternalDb: async (opts) => {
+      const res = await externalHandler.configureExternalDb({ ...opts, signAndPublishCharter });
+      dispatch({ type: "external_host_confirmed" });
+      return res;
+    },
     updateSettings, signAndPublishCharter,
     setExternalHandler: (h) => { externalHandler = h || null; },
     setSqliteHandler: (h) => { sqliteHandler = h || null; },
