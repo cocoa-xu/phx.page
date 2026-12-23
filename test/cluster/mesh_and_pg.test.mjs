@@ -3804,3 +3804,122 @@ test("20.R7 Regression: cluster_mesh enqueuePeerBeamOp never emits unhandledReje
     "prepareLocalBeamForPeer must reset beamBootstrapped when Phoenix restarts during cold boot"
   );
 });
+
+test("20.R8 Regression: beam_demo_upgrades never clobbers Postgres apps or user/AI-extended Demo.Tasks / Demo.BoardState", async () => {
+  const { pathToFileURL } = await import("node:url");
+  const { DEMO_BOARD_STATE_UPGRADE_ELIXIR, DEMO_TASKS_UPGRADE_ELIXIR } = await import(
+    pathToFileURL(path.join(ROOT, "public/__phx/cluster/beam_demo_upgrades.js")).href
+  );
+
+  assert.ok(
+    DEMO_TASKS_UPGRADE_ELIXIR.includes("Demo.Repo.__adapter__() == Ecto.Adapters.SQLite3"),
+    "DEMO_TASKS_UPGRADE_ELIXIR must skip PostgreSQL apps completely"
+  );
+  assert.ok(
+    DEMO_TASKS_UPGRADE_ELIXIR.includes("MapSet.subset?(actual_tasks_exports, stock_tasks_exports)"),
+    "DEMO_TASKS_UPGRADE_ELIXIR must enforce non-destructive export subset check"
+  );
+  assert.ok(
+    DEMO_BOARD_STATE_UPGRADE_ELIXIR.includes("MapSet.subset?(actual_board_exports, stock_board_exports)"),
+    "DEMO_BOARD_STATE_UPGRADE_ELIXIR must enforce non-destructive export subset check"
+  );
+  assert.ok(
+    DEMO_BOARD_STATE_UPGRADE_ELIXIR.includes("Process.whereis(Phoenix.CodeReloader.Server)") &&
+      DEMO_TASKS_UPGRADE_ELIXIR.includes("Process.whereis(Phoenix.CodeReloader.Server)"),
+    "Both legacy demo upgrades must wait for Phoenix.CodeReloader.Server idle before compiling"
+  );
+
+  // Execute the real Elixir templates when host elixir is installed
+  const { execFileSync } = await import("node:child_process");
+  let hasElixir = false;
+  try {
+    execFileSync("elixir", ["--version"], { stdio: "ignore" });
+    hasElixir = true;
+  } catch {}
+  if (!hasElixir) return;
+
+  const evalElixirScript = (script) =>
+    execFileSync("elixir", ["-e", script], { encoding: "utf8", timeout: 20_000 }).trim();
+
+  // Case A: PostgreSQL + AI-added message_counts/0 (exact Cocoa chat app regression)
+  const outPg = evalElixirScript(`
+    Code.compiler_options(ignore_module_conflict: true)
+    defmodule Demo.Repo do
+      def __adapter__, do: Ecto.Adapters.Postgres
+    end
+    defmodule Demo.Tasks.Task do
+      defstruct [:id, :title, :status, :priority]
+    end
+    defmodule Demo.Tasks do
+      def list_tasks, do: []
+      def create_task(_a), do: {:ok, nil}
+      def cycle_status(t), do: {:ok, t}
+      def delete_task(t), do: {:ok, t}
+      def get_task(_id), do: nil
+      def get_task!(_id), do: nil
+      def message_counts, do: %{3 => 3}
+    end
+    ${DEMO_TASKS_UPGRADE_ELIXIR}
+    IO.puts(inspect({function_exported?(Demo.Tasks, :message_counts, 0), function_exported?(Demo.Tasks, :cluster_aware?, 0), Demo.Tasks.message_counts()}))
+  `);
+  assert.ok(outPg.endsWith("{true, false, %{3 => 3}}"), `Postgres custom Demo.Tasks clobbered: ${outPg}`);
+
+  // Case B: SQLite + AI-added message_counts/0 must also NOT be clobbered
+  const outSqliteCustom = evalElixirScript(`
+    Code.compiler_options(ignore_module_conflict: true)
+    defmodule Demo.Repo do
+      def __adapter__, do: Ecto.Adapters.SQLite3
+    end
+    defmodule Demo.Tasks.Task do
+      defstruct [:id, :title, :status, :priority]
+    end
+    defmodule Demo.Tasks do
+      def list_tasks, do: []
+      def create_task(_a), do: {:ok, nil}
+      def cycle_status(t), do: {:ok, t}
+      def delete_task(t), do: {:ok, t}
+      def get_task(_id), do: nil
+      def get_task!(_id), do: nil
+      def message_counts, do: %{1 => 2}
+    end
+    ${DEMO_TASKS_UPGRADE_ELIXIR}
+    IO.puts(inspect({function_exported?(Demo.Tasks, :message_counts, 0), function_exported?(Demo.Tasks, :cluster_aware?, 0)}))
+  `);
+  assert.ok(outSqliteCustom.endsWith("{true, false}"), `SQLite custom Demo.Tasks clobbered: ${outSqliteCustom}`);
+
+  // Case C: Custom Demo.BoardState with extra function must NOT be clobbered; stock Demo.BoardState IS upgraded
+  const outBoardCustom = evalElixirScript(`
+    Code.compiler_options(ignore_module_conflict: true)
+    defmodule Demo.BoardState do
+      use GenServer
+      def start_link(_opts \\\\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+      def get_state, do: %{counter: 0, online: 0}
+      def join(_pid), do: %{counter: 0, online: 1}
+      def adjust_counter(d), do: d
+      def typing_users, do: [:alice]
+      @impl true
+      def init(:ok), do: {:ok, %{counter: 0, refs: %{}, pids: %{}}}
+    end
+    {:ok, _} = Demo.BoardState.start_link()
+    ${DEMO_BOARD_STATE_UPGRADE_ELIXIR}
+    IO.puts(inspect({function_exported?(Demo.BoardState, :typing_users, 0), function_exported?(Demo.BoardState, :cluster_aware?, 0)}))
+  `);
+  assert.ok(outBoardCustom.endsWith("{true, false}"), `Custom Demo.BoardState clobbered: ${outBoardCustom}`);
+
+  const outBoardStock = evalElixirScript(`
+    Code.compiler_options(ignore_module_conflict: true)
+    defmodule Demo.BoardState do
+      use GenServer
+      def start_link(_opts \\\\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+      def get_state, do: %{counter: 0, online: 0}
+      def join(_pid), do: %{counter: 0, online: 1}
+      def adjust_counter(d), do: d
+      @impl true
+      def init(:ok), do: {:ok, %{counter: 0, refs: %{}, pids: %{}}}
+    end
+    {:ok, _} = Demo.BoardState.start_link()
+    ${DEMO_BOARD_STATE_UPGRADE_ELIXIR}
+    IO.puts(inspect({function_exported?(Demo.BoardState, :cluster_aware?, 0), function_exported?(Demo.BoardState, :enable_cluster_sync, 0)}))
+  `);
+  assert.ok(outBoardStock.endsWith("{true, true}"), `Stock Demo.BoardState failed to upgrade: ${outBoardStock}`);
+});

@@ -4,11 +4,64 @@
 // Must remain 100% wire-compatible with app/lib/demo/ (5-tuple :peer_sync_hello
 // and :peer_sync_ack, :phx_cluster_primary routing, cycle_status).
 
-export const DEMO_BOARD_STATE_UPGRADE_ELIXIR = `# Upgrade stock single-node Demo.BoardState in-memory (zero disk edits) if needed
+export const DEMO_BOARD_STATE_UPGRADE_ELIXIR = `# Upgrade stock single-node Demo.BoardState in-memory (zero disk edits) ONLY when
+# Demo.BoardState is an unmodified stock module (exact export subset, zero dropped
+# functions) and Phoenix.CodeReloader is idle so we never race a live compile.
 if Process.whereis(Demo.BoardState) != nil and not function_exported?(Demo.BoardState, :cluster_aware?, 0) do
-  stock_state = try do :sys.get_state(Demo.BoardState) rescue _ -> nil end
+  reloader_idle =
+    case Process.whereis(Phoenix.CodeReloader.Server) do
+      nil ->
+        true
+      pid ->
+        try do
+          _ = :sys.get_state(pid, 10_000)
+          true
+        catch
+          _, _ -> false
+        end
+    end
+
+  stock_board_exports =
+    MapSet.new([
+      {:start_link, 0},
+      {:start_link, 1},
+      {:child_spec, 1},
+      {:get_state, 0},
+      {:join, 1},
+      {:adjust_counter, 1},
+      {:init, 1},
+      {:handle_call, 3},
+      {:handle_cast, 2},
+      {:handle_info, 2},
+      {:terminate, 2},
+      {:code_change, 3}
+    ])
+
+  actual_board_exports =
+    try do
+      Demo.BoardState.__info__(:functions) |> MapSet.new()
+    rescue
+      _ -> nil
+    end
+
+  stock_state =
+    if reloader_idle and
+         is_struct(actual_board_exports, MapSet) and
+         MapSet.size(actual_board_exports) > 0 and
+         MapSet.subset?(actual_board_exports, stock_board_exports) and
+         not function_exported?(Demo.BoardState, :cluster_aware?, 0) do
+      try do
+        :sys.get_state(Demo.BoardState, 5_000)
+      catch
+        _, _ -> nil
+      end
+    else
+      nil
+    end
+
   if is_map(stock_state) and Map.has_key?(stock_state, :pids) and Map.has_key?(stock_state, :refs) do
-    Code.compile_string(~S"""
+    try do
+      Code.compile_string(~S"""
     defmodule Demo.BoardState do
       use GenServer
       @topic "board"
@@ -251,17 +304,62 @@ if Process.whereis(Demo.BoardState) != nil and not function_exported?(Demo.Board
       end
     end
     """)
+    rescue
+      _ -> :ok
+    catch
+      _, _ -> :ok
+    end
   end
 end`;
 
-export const DEMO_TASKS_UPGRADE_ELIXIR = `# Upgrade stock single-node Demo.Tasks in-memory (zero disk edits) so SQLite
-# cluster members automatically read/write via the control primary over BEAM RPC
-if Code.ensure_loaded?(Demo.Tasks) and
+export const DEMO_TASKS_UPGRADE_ELIXIR = `# Upgrade stock single-node Demo.Tasks in-memory (zero disk edits) ONLY when
+# running SQLite AND Demo.Tasks is an unmodified 6-function stock module so we
+# NEVER clobber PostgreSQL apps or user/AI-added functions on Demo.Tasks.
+if Code.ensure_loaded?(Demo.Repo) and
+     function_exported?(Demo.Repo, :__adapter__, 0) and
+     Demo.Repo.__adapter__() == Ecto.Adapters.SQLite3 and
+     Code.ensure_loaded?(Demo.Tasks) and
      Code.ensure_loaded?(Demo.Tasks.Task) and
      function_exported?(Demo.Tasks, :list_tasks, 0) and
      function_exported?(Demo.Tasks, :cycle_status, 1) and
      not function_exported?(Demo.Tasks, :cluster_aware?, 0) do
-  Code.compile_string(~S"""
+  reloader_idle =
+    case Process.whereis(Phoenix.CodeReloader.Server) do
+      nil ->
+        true
+      pid ->
+        try do
+          _ = :sys.get_state(pid, 10_000)
+          true
+        catch
+          _, _ -> false
+        end
+    end
+
+  stock_tasks_exports =
+    MapSet.new([
+      {:list_tasks, 0},
+      {:create_task, 1},
+      {:cycle_status, 1},
+      {:delete_task, 1},
+      {:get_task, 1},
+      {:get_task!, 1}
+    ])
+
+  actual_tasks_exports =
+    try do
+      Demo.Tasks.__info__(:functions) |> MapSet.new()
+    rescue
+      _ -> nil
+    end
+
+  if reloader_idle and
+       is_struct(actual_tasks_exports, MapSet) and
+       MapSet.size(actual_tasks_exports) > 0 and
+       MapSet.subset?(actual_tasks_exports, stock_tasks_exports) and
+       not function_exported?(Demo.Tasks, :cluster_aware?, 0) do
+    try do
+      Code.compile_string(~S"""
   defmodule Demo.Tasks do
     import Ecto.Query
     alias Demo.Repo
@@ -381,4 +479,10 @@ if Code.ensure_loaded?(Demo.Tasks) and
     end
   end
   """)
+    rescue
+      _ -> :ok
+    catch
+      _, _ -> :ok
+    end
+  end
 end`;
