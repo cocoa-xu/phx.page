@@ -234,7 +234,7 @@ export function createLiveShareModalController(ctx, shareState) {
     }, { renderAfter: true });
   });
 
-  shareState.bindSegmented("p2p-access-segmented", "data-access-mode", ["approval", "open"], (mode) =>
+  shareState.bindSegmented("p2p-access-segmented", "data-access-mode", ["approval", "secret", "open"], (mode) =>
     ctx.actions.setP2pApprovalMode?.(mode)
   );
   shareState.onClick("btn-p2p-admit-all", () => {

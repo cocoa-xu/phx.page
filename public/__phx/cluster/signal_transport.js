@@ -5,9 +5,9 @@
 // keepalive pings, reconnect backoff, non-destructive `resumeSignaling`,
 // topology sync, and graceful 1-node / multi-node `stopSharing`.
 
-import { NODE_ID_RE, base64UrlToBytes } from "./core/jcs_and_ids.js";
+import { NODE_ID_RE, base64UrlToBytes, normalizeViewerAccessMode } from "./core/jcs_and_ids.js";
 import { computeClusterViewerKnockHash } from "./crypto_identity.js";
-import { signChallenge } from "./crypto_sign.js";
+import { signChallenge, signViewerHostAuth } from "./crypto_sign.js";
 import { DEFAULT_ICE_SERVERS, mergeIceServers } from "../../p2p_protocol.js";
 import { buildSignalWsUrl } from "../shared/signal_url.js";
 import { canRoleServeWeb, localViewerKeyMatchesPolicy } from "./policy_controller.js";
@@ -291,9 +291,14 @@ export function createSignalTransport(ctx) {
     }
     serveWebFlag = true;
     stopSharingInFlight = null;
+    const resumeSecB64 = activeRec.nodeIdentity?.nodeSecretKeyB64;
+    const resumeSigner = activeRec.nodeCert && typeof resumeSecB64 === "string" && resumeSecB64
+      ? { nodeCert: activeRec.nodeCert, signHostAuth: (p) => signViewerHostAuth(base64UrlToBytes(resumeSecB64), p) }
+      : null;
     adapters.startP2pHostClusterMode({
-      clusterId, secret: activeRec.viewerKey, iceServers: activeIceServers,
-      shareUrl: formatClusterShareUrl(clusterId, activeRec.viewerKey),
+      clusterId, secret: activeRec.viewerKey, clusterHostSigner: resumeSigner,
+      iceServers: activeIceServers,
+      shareUrl: formatClusterShareUrl(clusterId, activeRec.viewerKey, { accessMode: getApprovalMode() }),
       approvalMode: getApprovalMode(),
       sendSignal: (peerId, payload) => sendClusterWs({ type: "signal", target: peerId, payload }),
     });
@@ -346,10 +351,15 @@ export function createSignalTransport(ctx) {
     const readyCanServeWeb = serveWebFlag && canRoleServeWeb(nodeRole) && readyKeyMatches;
     if (!readyKeyMatches && canRoleServeWeb(nodeRole) && cachedRec?.viewerKey) serveWebFlag = false;
 
+    const readyAccessMode = normalizeViewerAccessMode(
+      msg.viewerKeyPolicy?.payload?.accessMode || cachedRec?.viewerKeyPolicy?.payload?.accessMode || getApprovalMode(),
+      getApprovalMode()
+    );
+    if (msg.viewerKeyPolicy?.payload?.accessMode) setApprovalModeLocal(readyAccessMode);
     adapters.bindLiveRuntimeOnReady({
       record: cachedRec, clusterId, iceServers: activeIceServers, liveNodes, readyCanServeWeb,
-      shareUrl: readyCanServeWeb ? formatClusterShareUrl(clusterId, cachedRec.viewerKey) : null,
-      approvalMode: getApprovalMode(),
+      shareUrl: readyCanServeWeb ? formatClusterShareUrl(clusterId, cachedRec.viewerKey, { accessMode: readyAccessMode }) : null,
+      approvalMode: readyAccessMode,
       sendSignal: (peerId, payload) => sendClusterWs({ type: "signal", target: peerId, payload }),
     });
     if (localDraining || !readyCanServeWeb) sendNodeState(localDraining, readyCanServeWeb, cachedRec?.viewerKeyEpoch);
@@ -386,7 +396,7 @@ export function createSignalTransport(ctx) {
     { serveWeb = true, approvalMode: nextApprovalMode = undefined, nodeId: explicitNodeId = null } = {}
   ) {
     if (!clusterId) throw new Error("Select or create a cluster first");
-    if (nextApprovalMode !== undefined) setApprovalModeLocal(nextApprovalMode === "approval" ? "approval" : "open");
+    if (nextApprovalMode !== undefined) setApprovalModeLocal(normalizeViewerAccessMode(nextApprovalMode, "open"));
     if (serveWeb === true) {
       const resumed = await tryResumeWebServingInPlace(clusterId, explicitNodeId);
       if (resumed) return resumed;

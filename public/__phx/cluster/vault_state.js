@@ -168,7 +168,7 @@ export function assembleClusterView(state, clusterId, explicitNodeId = null) {
     rootKeypair: hasControllerAccess ? rootRec.rootKeypair : null,
     boundProjectSlug: sanitizeBoundProjectSlug(rootRec?.boundProjectSlug),
     approvalMode:
-      rootRec?.approvalMode === "approval" || rootRec?.approvalMode === "open"
+      rootRec?.approvalMode === "approval" || rootRec?.approvalMode === "secret" || rootRec?.approvalMode === "open"
         ? rootRec.approvalMode
         : null,
     viewerKey: vk.viewerKey,

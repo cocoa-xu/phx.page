@@ -19,6 +19,9 @@ import {
   normalizeByeReason,
   createPeerSessionManager,
 } from "./peer_session.js";
+
+const normalizeMode = (m, fb = "approval") =>
+  m === "approval" || m === "secret" || m === "open" ? m : m === "public" ? "open" : fb;
 import {
   SIGNAL_CONNECT_TIMEOUT_MS,
   SIGNAL_PING_INTERVAL_MS,
@@ -58,10 +61,11 @@ export function createP2pHost({
   const baseIceServers = mergeIceServers(iceServers, DEFAULT_ICE_SERVERS);
   let activeIceServers = baseIceServers;
 
-  let currentApprovalMode = approvalMode === "open" ? "open" : "approval";
+  let currentApprovalMode = normalizeMode(approvalMode, "approval");
   let state = "off"; // "off" | "starting" | "live" | "error"
   let roomId = null;
   let secret = null;
+  let clusterHostSigner = null; // { nodeCert, signHostAuth } | null
   let roomKnockHash = null;
   let roomHostToken = null;
   let shareUrl = null;
@@ -183,6 +187,8 @@ export function createP2pHost({
     peers,
     getRoomId: () => roomId,
     getSecret: () => secret,
+    getAccessMode: () => (externalTransport ? currentApprovalMode : "secret"),
+    getClusterHostSigner: () => (externalTransport ? clusterHostSigner : null),
     isLive: () => state === "live",
     emitState,
     sendSignal,
@@ -205,7 +211,7 @@ export function createP2pHost({
       return false;
     }
     const resolvedIce = peerIce ? mergeIceServers(peerIce, baseIceServers) : activeIceServers;
-    if (currentApprovalMode === "open") {
+    if (currentApprovalMode === "open" || currentApprovalMode === "secret") {
       peerSessions.createPeerSession(peerId, resolvedIce);
       if (source === "cluster") emitState();
       return true;
@@ -506,10 +512,16 @@ export function createP2pHost({
   }
 
   function setApprovalMode(nextMode) {
-    const normalized = nextMode === "open" ? "open" : "approval";
+    const normalized = normalizeMode(nextMode, "approval");
     if (normalized === currentApprovalMode) return currentApprovalMode;
     currentApprovalMode = normalized;
-    if (normalized === "open" && state === "live" && pendingPeers.size > 0) {
+    if (normalized === "secret" && state === "live") {
+      clearAllPendingPeers();
+      for (const peer of Array.from(peers.values())) {
+        if (!peer.closed && peer.authMode === "keyless") peer.close("Access tightened to secret link");
+      }
+      emitState();
+    } else if (normalized === "open" && state === "live" && pendingPeers.size > 0) {
       admitAllPending();
     } else {
       emitState();
@@ -518,35 +530,22 @@ export function createP2pHost({
   }
 
   function startClusterNodeMode({
-    clusterId,
-    secret: nextSecret,
-    iceServers: nextIceServers = null,
-    shareUrl: nextShareUrl = null,
-    approvalMode: nextApprovalMode = undefined,
-    sendSignal: sendSignalFn = null,
+    clusterId, secret: nextSecret, clusterHostSigner: nextSignerArg = null,
+    iceServers: nextIceServers = null, shareUrl: nextShareUrl = null,
+    approvalMode: nextApprovalMode = undefined, sendSignal: sendSignalFn = null,
   } = {}) {
-    if (typeof clusterId !== "string" || !ROOM_ID_RE.test(clusterId)) {
-      throw new Error("Invalid clusterId for P2pHost cluster node mode");
-    }
-    if (typeof nextSecret !== "string" || nextSecret.length < 16) {
-      throw new Error("Invalid cluster viewer secret for P2pHost cluster node mode");
-    }
-    if (typeof sendSignalFn !== "function") {
-      throw new TypeError("P2pHost cluster node mode requires a sendSignal callback");
-    }
-    // Non-destructive re-bind when already live for the same clusterId so queued/connecting
-    // or authenticated viewers are never dropped during signaling reconnects.
+    if (typeof clusterId !== "string" || !ROOM_ID_RE.test(clusterId)) throw new Error("Invalid clusterId for P2pHost cluster node mode");
+    if (typeof nextSecret !== "string" || nextSecret.length < 16) throw new Error("Invalid cluster viewer secret for P2pHost cluster node mode");
+    if (typeof sendSignalFn !== "function") throw new TypeError("P2pHost cluster node mode requires a sendSignal callback");
+    const nextSigner = nextSignerArg?.nodeCert && typeof nextSignerArg?.signHostAuth === "function" ? nextSignerArg : null;
     if (!stopping && state === "live" && externalTransport && roomId === clusterId) {
       externalTransport = { sendSignal: sendSignalFn };
       secret = nextSecret;
+      if (nextSigner) clusterHostSigner = nextSigner;
       shareUrl = typeof nextShareUrl === "string" && nextShareUrl ? nextShareUrl : shareUrl;
       error = null;
-      if (nextApprovalMode !== undefined) {
-        currentApprovalMode = nextApprovalMode === "approval" ? "approval" : "open";
-      }
-      if (nextIceServers) {
-        activeIceServers = mergeIceServers(nextIceServers, baseIceServers);
-      }
+      if (nextApprovalMode !== undefined) currentApprovalMode = normalizeMode(nextApprovalMode, "open");
+      if (nextIceServers) activeIceServers = mergeIceServers(nextIceServers, baseIceServers);
       emitState();
       return getState();
     }
@@ -556,9 +555,10 @@ export function createP2pHost({
     externalTransport = { sendSignal: sendSignalFn };
     roomId = clusterId;
     secret = nextSecret;
+    clusterHostSigner = nextSigner;
     shareUrl = typeof nextShareUrl === "string" && nextShareUrl ? nextShareUrl : null;
     error = null;
-    currentApprovalMode = nextApprovalMode === "approval" ? "approval" : "open";
+    currentApprovalMode = normalizeMode(nextApprovalMode, "open");
     activeIceServers = nextIceServers
       ? mergeIceServers(nextIceServers, baseIceServers)
       : baseIceServers;

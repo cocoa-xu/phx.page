@@ -12,6 +12,8 @@ import {
   isValidActiveVariantOrTag,
   VALID_NODE_SLOTS,
   VALID_ROUTING_MODES,
+  VALID_VIEWER_ACCESS_MODES,
+  normalizeViewerAccessMode,
   CLUSTER_ID_RE,
   NODE_ID_RE,
   ENROLL_ID_RE,
@@ -33,6 +35,7 @@ import {
   createCoreDerivers,
 } from "./jcs_and_ids.js";
 import { createPayloadVerifiers } from "./payload_verifiers.js";
+import { createViewerHostAuthVerifier } from "./viewer_host_auth.js";
 import { getEffectiveNodeVariant, createRouteSelector } from "./route_selector.js";
 
 export * from "./jcs_and_ids.js";
@@ -41,6 +44,10 @@ export { getEffectiveNodeVariant };
 export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null }) {
   const derivers = createCoreDerivers({ sha512 });
   const verifiers = createPayloadVerifiers({ ml_dsa87, sha512, derivers });
+  const verifyViewerHostAuth = createViewerHostAuthVerifier({
+    mlDsaVerifySafe: verifiers.mlDsaVerifySafe,
+    deriveNodeId: derivers.deriveNodeId,
+  });
   const router = createRouteSelector({
     sha512,
     sha512Hex: derivers.sha512Hex,
@@ -59,6 +66,8 @@ export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null }) 
     isValidActiveVariantOrTag,
     VALID_NODE_SLOTS,
     VALID_ROUTING_MODES,
+    VALID_VIEWER_ACCESS_MODES,
+    normalizeViewerAccessMode,
     CLUSTER_ID_RE,
     NODE_ID_RE,
     ENROLL_ID_RE,
@@ -79,6 +88,7 @@ export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null }) 
     validateNodeSlots,
     ...derivers,
     ...verifiers,
+    verifyViewerHostAuth,
     ...router,
   };
 }

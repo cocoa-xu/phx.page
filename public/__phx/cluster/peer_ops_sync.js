@@ -2,7 +2,7 @@
 // Replicates Guest Access via Lamport LWW, broadcasts knocking/connected guests and
 // pending SAS cards across mesh peers, and relays allowlisted admin commands.
 
-import { NODE_ID_RE } from "./core/jcs_and_ids.js";
+import { NODE_ID_RE, normalizeViewerAccessMode } from "./core/jcs_and_ids.js";
 import {
   MESH_MSG_GUEST_ACCESS, MESH_MSG_GUEST_ROSTER, MESH_MSG_GUEST_DECISION,
   MESH_MSG_ENROLL_PENDING, MESH_MSG_ENROLL_DECISION, MESH_MSG_ADMIN_CMD, MESH_MSG_ADMIN_ACK,
@@ -12,7 +12,7 @@ import {
 const WEB_ROLES = Object.freeze(new Set(["control", "web"]));
 const ALLOWED_ADMIN_CMDS = Object.freeze(new Set([
   "setBlueGreen", "setAbWeights", "setManualPin", "setSticky",
-  "assignNodeSlot", "triggerRerouteViewers", "syncTagFrom", "save_pool",
+  "assignNodeSlot", "triggerRerouteViewers", "setViewerAccessMode", "syncTagFrom", "save_pool",
 ]));
 const GUEST_ACTIONS = Object.freeze(new Set(["admit", "deny", "kick"]));
 const ENROLL_ACTIONS = Object.freeze(new Set(["approve", "reject"]));
@@ -199,7 +199,7 @@ export function createPeerOpsSyncController({
   function publishApprovalMode(nextMode) {
     const st = getState();
     approvalState = {
-      mode: nextMode === "open" ? "open" : "approval",
+      mode: normalizeViewerAccessMode(nextMode, "approval"),
       epoch: Math.min(MAX_APPROVAL_EPOCH, (approvalState.epoch || 0) + 1),
       updatedByNodeId: st.myNodeId || "", updatedAtMs: Date.now(),
     };
@@ -279,7 +279,7 @@ export function createPeerOpsSyncController({
 
     if (msgType === MESH_MSG_GUEST_ACCESS) {
       if (!bothWeb) return;
-      const mode = data.mode === "open" ? "open" : data.mode === "approval" ? "approval" : null;
+      const mode = normalizeViewerAccessMode(data.mode, null);
       const epoch = Number.isSafeInteger(data.epoch) && data.epoch >= 1 && data.epoch <= MAX_APPROVAL_EPOCH ? data.epoch : 0;
       const updatedByNodeId = matchStr(data.updatedByNodeId, NODE_ID_RE) ? data.updatedByNodeId : peer.nodeId;
       if (!mode || epoch <= 0 || !isNewerLamport(epoch, updatedByNodeId, approvalState.epoch, approvalState.updatedByNodeId)) return;

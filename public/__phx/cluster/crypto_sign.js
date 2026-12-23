@@ -7,6 +7,7 @@ import {
   VALID_NODE_ROLES,
   VALID_VARIANTS,
   VALID_ROUTING_MODES,
+  VALID_VIEWER_ACCESS_MODES,
   CLUSTER_ID_RE,
   NODE_ID_RE,
   ENROLL_ID_RE,
@@ -22,6 +23,7 @@ import {
   DOM_ROUTE_POLICY,
   DOM_TAG_CODE_REBASE,
   DOM_VIEWER_KEY_POLICY,
+  DOM_VIEWER_HOST_AUTH,
   DOM_ENROLL_OPEN,
   isPlainObject,
   isValidIpv4,
@@ -264,7 +266,7 @@ export function signRevocationList(
 export function signViewerKeyPolicy(
   rootSecretKeyBytes,
   rootPubKeyBytes,
-  { clusterId, keyEpoch = 1, viewerKnockHash, updatedAt = Date.now() } = {}
+  { clusterId, keyEpoch = 1, viewerKnockHash, accessMode = undefined, updatedAt = Date.now() } = {}
 ) {
   if (!(rootSecretKeyBytes instanceof Uint8Array) || rootSecretKeyBytes.length !== ML_DSA_87_SEC_BYTES) {
     throw new TypeError("Root secret key must be a 4896-byte ML-DSA-87 Uint8Array");
@@ -283,6 +285,9 @@ export function signViewerKeyPolicy(
   if (typeof viewerKnockHash !== "string" || !SHA512_HEX_RE.test(viewerKnockHash.toLowerCase())) {
     throw new Error("Invalid viewer key policy viewerKnockHash");
   }
+  if (accessMode !== undefined && !VALID_VIEWER_ACCESS_MODES.includes(accessMode)) {
+    throw new Error("Invalid viewer key policy accessMode");
+  }
   if (!Number.isSafeInteger(updatedAt) || updatedAt <= 0) {
     throw new Error("Invalid viewer key policy updatedAt");
   }
@@ -293,12 +298,52 @@ export function signViewerKeyPolicy(
     rootPubKeyB64: bytesToBase64Url(rootPubKeyBytes),
     keyEpoch,
     viewerKnockHash: viewerKnockHash.toLowerCase(),
+    ...(accessMode !== undefined ? { accessMode } : {}),
     updatedAt,
   };
 
   const signingInput = concatBytes(DOM_VIEWER_KEY_POLICY, utf8Enc.encode(jcsStringify(payload)));
   const sigBytes = ml_dsa87.sign(signingInput, rootSecretKeyBytes);
   return { payload, sigB64: bytesToBase64Url(sigBytes) };
+}
+
+// ----------------------------------------------------------------------------
+// ML-DSA-87 DTLS-Bound Host Proof for Keyless Public / Approval Viewers (v3)
+// ----------------------------------------------------------------------------
+
+export function signViewerHostAuth(
+  nodeSecretKeyBytes,
+  { clusterId, nodeId, hostNonce, viewerNonce, hostDtlsFp, viewerDtlsFp } = {}
+) {
+  if (!(nodeSecretKeyBytes instanceof Uint8Array) || nodeSecretKeyBytes.length !== ML_DSA_87_SEC_BYTES) {
+    throw new TypeError("Node secret key must be a 4896-byte ML-DSA-87 Uint8Array");
+  }
+  if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
+    throw new Error("Invalid viewer host auth clusterId");
+  }
+  if (typeof nodeId !== "string" || !NODE_ID_RE.test(nodeId)) {
+    throw new Error("Invalid viewer host auth nodeId");
+  }
+  if (typeof hostNonce !== "string" || !SHA256_HEX_RE.test(hostNonce.toLowerCase())) {
+    throw new Error("Invalid viewer host auth hostNonce");
+  }
+  if (typeof viewerNonce !== "string" || !SHA256_HEX_RE.test(viewerNonce.toLowerCase())) {
+    throw new Error("Invalid viewer host auth viewerNonce");
+  }
+  const fpRe = /^[0-9A-F]{2}(?::[0-9A-F]{2}){31}$/;
+  if (typeof hostDtlsFp !== "string" || !fpRe.test(hostDtlsFp) || typeof viewerDtlsFp !== "string" || !fpRe.test(viewerDtlsFp)) {
+    throw new Error("Invalid viewer host auth DTLS fingerprint");
+  }
+  const canonical = {
+    clusterId,
+    hostDtlsFp,
+    hostNonce: hostNonce.toLowerCase(),
+    nodeId,
+    viewerDtlsFp,
+    viewerNonce: viewerNonce.toLowerCase(),
+  };
+  const signingInput = concatBytes(DOM_VIEWER_HOST_AUTH, utf8Enc.encode(jcsStringify(canonical)));
+  return bytesToBase64Url(ml_dsa87.sign(signingInput, nodeSecretKeyBytes));
 }
 
 // ----------------------------------------------------------------------------

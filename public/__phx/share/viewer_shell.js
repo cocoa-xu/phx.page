@@ -147,28 +147,19 @@ export function bootShareViewerPage() {
     if (modeBadge) {
       modeBadge.classList.remove("direct", "relay", "offline");
       modeBadge.textContent = formatConnectionModeLabel(rawMode);
-      if (kind === "direct" || kind === "relay" || kind === "offline") {
-        modeBadge.classList.add(kind);
-      }
+      if (kind === "direct" || kind === "relay" || kind === "offline") modeBadge.classList.add(kind);
     }
     if (kind === "connecting" || kind === "offline") updateLatencyUI(null);
   }
-
-  const updateReloadButtonState = (isLive) => {
-    if (reloadBtn) reloadBtn.disabled = !isLive;
-  };
+  const updateReloadButtonState = (isLive) => { if (reloadBtn) reloadBtn.disabled = !isLive; };
 
   function updateClusterRouteUI(state, variant, nodeLabel, fallbackText = "") {
     if (!detailsClusterSection) return;
-    if (!isClusterMode) {
-      detailsClusterSection.classList.add("hidden");
-      return;
-    }
+    if (!isClusterMode) { detailsClusterSection.classList.add("hidden"); return; }
     detailsClusterSection.classList.remove("hidden");
     const route = resolveClusterRouteDisplay({ state, variant, nodeLabel, fallbackText });
     const cleanVariant = route.variant;
     const cleanLabel = sanitizeClusterNodeLabel(route.nodeLabel);
-
     if (clusterSlotBadge) {
       clusterSlotBadge.classList.remove("variant-blue", "variant-green", "variant-canary", "variant-primary");
       if (cleanVariant) {
@@ -180,7 +171,6 @@ export function bootShareViewerPage() {
         clusterSlotBadge.classList.add("hidden");
       }
     }
-
     if (clusterNodeLabel) {
       const displayNode = cleanLabel || (!cleanVariant ? route.fallbackText : "");
       clusterNodeLabel.textContent = displayNode;
@@ -341,7 +331,7 @@ export function bootShareViewerPage() {
     return;
   }
 
-  if (!secret) {
+  if (!isClusterMode && !secret) {
     updateConnectionUI("Offline", "offline");
     updateClusterRouteUI("offline", null, null, "No active node");
     updateStatusUI("offline", "Missing key");
@@ -487,7 +477,7 @@ export function bootShareViewerPage() {
       updateConnectionUI("Connecting", "connecting");
       if (isClusterMode) updateClusterRouteUI("authenticating", null, null, "Authenticating...");
       updateStatusUI("connecting", "Authenticating...");
-      showOverlay("connecting", "Authenticating tunnel", "Verifying HMAC-SHA256 shared secret with host", false);
+      showOverlay("connecting", "Authenticating tunnel", "Verifying host identity and encrypted channel", false);
     } else if (st.state === "live") {
       hideUpdateBanner();
       updateStatusUI("live", "Live");
@@ -548,8 +538,14 @@ export function bootShareViewerPage() {
       resetShareTitle();
       updateConnectionUI("Offline", "offline");
       updateClusterRouteUI("error", null, null, "No active node");
-      updateStatusUI("offline", "Error");
-      showOverlay("offline", "Connection failed", st.error || "Unable to connect to the host tab.", true);
+      const isSecretReq = st.reason === "secret_required";
+      updateStatusUI("offline", isSecretReq ? "Secret link" : "Error");
+      showOverlay(
+        "offline",
+        isSecretReq ? "Secret link required" : "Connection failed",
+        st.error || "Unable to connect to the host tab.",
+        !isSecretReq
+      );
     }
   }
 

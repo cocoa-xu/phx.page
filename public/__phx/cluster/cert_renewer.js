@@ -8,6 +8,7 @@
 import {
   VALID_NODE_ROLES,
   VALID_VARIANTS,
+  normalizeViewerAccessMode,
   base64UrlToBytes,
 } from "./core/jcs_and_ids.js";
 import { computeClusterViewerKnockHash } from "./crypto_identity.js";
@@ -247,6 +248,7 @@ export function createCertRenewer({
             clusterId: cur.clusterId,
             keyEpoch: ep,
             viewerKnockHash: computeClusterViewerKnockHash(cur.clusterId, cur.viewerKey),
+            accessMode: normalizeViewerAccessMode(cur.approvalMode, "approval"),
             updatedAt: now,
           });
         }

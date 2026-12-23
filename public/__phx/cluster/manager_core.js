@@ -6,7 +6,7 @@
 // control-plane modules under ./__phx/cluster/.
 
 import {
-  CLUSTER_ID_RE, VALID_NODE_ROLES, VALID_VARIANTS,
+  CLUSTER_ID_RE, VALID_NODE_ROLES, VALID_VARIANTS, normalizeViewerAccessMode,
   base64UrlToBytes, parseClusterSubdomainBaseHost,
 } from "./core/jcs_and_ids.js";
 import { buildClusterShareUrl } from "./core/urls.js";
@@ -118,21 +118,19 @@ export function createClusterManagerCore({
   const resolvedIdeOrigin = () => (ideOrigin || defaultIdeOrigin()).replace(/\/+$/, "");
   const resolvedDoc = () => doc || (typeof document !== "undefined" ? document : null);
 
-  function formatClusterShareUrl(clusterId, viewerKey, { variant = null, useSubdomain: subOpt } = {}) {
+  function formatClusterShareUrl(clusterId, viewerKey, { variant = null, useSubdomain: subOpt, accessMode = null } = {}) {
+    const includeKey = normalizeViewerAccessMode(accessMode ?? currentApprovalMode, "approval") === "secret";
     const baseHost = resolvedClusterShareBaseHost();
-    if (baseHost && subOpt !== false) {
-      return buildClusterShareUrl(`https://${baseHost}`, clusterId, viewerKey, {
-        useSubdomain: true, variant: variant || null,
-      });
-    }
-    return buildClusterShareUrl(resolvedShareOrigin(), clusterId, viewerKey, {
-      useSubdomain: Boolean(subOpt ?? useSubdomain), variant: variant || null,
+    const origin = baseHost && subOpt !== false ? `https://${baseHost}` : resolvedShareOrigin();
+    return buildClusterShareUrl(origin, clusterId, viewerKey, {
+      useSubdomain: baseHost && subOpt !== false ? true : Boolean(subOpt ?? useSubdomain),
+      variant: variant || null, includeKey,
     });
   }
 
   // Sync projection of durable records from `vault` (refreshed on every store write)
   let cachedClusters = [], activeClusterId = null, activeNodeId = null;
-  let currentApprovalMode = approvalMode === "approval" ? "approval" : "open";
+  let currentApprovalMode = normalizeViewerAccessMode(approvalMode, "open");
   const joinedLocalMemberIds = new Set(), startedHostNodeIds = new Set();
   let signalTransport = null, adapters = null, certRenewer = null, policyCtrl = null, enrollCtrl = null;
 
@@ -149,33 +147,26 @@ export function createClusterManagerCore({
     if (!rec) return null;
     const certPayload = rec.nodeCert?.payload || null;
     const role = certPayload?.role || (rec.isController ? "control" : "web");
+    const recMode = rec.clusterId === activeClusterId
+      ? currentApprovalMode
+      : normalizeViewerAccessMode(rec.viewerKeyPolicy?.payload?.accessMode || rec.approvalMode, "secret");
     let shareUrl = null;
     if (canRoleServeWeb(role) && rec.viewerKey) {
-      try { shareUrl = formatClusterShareUrl(rec.clusterId, rec.viewerKey); } catch {}
+      try { shareUrl = formatClusterShareUrl(rec.clusterId, rec.viewerKey, { accessMode: recMode }); } catch {}
     }
     return {
-      clusterId: rec.clusterId,
-      name: rec.name,
-      isController: Boolean(rec.isController && rec.rootKeypair),
-      isEphemeral: isEphemeralCluster(rec.clusterId),
-      boundProjectSlug: rec.boundProjectSlug || null,
-      approvalMode: rec.approvalMode === "approval" || rec.approvalMode === "open" ? rec.approvalMode : null,
-      rootPubHash: rec.rootKeypair?.rootPubHash || null,
-      viewerKey: rec.viewerKey || null,
+      clusterId: rec.clusterId, name: rec.name, isController: Boolean(rec.isController && rec.rootKeypair),
+      isEphemeral: isEphemeralCluster(rec.clusterId), boundProjectSlug: rec.boundProjectSlug || null,
+      approvalMode: normalizeViewerAccessMode(rec.viewerKeyPolicy?.payload?.accessMode || rec.approvalMode, null),
+      rootPubHash: rec.rootKeypair?.rootPubHash || null, viewerKey: rec.viewerKey || null,
       viewerKeyEpoch: rec.viewerKeyEpoch || rec.viewerKeyPolicy?.payload?.keyEpoch || (rec.viewerKey ? 1 : 0),
-      shareUrl,
-      nodeId: rec.nodeIdentity?.nodeId || null,
-      role,
-      variant: certPayload?.variant || "blue",
-      label: certPayload?.label || "node",
-      certExpiresAt: certPayload?.expiresAt || null,
-      routingPolicy: rec.routingPolicy || null,
-      revocationEpoch: rec.revocationList?.payload?.epoch || 0,
+      shareUrl, nodeId: rec.nodeIdentity?.nodeId || null, role, variant: certPayload?.variant || "blue",
+      label: certPayload?.label || "node", certExpiresAt: certPayload?.expiresAt || null,
+      routingPolicy: rec.routingPolicy || null, revocationEpoch: rec.revocationList?.payload?.epoch || 0,
       revokedNodeIds: Array.isArray(rec.revocationList?.payload?.revokedNodeIds)
         ? [...rec.revocationList.payload.revokedNodeIds] : [],
       knownNodes: rec.knownNodes ? { ...rec.knownNodes } : {},
-      createdAt: rec.createdAt,
-      updatedAt: rec.updatedAt,
+      createdAt: rec.createdAt, updatedAt: rec.updatedAt,
     };
   }
 
@@ -253,11 +244,12 @@ export function createClusterManagerCore({
     return getState();
   }
 
-  function getClusterShareUrl(clusterId = activeClusterId, { variant = null, useSubdomain: subOpt } = {}) {
+  function getClusterShareUrl(clusterId = activeClusterId, { variant = null, useSubdomain: subOpt, accessMode = null } = {}) {
     const rec = cachedClusters.find((c) => c.clusterId === clusterId);
     if (!rec) throw new Error("Cluster not found");
     if (!rec.viewerKey) throw new Error("This node does not hold a viewer share key");
-    return formatClusterShareUrl(rec.clusterId, rec.viewerKey, { useSubdomain: subOpt, variant: variant || null });
+    const effectiveMode = accessMode ?? (clusterId === activeClusterId ? currentApprovalMode : (rec.viewerKeyPolicy?.payload?.accessMode || rec.approvalMode || "secret"));
+    return formatClusterShareUrl(rec.clusterId, rec.viewerKey, { useSubdomain: subOpt, variant: variant || null, accessMode: effectiveMode });
   }
 
   const shared = {
@@ -304,6 +296,7 @@ export function createClusterManagerCore({
       if (cmd === "setSticky") return await policyCtrl.setSticky(args.sticky);
       if (cmd === "assignNodeSlot") return await policyCtrl.assignNodeSlot(args.nodeId, args.slot);
       if (cmd === "triggerRerouteViewers") return policyCtrl.triggerRerouteViewers();
+      if (cmd === "setViewerAccessMode") return await policyCtrl.setViewerAccessMode(args.mode);
       if (cmd === "syncTagFrom") return await adapters.syncTagFrom(args.targetTag, args.sourceTag);
       if (cmd === "save_pool") {
         const fanOut = getActiveRecordCached()?.nodeCert?.payload?.role === "control" && fromRole !== "control" && args.localOnly !== true;
@@ -318,6 +311,7 @@ export function createClusterManagerCore({
     onRoutingPolicyUpdated: (pol) => adapters.handleRoutingPolicyUpdate(pol),
     onRevocationUpdated: (revList) => adapters.updateMeshRevocations(revList),
     onViewerKeyRotated: (key, opts) => adapters.updateClusterSecret(key, opts),
+    onViewerAccessPolicyApplied: (mode) => setApprovalMode(mode, { broadcast: false }),
     onViewerKeyStale: () => adapters.disconnectAllPeers("Cluster viewer key rotated"),
   });
   signalTransport = createSignalTransport({
@@ -354,20 +348,24 @@ export function createClusterManagerCore({
   }
 
   function setApprovalMode(mode, { broadcast = true } = {}) {
-    currentApprovalMode = mode === "open" ? "open" : "approval";
+    currentApprovalMode = normalizeViewerAccessMode(mode, "approval");
     adapters.setP2pApprovalMode(currentApprovalMode);
-    if (broadcast) adapters.publishApprovalMode(currentApprovalMode);
     const activeRec = getActiveRecordCached();
-    if (activeClusterId && activeRec?.isController && activeRec.approvalMode !== currentApprovalMode) {
-      const targetCid = activeClusterId, targetNid = activeNodeId, nextMode = currentApprovalMode;
-      void vault
-        .updateCluster(
-          targetCid,
-          (cur) => (cur.approvalMode === nextMode ? null : { ...cur, approvalMode: nextMode }),
-          { nodeId: targetNid, pinTab: false }
-        )
-        .then(async () => { await refreshClustersCache(); emitState(); })
-        .catch(() => {});
+    if (activeRec?.viewerKey) {
+      try {
+        adapters.updateClusterSecret(activeRec.viewerKey, {
+          shareUrl: formatClusterShareUrl(activeRec.clusterId, activeRec.viewerKey, { accessMode: currentApprovalMode }),
+          closeExisting: false,
+        });
+      } catch {}
+    }
+    if (broadcast) {
+      adapters.publishApprovalMode(currentApprovalMode);
+      if (activeClusterId && activeRec) {
+        void runOrRelay("setViewerAccessMode", { mode: currentApprovalMode }, () =>
+          policyCtrl.setViewerAccessMode(currentApprovalMode, { clusterId: activeClusterId })
+        ).catch(() => {});
+      }
     }
     emitState();
     return currentApprovalMode;
@@ -386,7 +384,7 @@ export function createClusterManagerCore({
     return Boolean(inviterId && adapters.sendEnrollDecision(inviterId, enrollId, "reject"));
   }
 
-  async function runVaultMutation(method, args, msg, { disconnectNonEphem = false } = {}) {
+  const runVaultMutation = async (method, args, msg, { disconnectNonEphem = false } = {}) => {
     if (typeof vault[method] !== "function") throw new Error("Encrypted vault operation is not supported by this store");
     if (disconnectNonEphem && !isEphemeralCluster(activeClusterId) && signalTransport.getConnectionState() !== "offline") {
       signalTransport.disconnectCluster();
@@ -395,13 +393,10 @@ export function createClusterManagerCore({
     await refreshCacheFromStore();
     log(msg);
     return status;
-  }
-  const unlockEncryptedVault = (passphrase, opts = {}) =>
-    runVaultMutation("unlockEncryptedVault", [passphrase, opts], "[cluster] Unlocked encrypted IndexedDB cluster vault");
-  const resetEncryptedVault = (newPassphrase, opts = {}) =>
-    runVaultMutation("resetEncryptedVault", [newPassphrase, opts], "[cluster] Replaced encrypted IndexedDB cluster vault", { disconnectNonEphem: true });
-  const clearEncryptedVault = () =>
-    runVaultMutation("clearEncryptedVault", [], "[cluster] Cleared encrypted IndexedDB cluster vault", { disconnectNonEphem: true });
+  };
+  const unlockEncryptedVault = (p, o = {}) => runVaultMutation("unlockEncryptedVault", [p, o], "[cluster] Unlocked encrypted IndexedDB cluster vault");
+  const resetEncryptedVault = (p, o = {}) => runVaultMutation("resetEncryptedVault", [p, o], "[cluster] Replaced encrypted IndexedDB cluster vault", { disconnectNonEphem: true });
+  const clearEncryptedVault = () => runVaultMutation("clearEncryptedVault", [], "[cluster] Cleared encrypted IndexedDB cluster vault", { disconnectNonEphem: true });
 
   async function lockEncryptedVault() {
     signalTransport.disconnectCluster();
@@ -421,8 +416,9 @@ export function createClusterManagerCore({
   }
 
   async function createCluster({
-    name = "My Cluster", variant = "blue", label = "node-1", ephemeral = false, boundProjectSlug = null,
+    name = "My Cluster", variant = "blue", label = "node-1", ephemeral = false, boundProjectSlug = null, approvalMode: initialAccessMode = undefined,
   } = {}) {
+    if (initialAccessMode !== undefined) currentApprovalMode = normalizeViewerAccessMode(initialAccessMode, currentApprovalMode);
     const resolvedVariant = VALID_VARIANTS.includes(variant) ? variant : "blue";
     const resolvedLabel = validateLabelOrFallback(label, "node-1");
     const tsNow = currentTimeMs();
@@ -449,7 +445,8 @@ export function createClusterManagerCore({
     });
     const viewerKeyPolicy = signViewerKeyPolicy(rootSecBytes, rootPubBytes, {
       clusterId: root.clusterId, keyEpoch: 1,
-      viewerKnockHash: computeClusterViewerKnockHash(root.clusterId, root.viewerKey), updatedAt: tsNow,
+      viewerKnockHash: computeClusterViewerKnockHash(root.clusterId, root.viewerKey),
+      accessMode: currentApprovalMode, updatedAt: tsNow,
     });
     const isEphem = Boolean(ephemeral);
     const saved = await vault.saveCluster(

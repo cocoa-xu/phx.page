@@ -6,11 +6,6 @@ import {
   MAX_HTTP_HEAD_BYTES,
   MAX_HTTP_RES_BODY_BYTES,
   MAX_WS_MSG_BYTES,
-  NONCE_HEX_RE,
-  randomHex,
-  extractDtlsFingerprintFromSdp,
-  computeAuthProof,
-  verifyAuthProof,
   decodeFrame,
   encodeChunkedFrames,
   encodeJsonFrames,
@@ -26,6 +21,7 @@ import {
   validateSharePath,
   toUint8Array,
 } from "../../p2p_protocol.js";
+import { buildViewerAuthResponse, verifyViewerAuthOk } from "./viewer_auth.js";
 import {
   EtagCache,
   rejectWsClientPort,
@@ -219,7 +215,7 @@ export function createViewerChannelIO({
 
     let reasm = ctrlReassemblers.get(frame.type);
     if (!reasm) {
-      reasm = new ChunkReassembler(16 * 1024);
+      reasm = new ChunkReassembler(frame.type === MSG.AUTH_OK ? 64 * 1024 : 16 * 1024);
       ctrlReassemblers.set(frame.type, reasm);
     }
     const full = reasm.push(frame.payload, frame.fin);
@@ -233,40 +229,24 @@ export function createViewerChannelIO({
         teardown("error", "Host sent duplicate authentication challenge", { authFailed: true });
         return;
       }
-      if (payload?.type !== undefined && payload.type !== "auth-challenge") {
-        teardown("error", "Host sent invalid authentication challenge", { authFailed: true });
-        return;
-      }
-      const hostNonce = typeof payload?.hostNonce === "string" ? payload.hostNonce : "";
-      if (!NONCE_HEX_RE.test(hostNonce)) {
-        teardown("error", "Host sent invalid authentication challenge", { authFailed: true });
-        return;
-      }
-      const viewerDtlsFp = extractDtlsFingerprintFromSdp(session.pc?.localDescription?.sdp);
-      const hostDtlsFp = extractDtlsFingerprintFromSdp(session.pc?.remoteDescription?.sdp);
-      if (!viewerDtlsFp || !hostDtlsFp) {
-        teardown("error", "Authentication failed (missing WebRTC DTLS fingerprint)", { authFailed: true });
-        return;
-      }
-
       setState("authenticating", null);
-      const viewerNonce = randomHex(32);
-      pendingAuth = { hostNonce, viewerNonce, hostDtlsFp, viewerDtlsFp };
-      const viewerProof = await computeAuthProof(secret, {
-        roomId: effectiveRoomId,
-        hostNonce,
-        viewerNonce,
-        hostDtlsFp,
-        viewerDtlsFp,
-        role: "viewer",
+      const authRes = await buildViewerAuthResponse({
+        payload,
+        session,
+        isClusterMode,
+        effectiveRoomId,
+        secret,
       });
       if (session.closed) return;
-      const respFrames = encodeJsonFrames(MSG.AUTH_RESPONSE, 0, {
-        type: "auth-response",
-        viewerNonce,
-        proof: viewerProof,
-        caps: ["preview-reload"],
-      });
+      if (!authRes.ok) {
+        teardown("error", authRes.error, {
+          authFailed: authRes.authFailed !== false,
+          reason: authRes.reason || null,
+        });
+        return;
+      }
+      pendingAuth = authRes.pendingAuth;
+      const respFrames = encodeJsonFrames(MSG.AUTH_RESPONSE, 0, authRes.responsePayload);
       await sendFramesWithBackpressure(session.ctrlDc, respFrames);
       return;
     }
@@ -276,33 +256,17 @@ export function createViewerChannelIO({
       pendingAuth = null;
       const hijackErr =
         "Authentication failed, remote host does not match share link (possible room hijack or MITM)";
-      if (!authCtx || session.authenticated || (payload?.type !== undefined && payload.type !== "auth-ok")) {
-        teardown("error", hijackErr, { authFailed: true });
-        return;
-      }
-      const hostProof = typeof payload?.hostProof === "string" ? payload.hostProof : "";
-      const currentViewerFp = extractDtlsFingerprintFromSdp(session.pc?.localDescription?.sdp);
-      const currentHostFp = extractDtlsFingerprintFromSdp(session.pc?.remoteDescription?.sdp);
-      const fpStable =
-        Boolean(currentViewerFp && currentHostFp) &&
-        currentViewerFp === authCtx.viewerDtlsFp &&
-        currentHostFp === authCtx.hostDtlsFp;
-
-      // Mutual authentication + DTLS channel binding: verify host matches BOTH secret AND exact DTLS endpoints
       const hostValid =
-        fpStable &&
-        (await verifyAuthProof(
+        !session.authenticated &&
+        (await verifyViewerAuthOk({
+          payload,
+          authCtx,
+          session,
+          isClusterMode,
+          effectiveRoomId,
           secret,
-          {
-            roomId: effectiveRoomId,
-            hostNonce: authCtx.hostNonce,
-            viewerNonce: authCtx.viewerNonce,
-            hostDtlsFp: authCtx.hostDtlsFp,
-            viewerDtlsFp: authCtx.viewerDtlsFp,
-            role: "host",
-          },
-          hostProof
-        ));
+          now,
+        }));
       if (session.closed) return;
       if (!hostValid) {
         teardown("error", hijackErr, { authFailed: true });

@@ -7,9 +7,16 @@
 
 import { CLUSTER_ID_RE, isValidTag, base64UrlToBytes, bytesToBase64Url } from "./core/jcs_and_ids.js";
 import { createSlotEnvEpochAuth, getEffectiveNodeVariant, verifyTagRebaseCmd } from "./crypto_identity.js";
-import { signTagRebaseCmd } from "./crypto_sign.js";
+import { signTagRebaseCmd, signViewerHostAuth } from "./crypto_sign.js";
 import { CODE_SYNC_ROLES } from "./code_sync_constants.js";
 import { resolveRecordRootPubHash } from "./policy_controller.js";
+
+function makeClusterHostSigner(record) {
+  const secB64 = record?.nodeIdentity?.nodeSecretKeyB64;
+  if (!record?.nodeCert || typeof secB64 !== "string" || !secB64) return null;
+  const secBytes = base64UrlToBytes(secB64);
+  return { nodeCert: record.nodeCert, signHostAuth: (params) => signViewerHostAuth(secBytes, params) };
+}
 
 function cloneSlotEntry(s) {
   return {
@@ -309,7 +316,9 @@ export function createManagerAdapters(ctx) {
   }) {
     if (readyCanServeWeb && shareUrl) {
       ensureP2pHostInstance()?.startClusterNodeMode({
-        clusterId, secret: record.viewerKey, iceServers, shareUrl, approvalMode, sendSignal,
+        clusterId, secret: record.viewerKey,
+        clusterHostSigner: makeClusterHostSigner(record),
+        iceServers, shareUrl, approvalMode, sendSignal,
       });
     }
     const meshInst = ensureClusterMeshInstance(record);

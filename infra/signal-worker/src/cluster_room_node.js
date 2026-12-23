@@ -34,11 +34,13 @@ import {
   failoverViewersForNode,
   findClusterNodeById,
   findClusterViewerByPeerId,
+  getClusterNodeSockets,
   getClusterViewerSockets,
   getEffectiveViewerKnockHash,
   getHealthyClusterWebNodes,
   getPolicyEpoch,
   getRevocationInfo,
+  getViewerAccessMode,
   getViewerKeyEpoch,
   isClusterNodeCertCurrentlyValid,
   kickAllClusterViewersOnKeyRotation,
@@ -227,6 +229,8 @@ export async function handleAuthenticatedClusterNodeMessage(
         return;
       }
       const prevHash = getEffectiveViewerKnockHash(state);
+      const prevAccessMode = getViewerAccessMode(state);
+      const nextAccessMode = vkRes.accessMode || "secret";
       await persistClusterField(
         ctx,
         state,
@@ -241,10 +245,32 @@ export async function handleAuthenticatedClusterNodeMessage(
         "viewerKnockHash",
         vkRes.payload.viewerKnockHash
       );
-      if (prevHash && prevHash !== vkRes.payload.viewerKnockHash) {
+      const hashChanged = Boolean(prevHash && prevHash !== vkRes.payload.viewerKnockHash);
+      const sameKeyHash = Boolean(prevHash && prevHash === vkRes.payload.viewerKnockHash);
+      const tightenedToSecret = prevAccessMode !== "secret" && nextAccessMode === "secret";
+      if (sameKeyHash) {
+        const senderAtt = readAttachment(ws);
+        if (senderAtt && !senderAtt.closed && senderAtt.role === "node") {
+          writeAttachment(ws, { ...senderAtt, viewerKeyEpoch: vkRes.payload.keyEpoch });
+        }
+        if (nextAccessMode !== "secret") {
+          for (const nws of getClusterNodeSockets(ctx, ws)) {
+            const nAtt = readAttachment(nws);
+            if (!nAtt || nAtt.closed || nAtt.role !== "node") continue;
+            if (currentKeyEpoch === 0 || (nAtt.viewerKeyEpoch || 0) === currentKeyEpoch) {
+              writeAttachment(nws, { ...nAtt, viewerKeyEpoch: vkRes.payload.keyEpoch });
+            }
+          }
+        }
+      }
+      if (hashChanged) {
         kickAllClusterViewersOnKeyRotation(ctx);
-      } else if (currentKeyEpoch >= 1) {
-        kickAllClusterViewersOnKeyRotation(ctx);
+      } else if (tightenedToSecret) {
+        kickAllClusterViewersOnKeyRotation(ctx, null, {
+          code: "secret_required",
+          message: "This preview requires a secret share link (#k=...).",
+          closeReason: "Secret link required",
+        });
       }
       safeJsonSend(ws, { type: "cluster-viewer-knock-ok", keyEpoch: vkRes.payload.keyEpoch });
       broadcastClusterTopology(ctx, clusterId, state, now, null, { includeFullPolicies: true });

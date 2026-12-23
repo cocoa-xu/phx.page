@@ -125,9 +125,10 @@ export function createNodesTab({
     if (!activeCid || typeof manager.joinLocalClusterAsMember !== "function") return;
     const info = resolveLocalJoinInfo(st);
     const activeMode = st.activeCluster?.approvalMode;
-    const approvalMode = activeMode === "approval" || activeMode === "open"
+    const isValidMode = (m) => m === "approval" || m === "secret" || m === "open";
+    const approvalMode = isValidMode(activeMode)
       ? activeMode
-      : st.approvalMode === "approval" || st.approvalMode === "open" ? st.approvalMode : "open";
+      : isValidMode(st.approvalMode) ? st.approvalMode : "open";
     void act("join-node-2", () => manager.joinLocalClusterAsMember(activeCid, {
       role: "control", variant: info.targetSlot, autoConnect: true, approvalMode,
     }), (res) => `Connected this tab as ${res.label} (${capitalizeWord(res.variant)})`, `Failed to join as ${info.nodeDisplay}`);

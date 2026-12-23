@@ -450,7 +450,7 @@ export function validateClusterRecord(record, { verifyCrypto = false } = {}) {
   const verifiedRebaseCmds = sanitizeVerifiedRebaseCmds(record.verifiedRebaseCmds);
   const boundProjectSlug = sanitizeBoundProjectSlug(record.boundProjectSlug, { strict: true });
   const approvalMode =
-    record.approvalMode === "approval" || record.approvalMode === "open"
+    record.approvalMode === "approval" || record.approvalMode === "secret" || record.approvalMode === "open"
       ? record.approvalMode
       : null;
 

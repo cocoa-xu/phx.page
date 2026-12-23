@@ -5,6 +5,7 @@
 import {
   NODE_ID_RE,
   SHA512_HEX_RE,
+  VALID_VIEWER_ACCESS_MODES,
   getEffectiveNodeVariant,
 } from "./cluster_verify.js";
 import {
@@ -241,6 +242,11 @@ export function getViewerKeyEpoch(state) {
     : 0;
 }
 
+export function getViewerAccessMode(state) {
+  const mode = state?.viewerKeyPolicy?.payload?.accessMode;
+  return VALID_VIEWER_ACCESS_MODES.includes(mode) ? mode : "secret";
+}
+
 export function getEffectiveViewerKnockHash(state) {
   if (
     typeof state?.viewerKeyPolicy?.payload?.viewerKnockHash === "string" &&
@@ -420,7 +426,15 @@ export function broadcastClusterTopology(
   }
 }
 
-export function kickAllClusterViewersOnKeyRotation(ctx, excludeViewerWs = null) {
+export function kickAllClusterViewersOnKeyRotation(
+  ctx,
+  excludeViewerWs = null,
+  {
+    code = "viewer_key_rotated",
+    message = "Viewer access key rotated",
+    closeReason = message,
+  } = {}
+) {
   let kicked = 0;
   for (const vws of getClusterViewerSockets(ctx, excludeViewerWs)) {
     const vAtt = readAttachment(vws);
@@ -436,10 +450,10 @@ export function kickAllClusterViewersOnKeyRotation(ctx, excludeViewerWs = null) 
     });
     safeJsonSend(vws, {
       type: "error",
-      code: "viewer_key_rotated",
-      message: "Viewer access key rotated",
+      code,
+      message,
     });
-    safeClose(vws, 1008, "Viewer access key rotated");
+    safeClose(vws, 1008, closeReason);
     if (prevTargetId && prevPeerId) {
       const nodeWs = findClusterNodeById(ctx, prevTargetId);
       if (nodeWs) {

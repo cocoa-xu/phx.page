@@ -455,10 +455,13 @@ export function createClusterFailoverController({
         return;
       }
       try {
-        const knockToken = computeClusterViewerKnockToken(effectiveRoomId, secret);
+        const knockToken =
+          typeof secret === "string" && secret.length >= 16
+            ? computeClusterViewerKnockToken(effectiveRoomId, secret)
+            : "";
         sendSignal({
           type: "cluster-viewer-join",
-          knockToken,
+          ...(knockToken ? { knockToken } : {}),
           viewerSeedHex: session.resolvedSeedHex,
           reattach: true,
           currentTargetNodeId: session.activeTargetNodeId,
@@ -491,8 +494,11 @@ export function createClusterFailoverController({
         } catch {}
         return;
       }
-      if (msg.type === "error" && (msg.code === "viewer_key_rotated" || msg.code === "unauthorized")) {
-        teardown("error", msg.message || "Viewer access revoked", { authFailed: true });
+      if (msg.type === "error" && (msg.code === "viewer_key_rotated" || msg.code === "unauthorized" || msg.code === "secret_required")) {
+        teardown("error", msg.message || "Viewer access revoked", {
+          authFailed: true,
+          reason: msg.code === "secret_required" ? "secret_required" : null,
+        });
       }
     };
 
@@ -575,6 +581,13 @@ export function createClusterFailoverController({
     }
 
     if (msg.type === "error") {
+      if (msg.code === "secret_required") {
+        teardown("error", msg.message || "This preview requires a secret share link (#k=...).", {
+          authFailed: true,
+          reason: "secret_required",
+        });
+        return;
+      }
       if (msg.code === "viewer_key_rotated" || msg.code === "unauthorized") {
         teardown("error", msg.message || "Viewer access revoked", { authFailed: true });
         return;

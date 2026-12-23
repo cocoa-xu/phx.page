@@ -111,8 +111,10 @@ export function createLiveShareToolbarController(ctx, shareState) {
   const { renderP2pShareUi } = renderer;
 
   function setP2pApprovalMode(nextMode) {
-    const normalized = nextMode === "open" ? "open" : "approval";
+    const normalized =
+      nextMode === "open" || nextMode === "public" ? "open" : nextMode === "secret" ? "secret" : "approval";
     shareState.state.approvalMode = normalized;
+    shareState.state.rotateConfirmPending = false;
     try { ctx.win?.localStorage?.setItem?.(P2P_ACCESS_MODE_STORAGE_KEY, normalized); } catch {}
     if (ctx.state.clusterManagerInstance) ctx.state.clusterManagerInstance.setApprovalMode(normalized);
     else renderP2pShareUi({ ...shareState.state.lastState, approvalMode: normalized });
@@ -185,6 +187,7 @@ export function createLiveShareToolbarController(ctx, shareState) {
 
     shareState.state.unlockPromptPending = false;
     let targetCid = null;
+    let targetMode = shareState.state.approvalMode;
     if (preferredCid) {
       const matched = (cur.clusters || []).find(
         (c) => c && c.clusterId === preferredCid && !c.isEphemeral && c.boundProjectSlug === slug
@@ -197,7 +200,10 @@ export function createLiveShareToolbarController(ctx, shareState) {
           if (probe?.acquired) manager.releaseNodeLock?.();
           return cancel();
         }
-        if (probe.acquired) targetCid = matched.clusterId;
+        if (probe.acquired) {
+          targetCid = matched.clusterId;
+          if (matched.approvalMode) targetMode = matched.approvalMode;
+        }
       } else if (vs.vaultProbeState === "known") {
         void ctx.state.workspaceDbInstance?.setPreferredClusterId?.(null).catch(() => {});
       }
@@ -210,7 +216,9 @@ export function createLiveShareToolbarController(ctx, shareState) {
         targetCid = existingEphem.clusterId;
       } else {
         if (tabCid && manager.isEphemeralCluster?.(tabCid)) await manager.deleteCluster(tabCid).catch(() => {});
-        const created = await manager.createCluster({ name: "Live Preview", variant: "blue", label: "node-1", ephemeral: true });
+        const created = await manager.createCluster({
+          name: "Live Preview", variant: "blue", label: "node-1", ephemeral: true, approvalMode: targetMode,
+        });
         if (isCancelled()) {
           if (manager.isEphemeralCluster?.(created.clusterId)) await manager.deleteCluster(created.clusterId).catch(() => {});
           return cancel();
@@ -220,11 +228,11 @@ export function createLiveShareToolbarController(ctx, shareState) {
       }
     }
 
-    const shareUrl = manager.getClusterShareUrl(targetCid);
+    const shareUrl = manager.getClusterShareUrl(targetCid, { accessMode: targetMode });
     if (shareUrl) resolveClipboardUrl?.(shareUrl);
     else rejectClipboardUrl?.(new Error("No share URL"));
 
-    await manager.connectCluster(targetCid, { serveWeb: true, approvalMode: shareState.state.approvalMode });
+    await manager.connectCluster(targetCid, { serveWeb: true, approvalMode: targetMode });
     if (isCancelled()) {
       await manager.stopSharing().catch(() => {});
       return { cancelled: true };

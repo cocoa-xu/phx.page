@@ -22,7 +22,7 @@ import {
   consumeMldsaVerifyBudget, createEmptyClusterState, failoverViewersForNode,
   findClusterNodeById, getCachedClusterState, getClusterNodeSockets,
   getClusterViewerSockets, getEarliestClusterCertExpiry, getEffectiveViewerKnockHash,
-  getPolicyEpoch, getRevocationInfo, getViewerKeyEpoch, handleClusterDisconnectSync,
+  getPolicyEpoch, getRevocationInfo, getViewerAccessMode, getViewerKeyEpoch, handleClusterDisconnectSync,
   isClusterNodeCertCurrentlyValid, kickAllClusterViewersOnKeyRotation,
   kickRevokedOrExpiredClusterNodes, loadClusterState, markClusterClosedAndClose,
   persistClusterField, resolveEphemeralIdleMs, scheduleClusterAlarmIfNeeded,
@@ -176,12 +176,22 @@ async function handlePendingClusterNodeAuth(
       }
     } else if (vkRes.payload.keyEpoch > viewerKeyEpoch) {
       const prevHash = getEffectiveViewerKnockHash(state);
+      const prevAccessMode = getViewerAccessMode(state);
+      const nextAccessMode = vkRes.accessMode || "secret";
       await persistClusterField(ctx, state, "clusterViewerKeyPolicy", "viewerKeyPolicy", msg.viewerKeyPolicy);
       await persistClusterField(ctx, state, "clusterViewerKnockHash", "viewerKnockHash", vkRes.payload.viewerKnockHash);
       viewerKeyEpoch = getViewerKeyEpoch(state);
       policyOrRevUpdated = true;
-      if (prevHash && prevHash !== vkRes.payload.viewerKnockHash) {
+      const hashChanged = Boolean(prevHash && prevHash !== vkRes.payload.viewerKnockHash);
+      const tightenedToSecret = prevAccessMode !== "secret" && nextAccessMode === "secret";
+      if (hashChanged) {
         kickAllClusterViewersOnKeyRotation(ctx);
+      } else if (tightenedToSecret) {
+        kickAllClusterViewersOnKeyRotation(ctx, null, {
+          code: "secret_required",
+          message: "This preview requires a secret share link (#k=...).",
+          closeReason: "Secret link required",
+        });
       }
     }
   } else if (msg.viewerKnockHash !== undefined && msg.viewerKnockHash !== null) {

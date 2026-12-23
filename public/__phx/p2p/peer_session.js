@@ -87,6 +87,8 @@ export function createPeerSessionManager({
   peers,
   getRoomId,
   getSecret,
+  getAccessMode = null,
+  getClusterHostSigner = null,
   isLive,
   emitState,
   sendSignal,
@@ -177,6 +179,52 @@ export function createPeerSessionManager({
         viewerDtlsFp: peer.viewerDtlsFp,
       };
 
+      const curMode = typeof getAccessMode === "function" ? getAccessMode() : "secret";
+      const wantsKeylessResp = payload?.authMode === "keyless";
+      if (wantsKeylessResp && peer.authMode === "keyless" && curMode !== "secret") {
+        const signer = typeof getClusterHostSigner === "function" ? getClusterHostSigner() : null;
+        if (!signer?.nodeCert?.payload?.nodeId || typeof signer?.signHostAuth !== "function") {
+          await sendCtrlFail(peer, "Keyless host authentication unavailable");
+          peer.close("Authentication failed");
+          return;
+        }
+        let hostSigB64;
+        try {
+          hostSigB64 = signer.signHostAuth({
+            clusterId: authParamsBase.roomId,
+            nodeId: signer.nodeCert.payload.nodeId,
+            hostNonce: peer.authNonceHex,
+            viewerNonce,
+            hostDtlsFp: peer.hostDtlsFp,
+            viewerDtlsFp: peer.viewerDtlsFp,
+          });
+        } catch {
+          await sendCtrlFail(peer, "Keyless host signing failed");
+          peer.close("Authentication failed");
+          return;
+        }
+        if (peer.closed) return;
+        if (peer.authTimer) { clearTimeout(peer.authTimer); peer.authTimer = null; }
+        peer.authenticated = true;
+        peer.authMode = "keyless";
+        peer.supportsPreviewReload =
+          Array.isArray(payload?.caps) && payload.caps.includes("preview-reload");
+        peer.connectedAt = Date.now();
+        const okFrames = encodeJsonFrames(MSG.AUTH_OK, 0, {
+          type: "auth-ok", version: 3, authMode: "keyless", nodeCert: signer.nodeCert, hostSigB64,
+        });
+        await sendFramesWithBackpressure(peer.ctrlDc, okFrames);
+        log(`[p2p-host] peer ${peer.peerId} authenticated (keyless DTLS-bound)`);
+        emitState();
+        return;
+      }
+
+      if (wantsKeylessResp) {
+        await sendCtrlFail(peer, "Secret share link (#k=...) required");
+        peer.close("Authentication failed");
+        return;
+      }
+
       const secret = getSecret();
       const valid = await verifyAuthProof(
         secret,
@@ -194,6 +242,7 @@ export function createPeerSessionManager({
         peer.authTimer = null;
       }
       peer.authenticated = true;
+      peer.authMode = "secret";
       peer.supportsPreviewReload =
         Array.isArray(payload?.caps) && payload.caps.includes("preview-reload");
       peer.connectedAt = Date.now();
@@ -233,6 +282,7 @@ export function createPeerSessionManager({
       closed: false,
       closingBye: false,
       authenticated: false,
+      authMode: "secret",
       supportsPreviewReload: false,
       authAttempted: false,
       answerReceived: false,
@@ -397,10 +447,19 @@ export function createPeerSessionManager({
         }
       }, AUTH_TIMEOUT_MS);
 
+      const signer = typeof getClusterHostSigner === "function" ? getClusterHostSigner() : null;
+      const curMode = typeof getAccessMode === "function" ? getAccessMode() : "secret";
+      const wantKeyless = Boolean(
+        signer?.nodeCert?.payload?.nodeId &&
+          typeof signer?.signHostAuth === "function" &&
+          curMode !== "secret"
+      );
+      peer.authMode = wantKeyless ? "keyless" : "secret";
       const challengeFrames = encodeJsonFrames(MSG.AUTH_CHALLENGE, 0, {
         type: "auth-challenge",
         hostNonce: peer.authNonceHex,
-        version: 2,
+        version: wantKeyless ? 3 : 2,
+        authMode: peer.authMode,
       });
       sendFramesWithBackpressure(ctrlDc, challengeFrames).catch(() => {
         peer.close("Failed to send auth challenge");

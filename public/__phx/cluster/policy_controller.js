@@ -4,7 +4,7 @@
 
 import {
   NODE_ID_RE, VALID_NODE_ROLES, VALID_VARIANTS, CONTROL_CHAR_RE,
-  isValidTag, base64UrlToBytes, bytesToBase64Url,
+  normalizeViewerAccessMode, isValidTag, base64UrlToBytes, bytesToBase64Url,
 } from "./core/jcs_and_ids.js";
 import { randomBytes } from "./core/backup_codec.js";
 import {
@@ -116,7 +116,7 @@ export function createPolicyController(ctx) {
     getServeWeb, setServeWeb, getLocalDraining, setLocalDraining, getLiveNodes, setLiveNodes,
     getCachedClusters, getActiveRecordCached, refreshClustersCache, getClusterShareUrl,
     sendClusterWs, syncLocalSlotToMesh, onRoutingPolicyUpdated, onRevocationUpdated,
-    onViewerKeyRotated, onViewerKeyStale, emitState, log,
+    onViewerKeyRotated, onViewerAccessPolicyApplied, onViewerKeyStale, emitState, log,
   } = ctx;
 
   const isConnectedActive = (cid) => getActiveClusterId() === cid && getConnectionState() === "connected";
@@ -186,6 +186,7 @@ export function createPolicyController(ctx) {
 
   async function applyIncomingViewerKeyPolicyIfNewer(clusterId, incomingVkPolicy) {
     let staleMemberKeyDetected = false, heldMemberKeyEpoch = 0;
+    let syncedKeyEpoch = 0, syncedAccessMode = null;
     await applyIncomingSigned(
       clusterId, incomingVkPolicy, "viewerKeyPolicy", "keyEpoch", "viewer key policy",
       verifyViewerKeyPolicy, (cur, payload) => {
@@ -195,18 +196,27 @@ export function createPolicyController(ctx) {
         if (!cur.isController && !keyMatches) {
           staleMemberKeyDetected = true;
           heldMemberKeyEpoch = cur.viewerKeyEpoch || 1;
+        } else if (keyMatches) {
+          syncedKeyEpoch = payload.keyEpoch;
+          if (payload.accessMode) syncedAccessMode = payload.accessMode;
         }
         return {
           ...cur, viewerKeyPolicy: incomingVkPolicy,
+          ...(keyMatches && payload.accessMode ? { approvalMode: payload.accessMode } : {}),
           viewerKeyEpoch: keyMatches ? payload.keyEpoch : cur.viewerKeyEpoch || 0,
         };
       }
     );
-    if (staleMemberKeyDetected && getActiveClusterId() === clusterId) {
+    if (getActiveClusterId() !== clusterId) return;
+    if (staleMemberKeyDetected) {
       setServeWeb(false);
       onViewerKeyStale?.();
       sendNodeState(getLocalDraining(), false, heldMemberKeyEpoch);
       log("[cluster] Viewer key rotated on controller; paused web serving on this member until re-enrolled with new key");
+      emitState();
+    } else if (syncedKeyEpoch > 0) {
+      if (syncedAccessMode) onViewerAccessPolicyApplied?.(syncedAccessMode);
+      if (isConnectedActive(clusterId)) sendNodeState(getLocalDraining(), getServeWeb(), syncedKeyEpoch);
       emitState();
     }
   }
@@ -376,14 +386,55 @@ export function createPolicyController(ctx) {
     return nextDraining;
   }
 
+  async function setViewerAccessMode(nextMode, { clusterId = getActiveClusterId() } = {}) {
+    const cleanMode = normalizeViewerAccessMode(nextMode, "approval");
+    const cached = findCached(clusterId);
+    if (
+      cached?.viewerKeyPolicy?.payload?.accessMode === cleanMode &&
+      cached?.approvalMode === cleanMode
+    ) {
+      return { accessMode: cleanMode, viewerKeyPolicy: cached.viewerKeyPolicy, keyEpoch: cached.viewerKeyEpoch || 1 };
+    }
+    const { result } = await updateAsController(
+      clusterId, "Only the Cluster Control Plane can update guest access policy",
+      (cur, rootSec, rootPub) => {
+        const viewerKnockHash = computeClusterViewerKnockHash(cur.clusterId, cur.viewerKey);
+        const nextKeyEpoch =
+          Math.max(Number(cur.viewerKeyEpoch) || 0, Number(cur.viewerKeyPolicy?.payload?.keyEpoch) || 0) + 1;
+        const viewerKeyPolicy = signViewerKeyPolicy(rootSec, rootPub, {
+          clusterId: cur.clusterId, keyEpoch: nextKeyEpoch, viewerKnockHash, accessMode: cleanMode, updatedAt: Date.now(),
+        });
+        return {
+          result: { viewerKeyPolicy, nextKeyEpoch, viewerKnockHash, viewerKey: cur.viewerKey },
+          record: {
+            ...cur, approvalMode: cleanMode, viewerKeyEpoch: nextKeyEpoch, viewerKeyPolicy,
+          },
+        };
+      }
+    );
+    const { viewerKeyPolicy, nextKeyEpoch, viewerKnockHash, viewerKey } = result;
+    const shareUrl = getClusterShareUrl(clusterId);
+    if (isConnectedActive(clusterId)) {
+      sendClusterWs({ type: "cluster-viewer-knock-update", viewerKnockHash, viewerKeyPolicy });
+      sendNodeState(getLocalDraining(), getServeWeb(), nextKeyEpoch);
+      onViewerKeyRotated?.(viewerKey, { shareUrl, closeExisting: false });
+    }
+    emitState();
+    log(`[cluster] Signed guest access mode "${cleanMode}" (epoch ${nextKeyEpoch}) for cluster ${clusterId}`);
+    return { accessMode: cleanMode, viewerKeyPolicy, keyEpoch: nextKeyEpoch, shareUrl };
+  }
+
   async function rotateViewerKey({ clusterId = getActiveClusterId(), disconnectViewers = true } = {}) {
     const { result, prepared } = await updateAsController(
       clusterId, "Only the Cluster Control Plane can rotate viewer keys",
       (cur, rootSec, rootPub, { nextViewerKey, viewerKnockHash }) => {
         const nextKeyEpoch =
           Math.max(Number(cur.viewerKeyEpoch) || 0, Number(cur.viewerKeyPolicy?.payload?.keyEpoch) || 0) + 1;
+        const accessMode = normalizeViewerAccessMode(
+          cur.viewerKeyPolicy?.payload?.accessMode || cur.approvalMode, "secret"
+        );
         const viewerKeyPolicy = signViewerKeyPolicy(rootSec, rootPub, {
-          clusterId: cur.clusterId, keyEpoch: nextKeyEpoch, viewerKnockHash, updatedAt: Date.now(),
+          clusterId: cur.clusterId, keyEpoch: nextKeyEpoch, viewerKnockHash, accessMode, updatedAt: Date.now(),
         });
         return {
           result: { viewerKeyPolicy, nextKeyEpoch },
@@ -411,6 +462,6 @@ export function createPolicyController(ctx) {
     requireControllerRecord, applyIncomingPolicyIfNewer, applyIncomingRevocationIfNewer,
     applyIncomingViewerKeyPolicyIfNewer, refreshKnownNodesFromTopology,
     setBlueGreen, setAbWeights, setManualPin, setSticky, assignNodeSlot,
-    triggerRerouteViewers, revokeNode, toggleDrain, rotateViewerKey,
+    triggerRerouteViewers, revokeNode, toggleDrain, setViewerAccessMode, rotateViewerKey,
   };
 }

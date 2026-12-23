@@ -6,6 +6,7 @@ import {
   VALID_NODE_ROLES,
   VALID_VARIANTS,
   VALID_ROUTING_MODES,
+  VALID_VIEWER_ACCESS_MODES,
   CLUSTER_ID_RE,
   NODE_ID_RE,
   ENROLL_ID_RE,
@@ -32,6 +33,7 @@ import {
   ROUTE_POLICY_PAYLOAD_KEYS,
   ROUTE_POLICY_PAYLOAD_KEYS_WITH_SLOTS,
   VIEWER_KEY_POLICY_PAYLOAD_KEYS,
+  VIEWER_KEY_POLICY_PAYLOAD_KEYS_WITH_ACCESS,
   TAG_REBASE_PAYLOAD_KEYS,
   isPlainObject,
   toUint8Array,
@@ -510,8 +512,15 @@ export function createPayloadVerifiers({ ml_dsa87, sha512, derivers }) {
       return { ok: false, error: "Invalid currentEpoch" };
     }
     const p = policy.payload;
-    if (!hasExactKeys(p, VIEWER_KEY_POLICY_PAYLOAD_KEYS)) {
+    const hasAccessField = Object.prototype.hasOwnProperty.call(p, "accessMode");
+    const expectedKeys = hasAccessField
+      ? VIEWER_KEY_POLICY_PAYLOAD_KEYS_WITH_ACCESS
+      : VIEWER_KEY_POLICY_PAYLOAD_KEYS;
+    if (!hasExactKeys(p, expectedKeys)) {
       return { ok: false, error: "Viewer key policy payload has unexpected or missing fields" };
+    }
+    if (hasAccessField && !VALID_VIEWER_ACCESS_MODES.includes(p.accessMode)) {
+      return { ok: false, error: "Invalid viewer key policy accessMode" };
     }
     if (p.v !== 1) return { ok: false, error: "Unsupported viewer key policy version" };
     if (typeof p.clusterId !== "string" || !CLUSTER_ID_RE.test(p.clusterId)) {
@@ -555,7 +564,7 @@ export function createPayloadVerifiers({ ml_dsa87, sha512, derivers }) {
     if (!mlDsaVerifySafe(sigBytes, signingInput, rootPubKey)) {
       return { ok: false, error: "Viewer key policy ML-DSA-87 signature verification failed" };
     }
-    return { ok: true, payload: p, rootPubKey };
+    return { ok: true, payload: p, rootPubKey, accessMode: hasAccessField ? p.accessMode : "secret" };
   }
 
   function verifyEnrollOpenProof(

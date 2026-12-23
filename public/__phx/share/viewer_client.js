@@ -472,11 +472,14 @@ export function createP2pViewerClient({
       void (async () => {
         try {
           if (isClusterMode) {
-            const knockToken = computeClusterViewerKnockToken(effectiveRoomId, secret);
+            const knockToken =
+              typeof secret === "string" && secret.length >= 16
+                ? computeClusterViewerKnockToken(effectiveRoomId, secret)
+                : "";
             if (session.closed || myEpoch !== session.epoch || session.signalWs !== ws) return;
             sendSignal({
               type: "cluster-viewer-join",
-              knockToken,
+              ...(knockToken ? { knockToken } : {}),
               viewerSeedHex: session.resolvedSeedHex,
               ...(resolvedRequestedVariant ? { requestedVariant: resolvedRequestedVariant } : {}),
             });
@@ -579,7 +582,8 @@ export function createP2pViewerClient({
       setState("error", err.message);
       return Promise.reject(err);
     }
-    if (typeof secret !== "string" || secret.length < 16) {
+    const hasSecret = typeof secret === "string" && secret.length > 0;
+    if ((!isClusterMode && (!hasSecret || secret.length < 16)) || (hasSecret && secret.length < 16)) {
       clearRoomSecretStorage(effectiveRoomId, storage);
       const err = new Error("Missing or invalid share secret");
       setState("error", err.message);

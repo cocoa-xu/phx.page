@@ -60,6 +60,7 @@ import {
   signNodeCertificate,
   signRevocationList,
   signRoutingPolicy,
+  signViewerKeyPolicy,
 } from "../../../public/cluster_crypto.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -3721,4 +3722,107 @@ test("Blue/Green policy switch sends cluster-update-available to stale-pool view
     false,
     "Viewer already on Green must not receive update notice"
   );
+});
+
+test("3-tier viewerKeyPolicy accessMode enforces keyless open/approval joins and strict secret knock proof", async () => {
+  const T0 = 1_785_000_000_000;
+  const h = createHarness({}, null, { startTime: T0 });
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const kp1 = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  const ctrl = fx.createNode({ label: "node-1", role: "control", variant: "blue", ttlMs: 300_000 });
+  const web2 = fx.createNode({ label: "node-2", role: "web", variant: "blue", ttlMs: 300_000 });
+
+  // Epoch 1 starts in open (Public) mode -> keyless viewer joins and reattaches cleanly
+  const vkpOpen1 = signViewerKeyPolicy(fx.rootSec, fx.rootPub, {
+    clusterId,
+    keyEpoch: 1,
+    viewerKnockHash: kp1.viewerKnockHash,
+    accessMode: "open",
+    updatedAt: T0,
+  });
+  const ctrlConn = await authClusterNode(h, clusterId, ctrl, {
+    serveWeb: true,
+    viewerKeyPolicy: vkpOpen1,
+    viewerKeyEpoch: 1,
+  });
+  await authClusterNode(h, clusterId, web2, {
+    serveWeb: true,
+    viewerKeyEpoch: 1,
+  });
+
+  const vKeyless = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vKeyless.serverWs, { type: "cluster-viewer-join", viewerSeedHex: "11".repeat(32) });
+  const vKeylessJoined = vKeyless.serverWs.sent.at(-1);
+  assert.equal(vKeylessJoined.type, "cluster-joined", "Public mode must admit keyless viewer join");
+
+  const vReattach = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vReattach.serverWs, {
+    type: "cluster-viewer-join",
+    reattach: true,
+    currentTargetNodeId: ctrl.nodeId,
+    viewerSeedHex: "12".repeat(32),
+  });
+  assert.equal(vReattach.serverWs.sent.at(-1).type, "cluster-reattached", "Public mode must allow keyless reattach");
+
+  // Epoch 2 switches open -> approval (same key hash) -> keeps live viewers and keeps both nodes routable
+  const vkpApproval2 = signViewerKeyPolicy(fx.rootSec, fx.rootPub, {
+    clusterId,
+    keyEpoch: 2,
+    viewerKnockHash: kp1.viewerKnockHash,
+    accessMode: "approval",
+    updatedAt: T0 + 100,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-viewer-knock-update", viewerKeyPolicy: vkpApproval2 });
+  assert.equal(vKeyless.serverWs.closed, false, "Switching open -> approval must not kick connected viewers");
+
+  const vApprovalKeyless = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vApprovalKeyless.serverWs, { type: "cluster-viewer-join", viewerSeedHex: "22".repeat(32) });
+  assert.equal(vApprovalKeyless.serverWs.sent.at(-1).type, "cluster-joined", "Ask to join mode must allow keyless knock");
+
+  // Epoch 3 tightens approval -> secret (same key hash) -> kicks keyless viewers with secret_required
+  const vkpSecret3 = signViewerKeyPolicy(fx.rootSec, fx.rootPub, {
+    clusterId,
+    keyEpoch: 3,
+    viewerKnockHash: kp1.viewerKnockHash,
+    accessMode: "secret",
+    updatedAt: T0 + 200,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-viewer-knock-update", viewerKeyPolicy: vkpSecret3 });
+  assert.equal(vKeyless.serverWs.closed, true);
+  assert.equal(vKeyless.serverWs.closeCode, 1008);
+  assert.equal(vKeyless.serverWs.sent.at(-1).code, "secret_required");
+  assert.equal(vApprovalKeyless.serverWs.closed, true);
+  assert.equal(vApprovalKeyless.serverWs.sent.at(-1).code, "secret_required");
+
+  // New keyless viewer in secret mode is rejected immediately with secret_required + 1008
+  const vNoKey = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vNoKey.serverWs, { type: "cluster-viewer-join", viewerSeedHex: "33".repeat(32) });
+  assert.equal(vNoKey.serverWs.sent.at(-1).code, "secret_required");
+  assert.equal(vNoKey.serverWs.closeCode, 1008);
+
+  // Viewer with valid knockToken succeeds in secret mode
+  const vWithKey = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vWithKey.serverWs, {
+    type: "cluster-viewer-join",
+    knockToken: kp1.knockToken,
+    viewerSeedHex: "44".repeat(32),
+  });
+  assert.equal(vWithKey.serverWs.sent.at(-1).type, "cluster-joined");
+
+  // Epoch 4 relaxes secret -> open (same key hash) -> preserves existing viewer and allows keyless join again
+  const vkpOpen4 = signViewerKeyPolicy(fx.rootSec, fx.rootPub, {
+    clusterId,
+    keyEpoch: 4,
+    viewerKnockHash: kp1.viewerKnockHash,
+    accessMode: "open",
+    updatedAt: T0 + 300,
+  });
+  await h.send(ctrlConn.serverWs, { type: "cluster-viewer-knock-update", viewerKeyPolicy: vkpOpen4 });
+  assert.equal(vWithKey.serverWs.closed, false, "Relaxing secret -> open must keep live viewer connected");
+
+  const vKeylessAgain = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vKeylessAgain.serverWs, { type: "cluster-viewer-join", viewerSeedHex: "55".repeat(32) });
+  assert.equal(vKeylessAgain.serverWs.sent.at(-1).type, "cluster-joined");
 });

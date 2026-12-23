@@ -738,7 +738,7 @@ test("19.9 Wildcard phx.direct subdomain share URL emission, parsing, and fail-c
     cid
   );
 
-  // 2. createClusterManager emits https://<clusterId>.phx.direct/#k=<viewerKey> when clusterShareBaseHost is valid
+  // 2. createClusterManager emits clean https://<clusterId>.phx.direct/ for open/approval and #k=<viewerKey> for secret mode
   const prodStore = createClusterStore({ forceMemory: true });
   const prodMgr = createClusterManager({
     store: prodStore,
@@ -748,10 +748,17 @@ test("19.9 Wildcard phx.direct subdomain share URL emission, parsing, and fail-c
   });
   await prodMgr.init();
   const created = await prodMgr.createCluster({ name: "Prod Subdomain", label: "web-1" });
-  const activeShareUrl = prodMgr.getState().activeCluster.shareUrl;
-  const expectedPrefix = `https://${created.clusterId}.phx.direct/#k=`;
-  assert.ok(activeShareUrl.startsWith(expectedPrefix), `Expected ${activeShareUrl} to start with ${expectedPrefix}`);
-  assert.equal(prodMgr.getClusterShareUrl(created.clusterId), activeShareUrl);
+  const cleanShareUrl = prodMgr.getState().activeCluster.shareUrl;
+  assert.equal(cleanShareUrl, `https://${created.clusterId}.phx.direct/`);
+  assert.equal(prodMgr.getClusterShareUrl(created.clusterId), cleanShareUrl);
+  assert.equal(
+    prodMgr.getClusterShareUrl(created.clusterId, { variant: "canary" }),
+    `https://${created.clusterId}.phx.direct/?variant=canary`
+  );
+  // Switching to secret mode appends #k=<viewerKey> and supports key rotation
+  prodMgr.setApprovalMode("secret");
+  const secretShareUrl = prodMgr.getState().activeCluster.shareUrl;
+  assert.equal(secretShareUrl, `https://${created.clusterId}.phx.direct/#k=${created.viewerKey}`);
   assert.equal(
     prodMgr.getClusterShareUrl(created.clusterId, { variant: "canary" }),
     `https://${created.clusterId}.phx.direct/?variant=canary#k=${created.viewerKey}`
@@ -759,6 +766,9 @@ test("19.9 Wildcard phx.direct subdomain share URL emission, parsing, and fail-c
   const rotated = await prodMgr.rotateViewerKey(created.clusterId);
   assert.equal(rotated.shareUrl, `https://${created.clusterId}.phx.direct/#k=${rotated.viewerKey}`);
   assert.equal(prodMgr.getState().activeCluster.shareUrl, rotated.shareUrl);
+  // Switching back to approval keeps URL clean without #k=
+  prodMgr.setApprovalMode("approval");
+  assert.equal(prodMgr.getState().activeCluster.shareUrl, `https://${created.clusterId}.phx.direct/`);
   prodMgr.destroy();
 
   // 3. Invalid or blank clusterShareBaseHost falls back cleanly to shareOrigin/c/<clusterId>
@@ -769,6 +779,7 @@ test("19.9 Wildcard phx.direct subdomain share URL emission, parsing, and fail-c
       signalUrl: "wss://signal-staging.phx.page/__signal",
       shareOrigin: "https://live-staging.phx.page",
       clusterShareBaseHost: invalidHost,
+      approvalMode: "secret",
     });
     await fbMgr.init();
     const rec = await fbMgr.createCluster({ name: "Fallback Cluster", label: "web-1" });
@@ -779,6 +790,8 @@ test("19.9 Wildcard phx.direct subdomain share URL emission, parsing, and fail-c
       `Expected path fallback for invalid clusterShareBaseHost=${JSON.stringify(invalidHost)}`
     );
     assert.equal(fbMgr.getClusterShareUrl(rec.clusterId), expectedPathUrl);
+    fbMgr.setApprovalMode("open");
+    assert.equal(fbMgr.getState().activeCluster.shareUrl, `https://live-staging.phx.page/c/${rec.clusterId}`);
     fbMgr.destroy();
   }
 });

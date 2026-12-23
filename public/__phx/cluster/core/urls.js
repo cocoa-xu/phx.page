@@ -65,13 +65,17 @@ function normalizeLocationParts(locationLike) {
 export function buildClusterShareUrl(
   shareOrigin,
   clusterId,
-  viewerKey,
-  { useSubdomain = false, variant = null } = {}
+  viewerKey = null,
+  { useSubdomain = false, variant = null, includeKey = true } = {}
 ) {
   if (typeof clusterId !== "string" || !CLUSTER_ID_RE.test(clusterId)) {
     throw new Error("Invalid clusterId");
   }
-  if (typeof viewerKey !== "string" || viewerKey.length < 16 || /[\s\u0000-\u001F\u007F]/.test(viewerKey)) {
+  const wantKey = includeKey !== false;
+  if (
+    wantKey &&
+    (typeof viewerKey !== "string" || viewerKey.length < 16 || /[\s\u0000-\u001F\u007F]/.test(viewerKey))
+  ) {
     throw new Error("Invalid viewerKey");
   }
   if (variant !== null && variant !== undefined && variant !== "" && !VALID_VARIANTS.includes(variant)) {
@@ -97,7 +101,7 @@ export function buildClusterShareUrl(
   if (variant) {
     u.searchParams.set("variant", variant);
   }
-  u.hash = `k=${encodeURIComponent(viewerKey)}`;
+  u.hash = wantKey ? `k=${encodeURIComponent(viewerKey)}` : "";
   return u.toString();
 }
 

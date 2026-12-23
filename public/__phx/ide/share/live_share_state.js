@@ -10,6 +10,11 @@ export const MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH = 4;
 export const P2P_PENDING_ARM_DELAY_MS = 450;
 
 const CLUSTER_ID_RE = /^[a-z2-7]{26}$/;
+export function normalizeP2pAccessMode(raw, fallback = "approval") {
+  if (raw === "approval" || raw === "secret" || raw === "open") return raw;
+  if (raw === "public") return "open";
+  return fallback;
+}
 
 export function createDefaultVaultStatus() {
   return {
@@ -23,7 +28,7 @@ export function createEmptyClusterShareState(approvalMode = "approval") {
     shareState: "off", activeCluster: null, activeClusterId: null, connectionState: "offline",
     signalingOffline: false, nodes: [], isEphemeral: false, isPinnedPermanent: false,
     clusterViewerCount: 0, localViewerCount: 0, activePeers: [], pendingPeers: [],
-    approvalMode: approvalMode === "open" ? "open" : "approval",
+    approvalMode: normalizeP2pAccessMode(approvalMode, "approval"),
     lastError: null, vaultStatus: createDefaultVaultStatus(),
   };
 }
@@ -68,10 +73,10 @@ export function deriveShareProjection(rawSt, fallbackApprovalMode = "approval") 
   const viewerCount = Number.isFinite(st.clusterViewerCount)
     ? st.clusterViewerCount
     : Number.isFinite(st.localViewerCount) ? st.localViewerCount : 0;
-  const approvalMode =
-    st.approvalMode === "open" || st.approvalMode === "approval"
-      ? st.approvalMode
-      : fallbackApprovalMode === "open" ? "open" : "approval";
+  const approvalMode = normalizeP2pAccessMode(
+    st.approvalMode,
+    normalizeP2pAccessMode(fallbackApprovalMode, "approval")
+  );
 
   return {
     state: typeof st.shareState === "string" ? st.shareState : "off",
@@ -102,7 +107,7 @@ export function deriveShareProjection(rawSt, fallbackApprovalMode = "approval") 
 export function createLiveShareState(ctx) {
   function loadSavedP2pAccessMode() {
     try {
-      return ctx.win?.localStorage?.getItem?.(P2P_ACCESS_MODE_STORAGE_KEY) === "open" ? "open" : "approval";
+      return normalizeP2pAccessMode(ctx.win?.localStorage?.getItem?.(P2P_ACCESS_MODE_STORAGE_KEY), "approval");
     } catch { return "approval"; }
   }
 

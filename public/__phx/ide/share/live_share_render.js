@@ -28,7 +28,7 @@ export function createLiveShareRenderer(ctx, shareState, { renderToolbarControls
   function makeConnectedViewerRow(peer, approvalMode, isController) {
     const doc = ctx.doc;
     const shortId = peer.shortId || "GUEST";
-    const shouldRotate = approvalMode === "open" && isController;
+    const shouldRotate = approvalMode === "secret" && isController;
     const row = createEl(doc, "div", "p2p-viewer-row");
     const actions = createEl(doc, "div", "p2p-viewer-actions");
     const removeBtn = createBtn(
@@ -188,7 +188,13 @@ export function createLiveShareRenderer(ctx, shareState, { renderToolbarControls
     shareState.setHidden("p2p-signaling-offline-row", !(state === "live" && signalingOffline));
     if (activeCluster && state === "live") shareState.state.approvalMode = mode;
     shareState.setSegmented("p2p-access-segmented", "data-access-mode", mode, { disabled: isNonWebMember });
-    shareState.setText("p2p-access-hint", mode === "approval" ? "You approve each guest" : "Anyone with link can join");
+    const accessHint =
+      mode === "approval"
+        ? "You approve each guest"
+        : mode === "secret"
+          ? "Requires secret link (#k=)"
+          : "Anyone with the URL";
+    shareState.setText("p2p-access-hint", accessHint);
     shareState.setHidden("p2p-access-multinode-note", true);
 
     const badgeState = state === "live" && signalingOffline ? "starting" : state;
@@ -232,11 +238,12 @@ export function createLiveShareRenderer(ctx, shareState, { renderToolbarControls
     }
     const rotateBtn = ctx.$("btn-p2p-rotate");
     if (rotateBtn) {
-      rotateBtn.classList.toggle("hidden", isMember || shareState.state.unlockPromptPending || isNonWebMember);
+      const showRotate = state === "error" || (mode === "secret" && !isMember && !shareState.state.unlockPromptPending && !isNonWebMember);
+      rotateBtn.classList.toggle("hidden", !showRotate);
       rotateBtn.disabled = state === "starting" || state === "off" || shareState.state.actionInFlight;
       rotateBtn.textContent = state === "error" ? "Retry" : shareState.state.rotateConfirmPending && isMultiNode ? "Confirm reset" : "Reset link";
     }
-    shareState.setHidden("p2p-rotate-warn", !(shareState.state.rotateConfirmPending && isMultiNode));
+    shareState.setHidden("p2p-rotate-warn", !(mode === "secret" && shareState.state.rotateConfirmPending && isMultiNode));
 
     ctx.actions.renderP2pModalViews?.(proj, errMsg);
 

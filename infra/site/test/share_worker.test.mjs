@@ -12,7 +12,14 @@ import {
   getOrCreateClusterViewerSeed,
   sanitizeGuestTitle,
 } from "../../../public/share_viewer.js";
-import { sha512Hex } from "../../../public/cluster_crypto.js";
+import {
+  base64UrlToBytes,
+  generateClusterRoot,
+  generateNodeIdentity,
+  sha512Hex,
+  signNodeCertificate,
+  signViewerHostAuth,
+} from "../../../public/cluster_crypto.js";
 import { createP2pHost } from "../../../public/p2p_host.js";
 import {
   MSG,
@@ -3220,4 +3227,358 @@ test("staging-worker.js enforces noindex, /robots.txt disallow, and /runtime_con
   assert.ok(prodWrangler.includes('"SANDBOX_ORIGIN": "https://sandbox.phx.page"'));
   assert.ok(prodWrangler.includes('"PRIMARY_ORIGIN": "https://phx.page"'));
   assert.ok(prodWrangler.includes('"/runtime_config.js"'));
+});
+
+test("v3 ML-DSA-87 keyless DTLS-bound handshake verifies cluster host, blocks tampered/wrong-role certs, and enforces secret mode", async () => {
+  const T0 = Date.now();
+  const root = generateClusterRoot();
+  const otherRoot = generateClusterRoot();
+  const rootPub = base64UrlToBytes(root.rootPubKeyB64);
+  const rootSec = base64UrlToBytes(root.rootSecretKeyB64);
+  const otherRootPub = base64UrlToBytes(otherRoot.rootPubKeyB64);
+  const otherRootSec = base64UrlToBytes(otherRoot.rootSecretKeyB64);
+
+  const webNode = generateNodeIdentity();
+  const webPub = base64UrlToBytes(webNode.nodePubKeyB64);
+  const webSec = base64UrlToBytes(webNode.nodeSecretKeyB64);
+  const webCert = signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodePubKeyBytes: webPub,
+    label: "node-1",
+    role: "control",
+    variant: "blue",
+    issuedAt: T0 - 1000,
+    notBefore: T0 - 1000,
+    expiresAt: T0 + 300_000,
+  });
+
+  const dbNode = generateNodeIdentity();
+  const dbCert = signNodeCertificate(rootSec, rootPub, {
+    clusterId: root.clusterId,
+    nodePubKeyBytes: base64UrlToBytes(dbNode.nodePubKeyB64),
+    label: "db-1",
+    role: "db",
+    variant: "blue",
+    issuedAt: T0 - 1000,
+    notBefore: T0 - 1000,
+    expiresAt: T0 + 300_000,
+  });
+
+  const wrongClusterCert = signNodeCertificate(otherRootSec, otherRootPub, {
+    clusterId: otherRoot.clusterId,
+    nodePubKeyBytes: webPub,
+    label: "node-evil",
+    role: "web",
+    variant: "blue",
+    issuedAt: T0 - 1000,
+    notBefore: T0 - 1000,
+    expiresAt: T0 + 300_000,
+  });
+
+  const DTLS_FP_HOST = Array(32).fill("AA").join(":");
+  const DTLS_FP_VIEWER = Array(32).fill("BB").join(":");
+  const HOST_SDP = `v=0\r\na=fingerprint:sha-256 ${DTLS_FP_HOST}\r\n`;
+  const VIEWER_SDP = `v=0\r\na=fingerprint:sha-256 ${DTLS_FP_VIEWER}\r\n`;
+
+  async function runKeylessHandshake({ approvalMode = "open", signer, viewerSecret = "", mutateAuthOk = null }) {
+    const peerId = "p_keyless_1";
+    const hostChannels = new Map();
+    const viewerChannels = new Map();
+    let hostPc = null;
+    let viewerPc = null;
+    let viewerWs = null;
+    let host = null;
+
+    function linkChannel(label, hostSide, viewerSide) {
+      hostSide.send = (bytes) => {
+        const copy = new Uint8Array(bytes);
+        queueMicrotask(() => {
+          if (!viewerSide.closed) viewerSide.onmessage?.({ data: copy });
+        });
+      };
+      viewerSide.send = (bytes) => {
+        const copy = new Uint8Array(bytes);
+        queueMicrotask(() => {
+          if (!hostSide.closed) hostSide.onmessage?.({ data: copy });
+        });
+      };
+      const origHostClose = hostSide.close.bind(hostSide);
+      hostSide.close = () => {
+        if (hostSide.closed) return;
+        origHostClose();
+        queueMicrotask(() => viewerSide.close());
+      };
+      const origViewerClose = viewerSide.close.bind(viewerSide);
+      viewerSide.close = () => {
+        if (viewerSide.closed) return;
+        origViewerClose();
+        queueMicrotask(() => hostSide.close());
+      };
+      hostChannels.set(label, hostSide);
+      viewerChannels.set(label, viewerSide);
+    }
+
+    function makeDc(label, initialState = "connecting") {
+      const listeners = new Map();
+      return {
+        label,
+        readyState: initialState,
+        bufferedAmount: 0,
+        bufferedAmountLowThreshold: 0,
+        closed: false,
+        addEventListener(ev, fn) {
+          if (!listeners.has(ev)) listeners.set(ev, new Set());
+          listeners.get(ev).add(fn);
+        },
+        removeEventListener(ev, fn) {
+          listeners.get(ev)?.delete(fn);
+        },
+        send() {},
+        close() {
+          if (this.closed) return;
+          this.closed = true;
+          this.readyState = "closed";
+          this.onclose?.();
+        },
+      };
+    }
+
+    class HostPc {
+      constructor() {
+        this.localDescription = null;
+        this.remoteDescription = null;
+        this.closed = false;
+        hostPc = this;
+      }
+      createDataChannel(label) {
+        const dc = makeDc(label);
+        hostChannels.set(label, dc);
+        return dc;
+      }
+      async createOffer() {
+        return { type: "offer", sdp: HOST_SDP };
+      }
+      async setLocalDescription(desc) {
+        this.localDescription = desc;
+      }
+      async setRemoteDescription(desc) {
+        this.remoteDescription = desc;
+      }
+      async addIceCandidate() {}
+      close() {
+        this.closed = true;
+      }
+    }
+
+    class ViewerPc {
+      constructor() {
+        this.localDescription = null;
+        this.remoteDescription = null;
+        this.closed = false;
+        viewerPc = this;
+      }
+      async setRemoteDescription(desc) {
+        this.remoteDescription = desc;
+      }
+      async createAnswer() {
+        return { type: "answer", sdp: VIEWER_SDP };
+      }
+      async setLocalDescription(desc) {
+        this.localDescription = desc;
+      }
+      async addIceCandidate() {}
+      close() {
+        this.closed = true;
+      }
+    }
+
+    class PairWs {
+      constructor() {
+        this.readyState = 1;
+        this.sent = [];
+        this.closed = false;
+        viewerWs = this;
+        queueMicrotask(() => {
+          if (!this.closed) this.onopen?.();
+        });
+      }
+      send(raw) {
+        const msg = JSON.parse(String(raw));
+        this.sent.push(msg);
+        if (msg.type === "cluster-viewer-join") {
+          queueMicrotask(() => {
+            if (this.closed) return;
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: "cluster-joined",
+                peerId,
+                clusterId: root.clusterId,
+                targetNodeId: webNode.nodeId,
+                variant: "blue",
+                label: "node-1",
+              }),
+            });
+            host.handleClusterPeerJoined(peerId);
+          });
+        } else if (msg.type === "signal") {
+          host.handleClusterSignal(peerId, msg.payload);
+          if (msg.payload?.type === "answer") {
+            setTimeout(() => {
+              if (this.closed || !viewerPc || viewerPc.closed || !hostPc || hostPc.closed) return;
+              for (const label of ["ctrl", "http"]) {
+                const hDc = hostChannels.get(label);
+                const vDc = makeDc(label, "open");
+                hDc.readyState = "open";
+                linkChannel(label, hDc, vDc);
+                if (label === "ctrl" && mutateAuthOk) {
+                  const origSend = hDc.send;
+                  let chunks = [];
+                  hDc.send = (bytes) => {
+                    const frame = decodeFrame(bytes);
+                    if (frame.type === MSG.AUTH_OK) {
+                      chunks.push(bytes);
+                      if (frame.flags & 2) {
+                        const mutated = mutateAuthOk(chunks);
+                        chunks = [];
+                        for (const m of mutated) origSend(m);
+                      }
+                      return;
+                    }
+                    origSend(bytes);
+                  };
+                }
+                viewerPc.ondatachannel?.({ channel: vDc });
+                hDc.onopen?.();
+              }
+            }, 15);
+          }
+        }
+      }
+      close(code = 1000, reason = "") {
+        if (this.closed) return;
+        this.closed = true;
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+    }
+
+    host = createP2pHost({
+      RTCPeerConnectionImpl: HostPc,
+      fetchLocal: async () => ({ status: 200, statusText: "OK", headers: [], body: new Uint8Array() }),
+      openLocalWs: () => ({ send() {}, close() {} }),
+      log: () => {},
+    });
+    host.startClusterNodeMode({
+      clusterId: root.clusterId,
+      secret: root.viewerKey,
+      approvalMode,
+      clusterHostSigner: signer,
+      sendSignal: (_pid, payload) => {
+        if (viewerWs && !viewerWs.closed) {
+          queueMicrotask(() => {
+            viewerWs.onmessage?.({
+              data: JSON.stringify({ type: "signal", from: webNode.nodeId, payload }),
+            });
+          });
+        }
+      },
+    });
+
+    const viewer = createP2pViewerClient({
+      mode: "cluster",
+      clusterId: root.clusterId,
+      secret: viewerSecret,
+      signalUrl: "wss://signal-staging.phx.page/__signal",
+      WebSocketImpl: PairWs,
+      RTCPeerConnectionImpl: ViewerPc,
+      authTimeoutMs: 500,
+    });
+
+    let err = null;
+    try {
+      await viewer.connect();
+    } catch (e) {
+      err = e;
+    }
+    return { host, viewer, viewerWs, hostPc, viewerPc, err };
+  }
+
+  const validSigner = {
+    nodeCert: webCert,
+    signHostAuth: (fields) => signViewerHostAuth(webSec, fields),
+  };
+
+  // 1. Valid v3 ML-DSA-87 keyless handshake in open mode succeeds with empty secret and ~20 KiB chunked AUTH_OK
+  const okRun = await runKeylessHandshake({ approvalMode: "open", signer: validSigner, viewerSecret: "" });
+  assert.equal(okRun.err, null, `Valid v3 keyless handshake should succeed: ${okRun.err?.message}`);
+  assert.equal(okRun.viewer.getState().state, "live");
+  assert.equal(okRun.host.getState().viewerCount, 1);
+  assert.equal(
+    "knockToken" in okRun.viewerWs.sent.find((m) => m.type === "cluster-viewer-join"),
+    false,
+    "Keyless viewer join must omit knockToken"
+  );
+
+  // Tightening host to secret mode immediately kicks live keyless peer
+  okRun.host.setApprovalMode("secret");
+  assert.equal(okRun.host.getState().viewerCount, 0);
+  okRun.host.stop();
+  okRun.viewer.disconnect();
+
+  // 2. Tampered hostSigB64 is rejected (MitM blocked)
+  const tamperedRun = await runKeylessHandshake({
+    approvalMode: "open",
+    signer: {
+      nodeCert: webCert,
+      signHostAuth: (fields) => {
+        const sig = signViewerHostAuth(webSec, fields);
+        return (sig[0] === "A" ? "B" : "A") + sig.slice(1);
+      },
+    },
+    viewerSecret: "",
+  });
+  assert.ok(tamperedRun.err, "Tampered ML-DSA-87 host signature must fail verification");
+  assert.equal(tamperedRun.viewer.getState().state, "error");
+  tamperedRun.host.stop();
+  tamperedRun.viewer.disconnect();
+
+  // 3. Cert belonging to a different clusterId is rejected
+  const wrongClusterRun = await runKeylessHandshake({
+    approvalMode: "open",
+    signer: {
+      nodeCert: wrongClusterCert,
+      signHostAuth: (fields) => signViewerHostAuth(webSec, fields),
+    },
+    viewerSecret: "",
+  });
+  assert.ok(wrongClusterRun.err, "Certificate from another clusterId must be rejected");
+  assert.equal(wrongClusterRun.viewer.getState().state, "error");
+  wrongClusterRun.host.stop();
+  wrongClusterRun.viewer.disconnect();
+
+  // 4. db-role cert is rejected for web preview hosting
+  const dbRoleRun = await runKeylessHandshake({
+    approvalMode: "open",
+    signer: {
+      nodeCert: dbCert,
+      signHostAuth: (fields) => signViewerHostAuth(base64UrlToBytes(dbNode.nodeSecretKeyB64), fields),
+    },
+    viewerSecret: "",
+  });
+  assert.ok(dbRoleRun.err, "db-role certificate must not be accepted for web viewer hosting");
+  assert.equal(dbRoleRun.viewer.getState().state, "error");
+  dbRoleRun.host.stop();
+  dbRoleRun.viewer.disconnect();
+
+  // 5. Keyless viewer connecting to secret-mode host gets immediate secret_required error
+  const secretHostRun = await runKeylessHandshake({
+    approvalMode: "secret",
+    signer: validSigner,
+    viewerSecret: "",
+  });
+  assert.ok(secretHostRun.err, "Keyless viewer must be rejected by secret-mode host");
+  assert.equal(secretHostRun.viewer.getState().state, "error");
+  assert.equal(secretHostRun.viewer.getState().reason, "secret_required");
+  secretHostRun.host.stop();
+  secretHostRun.viewer.disconnect();
 });

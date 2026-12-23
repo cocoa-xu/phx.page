@@ -40,6 +40,7 @@ import {
   getEffectiveViewerKnockHash,
   getHealthyClusterWebNodes,
   getRevocationInfo,
+  getViewerAccessMode,
   getViewerKeyEpoch,
   isClusterNodeCertCurrentlyValid,
   loadClusterState,
@@ -181,7 +182,7 @@ export async function handlePendingClusterViewerJoin(ctx, env, ws, att, msg, { n
   const postLoadAtt = readAttachment(ws);
   if (!postLoadAtt || postLoadAtt.closed || postLoadAtt.role !== null) return;
 
-  // 1. Verify zero-knowledge viewer knock proof first before slot/TURN/node inspection
+  // 1. Verify cluster viewer configuration and enforce knock proof in secret mode
   const effectiveKnockHash = getEffectiveViewerKnockHash(state);
   if (typeof effectiveKnockHash !== "string" || !SHA512_HEX_RE.test(effectiveKnockHash)) {
     safeJsonSend(ws, {
@@ -192,25 +193,37 @@ export async function handlePendingClusterViewerJoin(ctx, env, ws, att, msg, { n
     markClusterClosedAndClose(ctx, ws, 1008, "Viewer access not configured", { now });
     return;
   }
-  const knockToken = typeof msg.knockToken === "string" ? msg.knockToken : "";
-  if (!SHA512_HEX_RE.test(knockToken)) {
-    safeJsonSend(ws, {
-      type: "error",
-      code: "unauthorized",
-      message: "Missing or invalid cluster knock proof",
-    });
-    markClusterClosedAndClose(ctx, ws, 1008, "Invalid knock proof", { now });
-    return;
-  }
-  const computedKnockHash = hashClusterViewerKnockToken(knockToken);
-  if (!constantTimeEqualHex(computedKnockHash, effectiveKnockHash)) {
-    safeJsonSend(ws, {
-      type: "error",
-      code: "unauthorized",
-      message: "Invalid cluster knock proof",
-    });
-    markClusterClosedAndClose(ctx, ws, 1008, "Invalid knock proof", { now });
-    return;
+  const accessMode = getViewerAccessMode(state);
+  if (accessMode === "secret") {
+    const knockToken = typeof msg.knockToken === "string" ? msg.knockToken : "";
+    if (!knockToken) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "secret_required",
+        message: "This preview requires a secret share link (#k=...).",
+      });
+      markClusterClosedAndClose(ctx, ws, 1008, "Secret link required", { now });
+      return;
+    }
+    if (!SHA512_HEX_RE.test(knockToken)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Missing or invalid cluster knock proof",
+      });
+      markClusterClosedAndClose(ctx, ws, 1008, "Invalid knock proof", { now });
+      return;
+    }
+    const computedKnockHash = hashClusterViewerKnockToken(knockToken);
+    if (!constantTimeEqualHex(computedKnockHash, effectiveKnockHash)) {
+      safeJsonSend(ws, {
+        type: "error",
+        code: "unauthorized",
+        message: "Invalid cluster knock proof",
+      });
+      markClusterClosedAndClose(ctx, ws, 1008, "Invalid knock proof", { now });
+      return;
+    }
   }
 
   const viewerSeedHex =

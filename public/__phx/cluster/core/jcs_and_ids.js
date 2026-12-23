@@ -37,6 +37,13 @@ export const isValidTag = (t) => typeof t === "string" && TAG_RE.test(t) && !RES
 export const isValidActiveVariantOrTag = (v) => isValidTag(v) || v === "primary";
 export const VALID_NODE_SLOTS = BUILTIN_TAGS;
 export const VALID_ROUTING_MODES = Object.freeze(["blue-green", "ab-weighted", "manual-pin"]);
+export const VALID_VIEWER_ACCESS_MODES = Object.freeze(["approval", "secret", "open"]);
+export function normalizeViewerAccessMode(raw, fallback = "approval") {
+  const v = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (v === "approval" || v === "secret" || v === "open") return v;
+  if (v === "public") return "open";
+  return fallback;
+}
 
 export const CLUSTER_ID_RE = /^[a-z2-7]{26}$/;
 export const NODE_ID_RE = /^[a-z2-7]{16}$/;
@@ -75,6 +82,7 @@ export const DOM_REVLIST = utf8Enc.encode("phx-revlist-v1\0");
 export const DOM_ROUTE_POLICY = utf8Enc.encode("phx-route-policy-v1\0");
 export const DOM_TAG_CODE_REBASE = utf8Enc.encode("phx.page/tag-code-rebase/v1\0");
 export const DOM_VIEWER_KEY_POLICY = utf8Enc.encode("phx-viewer-key-v1\0");
+export const DOM_VIEWER_HOST_AUTH = utf8Enc.encode("phx-viewer-host-auth-v3\0");
 export const DOM_ENROLL_OPEN = utf8Enc.encode("phx-cluster-enroll-open-v1\0");
 
 export const CERT_PAYLOAD_KEYS = Object.freeze([
@@ -131,6 +139,16 @@ export const ROUTE_POLICY_PAYLOAD_KEYS_WITH_SLOTS = Object.freeze([
 ]);
 
 export const VIEWER_KEY_POLICY_PAYLOAD_KEYS = Object.freeze([
+  "clusterId",
+  "keyEpoch",
+  "rootPubKeyB64",
+  "updatedAt",
+  "v",
+  "viewerKnockHash",
+]);
+
+export const VIEWER_KEY_POLICY_PAYLOAD_KEYS_WITH_ACCESS = Object.freeze([
+  "accessMode",
   "clusterId",
   "keyEpoch",
   "rootPubKeyB64",

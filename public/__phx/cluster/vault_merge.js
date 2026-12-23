@@ -227,11 +227,11 @@ export function mergeRootRecordMonotonic(existingRoot, incoming) {
   }
 
   const incomingApproval =
-    incoming.approvalMode === "approval" || incoming.approvalMode === "open"
+    incoming.approvalMode === "approval" || incoming.approvalMode === "secret" || incoming.approvalMode === "open"
       ? incoming.approvalMode
       : null;
   const existingApproval =
-    existingRoot?.approvalMode === "approval" || existingRoot?.approvalMode === "open"
+    existingRoot?.approvalMode === "approval" || existingRoot?.approvalMode === "secret" || existingRoot?.approvalMode === "open"
       ? existingRoot.approvalMode
       : null;
   const approvalMode = !incomingRootKp
