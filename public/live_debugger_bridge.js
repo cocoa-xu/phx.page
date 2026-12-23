@@ -162,7 +162,20 @@ lim = if is_integer(limit) and limit > 0, do: min(limit, 50), else: 20
 
 case :ets.lookup(:lvdbg_traces_processes, pid) do
   [{_, ref}] ->
-    {traces, _cont} = LiveDebugger.API.TracesStorage.get!(ref, limit: lim)
+    traces =
+      case LiveDebugger.API.TracesStorage.get!(ref, limit: lim) do
+        {list, _cont} when is_list(list) -> list
+        list when is_list(list) -> list
+        _ ->
+          ref
+          |> :ets.tab2list()
+          |> Enum.map(fn
+            {_k, v} -> v
+            v -> v
+          end)
+          |> Enum.sort_by(fn t -> if is_map(t), do: Map.get(t, :id, 0), else: 0 end, :asc)
+          |> Enum.take(lim)
+      end
     Enum.map(traces, fn
       %LiveDebugger.Structs.Trace.FunctionTrace{} = t ->
         %{
