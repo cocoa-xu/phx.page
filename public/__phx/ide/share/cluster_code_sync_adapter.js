@@ -6,6 +6,7 @@ import {
   isSyncablePath,
   validateBatch,
   classifyPostApply,
+  resolveSmartPostApplyPlan,
   shouldMigrate,
   buildManifestScanCommand,
   parseManifestScanOutput,
@@ -313,6 +314,16 @@ export function createClusterCodeSyncAdapter(ctx) {
           return { ok: false, aborted: true };
         }
 
+        const prevTextsForSmartPlan = new Map();
+        for (const key of ["config/dev.exs", "mix.exs"]) {
+          if (writtenRelPaths.includes(key)) {
+            const prev = await ctx.state.vmFileOps
+              ?.readFile?.(key, { allowLocalMount: false })
+              .catch(() => null);
+            if (typeof prev === "string") prevTextsForSmartPlan.set(key, prev);
+          }
+        }
+
         const mkRes = await ctx.actions.execInVm(
           `mkdir -p -- ${shellQuote(`${stageDir}/files`)}`
         );
@@ -467,7 +478,23 @@ export function createClusterCodeSyncAdapter(ctx) {
             ctx.state.workspaceDbInstance?.scheduleSyncToOpfs?.(paths),
         });
 
-        const plan = classifyPostApply(touchedPaths);
+        let plan = classifyPostApply(touchedPaths);
+        if (plan.tier === "restart") {
+          let depsStatus = "needs_fetch";
+          if (plan.fetchDeps && myGen === ctx.state.bootGen) {
+            const wdb = await ctx.modules.getWorkspaceDb(myGen, ctx.state.vm).catch(() => null);
+            if (wdb?.checkDepsSatisfied && myGen === ctx.state.bootGen) {
+              depsStatus = await wdb.checkDepsSatisfied().catch(() => "needs_fetch");
+            }
+          }
+          plan = resolveSmartPostApplyPlan(touchedPaths, {
+            depsStatus,
+            prevDevExs: prevTextsForSmartPlan.get("config/dev.exs") ?? null,
+            nextDevExs: decodedTexts.get("config/dev.exs") ?? null,
+            prevMixExs: prevTextsForSmartPlan.get("mix.exs") ?? null,
+            nextMixExs: decodedTexts.get("mix.exs") ?? null,
+          });
+        }
         const lastDbInfo = ctx.stores.dbStore.getLastDbInfo();
         const clusterState = ctx.state.clusterManagerInstance?.getState?.() || null;
         const activeCluster = clusterState?.activeCluster || null;

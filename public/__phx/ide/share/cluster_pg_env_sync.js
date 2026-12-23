@@ -30,7 +30,10 @@ export function createClusterPgEnvSync(ctx) {
       ctx.actions.syncWorkspaceChangedFilesToEditor?.(res?.changedFiles) || [];
     ctx.actions.clearCachedDbConfigSnippet?.();
     if (res?.db) ctx.actions.renderMachineDbStatus?.(res.db);
-    if (changedFlag || res?.restart) {
+    if (res?.hotRebound) {
+      ctx.state.dbViewerInstance?.resetSession();
+      ctx.actions.reloadPreviewFramePreservingPath?.();
+    } else if (changedFlag || res?.restart) {
       ctx.actions.afterPhoenixServerReload?.(
         res.ok !== false,
         res.restart?.error,

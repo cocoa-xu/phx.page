@@ -763,3 +763,138 @@ test("22.11 syncClusterPgWithCurrentState never advertises ephemeral secondary t
   assert.equal(primaryAdv.length, 1, "OPFS primary control node MUST advertise its real PostgreSQL 17");
   assert.deepEqual(primaryAdv[0], { active: true, dbName: "demo_dev" });
 });
+
+test("22.12 Smart code-sync post-apply skips redundant mix deps.get and restarts for satisfied deps, config/test.exs, and fallback-only dev.exs", async () => {
+  const { classifyPostApply, resolveSmartPostApplyPlan } = await import(
+    "../../public/cluster_code_sync.js"
+  );
+
+  // config/test.exs alone never restarts dev Phoenix
+  assert.deepEqual(classifyPostApply(["config/test.exs"]), {
+    migrate: false,
+    tier: "none",
+    fetchDeps: false,
+  });
+
+  // mix.lock alone with depsStatus === ok -> zero fetchDeps, zero restart!
+  assert.deepEqual(resolveSmartPostApplyPlan(["mix.lock"], { depsStatus: "ok" }), {
+    migrate: false,
+    tier: "none",
+    fetchDeps: false,
+  });
+
+  // mix.lock + lib/home_live.ex with depsStatus === ok -> hot recompile only, zero restart!
+  assert.deepEqual(
+    resolveSmartPostApplyPlan(["mix.lock", "lib/demo_web/live/home_live.ex"], { depsStatus: "ok" }),
+    { migrate: false, tier: "recompile", fetchDeps: false }
+  );
+
+  // deps-only mix.exs diff + mix.lock with depsStatus === ok -> zero fetchDeps, zero restart!
+  const prevMix = `defmodule Demo.MixProject do\n  def project, do: [app: :demo]\n  defp deps do\n    [{:phoenix, "~> 1.8"}]\n  end\nend\n`;
+  const nextMix = `defmodule Demo.MixProject do\n  def project, do: [app: :demo]\n  defp deps do\n    [{:phoenix, "~> 1.8"}, {:postgrex, "~> 0.23.0"}]\n  end\nend\n`;
+  assert.deepEqual(
+    resolveSmartPostApplyPlan(["mix.exs", "mix.lock"], {
+      depsStatus: "ok",
+      prevMixExs: prevMix,
+      nextMixExs: nextMix,
+    }),
+    { migrate: false, tier: "none", fetchDeps: false }
+  );
+
+  // Truly missing dep (depsStatus === needs_fetch) MUST still fetch deps & restart!
+  assert.deepEqual(
+    resolveSmartPostApplyPlan(["mix.exs", "mix.lock"], {
+      depsStatus: "needs_fetch",
+      prevMixExs: prevMix,
+      nextMixExs: nextMix,
+    }),
+    { migrate: false, tier: "restart", fetchDeps: true }
+  );
+
+  // Fallback-only config/dev.exs diff when DATABASE_URL is used -> zero restart!
+  const devA = `config :demo, Demo.Repo,\n  url: System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/example_task_board_dev"\n`;
+  const devB = `config :demo, Demo.Repo,\n  url: System.get_env("DATABASE_URL") || "postgres://postgres:postgres@127.0.0.1:5432/my_custom_proj_dev"\n`;
+  assert.deepEqual(
+    resolveSmartPostApplyPlan(["config/dev.exs", "config/test.exs"], {
+      depsStatus: "ok",
+      prevDevExs: devA,
+      nextDevExs: devB,
+    }),
+    { migrate: false, tier: "none", fetchDeps: false }
+  );
+
+  // Real config/dev.exs change (e.g. pool_size) MUST still restart!
+  const devC = devB + "  pool_size: 10\n";
+  assert.deepEqual(
+    resolveSmartPostApplyPlan(["config/dev.exs"], {
+      depsStatus: "ok",
+      prevDevExs: devA,
+      nextDevExs: devC,
+    }),
+    { migrate: false, tier: "restart", fetchDeps: false }
+  );
+});
+
+test("22.13 attachRemoteClusterPostgres fast path hot-rebinds Demo.Repo to :15432 with ZERO Phoenix restart and falls back cleanly on error", async () => {
+  const { createClusterPgBridge } = await import(
+    "../../public/__phx/ide/workspace/cluster_pg_bridge.js"
+  );
+  let restartCalls = 0;
+  let stopPgCalls = 0;
+  const hotRebindCalls = [];
+  const makeCtx = (hotOk) => ({
+    state: {
+      remoteClusterPg: null,
+      clusterCustomEnv: {},
+      clusterEffectiveSlot: "blue",
+      manualPostgresMode: false,
+      activeProject: { slug: "task-board", dbEngine: "postgres", dbDeleted: false },
+    },
+    assertNotDisposed: () => {},
+    isControllerDisposed: () => false,
+    inspectProjectRepoInternal: async () => ({ adapter: "postgres" }),
+    writePhxEnvFile: async () => {},
+    resumeDemoRepoPg: async (dbName, opts) => {
+      hotRebindCalls.push({ dbName, opts });
+      return { ok: hotOk };
+    },
+    stopPostgresInternal: async () => {
+      stopPgCalls += 1;
+    },
+    restartPhoenixInternal: async () => {
+      restartCalls += 1;
+      return { ok: true };
+    },
+    inspectDatabaseInternal: async () => ({ engine: "postgres", remoteClusterPg: true }),
+  });
+
+  // Hot-rebind succeeds -> 0 Phoenix restarts!
+  const b1 = createClusterPgBridge(makeCtx(true));
+  const r1 = await b1._attachRemoteClusterPostgresInternal({
+    host: "127.0.0.1",
+    port: 15432,
+    dbName: "demo_dev",
+    providerNodeId: "node-1",
+    slot: "green",
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.hotRebound, true);
+  assert.equal(restartCalls, 0, "Hot-rebind path MUST NOT restart Phoenix!");
+  assert.equal(stopPgCalls, 1, "Unused local temporary PG must be stopped");
+  assert.equal(hotRebindCalls[0].opts.port, 15432);
+  assert.equal(hotRebindCalls[0].opts.runMigrations, false);
+  assert.equal(hotRebindCalls[0].opts.slot, "green");
+
+  // Hot-rebind fails (e.g. custom repo) -> automatic fallback to Phoenix restart!
+  const b2 = createClusterPgBridge(makeCtx(false));
+  const r2 = await b2._attachRemoteClusterPostgresInternal({
+    host: "127.0.0.1",
+    port: 15432,
+    dbName: "demo_dev",
+    providerNodeId: "node-1",
+    slot: "green",
+  });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.hotRebound, false);
+  assert.equal(restartCalls, 1, "Fallback path must restart Phoenix cleanly");
+});

@@ -417,6 +417,9 @@ export function classifyPostApply(changedPaths = []) {
       fetchDeps = true;
       continue;
     }
+    if (p === "config/test.exs") {
+      continue;
+    }
     if (
       /^config\//.test(p) ||
       /^lib\/[^/]+\/application\.ex$/.test(p) ||
@@ -586,4 +589,61 @@ export function parseVersionHeader(hdr) {
 export function isVmNotReadyError(err) {
   const code = err?.code;
   return code === "VM_NOT_READY" || code === "BOOT_GEN_STALE" || code === "SCAN_UNAVAILABLE";
+}
+
+export function isFallbackOnlyDevExsDiff(prevText, nextText) {
+  if (typeof prevText !== "string" || typeof nextText !== "string" || !prevText || !nextText) {
+    return false;
+  }
+  const hasRuntimeEnv =
+    (prevText.includes('System.get_env("DATABASE_URL")') &&
+      nextText.includes('System.get_env("DATABASE_URL")')) ||
+    (prevText.includes('System.get_env("PHX_DB_PATH")') &&
+      nextText.includes('System.get_env("PHX_DB_PATH")'));
+  if (!hasRuntimeEnv) return false;
+  const norm = (s) =>
+    s
+      .replace(
+        /postgres:\/\/postgres:postgres@127\.0\.0\.1:5432\/[a-zA-Z0-9_]+/g,
+        "postgres://postgres:postgres@127.0.0.1:5432/__DB__"
+      )
+      .replace(
+        /Path\.expand\("\.\.\/[a-zA-Z0-9_.-]+\.db",\s*__DIR__\)/g,
+        'Path.expand("../__DB__.db", __DIR__)'
+      );
+  return norm(prevText) === norm(nextText);
+}
+
+export function isDepsOnlyMixExsDiff(prevText, nextText) {
+  if (typeof prevText !== "string" || typeof nextText !== "string" || !prevText || !nextText) {
+    return false;
+  }
+  const stripDeps = (s) =>
+    s.replace(/(^[ \t]*)defp\s+deps\s+do\b[\s\S]*?\n\1end\b/m, "$1defp deps do\n$1end");
+  return stripDeps(prevText) === stripDeps(nextText);
+}
+
+export function resolveSmartPostApplyPlan(
+  touchedPaths = [],
+  { depsStatus = "needs_fetch", prevDevExs = null, nextDevExs = null, prevMixExs = null, nextMixExs = null } = {}
+) {
+  const base = classifyPostApply(touchedPaths);
+  if (base.tier !== "restart") return base;
+  const filtered = [];
+  for (const raw of touchedPaths || []) {
+    const p = String(raw || "").replace(/^\.?\//, "");
+    if (!p) continue;
+    if (p === "mix.lock" && depsStatus === "ok") continue;
+    if (p === "mix.exs" && depsStatus === "ok" && isDepsOnlyMixExsDiff(prevMixExs, nextMixExs)) {
+      continue;
+    }
+    if (p === "config/dev.exs" && isFallbackOnlyDevExsDiff(prevDevExs, nextDevExs)) continue;
+    filtered.push(p);
+  }
+  const next = classifyPostApply(filtered);
+  return {
+    migrate: base.migrate || next.migrate,
+    tier: next.tier,
+    fetchDeps: next.fetchDeps && depsStatus === "needs_fetch",
+  };
 }

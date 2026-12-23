@@ -153,26 +153,44 @@ export function createClusterPgBridge(ctx) {
       try {
         emitStep("Updating DATABASE_URL to cluster PostgreSQL 17");
         await ctx.writePhxEnvFile(ctx.state.activeProject, { includePostgres: false });
+        const customEnvChanged = JSON.stringify(prevEnv) !== JSON.stringify(nextCustomEnv);
+        let hotRebound = false;
+        if (!customEnvChanged && typeof ctx.resumeDemoRepoPg === "function") {
+          emitStep("Hot-rebinding Ecto Repo to cluster PostgreSQL 17");
+          const hotRes = await ctx
+            .resumeDemoRepoPg(targetPgDbName, {
+              host: nextRemote.host,
+              port: nextRemote.port,
+              runMigrations: false,
+              slot: nextSlot,
+            })
+            .catch(() => ({ ok: false }));
+          hotRebound = Boolean(hotRes?.ok);
+        }
         if (!ctx.state.manualPostgresMode) {
           await ctx.stopPostgresInternal().catch(() => {});
         }
-        emitStep("Restarting Phoenix on shared PostgreSQL 17");
-        const restartRes = await ctx.restartPhoenixInternal({
-          fetchDeps: false,
-          needCompile: false,
-          callerManagesRollback: true,
-          onOutput,
-        });
-        if (!restartRes?.ok) {
-          throw new Error(
-            restartRes?.error || "Failed restarting Phoenix for cluster PostgreSQL 17"
-          );
+        let restartRes = null;
+        if (!hotRebound) {
+          emitStep("Restarting Phoenix on shared PostgreSQL 17");
+          restartRes = await ctx.restartPhoenixInternal({
+            fetchDeps: false,
+            needCompile: false,
+            callerManagesRollback: true,
+            onOutput,
+          });
+          if (!restartRes?.ok) {
+            throw new Error(
+              restartRes?.error || "Failed restarting Phoenix for cluster PostgreSQL 17"
+            );
+          }
         }
         const db = await ctx.inspectDatabaseInternal();
         return {
           ok: true,
           switched: true,
           fastPath: true,
+          hotRebound,
           changedFiles: [],
           db,
           restart: restartRes,
@@ -316,9 +334,11 @@ export function createClusterPgBridge(ctx) {
         activeIndex: 2,
       });
       emitStep("Compiling for shared PostgreSQL 17");
-      const depsGetLines = mixPatch.changed
-        ? ["mix deps.get"]
-        : ["if [ ! -d deps/postgrex ]; then", "  mix deps.get", "fi"];
+      const depsGetLines = [
+        "if [ ! -d deps/postgrex ]; then",
+        "  mix deps.get",
+        "fi",
+      ];
       const mixScript = [
         "set -e",
         ctx.buildMixEnvHeader(ctx.state.activeProject, { includePostgres: false }),

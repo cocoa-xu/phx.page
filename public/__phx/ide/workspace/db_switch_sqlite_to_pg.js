@@ -197,14 +197,12 @@ export async function switchWorkspaceToPostgres(
     ctx.state.activeProject = nextProject;
     await ctx.writePhxEnvFile(nextProject, { includePostgres: false });
 
-    const depsGetLines = mixPatch.changed
-      ? ["mix deps.get", 'echo "PHX_RAN_DEPS_GET=1"']
-      : [
-          "if [ ! -d deps/postgrex ]; then",
-          "  mix deps.get",
-          '  echo "PHX_RAN_DEPS_GET=1"',
-          "fi",
-        ];
+    const depsGetLines = [
+      "if [ ! -d deps/postgrex ]; then",
+      "  mix deps.get",
+      '  echo "PHX_RAN_DEPS_GET=1"',
+      "fi",
+    ];
 
     ctx.emitServerState("compiling", "Compiling and migrating database", {
       title: "Switching to PostgreSQL 17",

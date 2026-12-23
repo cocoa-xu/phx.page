@@ -412,6 +412,10 @@ export function createWorkspaceDbController({
     );
   }
 
+  function checkDepsSatisfied() {
+    return runExclusive("checkDepsSatisfied", () => phoenixRuntime._checkDepsSatisfiedInternal());
+  }
+
   function runMigrations(opts = {}) {
     return runExclusive("runMigrations", () => phoenixRuntime._runMigrationsInternal(opts));
   }
@@ -486,6 +490,7 @@ export function createWorkspaceDbController({
     deleteDatabase,
     startPostgres,
     stopPostgres,
+    checkDepsSatisfied,
     runMigrations,
     restartPhoenix,
     dispose,

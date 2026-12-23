@@ -225,10 +225,16 @@ encode_json.(payload)
     return { ok: Boolean(res?.ok), ...res };
   }
 
-  async function resumeDemoRepoPg(dbName) {
+  async function resumeDemoRepoPg(dbName, opts = {}) {
     const safeDb = validatePostgresDbName(dbName);
-    const pgUrl = `postgres://postgres:postgres@127.0.0.1:5432/${safeDb}`;
+    const host = opts?.host === "127.0.0.1" ? "127.0.0.1" : "127.0.0.1";
+    const port = Number(opts?.port) === 15432 ? 15432 : 5432;
+    const runMigrations = opts?.runMigrations !== false;
+    const slot = typeof opts?.slot === "string" ? opts.slot : null;
+    const pgUrl = `postgres://postgres:postgres@${host}:${port}/${safeDb}`;
     const urlLiteral = escapeElixirString(pgUrl);
+    const dbLiteral = escapeElixirString(safeDb);
+    const slotExpr = slot === null ? "nil" : escapeElixirString(slot);
     const code = `
 encode_json = fn data ->
   cond do
@@ -238,6 +244,9 @@ encode_json = fn data ->
   end
 end
 pg_url = ${urlLiteral}
+pg_db = ${dbLiteral}
+pg_port = "${port}"
+cluster_slot = ${slotExpr}
 payload =
   if is_nil(Process.whereis(Demo.Supervisor)) or not Code.ensure_loaded?(Demo.Repo) do
     %{ok: false, reason: "no_supervisor"}
@@ -246,6 +255,19 @@ payload =
     if adapter != Ecto.Adapters.Postgres do
       %{ok: false, reason: "wrong_adapter"}
     else
+      System.put_env("DATABASE_URL", pg_url)
+      System.put_env("PGHOST", "127.0.0.1")
+      System.put_env("PGPORT", pg_port)
+      System.put_env("PGDATABASE", pg_db)
+      System.put_env("PHX_PG_DATABASE", pg_db)
+      System.put_env("POSTGRES_HOST", "127.0.0.1")
+      System.put_env("POSTGRES_PORT", pg_port)
+      System.put_env("POSTGRES_DB", pg_db)
+      cond do
+        is_binary(cluster_slot) and cluster_slot != "" -> System.put_env("PHX_CLUSTER_SLOT", cluster_slot)
+        cluster_slot == "" -> System.delete_env("PHX_CLUSTER_SLOT")
+        true -> :ok
+      end
       cfg = Application.get_env(:demo, Demo.Repo, [])
       next_cfg =
         cfg
@@ -257,27 +279,31 @@ payload =
         |> Keyword.put(:url, pg_url)
       Application.put_env(:demo, Demo.Repo, next_cfg)
       _ = Supervisor.terminate_child(Demo.Supervisor, Demo.Repo)
+      after_start = fn ->
+        ${
+          port === 15432
+            ? `case (try do Ecto.Adapters.SQL.query(Demo.Repo, "SELECT 1", []) rescue e -> {:error, e} end) do
+          {:ok, _} -> %{ok: true, status: "restarted", url: pg_url}
+          {:error, err} -> %{ok: false, reason: inspect(err)}
+        end`
+            : `${
+                runMigrations
+                  ? `migrations_dir = Path.join(to_string(:code.priv_dir(:demo)), "repo/migrations")
+        if File.dir?(migrations_dir) do
+          try do
+            Ecto.Migrator.run(Demo.Repo, migrations_dir, :up, all: true)
+          rescue
+            _ -> :ok
+          end
+        end`
+                  : ""
+              }
+        %{ok: true, status: "restarted", url: pg_url}`
+        }
+      end
       case Supervisor.restart_child(Demo.Supervisor, Demo.Repo) do
-        {:ok, _pid} ->
-          migrations_dir = Path.join(to_string(:code.priv_dir(:demo)), "repo/migrations")
-          if File.dir?(migrations_dir) do
-            try do
-              Ecto.Migrator.run(Demo.Repo, migrations_dir, :up, all: true)
-            rescue
-              _ -> :ok
-            end
-          end
-          %{ok: true, status: "restarted", url: pg_url}
-        {:ok, _pid, _info} ->
-          migrations_dir = Path.join(to_string(:code.priv_dir(:demo)), "repo/migrations")
-          if File.dir?(migrations_dir) do
-            try do
-              Ecto.Migrator.run(Demo.Repo, migrations_dir, :up, all: true)
-            rescue
-              _ -> :ok
-            end
-          end
-          %{ok: true, status: "restarted", url: pg_url}
+        {:ok, _pid} -> after_start.()
+        {:ok, _pid, _info} -> after_start.()
         {:error, reason} -> %{ok: false, reason: inspect(reason)}
       end
     end

@@ -461,6 +461,29 @@ export function createPhoenixRuntime(ctx) {
     }
   }
 
+  async function _checkDepsSatisfiedInternal() {
+    ctx.assertNotDisposed("checkDepsSatisfied");
+    const script = [
+      "set -u",
+      ctx.buildMixEnvHeader(ctx.state.activeProject),
+      `cd ${WORKSPACE_APP_DIR}`,
+      'out="$(mix deps.check --no-compile 2>&1)"',
+      "rc=$?",
+      'if [ "$rc" -eq 0 ]; then',
+      '  echo "DEPS_STATUS=OK"',
+      'elif printf "%s\\n" "$out" | grep -qiE "not available|deps\\.get|out of date|diverged|locked at"; then',
+      '  echo "DEPS_STATUS=NEEDS_FETCH"',
+      "else",
+      '  echo "DEPS_STATUS=NEEDS_COMPILE"',
+      "fi",
+    ].join("\n");
+    const res = await ctx.runExec(script, "checkDepsSatisfied").catch(() => null);
+    const out = String(res?.stdout || "");
+    if (out.includes("DEPS_STATUS=OK")) return "ok";
+    if (out.includes("DEPS_STATUS=NEEDS_COMPILE")) return "needs_compile";
+    return "needs_fetch";
+  }
+
   return {
     ...mcp,
     stopPhoenixProcess,
@@ -468,6 +491,7 @@ export function createPhoenixRuntime(ctx) {
     pollPhoenixReady,
     pauseAndUnlinkDeletedSqlite,
     enforceDeletedSqliteAfterBoot,
+    _checkDepsSatisfiedInternal,
     _runMigrationsInternal,
     _restartPhoenixInternal,
   };
