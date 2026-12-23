@@ -314,27 +314,27 @@ export function createLiveShareRenderer(ctx, shareState, { renderToolbarControls
       !(state === "live" && signalingOffline)
     );
 
+    if (activeCluster && state === "live") {
+      shareState.state.approvalMode = mode;
+    }
+
     const p2pAccessSegmented = ctx.$("p2p-access-segmented");
     if (p2pAccessSegmented) {
       p2pAccessSegmented.querySelectorAll("[data-access-mode]").forEach((btn) => {
         const isAct = btn.getAttribute("data-access-mode") === mode;
         btn.classList.toggle("active", isAct);
         btn.setAttribute("aria-checked", isAct ? "true" : "false");
-        btn.disabled = isMember;
+        btn.disabled = isNonWebMember;
       });
     }
     const p2pAccessHint = ctx.$("p2p-access-hint");
     if (p2pAccessHint) {
-      p2pAccessHint.textContent = isMember
-        ? "Managed by control tab"
-        : mode === "approval"
+      p2pAccessHint.textContent =
+        mode === "approval"
           ? "You approve each guest"
           : "Anyone with link can join";
     }
-    ctx.$("p2p-access-multinode-note")?.classList.toggle(
-      "hidden",
-      !(isMultiNode && mode === "approval" && isController)
-    );
+    ctx.$("p2p-access-multinode-note")?.classList.add("hidden");
 
     const badgeState = state === "live" && signalingOffline ? "starting" : state;
     const p2pStatusBadge = ctx.$("p2p-status-badge");

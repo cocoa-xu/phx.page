@@ -133,10 +133,13 @@ export function createTrafficFlowDiagram({
       ]) {
         const list = bySlot[slotName] || [];
         const readyCount = list.filter((n) => isHealthyOnlineWebNode(n)).length;
+        const slotSyncStatus = tagReleaseStatus[slotName]?.status || "";
+        const slotSyncError = slotSyncStatus === "Error";
+        const slotSyncing = slotSyncStatus === "Syncing...";
         const accepting = isPrimary && readyCount > 0;
         const isFallback = !isPrimary && activePoolReady === 0 && readyCount > 0;
         const pct = isPrimary ? (activePoolReady > 0 ? 100 : 0) : isFallback ? 100 : 0;
-        const standbyReady = !isPrimary && !isFallback && readyCount > 0;
+        const standbyReady = !isPrimary && !isFallback && readyCount > 0 && !slotSyncError && !slotSyncing;
         lanes.push({
           key: slotName,
           tag: slotName,
@@ -153,9 +156,13 @@ export function createTrafficFlowDiagram({
               ? "Accepting traffic (fallback)"
               : isPrimary
                 ? "No ready nodes"
-                : standbyReady
-                  ? "Standby (0%) Ready to switch"
-                  : "Standby (0%)",
+                : readyCount > 0 && slotSyncError
+                  ? "Standby (0%) Sync error"
+                  : readyCount > 0 && slotSyncing
+                    ? "Standby (0%) Syncing..."
+                    : standbyReady
+                      ? "Standby (0%) Ready to switch"
+                      : "Standby (0%)",
           quickAddPool: isPrimary ? "live" : "standby",
           quickAddLabel: isPrimary
             ? `+ Scale ${capitalizeWord(slotName)}`
@@ -316,19 +323,23 @@ export function createTrafficFlowDiagram({
       poolTop.appendChild(poolTitleGroup);
 
       const poolActions = el(doc, "div", "cc-flow-pool-actions");
-      if (
-        isController &&
-        lane.tag &&
+      const canRebaseStale =
         laneRelStatus?.status === "Stale" &&
         laneRelStatus?.action?.kind === "sync-from" &&
-        laneRelStatus.action.sourceTag
-      ) {
-        const sourceTag = laneRelStatus.action.sourceTag;
+        laneRelStatus.action.sourceTag;
+      const canRebaseRemoteError =
+        laneRelStatus?.status === "Error" &&
+        lane.tag &&
+        lane.tag !== activeSlot &&
+        lane.tag !== localEffectiveTag &&
+        Boolean(tagCodeState[activeSlot]?.codeHash);
+      if (isController && lane.tag && (canRebaseStale || canRebaseRemoteError)) {
+        const sourceTag = canRebaseStale ? laneRelStatus.action.sourceTag : activeSlot;
         const btnSyncFrom = el(
           doc,
           "button",
           "btn xs cc-sync-from-btn",
-          laneRelStatus.action.label || `Sync from ${sourceTag}`
+          (canRebaseStale && laneRelStatus.action.label) || `Sync from ${sourceTag}`
         );
         btnSyncFrom.type = "button";
         btnSyncFrom.dataset.targetTag = lane.tag;

@@ -14,6 +14,7 @@ import {
   renderClusterQrSvg,
   getNodeTrafficStatus,
   getDisplayNodes,
+  resolveNodeGroupMeta,
 } from "./ui_helpers.js";
 import { createAddNodeControls } from "./console_add_node.js";
 import { resolveNodeBadges, createNodeCard } from "./console_node_cards.js";
@@ -68,7 +69,7 @@ export function createNodesTab({
     doc,
     "span",
     "cc-note",
-    "Connect this tab directly using your unlocked browser vault."
+    "Connect this tab with full cluster control using your unlocked browser vault."
   );
   localJoinCopy.appendChild(localJoinTitle);
   localJoinCopy.appendChild(localJoinSub);
@@ -93,7 +94,7 @@ export function createNodesTab({
     void runExclusive("join-node-2", async () => {
       try {
         const res = await manager.joinLocalClusterAsMember(activeCid, {
-          role: "web",
+          role: "control",
           autoConnect: true,
           approvalMode: controllerApproval,
         });
@@ -426,7 +427,19 @@ export function createNodesTab({
     activeNodeSyncPills.length = 0;
     clearChildren(nodesListEl);
 
+    const groupKeys = new Set(displayNodes.map((n) => resolveNodeGroupMeta(n, state.routingPolicy).key));
+    const showGroupHeaders = groupKeys.size > 1;
+    let lastGroupKey = "";
+
     for (const node of displayNodes) {
+      if (showGroupHeaders) {
+        const gMeta = resolveNodeGroupMeta(node, state.routingPolicy);
+        if (gMeta.key !== lastGroupKey) {
+          lastGroupKey = gMeta.key;
+          const gHead = el(doc, "div", `cc-node-group-head is-${gMeta.tone}`, gMeta.title);
+          nodesListEl.appendChild(gHead);
+        }
+      }
       const role = node.role || "web";
       const isWebCapable = role === "web" || role === "control";
       const effectiveSlot = getEffectiveNodeVariant(node, state.routingPolicy);

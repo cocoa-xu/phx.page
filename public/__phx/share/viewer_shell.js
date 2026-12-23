@@ -95,6 +95,9 @@ export function bootShareViewerPage() {
   const overlayActions = byId("overlay-actions");
   const retryBtn = byId("retry-btn");
   const copyLinkBtn = byId("copy-link-btn");
+  const updateBanner = byId("update-banner");
+  const updateRefreshBtn = byId("update-refresh-btn");
+  const updateDismissBtn = byId("update-dismiss-btn");
 
   const setDotClass = (el, kind) => {
     el.classList.remove("live", "connecting", "offline");
@@ -393,6 +396,36 @@ export function bootShareViewerPage() {
   let frameBooted = false;
   let pendingFailoverReloadPath = null;
   let deniedRetryCooldownTimer = null;
+  let latestUpdateEpoch = 0;
+  let dismissedUpdateEpoch = 0;
+
+  function hideUpdateBanner() {
+    updateBanner?.classList.add("hidden");
+  }
+
+  function showUpdateBanner(policyEpoch = 0) {
+    const ep = Number(policyEpoch) || 0;
+    if (ep > 0) {
+      latestUpdateEpoch = Math.max(latestUpdateEpoch, ep);
+      if (ep <= dismissedUpdateEpoch) return;
+    }
+    if (!activeClient || activeClient.getState().state !== "live") return;
+    updateBanner?.classList.remove("hidden");
+  }
+
+  updateRefreshBtn?.addEventListener("click", () => {
+    hideUpdateBanner();
+    if (!activeClient) return;
+    if (frameBooted && pendingFailoverReloadPath === null) {
+      pendingFailoverReloadPath = captureFrameRelativePath(viewerFrame);
+    }
+    activeClient.switchToLatestVersion?.();
+  });
+
+  updateDismissBtn?.addEventListener("click", () => {
+    dismissedUpdateEpoch = Math.max(dismissedUpdateEpoch, latestUpdateEpoch || 1);
+    hideUpdateBanner();
+  });
 
   const swBridge = createShareSwBridge({
     viewerHostToken,
@@ -432,6 +465,9 @@ export function bootShareViewerPage() {
 
   function handleClientStateChange(st) {
     updateReloadButtonState(st.state === "live");
+    if (st.state !== "live") {
+      hideUpdateBanner();
+    }
     if (st.state === "connecting") {
       updateConnectionUI("Connecting", "connecting");
       if (isClusterMode) updateClusterRouteUI("connecting", null, null, "Connecting...");
@@ -448,6 +484,7 @@ export function bootShareViewerPage() {
       updateStatusUI("connecting", "Authenticating...");
       showOverlay("connecting", "Authenticating tunnel", "Verifying HMAC-SHA256 shared secret with host", false);
     } else if (st.state === "live") {
+      hideUpdateBanner();
       updateStatusUI("live", "Live");
       if (st.mode) updateConnectionUI(st.mode, st.mode === "Relay" ? "relay" : "direct");
       if (typeof st.rttMs === "number" && Number.isFinite(st.rttMs)) updateLatencyUI(st.rttMs);
@@ -520,6 +557,9 @@ export function bootShareViewerPage() {
     }
     frameBooted = false;
     pendingFailoverReloadPath = null;
+    latestUpdateEpoch = 0;
+    dismissedUpdateEpoch = 0;
+    hideUpdateBanner();
     resetShareTitle();
     updateConnectionUI("Connecting", "connecting");
     updateClusterRouteUI("connecting", null, null, "Connecting...");
@@ -540,6 +580,7 @@ export function bootShareViewerPage() {
       },
       onClusterFailover: ({ reason } = {}) => {
         if (activeClient !== client) return;
+        hideUpdateBanner();
         if (frameBooted && pendingFailoverReloadPath === null) {
           pendingFailoverReloadPath = captureFrameRelativePath(viewerFrame);
         }
@@ -552,6 +593,10 @@ export function bootShareViewerPage() {
             ? "Finding an available tab."
             : "Switching to another available tab.";
         showOverlay("connecting", "Reconnecting...", detail, false);
+      },
+      onUpdateAvailable: ({ policyEpoch } = {}) => {
+        if (activeClient !== client) return;
+        showUpdateBanner(policyEpoch);
       },
       onStateChange: (st) => {
         if (activeClient !== client) return;

@@ -115,13 +115,13 @@ export function createTrafficTab({
     });
   });
 
-  const btnBgMigrate = el(doc, "button", "btn", "Move connected viewers");
+  const btnBgMigrate = el(doc, "button", "btn hidden", "Move viewers");
   btnBgMigrate.type = "button";
   btnBgMigrate.addEventListener("click", () => {
     setNotice("");
     try {
       manager.triggerRerouteViewers();
-      setNotice("Requested connected viewers to reconnect on the active pool");
+      setNotice("Moving remaining viewers to the active pool");
     } catch (err) {
       setNotice(err?.message || "Failed to move connected viewers", true);
     }
@@ -134,8 +134,8 @@ export function createTrafficTab({
   const bgBriefNote = el(
     doc,
     "p",
-    "cc-note cc-compact-note",
-    "Switch routes new visitors. Click Move connected viewers to reconnect existing visitors immediately."
+    "cc-note cc-compact-note hidden",
+    ""
   );
   bgPane.appendChild(bgBriefNote);
   routerSection.appendChild(bgPane);
@@ -445,6 +445,10 @@ export function createTrafficTab({
         getEffectiveNodeVariant(n, state.routingPolicy) === standbySlot &&
         isHealthyOnlineWebNode(n)
     ).length;
+    const standbyViewerCount = trafficWebNodes.reduce((sum, n) => {
+      if (getEffectiveNodeVariant(n, state.routingPolicy) !== standbySlot) return sum;
+      return sum + (Number.isFinite(n.viewerCount) ? n.viewerCount : 0);
+    }, 0);
 
     btnBgSwitch.textContent =
       standbyReadyCount > 0 && activeReadyCount === 0
@@ -453,7 +457,16 @@ export function createTrafficTab({
           ? `Switch to ${capitalizeWord(standbySlot)} (${standbyReadyCount} ${standbyReadyCount === 1 ? "node" : "nodes"})`
           : `Stage a ${capitalizeWord(standbySlot)} node first`;
     btnBgSwitch.disabled = !isController || standbyReadyCount === 0 || inFlightActions.has("router-bg");
-    btnBgMigrate.disabled = !isController || connState !== "connected";
+    const showMigrateBtn = standbyViewerCount > 0 && activeReadyCount > 0;
+    btnBgMigrate.classList.toggle("hidden", !showMigrateBtn);
+    if (showMigrateBtn) {
+      btnBgMigrate.textContent = `Move ${standbyViewerCount} ${capitalizeWord(standbySlot)} ${standbyViewerCount === 1 ? "viewer" : "viewers"} to ${capitalizeWord(activeSlot)}`;
+    }
+    btnBgMigrate.disabled = !isController || connState !== "connected" || !showMigrateBtn;
+    bgBriefNote.classList.toggle("hidden", !showMigrateBtn);
+    if (showMigrateBtn) {
+      bgBriefNote.textContent = `Viewers on ${capitalizeWord(standbySlot)} see a refresh prompt, or move them now.`;
+    }
 
     renderTrafficSlotAssignments(state, trafficWebNodes, isController);
 

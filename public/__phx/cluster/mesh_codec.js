@@ -55,6 +55,12 @@ export const MESH_MSG_PG_ANNOUNCE = 0x07;
 export const MESH_MSG_SLOT_ENV = 0x08;
 export const MESH_MSG_NODE_ENV_STATE = 0x09;
 
+export const MESH_MSG_GUEST_ACCESS = 0x20;
+export const MESH_MSG_GUEST_ROSTER = 0x21;
+export const MESH_MSG_GUEST_DECISION = 0x22;
+export const MESH_MSG_ENROLL_PENDING = 0x23;
+export const MESH_MSG_ENROLL_DECISION = 0x24;
+
 const MESH_HEADER_BYTES = 7;
 
 export const TAG_CODE_LANE_HIGH_WATER = 256 * 1024;

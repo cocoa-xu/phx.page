@@ -458,7 +458,7 @@ export function createClusterConsole({
           value: c.clusterId,
           label: c.name,
           shortLabel: c.name,
-          sub: c.isController ? "Control Plane" : `${c.role} node`,
+          sub: c.role === "db" ? "Database" : c.role === "worker" ? "Worker" : "Web node",
         }));
         clusterDropdown.setOptions(opts, st.activeClusterId || clusters[0].clusterId);
       }

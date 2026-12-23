@@ -14,6 +14,7 @@ import {
 } from "../../../cluster_code_sync.js";
 import { normalizeWorkspaceRel, safeWorkspacePath } from "../shared/workspace_paths.js";
 import { shellQuote } from "../workspace/validators.js";
+import { buildGuestPathGuardSh as buildVmGuestPathGuardSh } from "../vm/vm_upload_ops.js";
 
 export async function sha256HexBrowser(bytes) {
   const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
@@ -247,7 +248,7 @@ export function createClusterCodeSyncAdapter(ctx) {
       }
       const cleanRel = normalizeWorkspaceRel(relPath);
       const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
-      const guard = buildCodeSyncGuestPathGuardSh("$1", abs);
+      const guard = buildVmGuestPathGuardSh("$1", abs);
       const checkSh =
         `set -- ${shellQuote(abs)}; ${guard}` +
         `[ ! -L "$1" ] && [ -f "$1" ] || exit 44; ` +

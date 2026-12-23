@@ -161,7 +161,7 @@ export function createPolicyController(ctx) {
 
   async function requireControllerRecord(clusterId = getActiveClusterId()) {
     if (!clusterId) throw new Error("No active cluster selected");
-    const rec = await vault.getCluster(clusterId);
+    const rec = await vault.getCluster(clusterId, { nodeId: getActiveNodeId() });
     if (!rec) throw new Error("Cluster not found in vault");
     if (!rec.isController || !rec.rootKeypair) {
       throw new Error("Only the Cluster Control Plane can perform this action");
@@ -358,7 +358,7 @@ export function createPolicyController(ctx) {
       };
       signedPolicy = signRoutingPolicy(rootSecBytes, rootPubBytes, { ...base, ...patchFn(p, cur) });
       return { ...cur, routingPolicy: signedPolicy };
-    });
+    }, { nodeId: getActiveNodeId(), pinTab: false });
     const list = await refreshClustersCache();
     if (getActiveClusterId() === clusterId && getConnectionState() === "connected") {
       const curForSlot = list.find((c) => c.clusterId === clusterId);
@@ -483,7 +483,7 @@ export function createPolicyController(ctx) {
       const nextKnown = { ...(cur.knownNodes || {}) };
       if (nextKnown[nodeId]) nextKnown[nodeId] = { ...nextKnown[nodeId], revoked: true };
       return { ...cur, revocationList: signedRevList, knownNodes: nextKnown };
-    });
+    }, { nodeId: getActiveNodeId(), pinTab: false });
 
     await refreshClustersCache();
     if (getActiveClusterId() === clusterId && getConnectionState() === "connected") {
@@ -543,7 +543,7 @@ export function createPolicyController(ctx) {
         updatedAt: Date.now(),
       });
       return { ...cur, viewerKey: nextViewerKey, viewerKeyEpoch: nextKeyEpoch, viewerKeyPolicy };
-    });
+    }, { nodeId: getActiveNodeId(), pinTab: false });
 
     await refreshClustersCache();
     const shareUrl = getClusterShareUrl(clusterId);

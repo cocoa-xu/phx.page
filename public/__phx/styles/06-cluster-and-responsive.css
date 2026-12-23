@@ -1060,6 +1060,26 @@
   flex-direction: column;
   gap: 6px;
 }
+.cc-node-group-head {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  padding: 6px 2px 2px;
+}
+.cc-node-group-head:first-child {
+  padding-top: 0;
+}
+.cc-node-group-head.is-blue {
+  color: #7cc0ff;
+}
+.cc-node-group-head.is-green {
+  color: #6ee7a8;
+}
+.cc-node-group-head.is-canary {
+  color: #f8c667;
+}
 .cc-node-card {
   display: flex;
   align-items: center;

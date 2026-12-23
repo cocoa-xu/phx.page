@@ -627,20 +627,23 @@ test("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node Traffic em
   const bgSwitchBtn2 = findAll(trafficPaneEl, (n) => n.tagName === "BUTTON" && n.textContent === "Switch to Green (1 node)")[0];
   assert.ok(bgSwitchBtn2 && !bgSwitchBtn2.disabled, "Switch to Green must enable once Green has a ready node");
 
-  // Blue/Green actions row exposes only Switch and Move connected viewers (no redundant checkbox)
+  // Blue/Green actions row hides Move button when standby pool has 0 viewers (no clutter, no checkbox)
   const bgActionsEl = findAll(trafficPaneEl, (n) => n.classList?.contains("cc-bg-actions"))[0];
   assert.ok(bgActionsEl, "Blue/Green actions row must exist");
-  const bgMoveBtn = findAll(bgActionsEl, (n) => n.tagName === "BUTTON" && n.textContent === "Move connected viewers")[0];
-  assert.ok(bgMoveBtn && !bgMoveBtn.disabled, "Move connected viewers button must appear and enable when connected");
+  const bgMoveBtnHidden = findAll(bgActionsEl, (n) => n.tagName === "BUTTON")[1];
+  assert.ok(bgMoveBtnHidden && bgMoveBtnHidden.classList.contains("hidden"), "Move viewers button must stay hidden when standby has 0 viewers");
   const bgCheckboxes = findAll(bgActionsEl, (n) => n.tagName === "INPUT" && n.type === "checkbox");
   assert.equal(bgCheckboxes.length, 0, "Blue/Green actions row must not render redundant checkbox");
-  const bgCompactNotes = findAll(
-    trafficPaneEl,
-    (n) =>
-      n.tagName === "P" &&
-      n.textContent === "Switch routes new visitors. Click Move connected viewers to reconnect existing visitors immediately."
-  );
-  assert.equal(bgCompactNotes.length, 1, "Blue/Green compact note must explain Switch and Move connected viewers clearly");
+
+  // Once switched to Green while 1 viewer remains on Blue, contextual Move button appears with exact count
+  const greenPol = await mgr.setBlueGreen("green");
+  ui.updateState({ ...mgr.getState(), routingPolicy: greenPol, connectionState: "connected", nodes: twoNodes });
+  assert.ok(!bgMoveBtnHidden.classList.contains("hidden") && !bgMoveBtnHidden.disabled, "Contextual Move button must appear when standby pool still has viewers");
+  assert.equal(bgMoveBtnHidden.textContent, "Move 1 Blue viewer to Green");
+
+  // Restore Blue active for the slot-dropdown assertion below
+  const bluePol = await mgr.setBlueGreen("blue");
+  ui.updateState({ ...mgr.getState(), routingPolicy: bluePol, connectionState: "connected", nodes: twoNodes });
 
   const acceptingText = findAll(flowEl, (n) => typeof n.textContent === "string" && n.textContent.includes("Accepting traffic (100%)"));
   assert.ok(acceptingText.length >= 1, "Flow visualizer must explicitly label the Accepting traffic pool");

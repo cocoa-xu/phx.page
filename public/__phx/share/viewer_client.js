@@ -42,6 +42,7 @@ export function createP2pViewerClient({
   onStats = null,
   onClusterTarget = null,
   onClusterFailover = null,
+  onUpdateAvailable = null,
   WebSocketImpl = null,
   RTCPeerConnectionImpl = null,
   connectTimeoutMs = CONNECT_TIMEOUT_MS,
@@ -248,6 +249,7 @@ export function createP2pViewerClient({
     handleIncomingSignal,
     onClusterTarget,
     onClusterFailover,
+    onUpdateAvailable,
   });
 
   const channelIO = createViewerChannelIO({
@@ -613,9 +615,20 @@ export function createP2pViewerClient({
     teardown("offline", reason);
   }
 
+  function switchToLatestVersion() {
+    if (!isClusterMode || session.closed) return false;
+    failover.trigger({
+      failedNodeId: session.activeTargetNodeId,
+      reason: "reroute",
+      remainingWebNodes: 1,
+    });
+    return true;
+  }
+
   return {
     connect,
     disconnect,
+    switchToLatestVersion,
     httpRequest: channelIO.httpRequest,
     openWebSocket: channelIO.openWebSocket,
     getState,

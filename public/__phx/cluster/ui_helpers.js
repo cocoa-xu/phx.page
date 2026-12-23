@@ -104,7 +104,6 @@ export function renderClusterQrSvg(
 }
 
 export function roleDisplayLabel(role) {
-  if (role === "control") return "Control plane";
   if (role === "worker") return "Worker";
   if (role === "db") return "Database";
   return "Web node";
@@ -201,9 +200,80 @@ export function isHealthyOnlineWebNode(n) {
   return r === "web" || r === "control";
 }
 
+export function compareNaturalLabels(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  return sa.localeCompare(sb, undefined, { numeric: true, sensitivity: "base" });
+}
+
+export function resolveNodeGroupMeta(node, policy) {
+  const role = node?.role || "web";
+  if (role === "worker") {
+    return { key: "role:worker", title: "Workers", order: 10, tone: "muted" };
+  }
+  if (role === "db") {
+    return { key: "role:db", title: "Database", order: 11, tone: "muted" };
+  }
+  const slot = getEffectiveNodeVariant(node, policy) || "blue";
+  const pol = policy?.payload || policy || {};
+  const mode = pol.mode || "blue-green";
+  const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
+  const standbySlot = activeSlot === "green" ? "blue" : "green";
+  if (mode === "blue-green") {
+    if (slot === activeSlot) {
+      return {
+        key: `pool:${slot}`,
+        title: `${capitalizeWord(slot)} (Live)`,
+        order: 0,
+        tone: slot,
+      };
+    }
+    if (slot === standbySlot) {
+      return {
+        key: `pool:${slot}`,
+        title: `${capitalizeWord(slot)} (Standby)`,
+        order: 1,
+        tone: slot,
+      };
+    }
+  } else if (mode === "ab-weighted") {
+    const w = Number(pol.weights?.[slot]) || 0;
+    const baseOrder = slot === "blue" ? 0 : slot === "green" ? 1 : slot === "canary" ? 2 : 3;
+    return {
+      key: `pool:${slot}`,
+      title: w > 0 ? `${capitalizeWord(slot)} (${w}%)` : `${capitalizeWord(slot)} (Standby)`,
+      order: w > 0 ? baseOrder : 4 + baseOrder,
+      tone: slot,
+    };
+  }
+  const fallbackOrder = slot === "blue" ? 0 : slot === "green" ? 1 : slot === "canary" ? 2 : 3;
+  return {
+    key: `pool:${slot}`,
+    title: capitalizeWord(slot),
+    order: fallbackOrder,
+    tone: slot,
+  };
+}
+
+export function sortNodesForDisplay(nodes, policy) {
+  const list = Array.isArray(nodes) ? nodes.slice() : [];
+  list.sort((a, b) => {
+    const ga = resolveNodeGroupMeta(a, policy);
+    const gb = resolveNodeGroupMeta(b, policy);
+    if (ga.order !== gb.order) return ga.order - gb.order;
+    if (ga.key !== gb.key) return ga.key < gb.key ? -1 : 1;
+    const labelCmp = compareNaturalLabels(a?.label || a?.nodeId || "", b?.label || b?.nodeId || "");
+    if (labelCmp !== 0) return labelCmp;
+    const ida = String(a?.nodeId || "");
+    const idb = String(b?.nodeId || "");
+    return ida < idb ? -1 : ida > idb ? 1 : 0;
+  });
+  return list;
+}
+
 export function getDisplayNodes(state, active) {
   const live = Array.isArray(state?.nodes) ? state.nodes : [];
-  if (live.length > 0) return live;
+  if (live.length > 0) return sortNodesForDisplay(live, state?.routingPolicy);
   if (!active) return [];
   return [
     {

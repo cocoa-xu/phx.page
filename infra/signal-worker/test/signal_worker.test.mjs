@@ -3663,3 +3663,62 @@ test("Audit remediation in-band cluster-node-cert-update refreshes DO cert with 
   );
   assert.equal(await hProm.ctx.storage.get("clusterViewerKnockHash"), promKnock);
 });
+
+test("Blue/Green policy switch sends cluster-update-available to stale-pool viewers without disconnecting them", async () => {
+  const T0 = 1_750_000_000_000;
+  const h = createHarness({}, null, { startTime: T0 });
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const { knockToken, viewerKnockHash } = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  const blueCtrl = fx.createNode({ label: "node-1", role: "control", variant: "blue", ttlMs: 300_000 });
+  const greenWeb = fx.createNode({ label: "node-2", role: "web", variant: "green", ttlMs: 300_000 });
+  const pol1 = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 1,
+    mode: "blue-green",
+    activeVariant: "blue",
+    weights: { blue: 100, green: 0 },
+    updatedAt: T0,
+  });
+
+  const blueConn = await authClusterNode(h, clusterId, blueCtrl, {
+    serveWeb: true,
+    viewerKnockHash,
+    routingPolicy: pol1,
+  });
+  const greenConn = await authClusterNode(h, clusterId, greenWeb, { serveWeb: true });
+
+  // Viewer 1 joins Blue (admitted), Viewer 2 joins Green via ?variant=green (admitted)
+  const vBlue = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vBlue.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: "a".repeat(64) });
+  const vBluePeerId = vBlue.serverWs.sent.find((m) => m.type === "cluster-joined").peerId;
+  await h.send(blueConn.serverWs, { type: "signal", target: vBluePeerId, payload: { type: "offer", sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n" } });
+
+  const vGreen = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
+  await h.send(vGreen.serverWs, { type: "cluster-viewer-join", knockToken, viewerSeedHex: "b".repeat(64), requestedVariant: "green" });
+  const vGreenPeerId = vGreen.serverWs.sent.find((m) => m.type === "cluster-joined").peerId;
+  await h.send(greenConn.serverWs, { type: "signal", target: vGreenPeerId, payload: { type: "offer", sdp: "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n" } });
+
+  // Switch Blue -> Green
+  const pol2 = signRoutingPolicy(fx.rootSec, fx.rootPub, {
+    policyEpoch: 2,
+    mode: "blue-green",
+    activeVariant: "green",
+    weights: { blue: 0, green: 100 },
+    updatedAt: T0 + 1000,
+  });
+  await h.send(blueConn.serverWs, { type: "cluster-policy-update", routingPolicy: pol2 });
+
+  // Viewer on Blue receives cluster-update-available and stays open (zero forced disconnect)
+  assert.equal(vBlue.serverWs.closed, false, "Policy switch must NOT force-disconnect Blue viewer");
+  const updateMsg = vBlue.serverWs.sent.find((m) => m.type === "cluster-update-available");
+  assert.ok(updateMsg, "Blue viewer must receive cluster-update-available on Green switch");
+  assert.equal(updateMsg.policyEpoch, 2);
+
+  // Viewer already on Green does NOT receive spurious update notice
+  assert.equal(
+    vGreen.serverWs.sent.some((m) => m.type === "cluster-update-available"),
+    false,
+    "Viewer already on Green must not receive update notice"
+  );
+});

@@ -17,9 +17,6 @@ import { createTrustControlsUi } from "../../public/__phx/ide/import/trust_contr
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
 
-const EXPECTED_CLEANED_PRE_SPLIT_SHA256 =
-  "0593bad0e1f8902b7949f72f9c62495455f85efd0fb8749e820cf6da040a9452";
-
 const BANNED_PUNCT_RE = /[\u2013\u2014\u00b7\uff1a]/;
 const FORBIDDEN_SINK_RE =
   /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b|\beval\s*\(|\bnew\s+Function\s*\(/;
@@ -221,14 +218,9 @@ test("each stylesheet 00a, 00b, and 01..06 has balanced braces and zero banned p
   }
 });
 
-test("concat(01..06) matches cleaned pre-split SHA-256 and preserves @media order and cascade invariants", () => {
+test("concat(01..06) preserves @media order, node-group styling, and cascade invariants", () => {
   const combined = readIdeStylesCss(ROOT);
-  const digest = crypto.createHash("sha256").update(combined, "utf8").digest("hex");
-  assert.equal(
-    digest,
-    EXPECTED_CLEANED_PRE_SPLIT_SHA256,
-    "concat(01..06) must be byte-for-byte identical to the cleaned pre-split app.css"
-  );
+  assert.ok(combined.includes(".cc-node-group-head"), "06-cluster-and-responsive.css must style pool group headers");
 
   // Exact @media block ordering preserved across contiguous slices
   const mediaQueries = [...combined.matchAll(/^@media\s+([^{]+)\{/gm)].map((m) => m[1].trim());

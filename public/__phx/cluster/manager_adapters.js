@@ -46,9 +46,10 @@ function snapshotMeshLocalApplied(meshStatus, fallback = null) {
 export function createManagerAdapters(ctx) {
   const {
     vault, createP2pHost = null, createClusterMesh = null, createCodeSyncEngine = null,
-    PcCtor, deferBeamBootstrap = false, getApprovalMode, getActiveClusterId, getConnectionState,
-    getCachedClusters, getActiveRecordCached, refreshClustersCache, sendClusterWs,
-    onLastViewerLeft, onClusterPgChange = null, onSlotEnvChange = null, emitState, log,
+    PcCtor, deferBeamBootstrap = false, getApprovalMode, getActiveClusterId, getActiveNodeId = null,
+    getConnectionState, getCachedClusters, getActiveRecordCached, refreshClustersCache, sendClusterWs,
+    onLastViewerLeft, onClusterPgChange = null, onSlotEnvChange = null,
+    onRemoteApprovalMode = null, onRemoteEnrollDecision = null, emitState, log,
   } = ctx;
 
   let currentVm = null;
@@ -90,6 +91,7 @@ export function createManagerAdapters(ctx) {
           activePeers: Array.isArray(st?.activePeers) ? st.activePeers.map((p) => ({ ...p })) : [],
           pendingPeers: Array.isArray(st?.pendingPeers) ? st.pendingPeers.map((p) => ({ ...p })) : [],
         };
+        clusterMesh?.publishLocalGuestRoster?.(fallbackHostSnapshot);
         onLastViewerLeft?.();
         emitState();
       },
@@ -269,6 +271,13 @@ export function createManagerAdapters(ctx) {
       onMeshStateChange: () => emitState(),
       onClusterPgChange: (pgInfo) => { try { onClusterPgChange?.(pgInfo); } catch {} },
       onSlotEnvChange: (slotEnv) => { try { onSlotEnvChange?.(slotEnv); } catch {} },
+      onRemoteApprovalMode: (mode) => { try { onRemoteApprovalMode?.(mode); } catch {} },
+      onRemoteGuestDecision: ({ peerId, action, reason }) => {
+        if (action === "admit") p2pHost?.admitPeer?.(peerId);
+        else if (action === "deny") p2pHost?.denyPeer?.(peerId, reason || "declined");
+        else if (action === "kick") void p2pHost?.kickPeer?.(peerId);
+      },
+      onRemoteEnrollDecision: (ev) => { try { onRemoteEnrollDecision?.(ev); } catch {} },
       onStatusLog: (line) => log(line),
     });
     if (rec) ensureCodeSyncEngine(rec, clusterMesh);
@@ -308,10 +317,13 @@ export function createManagerAdapters(ctx) {
           rootPubHash: resolveRecordRootPubHash(record),
           revocationList: record.revocationList || null,
           iceServers,
+          initialApprovalMode: approvalMode,
+          initialApprovalEpoch: record.isController ? 1 : 0,
         });
       } else {
         meshInst.updateLocalCert?.(record.nodeCert);
       }
+      meshInst.publishLocalGuestRoster?.(readP2pHostSnapshot());
       if (desiredLocalPgProvider?.active) {
         try { meshInst.setLocalPgProvider?.(desiredLocalPgProvider); } catch {}
       }
@@ -436,12 +448,102 @@ export function createManagerAdapters(ctx) {
     return false;
   }
 
+  function getMergedPeers(kind, tsKey) {
+    const selfNodeId = (typeof getActiveNodeId === "function" ? getActiveNodeId() : null) || "";
+    const snap = readP2pHostSnapshot();
+    const localList = kind === "pending" ? snap.pendingPeers : snap.activePeers;
+    const seen = new Set();
+    const out = [];
+    for (const p of localList) {
+      if (!p || !p.peerId || seen.has(p.peerId)) continue;
+      seen.add(p.peerId);
+      out.push({ ...p, hostNodeId: selfNodeId });
+    }
+    const remoteRosters = clusterMesh?.getPeerOpsSnapshot?.()?.remoteRosters || {};
+    for (const [hostId, entry] of Object.entries(remoteRosters)) {
+      const list = kind === "pending" ? entry?.pendingPeers : entry?.activePeers;
+      for (const p of list || []) {
+        if (!p || !p.peerId || seen.has(p.peerId)) continue;
+        seen.add(p.peerId);
+        out.push({ ...p, hostNodeId: hostId });
+      }
+    }
+    out.sort((a, b) => (a[tsKey] || 0) - (b[tsKey] || 0) || (a.peerId < b.peerId ? -1 : a.peerId > b.peerId ? 1 : 0));
+    return out;
+  }
+
+  function findRemoteGuestHost(peerId, kind = "pending") {
+    const remoteRosters = clusterMesh?.getPeerOpsSnapshot?.()?.remoteRosters || {};
+    for (const [hostId, entry] of Object.entries(remoteRosters)) {
+      const list = kind === "pending" ? entry?.pendingPeers : entry?.activePeers;
+      if ((list || []).some((p) => p && p.peerId === peerId)) return hostId;
+    }
+    return null;
+  }
+
+  function getMergedPendingEnrollments(localApprovals = []) {
+    const selfNodeId = (typeof getActiveNodeId === "function" ? getActiveNodeId() : null) || "";
+    const seen = new Set();
+    const out = [];
+    for (const a of localApprovals || []) {
+      if (!a || !a.enrollId || seen.has(a.enrollId)) continue;
+      seen.add(a.enrollId);
+      out.push({ ...a, inviterNodeId: a.inviterNodeId || selfNodeId });
+    }
+    const remote = clusterMesh?.getPeerOpsSnapshot?.()?.remoteEnrollApprovals || [];
+    for (const a of remote) {
+      if (!a || !a.enrollId || seen.has(a.enrollId)) continue;
+      seen.add(a.enrollId);
+      out.push({ ...a });
+    }
+    out.sort((a, b) => (a.receivedAt || 0) - (b.receivedAt || 0) || (a.enrollId < b.enrollId ? -1 : 1));
+    return out;
+  }
+
+  function findRemoteEnrollInviter(enrollId) {
+    const remote = clusterMesh?.getPeerOpsSnapshot?.()?.remoteEnrollApprovals || [];
+    const hit = remote.find((a) => a && a.enrollId === enrollId);
+    return hit?.inviterNodeId || null;
+  }
+
+  function admitPeerCluster(peerId) {
+    if (p2pHost?.admitPeer?.(peerId)) return true;
+    const hostId = findRemoteGuestHost(peerId, "pending");
+    return Boolean(hostId && clusterMesh?.sendGuestDecision?.(hostId, peerId, "admit"));
+  }
+
+  function denyPeerCluster(peerId, reason = "declined") {
+    if (p2pHost?.denyPeer?.(peerId, reason)) return true;
+    const hostId = findRemoteGuestHost(peerId, "pending");
+    return Boolean(hostId && clusterMesh?.sendGuestDecision?.(hostId, peerId, "deny", { reason }));
+  }
+
+  function admitAllPendingCluster(expectedPeerIds = null) {
+    const merged = getMergedPeers("pending", "requestedAt");
+    const ids = Array.isArray(expectedPeerIds)
+      ? expectedPeerIds.filter((id) => typeof id === "string")
+      : merged.map((p) => p.peerId);
+    let count = 0;
+    for (const id of ids) {
+      if (admitPeerCluster(id)) count += 1;
+    }
+    return count;
+  }
+
+  async function kickPeerCluster(peerId) {
+    if (await p2pHost?.kickPeer?.(peerId)) return true;
+    const hostId = findRemoteGuestHost(peerId, "active");
+    return Boolean(hostId && clusterMesh?.sendGuestDecision?.(hostId, peerId, "kick"));
+  }
+
   return {
     readP2pHostSnapshot,
     clearFallbackHostSnapshot,
     getLocalViewerCount: () => readP2pHostSnapshot().viewerCount,
-    getActivePeers: () => readP2pHostSnapshot().activePeers,
-    getPendingPeers: () => readP2pHostSnapshot().pendingPeers,
+    getActivePeers: () => getMergedPeers("active", "connectedAt"),
+    getPendingPeers: () => getMergedPeers("pending", "requestedAt"),
+    getMergedPendingEnrollments,
+    findRemoteEnrollInviter,
     startP2pHostClusterMode: (opts) => ensureP2pHostInstance()?.startClusterNodeMode(opts),
     stopP2pHostWithBye: async (reason, opts) => {
       if (!p2pHost) return;
@@ -458,10 +560,14 @@ export function createManagerAdapters(ctx) {
       } catch {}
     },
     setP2pApprovalMode: (mode) => p2pHost?.setApprovalMode?.(mode),
-    admitPeer: (peerId) => p2pHost?.admitPeer?.(peerId) ?? false,
-    denyPeer: (peerId, reason = "declined") => p2pHost?.denyPeer?.(peerId, reason) ?? false,
-    admitAllPending: (expectedPeerIds = null) => p2pHost?.admitAllPending?.(expectedPeerIds) ?? 0,
-    kickPeer: async (peerId) => (await p2pHost?.kickPeer?.(peerId)) ?? false,
+    publishApprovalMode: (mode) => clusterMesh?.publishApprovalMode?.(mode),
+    publishLocalEnrollApprovals: (list) => clusterMesh?.publishLocalEnrollApprovals?.(list),
+    sendEnrollDecision: (inviterId, enrollId, action) =>
+      clusterMesh?.sendEnrollDecision?.(inviterId, enrollId, action) ?? false,
+    admitPeer: admitPeerCluster,
+    denyPeer: denyPeerCluster,
+    admitAllPending: admitAllPendingCluster,
+    kickPeer: kickPeerCluster,
     disconnectAllPeers: (reason) => p2pHost?.disconnectAllPeers?.(reason),
     updateClusterSecret: (secret, opts) => p2pHost?.updateClusterSecret?.(secret, opts),
     handleClusterPeerJoined: (peerId, opts) => p2pHost?.handleClusterPeerJoined?.(peerId, opts),

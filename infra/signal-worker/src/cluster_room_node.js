@@ -50,6 +50,51 @@ import {
   scheduleClusterAlarmIfNeeded,
 } from "./cluster_room_state.js";
 
+export function doesViewerNeedReroute(vAtt, state, healthyWebNodes, healthyById) {
+  if (!vAtt || vAtt.closed || !vAtt.targetNodeId) return false;
+  const policyMode = state?.routingPolicy?.payload?.mode || null;
+  if (!policyMode) return false;
+  const pinnedNodeId =
+    policyMode === "manual-pin" ? state.routingPolicy?.payload?.pinnedNodeId || null : null;
+  const pinnedHealthy = Boolean(pinnedNodeId && healthyById.has(pinnedNodeId));
+  const currentNode = healthyById.get(vAtt.targetNodeId) || null;
+  if (!currentNode) return true;
+  if (policyMode === "manual-pin") {
+    return pinnedHealthy && vAtt.targetNodeId !== pinnedNodeId;
+  }
+  const desired = selectRouteTarget(state.routingPolicy, healthyWebNodes, {
+    viewerSeedHex: vAtt.viewerSeedHex || "",
+    requestedVariant: vAtt.requestedVariant || null,
+  });
+  if (!desired) return false;
+  const currentSlot = getEffectiveNodeVariant(currentNode, state.routingPolicy);
+  const desiredSlot = getEffectiveNodeVariant(desired, state.routingPolicy);
+  return currentSlot !== desiredSlot;
+}
+
+export function notifyViewersOfPolicyUpdate(ctx, clusterId, state, now, policyEpoch) {
+  const healthyWebNodes = getHealthyClusterWebNodes(ctx, state, now, null, {
+    includeViewerCounts: false,
+    enforcePerNodeCap: false,
+  });
+  if (healthyWebNodes.length === 0) return 0;
+  const healthyById = new Map(healthyWebNodes.map((n) => [n.nodeId, n]));
+  let notified = 0;
+  for (const vws of getClusterViewerSockets(ctx)) {
+    const vAtt = readAttachment(vws);
+    if (!vAtt || vAtt.closed || !vAtt.targetNodeId) continue;
+    if (vAtt.admitted !== true && vAtt.reattached !== true) continue;
+    if (!doesViewerNeedReroute(vAtt, state, healthyWebNodes, healthyById)) continue;
+    safeJsonSend(vws, {
+      type: "cluster-update-available",
+      clusterId,
+      policyEpoch,
+    });
+    notified += 1;
+  }
+  return notified;
+}
+
 export async function handleAuthenticatedClusterNodeMessage(
   ctx,
   env,
@@ -114,6 +159,7 @@ export async function handleAuthenticatedClusterNodeMessage(
     }
     await persistClusterField(ctx, state, "clusterRoutingPolicy", "routingPolicy", msg.routingPolicy);
     broadcastClusterTopology(ctx, clusterId, state, now, null, { includeFullPolicies: true });
+    notifyViewersOfPolicyUpdate(ctx, clusterId, state, now, res.payload.policyEpoch);
     return;
   }
 
@@ -376,37 +422,12 @@ export async function handleAuthenticatedClusterNodeMessage(
       return;
     }
     const healthyById = new Map(healthyWebNodes.map((n) => [n.nodeId, n]));
-    const policyMode = state.routingPolicy?.payload?.mode || null;
-    const pinnedNodeId =
-      policyMode === "manual-pin" ? state.routingPolicy?.payload?.pinnedNodeId || null : null;
-    const pinnedHealthy = Boolean(pinnedNodeId && healthyById.has(pinnedNodeId));
 
     let reroutedCount = 0;
     for (const vws of getClusterViewerSockets(ctx)) {
       const vAtt = readAttachment(vws);
       if (!vAtt || vAtt.closed || !vAtt.targetNodeId) continue;
-
-      const currentNode = healthyById.get(vAtt.targetNodeId) || null;
-      let needsReroute = false;
-
-      if (!currentNode) {
-        needsReroute = true;
-      } else if (policyMode === "manual-pin") {
-        // Only reroute in manual-pin mode if the pinned node is healthy and viewer is not on it.
-        needsReroute = pinnedHealthy && vAtt.targetNodeId !== pinnedNodeId;
-      } else {
-        const desired = selectRouteTarget(state.routingPolicy, healthyWebNodes, {
-          viewerSeedHex: vAtt.viewerSeedHex || "",
-          requestedVariant: vAtt.requestedVariant || null,
-        });
-        if (desired) {
-          const currentSlot = getEffectiveNodeVariant(currentNode, state.routingPolicy);
-          const desiredSlot = getEffectiveNodeVariant(desired, state.routingPolicy);
-          needsReroute = currentSlot !== desiredSlot;
-        }
-      }
-
-      if (!needsReroute) continue;
+      if (!doesViewerNeedReroute(vAtt, state, healthyWebNodes, healthyById)) continue;
 
       const prevTargetId = vAtt.targetNodeId;
       const prevPeerId = vAtt.peerId;

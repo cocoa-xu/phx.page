@@ -270,7 +270,8 @@ export function createCodeSyncServe(ctx) {
         let fileBytes;
         try {
           fileBytes = toBytesOrEmpty(await st.vm.readFileBytes(meta.path));
-        } catch {
+        } catch (err) {
+          st.log(`[code-sync] Failed reading ${meta.path} for ${peerId} (${err?.message || err})`);
           await sendErrorReply(peerId, MESH_MSG_TAG_CODE_FILES_CHUNK, streamId, "NOT_HELD");
           return;
         }

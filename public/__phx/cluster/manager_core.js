@@ -218,8 +218,8 @@ export function createClusterManagerCore({
       serveWeb,
       draining: signalTransport.getLocalDraining(),
       approvalMode: currentApprovalMode,
-      activePeers: hostSnap.activePeers,
-      pendingPeers: hostSnap.pendingPeers,
+      activePeers: adapters.getActivePeers(),
+      pendingPeers: adapters.getPendingPeers(),
       localViewerCount: hostSnap.viewerCount,
       clusterViewerCount: Math.max(liveViewerSum, hostSnap.viewerCount),
       nodes: liveNodes.map((n) => ({ ...n })),
@@ -227,7 +227,7 @@ export function createClusterManagerCore({
       revocationEpoch: activeSummary?.revocationEpoch || 0,
       revokedNodeIds: activeSummary?.revokedNodeIds || [],
       activeInvite: enrollCtrl.getFirstActiveInviteSummary(),
-      pendingEnrollments: enrollCtrl.getPendingApprovalsList(),
+      pendingEnrollments: adapters.getMergedPendingEnrollments(enrollCtrl.getPendingApprovalsList()),
       mesh: meshStatus,
       slotEnvConfig: adapters.getSlotEnvProjection(activeClusterId, meshStatus),
       appliedEnvEpoch: meshStatus?.appliedEnvEpoch ?? 0,
@@ -297,6 +297,13 @@ export function createClusterManagerCore({
   adapters = createManagerAdapters({
     ...shared, createP2pHost, createClusterMesh, createCodeSyncEngine, deferBeamBootstrap,
     onLastViewerLeft: () => signalTransport.handleLastViewerLeft(), onClusterPgChange, onSlotEnvChange,
+    onRemoteApprovalMode: (mode) => setApprovalMode(mode, { broadcast: false }),
+    onRemoteEnrollDecision: ({ enrollId, action }) => {
+      const op = action === "approve"
+        ? enrollCtrl.approvePendingEnrollment(enrollId)
+        : enrollCtrl.rejectPendingEnrollment(enrollId, "Rejected by cluster node");
+      void Promise.resolve(op).catch((err) => log(`[cluster] Remote enroll ${action} failed (${err?.message || err})`));
+    },
   });
   policyCtrl = createPolicyController({
     ...shared,
@@ -311,6 +318,7 @@ export function createClusterManagerCore({
   });
   enrollCtrl = createEnrollmentController({
     ...shared, renderQrSvg: renderClusterQrSvg, connectTimeoutMs, enrollAckTimeoutMs, onEnrollmentApprovalRequest,
+    onPendingApprovalsChange: (list) => adapters.publishLocalEnrollApprovals(list),
   });
   const enrollJoiner = createEnrollmentJoiner(shared);
   const manualCsr = createManualCsrHandlers(shared);
@@ -335,14 +343,13 @@ export function createClusterManagerCore({
     return summarizeCluster(rec);
   }
 
-  function setApprovalMode(mode) {
+  function setApprovalMode(mode, { broadcast = true } = {}) {
     currentApprovalMode = mode === "open" ? "open" : "approval";
     adapters.setP2pApprovalMode(currentApprovalMode);
+    if (broadcast) adapters.publishApprovalMode(currentApprovalMode);
     const activeRec = getActiveRecordCached();
     if (activeClusterId && activeRec?.isController && activeRec.approvalMode !== currentApprovalMode) {
-      const targetCid = activeClusterId;
-      const targetNid = activeNodeId;
-      const nextMode = currentApprovalMode;
+      const targetCid = activeClusterId, targetNid = activeNodeId, nextMode = currentApprovalMode;
       void vault
         .updateCluster(
           targetCid,
@@ -354,6 +361,19 @@ export function createClusterManagerCore({
     }
     emitState();
     return currentApprovalMode;
+  }
+
+  async function approvePendingEnrollment(enrollId, overrides = {}) {
+    if (enrollCtrl.hasPendingApproval(enrollId)) return await enrollCtrl.approvePendingEnrollment(enrollId, overrides);
+    const inviterId = adapters.findRemoteEnrollInviter(enrollId);
+    if (inviterId && adapters.sendEnrollDecision(inviterId, enrollId, "approve")) return { enrollId, relayedTo: inviterId };
+    throw new Error("No pending enrollment approval found for this invite");
+  }
+
+  async function rejectPendingEnrollment(enrollId, reason = "Rejected by cluster controller") {
+    if (enrollCtrl.hasPendingApproval(enrollId)) return await enrollCtrl.rejectPendingEnrollment(enrollId, reason);
+    const inviterId = adapters.findRemoteEnrollInviter(enrollId);
+    return Boolean(inviterId && adapters.sendEnrollDecision(inviterId, enrollId, "reject"));
   }
 
   async function unlockEncryptedVault(passphrase, opts = {}) {
@@ -406,19 +426,12 @@ export function createClusterManagerCore({
     const rootPubBytes = base64UrlToBytes(root.rootPubKeyB64);
     const rootSecBytes = base64UrlToBytes(root.rootSecretKeyB64);
     const nodeIdentity = generateNodeIdentity(tsNow);
-
     // Backdate notBefore by 5 min to tolerate clock skew across devices
     const nodeCert = signNodeCertificate(rootSecBytes, rootPubBytes, {
-      clusterId: root.clusterId,
-      nodePubKeyBytes: base64UrlToBytes(nodeIdentity.nodePubKeyB64),
-      label: resolvedLabel,
-      role: "control",
-      variant: resolvedVariant,
-      meshIp: "10.42.0.1",
-      allowedPorts: defaultAllowedPortsForRole("control"),
-      issuedAt: tsNow,
-      notBefore: tsNow - CERT_NOT_BEFORE_BACKDATE_MS,
-      expiresAt: tsNow + certRenewer.resolvedControlCertTtlMs,
+      clusterId: root.clusterId, nodePubKeyBytes: base64UrlToBytes(nodeIdentity.nodePubKeyB64),
+      label: resolvedLabel, role: "control", variant: resolvedVariant, meshIp: "10.42.0.1",
+      allowedPorts: defaultAllowedPortsForRole("control"), issuedAt: tsNow,
+      notBefore: tsNow - CERT_NOT_BEFORE_BACKDATE_MS, expiresAt: tsNow + certRenewer.resolvedControlCertTtlMs,
       revocationEpoch: 1,
     });
     const initialBgVariant = resolvedVariant === "green" ? "green" : "blue";
@@ -434,7 +447,6 @@ export function createClusterManagerCore({
       clusterId: root.clusterId, keyEpoch: 1,
       viewerKnockHash: computeClusterViewerKnockHash(root.clusterId, root.viewerKey), updatedAt: tsNow,
     });
-
     const isEphem = Boolean(ephemeral);
     const saved = await vault.saveCluster(
       {
@@ -445,21 +457,14 @@ export function createClusterManagerCore({
           rootPubKeyB64: root.rootPubKeyB64, rootSecretKeyB64: root.rootSecretKeyB64, rootPubHash: root.rootPubHash,
         },
         boundProjectSlug: ephemeral ? null : boundProjectSlug || null,
-        approvalMode: currentApprovalMode,
-        viewerKey: root.viewerKey,
-        viewerKeyEpoch: 1,
-        viewerKeyPolicy,
-        nodeIdentity: pickNodeIdentity(nodeIdentity),
-        nodeCert,
-        routingPolicy,
-        revocationList,
+        approvalMode: currentApprovalMode, viewerKey: root.viewerKey, viewerKeyEpoch: 1, viewerKeyPolicy,
+        nodeIdentity: pickNodeIdentity(nodeIdentity), nodeCert, routingPolicy, revocationList,
         knownNodes: {
           [nodeIdentity.nodeId]: makeKnownNodeEntry(
             nodeIdentity.nodeId, resolvedLabel, "control", resolvedVariant, nodeCert.payload.expiresAt
           ),
         },
-        createdAt: tsNow,
-        updatedAt: tsNow,
+        createdAt: tsNow, updatedAt: tsNow,
       },
       { pinTab: false, ephemeral: isEphem }
     );
@@ -523,11 +528,9 @@ export function createClusterManagerCore({
       throw new Error("Select a permanent cluster before adding another tab");
     }
     if (isEphemeralCluster(clusterId)) throw new Error("Save this cluster as permanent before adding another tab");
-    if (!VALID_NODE_ROLES.includes(role) || role === "control") {
-      throw new Error("Local member role must be web, db, or worker");
-    }
+    if (!VALID_NODE_ROLES.includes(role)) throw new Error("Invalid local node role");
     const rootRec = typeof vault.getClusterRoot === "function" ? await vault.getClusterRoot(clusterId) : null;
-    if (!rootRec?.rootKeypair) throw new Error("Unlocked cluster root key is required to add a local member tab");
+    if (!rootRec?.rootKeypair) throw new Error("Unlocked cluster root key is required to add a local tab");
 
     const tsNow = currentTimeMs();
     const autoCtx = { activeClusterId, liveNodes: signalTransport.getLiveNodes() };
@@ -540,8 +543,10 @@ export function createClusterManagerCore({
       Number.isFinite(validDays) && validDays >= 1 && validDays <= 365 ? Math.floor(validDays) : DEFAULT_MEMBER_CERT_DAYS;
 
     const nodeIdentity = generateNodeIdentity(tsNow);
+    const isCtrlTab = role === "control";
     const webAllowed = canRoleServeWeb(role);
     const revEpoch = Number.isSafeInteger(rootRec.revocationList?.payload?.epoch) ? rootRec.revocationList.payload.epoch : 1;
+    const certTtlMs = isCtrlTab ? certRenewer.resolvedControlCertTtlMs : boundedDays * 24 * 60 * 60 * 1000;
     const cert = signNodeCertificate(
       base64UrlToBytes(rootRec.rootKeypair.rootSecretKeyB64),
       base64UrlToBytes(rootRec.rootKeypair.rootPubKeyB64),
@@ -549,7 +554,7 @@ export function createClusterManagerCore({
         clusterId, nodePubKeyBytes: base64UrlToBytes(nodeIdentity.nodePubKeyB64),
         label: cleanLabel, role, variant: resolvedVariant, allowedPorts: defaultAllowedPortsForRole(role),
         issuedAt: tsNow, notBefore: tsNow - CERT_NOT_BEFORE_BACKDATE_MS,
-        expiresAt: tsNow + boundedDays * 24 * 60 * 60 * 1000, revocationEpoch: revEpoch,
+        expiresAt: tsNow + certTtlMs, revocationEpoch: revEpoch,
       }
     );
 
@@ -557,8 +562,8 @@ export function createClusterManagerCore({
       {
         clusterId,
         name: rootRec.name || `Cluster ${clusterId.slice(0, 8)}`,
-        isController: false,
-        rootKeypair: null,
+        isController: isCtrlTab,
+        rootKeypair: isCtrlTab ? rootRec.rootKeypair : null,
         viewerKey: webAllowed ? rootRec.viewerKey : null,
         viewerKeyEpoch: webAllowed ? rootRec.viewerKeyEpoch || rootRec.viewerKeyPolicy?.payload?.keyEpoch || 1 : 0,
         viewerKeyPolicy: webAllowed ? rootRec.viewerKeyPolicy || null : null,
@@ -618,8 +623,8 @@ export function createClusterManagerCore({
     assignNodeSlot: policyCtrl.assignNodeSlot, triggerRerouteViewers: policyCtrl.triggerRerouteViewers,
     revokeNode: policyCtrl.revokeNode, toggleDrain: policyCtrl.toggleDrain, rotateViewerKey: policyCtrl.rotateViewerKey,
     startEnrollmentInvite: enrollCtrl.startEnrollmentInvite,
-    approvePendingEnrollment: enrollCtrl.approvePendingEnrollment,
-    rejectPendingEnrollment: enrollCtrl.rejectPendingEnrollment,
+    approvePendingEnrollment,
+    rejectPendingEnrollment,
     cancelEnrollmentInvite: enrollCtrl.cancelEnrollmentInvite,
     joinViaEnrollmentUrl: enrollJoiner.joinViaEnrollmentUrl,
     generateManualCsr: manualCsr.generateManualCsr,

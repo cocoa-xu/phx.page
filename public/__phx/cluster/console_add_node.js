@@ -156,14 +156,6 @@ export function createAddNodeControls({
   );
   addNodeSection.appendChild(ephemeralAddNodeNote);
 
-  const approvalMultiNodeNote = el(
-    doc,
-    "p",
-    "cc-note hidden",
-    "Guest approval currently applies on the control tab. Member tabs accept open visitors."
-  );
-  addNodeSection.appendChild(approvalMultiNodeNote);
-
   const inviteForm = el(doc, "div", "cc-form-grid is-two");
   const invLabelInput = el(doc, "input", "ai-field-input");
   invLabelInput.type = "text";
@@ -518,7 +510,6 @@ export function createAddNodeControls({
     const active = state.activeCluster;
     addNodeSection.classList.toggle("hidden", !isController);
     ephemeralAddNodeNote.classList.toggle("hidden", !active?.isEphemeral);
-    approvalMultiNodeNote.classList.toggle("hidden", state.approvalMode !== "approval");
 
     const invRole = invRoleDropdown.getValue() || "web";
     invitePoolWrap.classList.toggle("hidden", invRole !== "web");

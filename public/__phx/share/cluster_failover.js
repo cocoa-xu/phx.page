@@ -155,6 +155,7 @@ export function createClusterFailoverController({
   handleIncomingSignal,
   onClusterTarget = null,
   onClusterFailover = null,
+  onUpdateAvailable = null,
 }) {
   let signalKeepaliveTimer = null;
   let signalBgReconnectTimer = null;
@@ -484,6 +485,12 @@ export function createClusterFailoverController({
         handleFailoverFrame(msg, myEpoch);
         return;
       }
+      if (msg.type === "cluster-update-available") {
+        try {
+          onUpdateAvailable?.({ policyEpoch: Number(msg.policyEpoch) || 0 });
+        } catch {}
+        return;
+      }
       if (msg.type === "error" && (msg.code === "viewer_key_rotated" || msg.code === "unauthorized")) {
         teardown("error", msg.message || "Viewer access revoked", { authFailed: true });
       }
@@ -529,6 +536,13 @@ export function createClusterFailoverController({
 
     if (msg.type === "cluster-host-failover") {
       handleFailoverFrame(msg, myEpoch);
+      return;
+    }
+
+    if (msg.type === "cluster-update-available") {
+      try {
+        onUpdateAvailable?.({ policyEpoch: Number(msg.policyEpoch) || 0 });
+      } catch {}
       return;
     }
 

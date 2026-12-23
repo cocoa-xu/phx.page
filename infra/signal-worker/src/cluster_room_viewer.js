@@ -45,6 +45,7 @@ import {
   loadClusterState,
   markClusterClosedAndClose,
 } from "./cluster_room_state.js";
+import { doesViewerNeedReroute } from "./cluster_room_node.js";
 
 export async function handleAuthenticatedClusterViewerMessage(
   ctx,
@@ -302,6 +303,24 @@ export async function handlePendingClusterViewerJoin(ctx, env, ws, att, msg, { n
       variant: currentTarget.variant,
       label: currentTarget.label,
     });
+    const reattachedAtt = readAttachment(ws);
+    const policyEpoch = state?.routingPolicy?.payload?.policyEpoch || 0;
+    if (policyEpoch > 0 && reattachedAtt) {
+      const healthyForCheck = getHealthyClusterWebNodes(ctx, state, now, null, {
+        includeViewerCounts: false,
+        enforcePerNodeCap: false,
+      });
+      if (healthyForCheck.length > 0) {
+        const healthyMap = new Map(healthyForCheck.map((n) => [n.nodeId, n]));
+        if (doesViewerNeedReroute(reattachedAtt, state, healthyForCheck, healthyMap)) {
+          safeJsonSend(ws, {
+            type: "cluster-update-available",
+            clusterId,
+            policyEpoch,
+          });
+        }
+      }
+    }
     broadcastClusterTopology(ctx, clusterId, state, now);
     return;
   }

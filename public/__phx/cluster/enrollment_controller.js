@@ -51,11 +51,18 @@ export function createEnrollmentController(ctx) {
     vault, WsCtor, PcCtor, resolvedSignalUrl, resolvedIdeOrigin, resolvedDoc, renderQrSvg,
     connectTimeoutMs, enrollAckTimeoutMs = DEFAULT_ENROLL_ACK_TIMEOUT_MS,
     getActiveClusterId, getLiveNodes, requireControllerRecord, ensureControllerCryptoState,
-    refreshClustersCache, emitState, onEnrollmentApprovalRequest = null, log,
+    refreshClustersCache, emitState, onEnrollmentApprovalRequest = null,
+    onPendingApprovalsChange = null, log,
   } = ctx;
 
   const activeInvites = new Map();
   const pendingApprovals = new Map();
+
+  function notifyPendingApprovalsChanged() {
+    try {
+      onPendingApprovalsChange?.(getPendingApprovalsList());
+    } catch {}
+  }
 
   function getFirstActiveInviteSummary() {
     for (const inv of activeInvites.values()) {
@@ -109,7 +116,8 @@ export function createEnrollmentController(ctx) {
       inv.ws = null;
       activeInvites.delete(enrollId);
     }
-    pendingApprovals.delete(enrollId);
+    const removedPending = pendingApprovals.delete(enrollId);
+    if (removedPending) notifyPendingApprovalsChanged();
     emitState();
   }
 
@@ -132,7 +140,10 @@ export function createEnrollmentController(ctx) {
   function cancelAllInvites() {
     for (const eid of Array.from(activeInvites.keys())) cancelEnrollmentInvite(eid);
     activeInvites.clear();
-    pendingApprovals.clear();
+    if (pendingApprovals.size > 0) {
+      pendingApprovals.clear();
+      notifyPendingApprovalsChanged();
+    }
   }
 
   function startPeerHandshake(inv, freshRec) {
@@ -243,6 +254,7 @@ export function createEnrollmentController(ctx) {
               receivedAt: Date.now(),
             };
             pendingApprovals.set(enrollId, approvalEntry);
+            notifyPendingApprovalsChanged();
             emitState();
             log(`[cluster] Node ${derivedNodeId} awaiting SAS approval (${approvalEntry.sasCode})`);
             try { onEnrollmentApprovalRequest?.({ ...approvalEntry }); } catch {}
@@ -263,7 +275,7 @@ export function createEnrollmentController(ctx) {
         inv.resolveAck?.();
       } else if (inv.status === "handshaking" || inv.status === "awaiting_approval") {
         log(`[cluster] Enrollment channel closed before decision (${enrollId})`);
-        pendingApprovals.delete(enrollId);
+        if (pendingApprovals.delete(enrollId)) notifyPendingApprovalsChanged();
         teardownInvitePeer(inv);
         if (inv.ws && inv.ws.readyState === 1) {
           inv.status = "open";
@@ -422,7 +434,7 @@ export function createEnrollmentController(ctx) {
         if (msg.type === "enroll-peer-left") {
           if (inv.status === "handshaking" || inv.status === "awaiting_approval") {
             log(`[cluster] Enrollment joiner disconnected (${enrollId}); resetting invite for retry`);
-            pendingApprovals.delete(enrollId);
+            if (pendingApprovals.delete(enrollId)) notifyPendingApprovalsChanged();
             teardownInvitePeer(inv);
             inv.status = "open";
             emitState();
@@ -478,7 +490,7 @@ export function createEnrollmentController(ctx) {
       throw new Error("No pending enrollment approval found for this invite");
     }
     inv.status = "approving";
-    pendingApprovals.delete(enrollId);
+    if (pendingApprovals.delete(enrollId)) notifyPendingApprovalsChanged();
 
     const { record, rootPubBytes, rootSecBytes } = await requireControllerRecord(approval.clusterId);
     const freshRec = await ensureControllerCryptoState(record);
@@ -564,7 +576,7 @@ export function createEnrollmentController(ctx) {
     const inv = activeInvites.get(enrollId);
     if (!approval || !inv) return false;
     inv.status = "rejecting";
-    pendingApprovals.delete(enrollId);
+    if (pendingApprovals.delete(enrollId)) notifyPendingApprovalsChanged();
 
     try {
       if (inv.channel && inv.framer && inv.dc && inv.dc.readyState === "open") {
@@ -584,6 +596,7 @@ export function createEnrollmentController(ctx) {
   return {
     getFirstActiveInviteSummary,
     getPendingApprovalsList,
+    hasPendingApproval: (enrollId) => pendingApprovals.has(enrollId),
     startEnrollmentInvite,
     approvePendingEnrollment,
     rejectPendingEnrollment,
