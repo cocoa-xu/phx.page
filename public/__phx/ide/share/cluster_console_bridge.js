@@ -123,6 +123,12 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
             },
             onClusterPgChange: (pgInfo) => void handleClusterPgChange(pgInfo),
             onSlotEnvChange: (slotEnv) => void handleClusterSlotEnvChange(slotEnv),
+            onFreezeBeforeCutover: async () => {
+              const wdb = ctx.state.workspaceDbInstance;
+              if (wdb && !wdb.isDisposed?.()) {
+                await wdb.stopPhoenixProcess?.().catch(() => {});
+              }
+            },
             onEnrollmentApprovalRequest: () => {
               ctx.actions.hideLiveQrHoverPopover?.();
               ctx.state.clusterConsoleInstance?.open();

@@ -20,28 +20,33 @@ import {
 export function createDbMaintenance(ctx) {
   async function _downloadDatabaseInternal() {
     ctx.assertNotDisposed("downloadDatabase");
-    if (ctx.state.remoteClusterPg) {
+    const remotePg = ctx.state.remoteClusterPg;
+    const isHaOrExt = Boolean(remotePg && (remotePg.mode === "replicated_ha" || remotePg.mode === "external"));
+    if (remotePg && !isHaOrExt) {
       throw new Error(
         "Cannot modify local database while connected to shared cluster PostgreSQL 17"
       );
     }
     const activeProject = ctx.state.activeProject;
-    const engine = activeProject.dbEngine === "postgres" ? "postgres" : "sqlite";
-    const dbName = validatePostgresDbName(ctx.getDbName(activeProject));
+    const engine = isHaOrExt || activeProject.dbEngine === "postgres" ? "postgres" : "sqlite";
+    const dbName = validatePostgresDbName(isHaOrExt ? remotePg.dbName : ctx.getDbName(activeProject));
+    const pgPort = isHaOrExt ? String(remotePg.port || 15432) : "5432";
     const slug = activeProject.slug;
 
     if (engine === "postgres") {
-      if (activeProject.dbDeleted) {
+      if (!isHaOrExt && activeProject.dbDeleted) {
         throw new Error("Database has been deleted");
       }
-      const info = await ctx.inspectDatabaseInternal();
-      if (!info.postgresRunning) {
-        await ctx.startPostgresInternal({ ensureDb: false });
+      if (!isHaOrExt) {
+        const info = await ctx.inspectDatabaseInternal();
+        if (!info.postgresRunning) {
+          await ctx.startPostgresInternal({ ensureDb: false });
+        }
       }
       if (typeof ctx.spawnInVm === "function") {
         const proc = await ctx.runSpawn(
           `${POSTGRES_MOUNT_DIR}/bin/pg_dump`,
-          ["-h", "127.0.0.1", "-U", "postgres", dbName],
+          ["-h", "127.0.0.1", "-p", pgPort, "-U", "postgres", dbName],
           { pty: false, user: "root" },
           "downloadDatabase"
         );

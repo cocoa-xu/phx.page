@@ -9,6 +9,7 @@ import {
 } from "./console_onboarding.js";
 import { createNodesTab } from "./console_nodes_tab.js";
 import { createTrafficTab } from "./console_traffic_tab.js";
+import { createDatabaseTab } from "./console_db_tab.js";
 import { createKeysTab } from "./console_keys_tab.js";
 import { createClusterTopbarPopover } from "./topbar_popover.js";
 
@@ -60,7 +61,7 @@ export function createClusterConsole({
   }
 
   function switchTab(nextTab) {
-    if (nextTab !== "nodes" && nextTab !== "traffic" && nextTab !== "keys") return;
+    if (nextTab !== "nodes" && nextTab !== "traffic" && nextTab !== "database" && nextTab !== "keys") return;
     closeAllDropdowns();
     if (!currentState.activeCluster) {
       showOnboardingKeys = nextTab === "keys";
@@ -131,12 +132,12 @@ export function createClusterConsole({
     )
   );
 
-  // 2. Primary 3-Tab Navigation Bar (Nodes | Traffic | Keys)
+  // 2. Primary 4-Tab Navigation Bar (Nodes | Traffic | Database | Keys)
   const nodesPendingBadge = d.h("span", "cc-tab-badge hidden", "0");
   const tabButtons = new Map();
   const tabBar = d.h(
     "div", "cc-tab-bar", { attrs: { role: "tablist", "aria-label": "Cluster Console Sections" } },
-    ...["nodes", "traffic", "keys"].map((tabKey) => {
+    ...["nodes", "traffic", "database", "keys"].map((tabKey) => {
       const b = d.h(
         "button", "cc-tab-btn",
         { type: "button", attrs: { role: "tab" }, data: { tab: tabKey }, on: { click: () => switchTab(tabKey) } },
@@ -170,6 +171,11 @@ export function createClusterConsole({
     ...sharedOpts, onSwitchTab: switchTab,
     onOpenAddNodeForPool: (poolIntent) => { nodesTab.prepareAddNodeForPool(poolIntent); switchTab("nodes"); nodesTab.focusAddNodeLabel(); },
   });
+  const databaseTab = createDatabaseTab({
+    ...sharedOpts,
+    getDbInfo: () => (typeof getDbInfo === "function" ? getDbInfo() : dbInfo),
+    onSwitchToPostgres,
+  });
   keysTab = createKeysTab({
     ...sharedOpts, isSessionTainted, onVaultPersisted,
     onOnboardingBack: () => { showOnboardingKeys = false; activeTab = "nodes"; render(); },
@@ -179,7 +185,7 @@ export function createClusterConsole({
   const scrollBody = d.h(
     "div", "cc-body",
     onboarding.createSection, nodesTab.dbHintBar, onboarding.emptySection,
-    nodesTab.pane, nodesTab.offlineDetails, trafficTab.pane, keysTab.pane
+    nodesTab.pane, nodesTab.offlineDetails, trafficTab.pane, keysTab.pane, databaseTab.pane
   );
   d.append(rootEl, headerBar, tabBar, noticeBox, scrollBody);
 
@@ -289,6 +295,7 @@ export function createClusterConsole({
 
     show(nodesTab.pane, hasCluster && activeTab === "nodes");
     show(trafficTab.pane, hasCluster && activeTab === "traffic");
+    show(databaseTab.pane, hasCluster && activeTab === "database");
     show(keysTab.pane, showKeys);
     nodesTab.renderOfflineVisibility({ showOffline: !(showKeys || (hasCluster && activeTab !== "nodes")), isController: Boolean(active && isController) });
     nodesTab.renderPendingApprovals(st);
@@ -296,6 +303,7 @@ export function createClusterConsole({
     if (!active) { nodesTab.stopInviteTimer(); return syncStallTickTimer(); }
     nodesTab.renderActive(st, { isController, isVaultSaved, tainted });
     trafficTab.render(st, { isController, canManageTraffic: Boolean(isController || st.canControlCluster) });
+    databaseTab.render(st, { isController });
     syncStallTickTimer();
   }
 
@@ -335,6 +343,7 @@ export function createClusterConsole({
       clusterDropdown.destroy();
       nodesTab.destroy();
       trafficTab.destroy();
+      databaseTab.destroy();
       keysTab.destroy();
       if (feedbackTimer) { clearTimeout(feedbackTimer); feedbackTimer = null; }
     },

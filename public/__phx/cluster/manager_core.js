@@ -35,6 +35,7 @@ import { createEnrollmentController } from "./enrollment_controller.js";
 import { createEnrollmentJoiner, DEFAULT_ENROLL_ACK_TIMEOUT_MS } from "./enrollment_joiner.js";
 import { createManualCsrHandlers } from "./manual_csr.js";
 import { createManagerAdapters } from "./manager_adapters.js";
+import { createPgHaController } from "./pg_ha_controller.js";
 
 const DEFAULT_VAULT_STATUS = Object.freeze({
   mode: "ram", locked: false, needsUnlock: false,
@@ -95,7 +96,7 @@ export function createClusterManagerCore({
   store = null, createP2pHost = null, createClusterMesh = null, createCodeSyncEngine = null,
   WebSocketImpl = null, RTCPeerConnectionImpl = null, locksImpl = null,
   onStateChange = null, onEnrollmentApprovalRequest = null, onClusterPgChange = null,
-  onSlotEnvChange = null, onProtocolMismatch = null, onStatusLog = null, doc = null, useSubdomain = false,
+  onSlotEnvChange = null, onProtocolMismatch = null, onFreezeBeforeCutover = null, onStatusLog = null, doc = null, useSubdomain = false,
   approvalMode = "open", deferBeamBootstrap = false,
   controlCertTtlMs = CONTROL_CERT_TTL_MS, controlCertRenewWindowMs = CONTROL_CERT_RENEW_WINDOW_MS,
   certRenewRetryDelayMs = CERT_RENEW_RETRY_BACKOFF_MS, certUpdateAckTimeoutMs = CERT_UPDATE_ACK_TIMEOUT_MS,
@@ -132,7 +133,7 @@ export function createClusterManagerCore({
   let cachedClusters = [], activeClusterId = null, activeNodeId = null;
   let currentApprovalMode = normalizeViewerAccessMode(approvalMode, "open");
   const joinedLocalMemberIds = new Set(), startedHostNodeIds = new Set();
-  let signalTransport = null, adapters = null, certRenewer = null, policyCtrl = null, enrollCtrl = null;
+  let signalTransport = null, adapters = null, certRenewer = null, policyCtrl = null, enrollCtrl = null, dbHa = null;
 
   const log = (msg) => { try { onStatusLog?.(msg); } catch {} };
   const isEphemeralCluster = (clusterId = activeClusterId) =>
@@ -217,6 +218,7 @@ export function createClusterManagerCore({
       localStale: Boolean(meshStatus?.localStale),
       tagCodeState: codeSyncProj.tagCodeState, tagReleaseStatus: codeSyncProj.tagReleaseStatus,
       dirtyOpenCountByTag: codeSyncProj.dirtyOpenCountByTag, dirtyOpenCount: codeSyncProj.dirtyOpenCount,
+      dbHa: dbHa ? dbHa.getSnapshot() : null,
       vaultStatus,
     };
   }
@@ -314,8 +316,15 @@ export function createClusterManagerCore({
     onViewerAccessPolicyApplied: (mode) => setApprovalMode(mode, { broadcast: false }),
     onViewerKeyStale: () => adapters.disconnectAllPeers("Cluster viewer key rotated"),
   });
+  dbHa = createPgHaController({
+    getVm: adapters.getVm, getMesh: adapters.getClusterMesh, sendSignal: (m) => signalTransport.sendClusterWs(m),
+    getActiveRecord: getActiveRecordCached, getLiveNodes: () => signalTransport.getLiveNodes(),
+    onRouteChange: (info) => onClusterPgChange?.(info), onStateChange: () => emitState(),
+    onFreezeBeforeCutover, nowWall: currentTimeMs, log,
+  });
   signalTransport = createSignalTransport({
     ...shared, pingIntervalMs, connectTimeoutMs, reconnectDelaysMs, nodeLock, certRenewer, adapters, policyCtrl,
+    onDbSignalEvent: (ev) => dbHa.handleSignalEvent(ev),
   });
   enrollCtrl = createEnrollmentController({
     ...shared, renderQrSvg: renderClusterQrSvg, connectTimeoutMs, enrollAckTimeoutMs, onEnrollmentApprovalRequest,
@@ -604,7 +613,9 @@ export function createClusterManagerCore({
     setApprovalMode, joinLocalClusterAsMember, deleteCluster, importClusterBackup, getClusterShareUrl,
     exportClusterBackup: (idOrAll, pass, opts = {}) => vault.exportClusterBackup(idOrAll, pass, opts),
     unlockEncryptedVault, resetEncryptedVault, clearEncryptedVault, lockEncryptedVault, hasEncryptedVault, getVaultStatus, destroy,
-    setVm: adapters.setVm, notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
+    setVm: (vm) => { adapters.setVm(vm); dbHa.handleVmChanged(); },
+    dbHa,
+    notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
     notifyCodeSyncVmReady: adapters.notifyCodeSyncVmReady, setLocalPgProvider: adapters.setLocalPgProvider,
     setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter, notifyViewersReload: adapters.notifyViewersReload,
     syncTagFrom: (targetTag, sourceTag) => runOrRelay("syncTagFrom", { targetTag, sourceTag }, () => adapters.syncTagFrom(targetTag, sourceTag)),

@@ -587,6 +587,7 @@ export function createManagerAdapters(ctx) {
     syncLocalSlotToMesh,
     handleRoutingPolicyUpdate: (policy) => codeSyncEngine?.handleRoutingPolicyUpdate?.(policy),
     bindLiveRuntimeOnReady, stopRuntime, setVm, setLocalPgProvider,
+    getVm: () => currentVm, getClusterMesh: () => clusterMesh,
     notifyGuestBeamRestarted: () => { if (clusterMesh && getConnectionState() === "connected") void clusterMesh.rebootstrapGuestBeam?.(); },
     notifyCodeSyncVmReady: () => { void codeSyncEngine?.notifyVmReady?.(); },
     setCodeSyncVmAdapter: (adapter) => {

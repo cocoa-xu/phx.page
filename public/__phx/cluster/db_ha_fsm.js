@@ -147,6 +147,42 @@ export function stepDbHaFsm(state, event) {
     return { state: next, effects: fx };
   }
 
+  if (type === "local_seed_ready") {
+    const next = patchState(state, {
+      hasValidLocalData: true,
+      localSystemId: event.systemId || state.localSystemId,
+      localTimeline: Number.isSafeInteger(event.timeline) ? event.timeline : state.localTimeline || 1,
+      localFlushLsn: event.flushLsn || state.localFlushLsn || "0/0",
+      pgRunning: event.pgRunning !== undefined ? Boolean(event.pgRunning) : state.pgRunning,
+      localInRecovery: Boolean(event.localInRecovery),
+    });
+    if (
+      next.charter?.mode === "replicated_ha" &&
+      (!next.lease || !next.lease.primaryNodeId || next.lease.primaryNodeId === next.nodeId)
+    ) {
+      const baseEpoch = next.lease?.dbEpoch || 0;
+      const isFreshReenable = Boolean(next.lease && !next.lease.primaryNodeId);
+      const targetLease = next.lease || { dbEpoch: baseEpoch, primaryNodeId: next.nodeId, systemId: next.localSystemId };
+      if (isFreshReenable && next.wsConnected) {
+        const req = allocReq(next, "reclaim", wallNowMs, monoNowMs, { expectedEpoch: baseEpoch, mode: "claim" });
+        fx.push({
+          type: "send_do_claim", reqId: req.reqId, expectedEpoch: baseEpoch, mode: "claim",
+          systemId: next.localSystemId, timeline: next.localTimeline, flushLsn: next.localFlushLsn, forceDataLoss: true,
+        });
+        fx.push({ type: "arm_claim_timeout", reqId: req.reqId });
+        return {
+          state: patchState(next, {
+            state: "RECLAIMING", lease: targetLease, leaseAnchor: null,
+            nextReqSeq: req.nextReqSeq, pendingReqs: req.pendingReqs,
+          }),
+          effects: fx,
+        };
+      }
+      return enterReclaiming(patchState(next, { lease: targetLease }), wallNowMs, monoNowMs, fx);
+    }
+    return { state: next, effects: fx };
+  }
+
   if (type === "charter_updated") {
     const incoming = event.charter;
     if (!incoming || typeof incoming !== "object" || incoming.charterEpoch < (state.charter?.charterEpoch || 0)) return noop;

@@ -1,0 +1,499 @@
+// ============================================================================
+// Cluster Console Database Tab (Local / Replicated HA / External BYODB)
+// ============================================================================
+// Renders database mode controls, PostgreSQL 17 streaming HA primary/replica
+// roster, zero-loss Move Primary and Promote controls, typed-confirm danger
+// guards, collapsed Advanced settings, and External DB connection setup.
+
+import { clearChildren, makeSelectWidget } from "./ui_helpers.js";
+import { createDom, makeAct, show, createChevronSvg } from "./console_onboarding.js";
+
+const FSM_BADGE_MAP = Object.freeze({
+  PRIMARY_ACTIVE: { label: "Primary", cls: "is-live" },
+  PRIMARY_BOOTING: { label: "Starting", cls: "is-warn" },
+  PRIMARY_FENCED: { label: "Fenced", cls: "is-warn" },
+  RECLAIMING: { label: "Reclaiming", cls: "is-warn" },
+  SWITCHOVER_STOPPING: { label: "Moving", cls: "is-warn" },
+  SWITCHOVER_HANDOFF: { label: "Handoff", cls: "is-warn" },
+  PROMOTING_PG: { label: "Promoting", cls: "is-warn" },
+  CLAIMING_PRIMARY: { label: "Claiming", cls: "is-warn" },
+  REPLICA_STREAMING: { label: "Streaming", cls: "is-blue" },
+  REPLICA_SEEDING: { label: "Seeding", cls: "is-warn" },
+  REPLICA_REJOINING: { label: "Rejoining", cls: "is-warn" },
+  REPLICA_REWINDING: { label: "Rewinding", cls: "is-warn" },
+  REPLICA_RETARGETING: { label: "Retargeting", cls: "is-warn" },
+  REPLICA_BACKOFF: { label: "Waiting", cls: "is-warn" },
+  REPLICA_FAILED: { label: "Sync failed", cls: "is-err" },
+  STATELESS_CLIENT: { label: "Stateless", cls: "" },
+  EXTERNAL_ACTIVE: { label: "External", cls: "is-live" },
+  EXTERNAL_CONNECTING: { label: "Connecting", cls: "is-warn" },
+  ERROR_BACKOFF: { label: "Error", cls: "is-err" },
+});
+
+const FORCE_PROMOTE_REQUIRED_CODES = new Set([
+  "lineage_behind",
+  "lineage_mismatch",
+  "not_in_sync_set",
+]);
+
+function describeFsmState(code) {
+  return FSM_BADGE_MAP[code] || { label: "Standby", cls: "" };
+}
+
+export function createDatabaseTab({
+  doc,
+  manager,
+  getState,
+  getDbInfo = null,
+  onSwitchToPostgres = null,
+  inFlightActions,
+  runExclusive,
+  setNotice,
+  requestRender,
+}) {
+  const d = createDom(doc);
+  const act = makeAct(runExclusive, setNotice);
+  let selectedMode = null; // null (follow live mode) | "local_primary" | "replicated_ha" | "external"
+  let selectedEnableEngine = "postgres";
+  let showAdvanced = false;
+  let forcePromoteOpen = false;
+  let disableConfirmOpen = false;
+  let lastRenderFp = "";
+
+  const dbHaApi = () => manager.dbHa || null;
+
+  // 1. Mode Selector Card
+  const modeSeg = d.segGroup("mp-seg cc-db-mode-seg", {
+    ariaLabel: "Database mode",
+    items: [
+      { key: "local_primary", label: "Local", data: { dbMode: "local_primary" }, onClick: () => { selectedMode = "local_primary"; requestRender(); } },
+      { key: "replicated_ha", label: "Replicated HA", data: { dbMode: "replicated_ha" }, onClick: () => { selectedMode = "replicated_ha"; requestRender(); } },
+      { key: "external", label: "External DB", data: { dbMode: "external" }, onClick: () => { selectedMode = "external"; requestRender(); } },
+    ],
+  });
+  const modeHint = d.h("p", "cc-note cc-db-mode-hint", "");
+  const modeCard = d.h(
+    "section", "cc-card cc-db-mode-card",
+    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Database Mode")),
+    modeSeg.el,
+    modeHint
+  );
+
+  // 2. Local Primary Panel
+  const localEnginePill = d.h("span", "cc-mono-pill", "PostgreSQL 17");
+  const localDbPill = d.h("span", "cc-mono-pill", "demo_dev");
+  const localSummaryText = d.h("p", "cc-note", "");
+  const btnLocalSwitchPg = d.btn("btn sm", "Switch to PostgreSQL 17", () => {
+    if (typeof onSwitchToPostgres === "function") void onSwitchToPostgres();
+  });
+  const btnQuickEnableHa = d.btn("btn sm primary", "Set up Replicated HA", () => {
+    selectedMode = "replicated_ha";
+    requestRender();
+  });
+  const localPanel = d.h(
+    "section", "cc-card hidden",
+    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Local Primary"), d.h("div", "cc-db-pills", localEnginePill, localDbPill)),
+    localSummaryText,
+    d.h("div", "cc-inline-actions", btnQuickEnableHa, btnLocalSwitchPg)
+  );
+
+  // 3. Replicated HA Setup Panel (when mode !== replicated_ha)
+  const enableEngineSeg = d.segGroup("mp-seg cc-db-engine-seg", {
+    ariaLabel: "Replicated HA engine",
+    items: [
+      { key: "postgres", label: "PostgreSQL 17 streaming", data: { engine: "postgres" }, onClick: () => { selectedEnableEngine = "postgres"; requestRender(); } },
+      { key: "sqlite", label: "SQLite snapshots", data: { engine: "sqlite" }, onClick: () => { selectedEnableEngine = "sqlite"; requestRender(); } },
+    ],
+  });
+  const enableEngineNote = d.h("p", "cc-note", "");
+  const btnEnableHa = d.btn("btn sm primary", "Enable Replicated HA", () => {
+    const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
+    const dbName = liveDb?.dbName || "example_task_board_dev";
+    void act(
+      "db-ha-enable",
+      async () => {
+        const api = dbHaApi();
+        if (!api) throw new Error("Database HA controller is not initialized");
+        await api.enableReplicatedHa({ dbName, engine: selectedEnableEngine });
+        selectedMode = null;
+      },
+      "Replicated HA enabled",
+      "Failed enabling Replicated HA"
+    );
+  });
+  const haSetupPanel = d.h(
+    "section", "cc-card hidden",
+    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Enable Replicated HA")),
+    enableEngineSeg.el,
+    enableEngineNote,
+    d.h("div", "cc-inline-actions", btnEnableHa)
+  );
+
+  // 4. Active Replicated HA Dashboard
+  const haEnginePill = d.h("span", "cc-mono-pill", "PostgreSQL 17");
+  const haDbNamePill = d.h("span", "cc-mono-pill", "");
+  const haEpochPill = d.h("span", "cc-mono-pill", "Epoch 1");
+  const haLeasePill = d.h("span", "cc-db-badge", "Healthy");
+  const haErrorBanner = d.h("div", "cc-db-alert hidden", "");
+  const haRosterList = d.h("div", "cc-db-roster");
+
+  const replicaToggleInput = d.input("", "checkbox");
+  replicaToggleInput.addEventListener("change", () => {
+    dbHaApi()?.setLocalReplicaEnabled?.(replicaToggleInput.checked);
+    requestRender();
+  });
+  const replicaToggleLabel = d.h(
+    "label", "cc-db-check",
+    replicaToggleInput,
+    d.h("span", "", "Keep a local database replica in this tab (uncheck on phones to save memory)")
+  );
+
+  // Force promote inline typed confirmation
+  const forcePromoteInput = d.input("ai-field-input", "text", "Type FORCE PROMOTE", {
+    attrs: { "aria-label": "Confirm force promote" },
+  });
+  const btnConfirmForcePromote = d.btn("btn sm ai-delete-btn", "Force promote", () => {
+    if (forcePromoteInput.value.trim() !== "FORCE PROMOTE") {
+      setNotice("Type FORCE PROMOTE to confirm potential data loss", true);
+      return;
+    }
+    forcePromoteOpen = false;
+    forcePromoteInput.value = "";
+    void act(
+      "db-ha-force-promote",
+      async () => { dbHaApi()?.promoteSelf({ forceDataLoss: true }); },
+      "Forced promotion requested",
+      "Force promote failed"
+    );
+  });
+  const btnCancelForcePromote = d.btn("btn sm", "Cancel", () => {
+    forcePromoteOpen = false;
+    forcePromoteInput.value = "";
+    requestRender();
+  });
+  const forcePromoteBox = d.h(
+    "div", "cc-db-danger-box hidden",
+    d.h("p", "cc-note", "Unreplicated transactions on the old primary may be lost. Type FORCE PROMOTE to continue."),
+    d.h("div", "cc-inline-actions", forcePromoteInput, btnConfirmForcePromote, btnCancelForcePromote)
+  );
+
+  // Advanced disclosure
+  const advChevron = createChevronSvg(doc);
+  const advBody = d.h("div", "cc-db-adv-body hidden");
+  const advToggleBtn = d.h(
+    "button", "cc-collapse-btn",
+    {
+      type: "button",
+      on: {
+        click: () => {
+          showAdvanced = !showAdvanced;
+          advToggleBtn.classList.toggle("is-open", showAdvanced);
+          show(advBody, showAdvanced);
+        },
+      },
+    },
+    advChevron,
+    d.h("span", "", "Advanced durability and failover")
+  );
+
+  const syncPolicyDropdown = makeSelectWidget({
+    doc,
+    value: "async",
+    ariaLabel: "Durability policy",
+    options: [
+      { value: "async", label: "Async (fastest writes)" },
+      { value: "sync", label: "Sync standby (zero data loss)" },
+    ],
+    onChange: (val) => {
+      void act(
+        "db-ha-sync",
+        () => dbHaApi()?.updateSettings({ syncPolicy: val }),
+        "Updated durability policy",
+        "Failed updating durability policy"
+      );
+    },
+  });
+  const syncDegradeDropdown = makeSelectWidget({
+    doc,
+    value: "manual_warn",
+    ariaLabel: "Sync fallback policy",
+    options: [
+      { value: "manual_warn", label: "Warn and wait for standby" },
+      { value: "auto_degrade", label: "Auto-degrade to async after 10s" },
+    ],
+    onChange: (val) => {
+      void act(
+        "db-ha-degrade",
+        () => dbHaApi()?.updateSettings({ syncDegradePolicy: val }),
+        "Updated sync fallback policy",
+        "Failed updating sync fallback"
+      );
+    },
+  });
+  const autoFailoverInput = d.input("", "checkbox");
+  autoFailoverInput.addEventListener("change", () => {
+    void act(
+      "db-ha-autofailover",
+      () => dbHaApi()?.updateSettings({ autoFailover: autoFailoverInput.checked }),
+      "Updated auto-failover setting",
+      "Failed updating auto-failover"
+    );
+  });
+
+  const disableConfirmInput = d.input("ai-field-input", "text", "Type LOCAL", {
+    attrs: { "aria-label": "Confirm switch back to local" },
+  });
+  const btnOpenDisable = d.btn("btn sm ai-delete-btn", "Switch back to Local", () => {
+    disableConfirmOpen = true;
+    requestRender();
+  });
+  const btnConfirmDisable = d.btn("btn sm ai-delete-btn", "Confirm switch", () => {
+    if (disableConfirmInput.value.trim() !== "LOCAL") {
+      setNotice("Type LOCAL to copy HA data back to the local database", true);
+      return;
+    }
+    disableConfirmOpen = false;
+    disableConfirmInput.value = "";
+    void act(
+      "db-ha-disable",
+      async () => {
+        await dbHaApi()?.disableHaToLocal();
+        selectedMode = null;
+      },
+      "Switched back to Local Primary",
+      "Failed switching back to Local"
+    );
+  });
+  const btnCancelDisable = d.btn("btn sm", "Cancel", () => {
+    disableConfirmOpen = false;
+    disableConfirmInput.value = "";
+    requestRender();
+  });
+  const disableConfirmRow = d.h(
+    "div", "cc-db-danger-box hidden",
+    d.h("p", "cc-note", "Copies the current HA primary back into this tab's local PostgreSQL database and stops replication. Type LOCAL to confirm."),
+    d.h("div", "cc-inline-actions", disableConfirmInput, btnConfirmDisable, btnCancelDisable)
+  );
+
+  d.append(
+    advBody,
+    d.h("div", "cc-db-adv-grid",
+      d.h("div", "cc-db-adv-field", d.h("span", "cc-field-label", "Durability"), syncPolicyDropdown.el),
+      d.h("div", "cc-db-adv-field", d.h("span", "cc-field-label", "If sync standby stalls"), syncDegradeDropdown.el)
+    ),
+    d.h("label", "cc-db-check", autoFailoverInput, d.h("span", "", "Automatically promote a healthy replica if the primary goes offline")),
+    d.h("div", "cc-inline-actions", btnOpenDisable),
+    disableConfirmRow
+  );
+
+  const haActivePanel = d.h(
+    "section", "cc-card hidden",
+    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Replicated Database"), d.h("div", "cc-db-pills", haEnginePill, haDbNamePill, haEpochPill, haLeasePill)),
+    haErrorBanner,
+    haRosterList,
+    replicaToggleLabel,
+    forcePromoteBox,
+    d.h("div", "cc-db-adv-wrap", advToggleBtn, advBody)
+  );
+
+  // 5. External DB (BYODB) Panel
+  const extUrlInput = d.input("ai-field-input", "text", "wss://ep-example.us-east-2.aws.neon.tech/v2", { attrs: { "aria-label": "PostgreSQL WebSocket URL" } });
+  const extUserInput = d.input("ai-field-input", "text", "neondb_owner", { attrs: { "aria-label": "Database username" } });
+  const extDbInput = d.input("ai-field-input", "text", "neondb", { attrs: { "aria-label": "Database name" } });
+  const extPassInput = d.input("ai-field-input", "password", "Password (stored in browser RAM only)", { attrs: { "aria-label": "Database password" } });
+  const extStatusNote = d.h("p", "cc-note", "");
+  const btnConnectExternal = d.btn("btn sm primary", "Connect External DB", () => {
+    void act(
+      "db-ext-connect",
+      async () => {
+        const api = dbHaApi();
+        if (!api?.configureExternalDb) throw new Error("External DB connector is not enabled yet");
+        await api.configureExternalDb({
+          wssUrl: extUrlInput.value.trim(),
+          username: extUserInput.value.trim(),
+          dbName: extDbInput.value.trim(),
+          password: extPassInput.value,
+        });
+        selectedMode = null;
+      },
+      "Connected to External PostgreSQL",
+      "External DB connection failed"
+    );
+  });
+  const btnConfirmExternalHost = d.btn("btn sm primary hidden", "Confirm & Connect", () => {
+    dbHaApi()?.confirmExternalHost?.();
+    requestRender();
+  });
+  const externalPanel = d.h(
+    "section", "cc-card hidden",
+    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "External PostgreSQL (BYODB)"), d.h("span", "cc-mono-pill", "SCRAM-SHA-256 only")),
+    d.h("p", "cc-note", "Connect Neon Serverless or any PostgreSQL-over-WebSocket gateway. Credentials stay in browser RAM and never enter the guest VM. Rotate your cloud DB password if you revoke a node."),
+    d.h("div", "cc-db-form-grid", extUrlInput, extDbInput, extUserInput, extPassInput),
+    extStatusNote,
+    d.h("div", "cc-inline-actions", btnConnectExternal, btnConfirmExternalHost)
+  );
+
+  const pane = d.h("div", "cc-pane cc-db-pane hidden", modeCard, localPanel, haSetupPanel, haActivePanel, externalPanel);
+
+  function renderRoster(st, ha) {
+    clearChildren(haRosterList);
+    const liveNodes = Array.isArray(st.nodes) ? st.nodes : [];
+    const primaryId = ha.primaryNodeId || "";
+    const myId = ha.localNodeId || st.activeCluster?.nodeId || "";
+    const rows = liveNodes.map((n) => {
+      const isSelf = n.nodeId === myId;
+      const peerStat = isSelf ? null : ha.peers?.[n.nodeId] || null;
+      const fsmCode = isSelf ? ha.fsmState : (peerStat?.fsmState || (n.nodeId === primaryId ? "PRIMARY_ACTIVE" : "REPLICA_STREAMING"));
+      return {
+        nodeId: n.nodeId,
+        label: n.label || n.nodeId.slice(0, 8),
+        isSelf,
+        isPrimary: n.nodeId === primaryId,
+        fsmCode,
+        diskMode: isSelf ? ha.diskMode : (peerStat?.diskMode || "ram"),
+        lsn: isSelf ? ha.flushLsn : (peerStat?.replayLsn || ""),
+        isSync: Array.isArray(ha.syncStandbySet) && ha.syncStandbySet.includes(n.nodeId),
+      };
+    });
+    rows.sort((a, b) => {
+      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+      return a.label.localeCompare(b.label);
+    });
+
+    const primaryOnline = liveNodes.some((n) => n.nodeId === primaryId);
+    const busy = Boolean(ha.busyOp || inFlightActions.size > 0);
+
+    for (const row of rows) {
+      const badge = describeFsmState(row.fsmCode);
+      const actions = [];
+      if (ha.isPrimary && !row.isPrimary && row.fsmCode === "REPLICA_STREAMING") {
+        actions.push(
+          d.btn("btn sm", "Move primary", () => {
+            void act("db-ha-move", async () => { dbHaApi()?.movePrimary(row.nodeId); }, `Moving primary to ${row.label}`, "Move primary failed");
+          }, { disabled: busy })
+        );
+      }
+      if (row.isSelf && !row.isPrimary && (!primaryOnline || !ha.leaseValid) && row.fsmCode !== "STATELESS_CLIENT") {
+        actions.push(
+          d.btn("btn sm primary", "Promote", () => {
+            void act("db-ha-promote", async () => { dbHaApi()?.promoteSelf({ forceDataLoss: false }); }, "Promoting this tab to primary", "Promote failed");
+          }, { disabled: busy })
+        );
+      }
+      if (row.isSelf && row.fsmCode === "REPLICA_FAILED") {
+        actions.push(
+          d.btn("btn sm", "Retry sync", () => { dbHaApi()?.retryReplicaSeed?.(); }, { disabled: busy })
+        );
+      }
+
+      haRosterList.appendChild(
+        d.h(
+          "div", "cc-db-node-row",
+          d.h(
+            "div", "cc-db-node-main",
+            d.h("span", "cc-db-node-name", row.label),
+            row.isSelf && d.h("span", "cc-mono-pill", "This tab"),
+            d.h("span", `cc-db-badge ${badge.cls}`, badge.label),
+            row.isSync && d.h("span", "cc-db-badge is-live", "Sync"),
+            d.h("span", "cc-mono-pill", row.diskMode === "opfs" ? "OPFS" : "RAM")
+          ),
+          d.h("div", "cc-db-node-actions", ...actions)
+        )
+      );
+    }
+    if (rows.length === 0) {
+      haRosterList.appendChild(d.h("p", "cc-note", "Connect this tab to view cluster database nodes."));
+    }
+  }
+
+  function render(st, { isController } = {}) {
+    const ha = st.dbHa || { mode: "local_primary", engine: "postgres", fsmState: "IDLE" };
+    const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
+    const viewMode = selectedMode || ha.mode || "local_primary";
+    const fp = JSON.stringify([
+      viewMode, selectedEnableEngine, ha.mode, ha.engine, ha.fsmState, ha.dbEpoch, ha.timeline,
+      ha.leaseValid, ha.primaryNodeId, ha.syncPolicy, ha.syncEffective, ha.syncDegradePolicy,
+      ha.autoFailover, ha.replicaEnabled, ha.busyOp, ha.lastError, showAdvanced, forcePromoteOpen,
+      disableConfirmOpen, st.connectionState, liveDb?.engine, liveDb?.dbName,
+      (st.nodes || []).map((n) => [n.nodeId, n.label]), ha.peers, isController,
+    ]);
+    if (fp === lastRenderFp) return;
+    lastRenderFp = fp;
+
+    modeSeg.setActive(viewMode);
+    modeHint.textContent = {
+      local_primary: "Single primary database on one tab. Best for solo local projects.",
+      replicated_ha: "Live replication across tabs and devices with zero-loss Move Primary and crash Promote.",
+      external: "Connect Neon Serverless or any PostgreSQL-over-WebSocket database across all tabs.",
+    }[viewMode] || "";
+
+    show(localPanel, viewMode === "local_primary");
+    show(haSetupPanel, viewMode === "replicated_ha" && ha.mode !== "replicated_ha");
+    show(haActivePanel, viewMode === "replicated_ha" && ha.mode === "replicated_ha");
+    show(externalPanel, viewMode === "external");
+
+    // Local panel details
+    const engLabel = liveDb?.engine === "postgres" ? "PostgreSQL 17" : "SQLite";
+    localEnginePill.textContent = engLabel;
+    localDbPill.textContent = liveDb?.dbName || "demo_dev";
+    localSummaryText.textContent = liveDb?.engine === "postgres"
+      ? "PostgreSQL 17 is active locally. Switch to Replicated HA to keep live standbys on other tabs and eliminate the single-tab bottleneck."
+      : "SQLite is active locally. Switch to PostgreSQL 17 for real-time streaming HA, or use SQLite snapshots for lightweight phones.";
+    show(btnLocalSwitchPg, liveDb?.engine !== "postgres" && typeof onSwitchToPostgres === "function");
+
+    // HA setup details
+    enableEngineSeg.setActive(selectedEnableEngine);
+    enableEngineNote.textContent = selectedEnableEngine === "postgres"
+      ? "Runs an isolated per-cluster PostgreSQL 17 streaming instance with zero-loss Move Primary and automatic WAL rewind. Your other local projects stay untouched."
+      : "Streams verified SQLite snapshots across tabs with atomic failover. Ideal for phones and low-memory tabs.";
+    btnEnableHa.disabled = !isController || st.connectionState !== "connected" || Boolean(ha.busyOp);
+    btnEnableHa.textContent = ha.busyOp === "enabling_ha" ? "Setting up HA..." : "Enable Replicated HA";
+
+    // Active HA dashboard
+    if (ha.mode === "replicated_ha") {
+      haEnginePill.textContent = ha.engine === "sqlite" ? "SQLite HA" : "PostgreSQL 17";
+      haDbNamePill.textContent = ha.dbName || "cluster_db";
+      haEpochPill.textContent = `Epoch ${ha.dbEpoch || 1} TL ${ha.timeline || 1}`;
+      const leaseHealthy = ha.isPrimary ? ha.leaseValid : Boolean(ha.primaryNodeId);
+      haLeasePill.textContent = ha.busyOp ? "Working" : (leaseHealthy ? (ha.syncEffective === "sync" ? "Sync HA" : "Async HA") : "Fenced");
+      haLeasePill.className = `cc-db-badge ${leaseHealthy ? "is-live" : "is-warn"}`;
+
+      const errMsg = ha.lastError || "";
+      haErrorBanner.textContent = errMsg;
+      show(haErrorBanner, Boolean(errMsg));
+      if (FORCE_PROMOTE_REQUIRED_CODES.has(errMsg)) forcePromoteOpen = true;
+      show(forcePromoteBox, forcePromoteOpen);
+
+      replicaToggleInput.checked = Boolean(ha.replicaEnabled);
+      replicaToggleInput.disabled = Boolean(ha.isPrimary);
+      syncPolicyDropdown.setValue(ha.syncPolicy || "async");
+      syncPolicyDropdown.setDisabled(!isController);
+      syncDegradeDropdown.setValue(ha.syncDegradePolicy || "manual_warn");
+      syncDegradeDropdown.setDisabled(!isController);
+      autoFailoverInput.checked = Boolean(ha.autoFailover);
+      autoFailoverInput.disabled = !isController;
+      show(btnOpenDisable, Boolean(isController && ha.isPrimary && !disableConfirmOpen));
+      show(disableConfirmRow, Boolean(isController && disableConfirmOpen));
+
+      renderRoster(st, ha);
+    }
+
+    // External DB panel
+    const ext = ha.external || null;
+    const needsConfirm = Boolean(ha.mode === "external" && ext?.pendingHostConfirmation);
+    extStatusNote.textContent = ha.mode === "external"
+      ? (needsConfirm ? `Confirm connecting this tab to ${ext.wssUrl} (${ext.dbName}).` : `Active external database ${ha.dbName || ext?.dbName || ""}`)
+      : "";
+    show(btnConfirmExternalHost, needsConfirm);
+    btnConnectExternal.disabled = !isController || st.connectionState !== "connected" || Boolean(ha.busyOp);
+  }
+
+  return {
+    pane,
+    render,
+    destroy() {
+      syncPolicyDropdown.destroy();
+      syncDegradeDropdown.destroy();
+    },
+  };
+}

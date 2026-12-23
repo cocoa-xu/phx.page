@@ -37,7 +37,7 @@ export function createSignalTransport(ctx) {
     pingIntervalMs = CLUSTER_PING_INTERVAL_MS,
     connectTimeoutMs = CLUSTER_CONNECT_TIMEOUT_MS,
     reconnectDelaysMs = CLUSTER_RECONNECT_DELAYS_MS,
-    nodeLock, certRenewer, adapters, policyCtrl,
+    nodeLock, certRenewer, adapters, policyCtrl, onDbSignalEvent = null,
     getActiveClusterId, setActiveClusterId, getActiveNodeId, setActiveNodeId,
     getApprovalMode, setApprovalModeLocal, getCachedClusters, getActiveRecordCached,
     refreshCacheFromStore, formatClusterShareUrl, getState, emitState, log,
@@ -156,6 +156,7 @@ export function createSignalTransport(ctx) {
     if (!keepCurrentLock) nodeLock.releaseActiveNodeLock();
 
     adapters.stopRuntime();
+    onDbSignalEvent?.({ type: "leave" });
     liveNodes = [];
     localDraining = false;
     connectionState = keepError ? "error" : "offline";
@@ -366,6 +367,7 @@ export function createSignalTransport(ctx) {
     });
     if (localDraining || !readyCanServeWeb) sendNodeState(localDraining, readyCanServeWeb, cachedRec?.viewerKeyEpoch);
     if (!(await applySignedTopologyUpdates(clusterId, msg, isStale))) return;
+    onDbSignalEvent?.({ type: "ready", clusterId, record: cachedRec, dbCharter: msg.dbCharter || null, dbLease: msg.dbLease || null });
     certRenewer.scheduleControllerCertRenewal(cachedRec, myGen);
     emitState();
     log(`[cluster] Node ${record.nodeIdentity.nodeId} connected to cluster ${clusterId}`);
@@ -480,6 +482,7 @@ export function createSignalTransport(ctx) {
           closeHandled = true;
           if (clusterConnectTimer) { clearTimeout(clusterConnectTimer); clusterConnectTimer = null; }
           detachActiveWs(ws);
+          onDbSignalEvent?.({ type: "disconnected" });
           if (myGen !== clusterSessionGen || intentionalDisconnect) return;
           if (!isReconnect && !ready && !settled) {
             failInitialConnect(lastError || "Cluster signaling closed before node authenticated", finishReject);
@@ -566,7 +569,12 @@ export function createSignalTransport(ctx) {
             if (Array.isArray(msg.nodes)) liveNodes = msg.nodes;
             if (!(await applySignedTopologyUpdates(clusterId, msg, isStale))) return;
             adapters.syncMeshTopology(liveNodes, activeIceServers);
+            onDbSignalEvent?.({ type: "msg", msg });
             emitState();
+            return;
+          }
+          if (typeof msg.type === "string" && msg.type.startsWith("cluster-db-")) {
+            onDbSignalEvent?.({ type: "msg", msg });
             return;
           }
           if (msg.type === "cluster-node-cert-updated") { certRenewer.handleCertUpdated(msg, myGen); return; }

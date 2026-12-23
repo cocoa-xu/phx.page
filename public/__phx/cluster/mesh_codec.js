@@ -19,6 +19,7 @@ export const POSTGRES_MESH_PORT = 5432;
 export const POSTGRES_HA_APP_PORT = 5433;
 export const POSTGRES_HA_REPL_PORT = 5434;
 export const PG_TUNNEL_LOCAL_PORT = 15432;
+export const PG_HA_REPL_LOCAL_PORT = 15434;
 export const STREAM_INITIAL_CREDIT_BYTES = 512 * 1024;
 export const STREAM_CREDIT_REFILL_THRESHOLD = 256 * 1024;
 export const CREDIT_FLOW_PORTS = Object.freeze(new Set([POSTGRES_HA_APP_PORT, POSTGRES_HA_REPL_PORT]));
@@ -304,7 +305,9 @@ export function isMeshPortAllowedForPeer(
 export function isValidRelayPort(port) {
   return (
     Number.isInteger(port) &&
-    ((port >= MESH_RELAY_PORT_MIN && port <= MESH_RELAY_PORT_MAX) || port === PG_TUNNEL_LOCAL_PORT)
+    ((port >= MESH_RELAY_PORT_MIN && port <= MESH_RELAY_PORT_MAX) ||
+      port === PG_TUNNEL_LOCAL_PORT ||
+      port === PG_HA_REPL_LOCAL_PORT)
   );
 }
 

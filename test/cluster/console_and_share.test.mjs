@@ -591,9 +591,9 @@ test("18.2 3-Tab Cluster Console has ZERO native selects, calm 1-node Traffic em
   const nativeSelects = findAll(rootEl, (n) => n.tagName === "SELECT");
   assert.equal(nativeSelects.length, 0, "Mounted Cluster Console DOM must contain ZERO native <select> elements");
 
-  // Confirm 3 tabs exist and default tab is Nodes
+  // Confirm 4 tabs exist and default tab is Nodes
   const tabBtns = findAll(rootEl, (n) => n.classList?.contains("cc-tab-btn"));
-  assert.equal(tabBtns.length, 3, "Must render 3 primary tabs (Nodes, Traffic, Keys)");
+  assert.equal(tabBtns.length, 4, "Must render 4 primary tabs (Nodes, Traffic, Database, Keys)");
   assert.equal(ui.getActiveTab(), "nodes");
 
   // Nodes tab must NOT contain Drain button (Drain belongs in Traffic tab)

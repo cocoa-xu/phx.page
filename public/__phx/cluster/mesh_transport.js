@@ -93,6 +93,7 @@ export function createClusterMesh({
   let peerDisconnectedHandler = onPeerDisconnected;
   let haPortPolicyFn = null;
   let inboundHaStreamFn = null;
+  let dbHaPeerReadyFn = null;
   let pgTunnelDisabled = false;
 
   const peerBeamOpQueues = new Map();
@@ -309,6 +310,9 @@ export function createClusterMesh({
           });
         } catch {}
       }
+      try {
+        dbHaPeerReadyFn?.({ nodeId: peer.nodeId, role: peer.session?.peerCert?.role || "web" });
+      } catch {}
       beamBootstrap.triggerPrepareBeamForPeer(peer);
     },
     onPeerAeadBytes: handleMeshAeadBytes,
@@ -398,9 +402,10 @@ export function createClusterMesh({
     };
   }
 
-  function setDbHaHooks({ getHaPortPolicy, onInboundHaStream, onDbFrame, disableLegacyPgTunnel } = {}) {
+  function setDbHaHooks({ getHaPortPolicy, onInboundHaStream, onDbFrame, onPeerPqcReady: onHaReady, disableLegacyPgTunnel } = {}) {
     if (getHaPortPolicy !== undefined) haPortPolicyFn = typeof getHaPortPolicy === "function" ? getHaPortPolicy : null;
     if (onInboundHaStream !== undefined) inboundHaStreamFn = typeof onInboundHaStream === "function" ? onInboundHaStream : null;
+    if (onHaReady !== undefined) dbHaPeerReadyFn = typeof onHaReady === "function" ? onHaReady : null;
     if (onDbFrame !== undefined) meshDb.setHandler(onDbFrame);
     if (disableLegacyPgTunnel !== undefined) {
       const next = Boolean(disableLegacyPgTunnel);

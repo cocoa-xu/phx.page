@@ -451,6 +451,10 @@ export function createClusterPgEnvSync(ctx) {
       (joinedAsMember && !promotedIncumbent) ||
         (!storageState.opfsMountedInVm && storageState.opfsHeldByOtherTab && !startedAsHost && !soleEligiblePgHost)
     );
+    const dbHaMode = st.dbHa?.mode || "local_primary";
+    if (dbHaMode !== "local_primary") {
+      return;
+    }
     if (
       liveNodeCount >= 2 &&
       st.activeCluster?.role === "control" &&
