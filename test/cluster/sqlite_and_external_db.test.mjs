@@ -96,7 +96,9 @@ test("P3.1 SQLite HA VACUUM INTO capture, SHA-256 verified bulk streaming, corru
   const snap = await primaryCtrl.captureAndBroadcastSnapshot(1);
   assert.equal(snap.totalBytes, fakeDbBytes.byteLength);
   await new Promise((r) => setTimeout(r, 30));
-  assert.ok(replicaEvents.some((e) => e.type === "replica_seed_ok"), "Replica must emit replica_seed_ok after SHA-256 verification");
+  const seedEv = replicaEvents.find((e) => e.type === "replica_seed_ok");
+  assert.ok(seedEv, "Replica must emit replica_seed_ok after SHA-256 verification");
+  assert.equal(cryptoCore.isValidSystemId(seedEv.systemId), true, "SQLite HA systemId must satisfy DO PG_SYSTEM_ID_RE");
   assert.ok(replicaExecs.some((s) => s.includes("ln -sfn")), "Replica must atomically flip standby.db symlink");
 
   // Corrupted snapshot MUST be rejected and NOT write to disk

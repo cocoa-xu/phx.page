@@ -63,8 +63,8 @@ export function createDatabaseTab({
 
   const dbHaApi = () => manager.dbHa || null;
 
-  // 1. Mode Selector Card
-  const modeSeg = d.segGroup("mp-seg cc-db-mode-seg", {
+  // 1. Mode Selector Panel (matches Traffic tab's exact cc-panel + cc-mode-seg chrome)
+  const modeSeg = d.segGroup("mp-seg cc-mode-seg", {
     ariaLabel: "Database mode",
     items: [
       { key: "local_primary", label: "Local", data: { dbMode: "local_primary" }, onClick: () => { selectedMode = "local_primary"; requestRender(); } },
@@ -72,34 +72,38 @@ export function createDatabaseTab({
       { key: "external", label: "External DB", data: { dbMode: "external" }, onClick: () => { selectedMode = "external"; requestRender(); } },
     ],
   });
-  const modeHint = d.h("p", "cc-note cc-db-mode-hint", "");
-  const modeCard = d.h(
-    "section", "cc-card cc-db-mode-card",
-    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Database Mode")),
-    modeSeg.el,
-    modeHint
-  );
+  const modeLiveDots = new Map();
+  for (const [k, btn] of modeSeg.buttons.entries()) {
+    const dot = d.h("span", "cc-mode-live-dot hidden", { attrs: { "aria-hidden": "true" } });
+    btn.appendChild(dot);
+    modeLiveDots.set(k, dot);
+  }
+  const modeActivePill = d.h("span", "cc-mono-pill", "Local");
+  const modeHint = d.h("p", "cc-note", "");
+  const modeCard = d.panel("Database Mode", {
+    right: modeActivePill,
+    children: [modeSeg.el, modeHint],
+  });
 
   // 2. Local Primary Panel
   const localEnginePill = d.h("span", "cc-mono-pill", "PostgreSQL 17");
   const localDbPill = d.h("span", "cc-mono-pill", "demo_dev");
   const localSummaryText = d.h("p", "cc-note", "");
-  const btnLocalSwitchPg = d.btn("btn sm", "Switch to PostgreSQL 17", () => {
+  const btnLocalSwitchPg = d.btn("btn", "Switch to PostgreSQL 17", () => {
     if (typeof onSwitchToPostgres === "function") void onSwitchToPostgres();
   });
-  const btnQuickEnableHa = d.btn("btn sm primary", "Set up Replicated HA", () => {
+  const btnQuickEnableHa = d.btn("btn primary", "Set up Replicated HA", () => {
     selectedMode = "replicated_ha";
     requestRender();
   });
-  const localPanel = d.h(
-    "section", "cc-card hidden",
-    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Local Primary"), d.h("div", "cc-db-pills", localEnginePill, localDbPill)),
-    localSummaryText,
-    d.h("div", "cc-inline-actions", btnQuickEnableHa, btnLocalSwitchPg)
-  );
+  const localPanel = d.panel("Local Primary", {
+    cls: "cc-panel hidden",
+    right: d.h("div", "cc-db-pills", localEnginePill, localDbPill),
+    children: [localSummaryText, d.h("div", "cc-inline-actions", btnQuickEnableHa, btnLocalSwitchPg)],
+  });
 
   // 3. Replicated HA Setup Panel (when mode !== replicated_ha)
-  const enableEngineSeg = d.segGroup("mp-seg cc-db-engine-seg", {
+  const enableEngineSeg = d.segGroup("mp-seg cc-pool-seg", {
     ariaLabel: "Replicated HA engine",
     items: [
       { key: "postgres", label: "PostgreSQL 17 streaming", data: { engine: "postgres" }, onClick: () => { selectedEnableEngine = "postgres"; requestRender(); } },
@@ -107,7 +111,7 @@ export function createDatabaseTab({
     ],
   });
   const enableEngineNote = d.h("p", "cc-note", "");
-  const btnEnableHa = d.btn("btn sm primary", "Enable Replicated HA", () => {
+  const btnEnableHa = d.btn("btn primary", "Enable Replicated HA", () => {
     const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
     const dbName = liveDb?.dbName || "example_task_board_dev";
     void act(
@@ -122,13 +126,10 @@ export function createDatabaseTab({
       "Failed enabling Replicated HA"
     );
   });
-  const haSetupPanel = d.h(
-    "section", "cc-card hidden",
-    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Enable Replicated HA")),
-    enableEngineSeg.el,
-    enableEngineNote,
-    d.h("div", "cc-inline-actions", btnEnableHa)
-  );
+  const haSetupPanel = d.panel("Enable Replicated HA", {
+    cls: "cc-panel hidden",
+    children: [enableEngineSeg.el, enableEngineNote, d.h("div", "cc-inline-actions", btnEnableHa)],
+  });
 
   // 4. Active Replicated HA Dashboard
   const haEnginePill = d.h("span", "cc-mono-pill", "PostgreSQL 17");
@@ -144,7 +145,7 @@ export function createDatabaseTab({
     requestRender();
   });
   const replicaToggleLabel = d.h(
-    "label", "cc-db-check",
+    "label", "cc-checkbox-label",
     replicaToggleInput,
     d.h("span", "", "Keep a local database replica in this tab (uncheck on phones to save memory)")
   );
@@ -153,7 +154,7 @@ export function createDatabaseTab({
   const forcePromoteInput = d.input("ai-field-input", "text", "Type FORCE PROMOTE", {
     attrs: { "aria-label": "Confirm force promote" },
   });
-  const btnConfirmForcePromote = d.btn("btn sm ai-delete-btn", "Force promote", () => {
+  const btnConfirmForcePromote = d.btn("btn ai-delete-btn", "Force promote", () => {
     if (forcePromoteInput.value.trim() !== "FORCE PROMOTE") {
       setNotice("Type FORCE PROMOTE to confirm potential data loss", true);
       return;
@@ -167,21 +168,21 @@ export function createDatabaseTab({
       "Force promote failed"
     );
   });
-  const btnCancelForcePromote = d.btn("btn sm", "Cancel", () => {
+  const btnCancelForcePromote = d.btn("btn", "Cancel", () => {
     forcePromoteOpen = false;
     forcePromoteInput.value = "";
     requestRender();
   });
   const forcePromoteBox = d.h(
-    "div", "cc-db-danger-box hidden",
+    "div", "cc-confirm-danger-box hidden",
     d.h("p", "cc-note", "Unreplicated transactions on the old primary may be lost. Type FORCE PROMOTE to continue."),
-    d.h("div", "cc-inline-actions", forcePromoteInput, btnConfirmForcePromote, btnCancelForcePromote)
+    d.h("div", "cc-form-row", forcePromoteInput, btnCancelForcePromote, btnConfirmForcePromote)
   );
 
   // Advanced disclosure (matches Keys tab sleek <details> styling)
-  const advBody = d.h("div", "ai-advanced-body cc-db-adv-body");
+  const advBody = d.h("div", "ai-advanced-body cc-backup-body");
   const advDetails = d.h(
-    "details", "ai-advanced-protocol cc-panel cc-db-adv-details",
+    "details", "ai-advanced-protocol cc-panel cc-backup-details",
     d.h(
       "summary", "ai-advanced-summary cc-backup-summary",
       createChevronSvg(doc),
@@ -237,11 +238,11 @@ export function createDatabaseTab({
   const disableConfirmInput = d.input("ai-field-input", "text", "Type LOCAL", {
     attrs: { "aria-label": "Confirm switch back to local" },
   });
-  const btnOpenDisable = d.btn("btn sm ai-delete-btn", "Switch back to Local", () => {
+  const btnOpenDisable = d.btn("btn ai-delete-btn", "Switch back to Local", () => {
     disableConfirmOpen = true;
     requestRender();
   });
-  const btnConfirmDisable = d.btn("btn sm ai-delete-btn", "Confirm switch", () => {
+  const btnConfirmDisable = d.btn("btn ai-delete-btn", "Confirm switch", () => {
     if (disableConfirmInput.value.trim() !== "LOCAL") {
       setNotice("Type LOCAL to copy HA data back to the local database", true);
       return;
@@ -258,45 +259,42 @@ export function createDatabaseTab({
       "Failed switching back to Local"
     );
   });
-  const btnCancelDisable = d.btn("btn sm", "Cancel", () => {
+  const btnCancelDisable = d.btn("btn", "Cancel", () => {
     disableConfirmOpen = false;
     disableConfirmInput.value = "";
     requestRender();
   });
   const disableConfirmRow = d.h(
-    "div", "cc-db-danger-box hidden",
+    "div", "cc-confirm-danger-box hidden",
     d.h("p", "cc-note", "Copies the current HA primary back into this tab's local PostgreSQL database and stops replication. Type LOCAL to confirm."),
-    d.h("div", "cc-inline-actions", disableConfirmInput, btnConfirmDisable, btnCancelDisable)
+    d.h("div", "cc-form-row", disableConfirmInput, btnCancelDisable, btnConfirmDisable)
   );
 
   d.append(
     advBody,
     d.h("div", "cc-db-adv-grid",
-      d.h("div", "cc-db-adv-field", d.h("span", "cc-field-label", "Durability"), syncPolicyDropdown.el),
-      d.h("div", "cc-db-adv-field", d.h("span", "cc-field-label", "If sync standby stalls"), syncDegradeDropdown.el)
+      d.h("div", "cc-db-adv-field", d.h("span", "cc-muted", "Durability"), syncPolicyDropdown.el),
+      d.h("div", "cc-db-adv-field", d.h("span", "cc-muted", "If sync standby stalls"), syncDegradeDropdown.el)
     ),
-    d.h("label", "cc-db-check", autoFailoverInput, d.h("span", "", "Automatically promote a healthy replica if the primary goes offline")),
+    d.h("label", "cc-checkbox-label", autoFailoverInput, d.h("span", "", "Automatically promote a healthy replica if the primary goes offline")),
     d.h("div", "cc-inline-actions", btnOpenDisable),
     disableConfirmRow
   );
 
-  const haActivePanel = d.h(
-    "section", "cc-card hidden",
-    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "Replicated Database"), d.h("div", "cc-db-pills", haEnginePill, haDbNamePill, haEpochPill, haLeasePill)),
-    haErrorBanner,
-    haRosterList,
-    replicaToggleLabel,
-    forcePromoteBox,
-    advDetails
-  );
+  const haActivePanel = d.panel("Replicated Database", {
+    cls: "cc-panel hidden",
+    right: d.h("div", "cc-db-pills", haEnginePill, haDbNamePill, haEpochPill, haLeasePill),
+    children: [haErrorBanner, haRosterList, replicaToggleLabel, forcePromoteBox],
+  });
+  advDetails.classList.add("hidden");
 
   // 5. External DB (BYODB) Panel
   const extUrlInput = d.input("ai-field-input", "text", "wss://ep-example.us-east-2.aws.neon.tech/v2", { attrs: { "aria-label": "PostgreSQL WebSocket URL" } });
   const extUserInput = d.input("ai-field-input", "text", "neondb_owner", { attrs: { "aria-label": "Database username" } });
   const extDbInput = d.input("ai-field-input", "text", "neondb", { attrs: { "aria-label": "Database name" } });
   const extPassInput = d.input("ai-field-input", "password", "Password (stored in browser RAM only)", { attrs: { "aria-label": "Database password" } });
-  const extStatusNote = d.h("p", "cc-note", "");
-  const btnConnectExternal = d.btn("btn sm primary", "Connect External DB", () => {
+  const extStatusNote = d.h("p", "cc-note hidden", "");
+  const btnConnectExternal = d.btn("btn primary", "Connect External DB", () => {
     void act(
       "db-ext-connect",
       async () => {
@@ -314,20 +312,22 @@ export function createDatabaseTab({
       "External DB connection failed"
     );
   });
-  const btnConfirmExternalHost = d.btn("btn sm primary hidden", "Confirm & Connect", () => {
+  const btnConfirmExternalHost = d.btn("btn primary hidden", "Confirm & Connect", () => {
     dbHaApi()?.confirmExternalHost?.();
     requestRender();
   });
-  const externalPanel = d.h(
-    "section", "cc-card hidden",
-    d.h("div", "cc-card-head", d.h("span", "cc-card-title", "External PostgreSQL (BYODB)"), d.h("span", "cc-mono-pill", "SCRAM-SHA-256 only")),
-    d.h("p", "cc-note", "Connect Neon Serverless or any PostgreSQL-over-WebSocket gateway. Credentials stay in browser RAM and never enter the guest VM. Rotate your cloud DB password if you revoke a node."),
-    d.h("div", "cc-db-form-grid", extUrlInput, extDbInput, extUserInput, extPassInput),
-    extStatusNote,
-    d.h("div", "cc-inline-actions", btnConnectExternal, btnConfirmExternalHost)
-  );
+  const externalPanel = d.panel("External PostgreSQL (BYODB)", {
+    cls: "cc-panel hidden",
+    right: d.h("span", "cc-mono-pill", "SCRAM-SHA-256 only"),
+    children: [
+      d.h("p", "cc-note", "Connect Neon Serverless or any PostgreSQL-over-WebSocket gateway. Credentials stay in browser RAM and never enter the guest VM. Rotate your cloud DB password if you revoke a node."),
+      d.h("div", "cc-form-grid is-two", extUrlInput, extDbInput, extUserInput, extPassInput),
+      extStatusNote,
+      d.h("div", "cc-inline-actions", btnConnectExternal, btnConfirmExternalHost),
+    ],
+  });
 
-  const pane = d.h("div", "cc-pane cc-db-pane hidden", modeCard, localPanel, haSetupPanel, haActivePanel, externalPanel);
+  const pane = d.h("div", "cc-tab-pane cc-db-pane hidden", modeCard, localPanel, haSetupPanel, haActivePanel, advDetails, externalPanel);
 
   function renderRoster(st, ha) {
     clearChildren(haRosterList);
@@ -388,16 +388,16 @@ export function createDatabaseTab({
 
       haRosterList.appendChild(
         d.h(
-          "div", "cc-db-node-row",
+          "div", `cc-node-card${row.isSelf ? " is-self" : ""}`,
           d.h(
             "div", "cc-db-node-main",
-            d.h("span", "cc-db-node-name", row.label),
-            row.isSelf && d.h("span", "cc-mono-pill", "This tab"),
+            d.h("span", "cc-node-label", row.label),
+            row.isSelf && d.h("span", "cc-self-tag", "This tab"),
             d.h("span", `cc-db-badge ${badge.cls}`, badge.label),
             row.isSync && d.h("span", "cc-db-badge is-live", "Sync"),
             d.h("span", "cc-mono-pill", row.diskMode === "opfs" ? "OPFS" : "RAM")
           ),
-          d.h("div", "cc-db-node-actions", ...actions)
+          d.h("div", "cc-node-actions", ...actions)
         )
       );
     }
@@ -421,6 +421,13 @@ export function createDatabaseTab({
     lastRenderFp = fp;
 
     modeSeg.setActive(viewMode);
+    const liveMode = ha.mode || "local_primary";
+    for (const [k, dot] of modeLiveDots.entries()) show(dot, k === liveMode);
+    modeActivePill.textContent = {
+      local_primary: "Local",
+      replicated_ha: "Replicated HA",
+      external: "External DB",
+    }[liveMode] || "Local";
     modeHint.textContent = {
       local_primary: "Single primary database on one tab. Best for solo local projects.",
       replicated_ha: "Live replication across tabs and devices with zero-loss Move Primary and crash Promote.",
@@ -430,6 +437,7 @@ export function createDatabaseTab({
     show(localPanel, viewMode === "local_primary");
     show(haSetupPanel, viewMode === "replicated_ha" && ha.mode !== "replicated_ha");
     show(haActivePanel, viewMode === "replicated_ha" && ha.mode === "replicated_ha");
+    show(advDetails, viewMode === "replicated_ha" && ha.mode === "replicated_ha");
     show(externalPanel, viewMode === "external");
 
     // Local panel details
@@ -481,9 +489,11 @@ export function createDatabaseTab({
     // External DB panel
     const ext = ha.external || null;
     const needsConfirm = Boolean(ha.mode === "external" && ext?.pendingHostConfirmation);
-    extStatusNote.textContent = ha.mode === "external"
+    const extStatusMsg = ha.mode === "external"
       ? (needsConfirm ? `Confirm connecting this tab to ${ext.wssUrl} (${ext.dbName}).` : `Active external database ${ha.dbName || ext?.dbName || ""}`)
       : "";
+    extStatusNote.textContent = extStatusMsg;
+    show(extStatusNote, Boolean(extStatusMsg));
     show(btnConfirmExternalHost, needsConfirm);
     btnConnectExternal.disabled = !isController || st.connectionState !== "connected" || Boolean(ha.busyOp);
   }

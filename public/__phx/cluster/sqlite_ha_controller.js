@@ -21,6 +21,17 @@ const MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024; // 32 MiB anti-DoS cap
 const GUEST_FENCE_FILE = "/tmp/phx_db_fence.json";
 const SAFE_PATH_RE = /^\/[A-Za-z0-9_./-]{1,180}$/;
 
+function deriveSqliteSystemId(clusterId) {
+  let hash = 14695981039346656037n;
+  const s = `phx-sqlite-ha:${String(clusterId || "default")}`;
+  for (let i = 0; i < s.length; i += 1) {
+    hash ^= BigInt(s.charCodeAt(i));
+    hash = (hash * 1099511628211n) & ((1n << 64n) - 1n);
+  }
+  // Stable 19-digit decimal systemId matching PG_SYSTEM_ID_RE (/^[0-9]{1,20}$/)
+  return (1_000_000_000_000_000_000n + (hash % 8_000_000_000_000_000_000n)).toString(10);
+}
+
 function bytesToHex(bytes) {
   let out = "";
   for (let i = 0; i < bytes.length; i += 1) out += bytes[i].toString(16).padStart(2, "0");
@@ -240,13 +251,17 @@ export function createSqliteHaController({
     lastSnapBytes = full.byteLength;
     lastSnapAt = Date.now();
     getMesh?.()?.sendDbJson?.(peerId, MESH_MSG_SQLITE_SNAP_REQ, { op: "snap_ack", seq: meta.seq, sha256: actualSha });
-    dispatch({ type: "replica_seed_ok", systemId: meta.sha256.slice(0, 16), timeline: 1, flushLsn: `0/${seq.toString(16).toUpperCase()}` });
+    dispatch({ type: "replica_seed_ok", systemId: deriveSqliteSystemId(getClusterId?.()), timeline: 1, flushLsn: `0/${seq.toString(16).toUpperCase()}` });
   }
 
   function handleMeshDbFrame(frame) {
     if (!frame) return;
     if (frame.msgType === MESH_MSG_SQLITE_SNAP_REQ && frame.data) {
       const d = frame.data;
+      if (d.op === "request_snap" && frame.peerId) {
+        void captureAndBroadcastSnapshot(Number(d.dbEpoch) || 1, { targetPeerId: frame.peerId }).catch(() => {});
+        return;
+      }
       if (d.op === "snap_meta" && Number.isInteger(d.streamId) && Number.isInteger(d.totalBytes) && d.totalBytes > 0 && d.totalBytes <= MAX_SNAPSHOT_BYTES) {
         incomingSnaps.set(d.streamId, { meta: d, parts: [], receivedBytes: 0, peerId: frame.peerId });
       } else if (d.op === "snap_ack") {
@@ -358,7 +373,7 @@ export function createSqliteHaController({
       syncDegradePolicy: "manual_warn",
       autoFailover: Boolean(autoFailover),
     });
-    dispatch({ type: "local_seed_ready", systemId: snap.sha256.slice(0, 16), timeline: 1, flushLsn: `0/${snap.seq.toString(16).toUpperCase()}`, pgRunning: true });
+    dispatch({ type: "local_seed_ready", systemId: deriveSqliteSystemId(getClusterId?.()), timeline: 1, flushLsn: `0/${snap.seq.toString(16).toUpperCase()}`, pgRunning: true });
     return { ok: true, seq: snap.seq, sha256: snap.sha256 };
   }
 
