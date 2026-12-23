@@ -405,6 +405,12 @@ export function createDbControlsController(ctx) {
         if (res?.db) renderMachineDbStatus(res.db);
         const updatedDbInfo = dbStore.getLastDbInfo();
         if (res?.ok !== false && (targetEngine === "postgres" || targetEngine === "sqlite")) {
+          if (Array.isArray(res?.changedFiles) && res.changedFiles.length > 0) {
+            const changedPaths = res.changedFiles.map((f) => f?.path).filter(Boolean);
+            if (changedPaths.length > 0) {
+              state.clusterManagerInstance?.notifyLocalCodeChange?.(changedPaths);
+            }
+          }
           state.clusterCtrlPgAutoShareKey = "";
           actions.resetClusterCtrlPgAutoShareKey?.();
           state.clusterManagerInstance?.setLocalPgProvider?.(

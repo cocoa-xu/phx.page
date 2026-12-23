@@ -350,9 +350,7 @@ export function createLiveShareRenderer(ctx, shareState, { renderToolbarControls
         : state === "live"
           ? signalingOffline
             ? "Signaling offline"
-            : isMember
-              ? "Live (member)"
-              : "Live"
+            : "Live"
           : state === "starting"
             ? "Starting..."
             : state === "error"

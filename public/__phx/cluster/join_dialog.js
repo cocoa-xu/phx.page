@@ -47,7 +47,7 @@ export function createClusterJoinDialog({
   const sasCodeEl = el(doc, "div", "cc-sas-code cc-sas-code-lg", "");
   sasWrap.appendChild(sasCodeEl);
   sasWrap.appendChild(
-    el(doc, "p", "cc-note", "Verify this code matches your Control Plane tab before approving.")
+    el(doc, "p", "cc-note", "Verify this code matches an existing cluster tab before approving.")
   );
   card.appendChild(sasWrap);
 
@@ -92,7 +92,7 @@ export function createClusterJoinDialog({
   function setSasCode(sasCode) {
     sasCodeEl.textContent = String(sasCode || "");
     sasWrap.classList.remove("hidden");
-    statusLine.textContent = "Waiting for Control Plane approval...";
+    statusLine.textContent = "Waiting for cluster approval...";
   }
 
   function setSuccess(text = "Approved and connected to live cluster") {

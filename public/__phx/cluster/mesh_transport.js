@@ -438,6 +438,16 @@ export function createClusterMesh({
     return out;
   }
 
+  function getKnownTopologyCodeSyncPeerCount() {
+    if (!active || !CODE_SYNC_ROLES.has(myRole)) return 0;
+    let count = 0;
+    for (const pid of knownTopologyPeerIds) {
+      const r = knownTopologyPeerRoles.get(pid);
+      if (!r || CODE_SYNC_ROLES.has(r)) count += 1;
+    }
+    return count;
+  }
+
   function getTagCodeLaneStats(peerId) {
     const peer = peerLinks.peers.get(peerId);
     if (!peer || !peer.tagCodeLane) return null;
@@ -611,7 +621,7 @@ export function createClusterMesh({
     handleNodeSignal: peerLinks.handleNodeSignal,
     rebootstrapGuestBeam,
     sendTagCodeFrame, broadcastTagCodeFrame, setTagCodeFrameHandler, setCodeSyncPeerHandlers,
-    getCodeSyncPeers, getTagCodeLaneStats,
+    getCodeSyncPeers, getKnownTopologyCodeSyncPeerCount, getTagCodeLaneStats,
     publishApprovalMode: peerOpsSync.publishApprovalMode,
     publishLocalGuestRoster: peerOpsSync.publishLocalGuestRoster,
     sendGuestDecision: peerOpsSync.sendGuestDecision,

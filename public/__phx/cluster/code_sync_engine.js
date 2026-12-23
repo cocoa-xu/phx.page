@@ -418,6 +418,33 @@ export function createCodeSyncEngine({
     st.emitState();
   }
 
+  async function rescanLocalManifestSilently() {
+    if (st.destroyed || !st.started || !st.isSyncEnabledRole() || !st.vm) return false;
+    const myGen = st.engineGen;
+    try {
+      const scan = await scanLocalManifest({ rescan: true });
+      if (st.destroyed || myGen !== st.engineGen) return false;
+      st.localManifest = scan.entries;
+      st.localCodeHash = scan.codeHash;
+      st.vmReadyDeferred = false;
+      const target = st.tagCodeState.get(st.localTag);
+      if (target && st.localCodeHash === target.codeHash) {
+        ctx.pullWorker.cancelActivePull({ sendCancelFrames: true });
+        st.lastAppliedCodeHash.set(st.localTag, target.codeHash);
+        st.persistedLocalTagStates.set(st.localTag, { ...target });
+        st.persistSyncMetadata();
+        st.localSyncState = "idle";
+        st.localSyncProgress = null;
+        st.lastError = null;
+        st.emitState();
+        void ctx.serve.broadcastAnnounce();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function retrySync() {
     if (st.destroyed || !st.isSyncEnabledRole()) return;
     st.lastError = null;
@@ -460,6 +487,7 @@ export function createCodeSyncEngine({
     isStarted: () => st.started && !st.destroyed,
     setVmAdapter,
     notifyVmReady,
+    rescanLocalManifestSilently,
     setLocalTag: ctx.rebase.setLocalTag,
     handleRoutingPolicyUpdate: ctx.rebase.handleRoutingPolicyUpdate,
     handlePeerConnected,

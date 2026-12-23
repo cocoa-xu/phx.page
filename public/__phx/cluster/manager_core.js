@@ -608,7 +608,7 @@ export function createClusterManagerCore({
     setVm: adapters.setVm, notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
     notifyCodeSyncVmReady: adapters.notifyCodeSyncVmReady, setLocalPgProvider: adapters.setLocalPgProvider,
     setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter, syncTagFrom: adapters.syncTagFrom,
-    notifyLocalCodeChange: adapters.notifyLocalCodeChange, flushLocalCodeSync: adapters.flushLocalCodeSync,
+    notifyLocalCodeChange: adapters.notifyLocalCodeChange, refreshCodeSyncManifest: adapters.refreshCodeSyncManifest, flushLocalCodeSync: adapters.flushLocalCodeSync,
     getTagCodeState: adapters.getTagCodeState, getTagReleaseStatus: adapters.getTagReleaseStatus,
     retryTagCodeSync: adapters.retryTagCodeSync, stageSlotEnv: adapters.stageSlotEnv,
     applySlotEnv: adapters.applySlotEnv, updateSlotEnv: adapters.updateSlotEnv,

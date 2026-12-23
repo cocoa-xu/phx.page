@@ -524,7 +524,7 @@ export function createTrafficTab({
 
     routerReadonlyNote.textContent = isController
       ? "Signed routing policy"
-      : "Read-only member view (managed by Control Plane)";
+      : "Read-only view (routing changes require cluster key)";
   }
 
   function setSelectedRouterTab(mode) {

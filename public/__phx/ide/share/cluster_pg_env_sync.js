@@ -87,16 +87,21 @@ export function createClusterPgEnvSync(ctx) {
             ctx.actions.logVm?.(
               `[cluster-pg] Attaching shared PostgreSQL 17 (${desired.dbName}) via ${desired.providerNodeId} on 127.0.0.1:${desired.port}`
             );
-            const res = await wdb.attachRemoteClusterPostgres(desired, {
-              onOutput: (chunk) => ctx.actions.appendStreamingVmLog?.(chunk),
-              onStep: (stepText) => {
-                if (myGen === ctx.state.bootGen) {
-                  ctx.actions.setSaveMetric?.(stepText, "pending");
-                }
-              },
-            });
+            const res = await ctx.stores.fileBus.runWorkspaceExclusive("cluster_pg_attach", () =>
+              wdb.attachRemoteClusterPostgres(desired, {
+                onOutput: (chunk) => ctx.actions.appendStreamingVmLog?.(chunk),
+                onStep: (stepText) => {
+                  if (myGen === ctx.state.bootGen) {
+                    ctx.actions.setSaveMetric?.(stepText, "pending");
+                  }
+                },
+              })
+            );
             ctx.actions.flushStreamingVmLog?.();
             if (myGen !== ctx.state.bootGen) continue;
+            if (Array.isArray(res?.changedFiles) && res.changedFiles.length > 0) {
+              await ctx.state.clusterManagerInstance?.refreshCodeSyncManifest?.();
+            }
             reconcilePgMutation(
               res,
               Boolean(res?.switched),
@@ -108,19 +113,24 @@ export function createClusterPgEnvSync(ctx) {
             ctx.actions.logVm?.(
               "[cluster-pg] Shared PostgreSQL 17 disconnected; reverting to local database"
             );
-            const res = await wdb.detachRemoteClusterPostgres({
-              revertToLocal: true,
-              clearCustomEnv: disconnectedFromCluster,
-              clearSlot: disconnectedFromCluster,
-              onOutput: (chunk) => ctx.actions.appendStreamingVmLog?.(chunk),
-              onStep: (stepText) => {
-                if (myGen === ctx.state.bootGen) {
-                  ctx.actions.setSaveMetric?.(stepText, "pending");
-                }
-              },
-            });
+            const res = await ctx.stores.fileBus.runWorkspaceExclusive("cluster_pg_detach", () =>
+              wdb.detachRemoteClusterPostgres({
+                revertToLocal: true,
+                clearCustomEnv: disconnectedFromCluster,
+                clearSlot: disconnectedFromCluster,
+                onOutput: (chunk) => ctx.actions.appendStreamingVmLog?.(chunk),
+                onStep: (stepText) => {
+                  if (myGen === ctx.state.bootGen) {
+                    ctx.actions.setSaveMetric?.(stepText, "pending");
+                  }
+                },
+              })
+            );
             ctx.actions.flushStreamingVmLog?.();
             if (myGen !== ctx.state.bootGen) continue;
+            if (Array.isArray(res?.changedFiles) && res.changedFiles.length > 0) {
+              await ctx.state.clusterManagerInstance?.refreshCodeSyncManifest?.();
+            }
             reconcilePgMutation(res, Boolean(res?.detached), "Reverted to local database");
           }
           ctx.state.envPanelInstance?.updateState();

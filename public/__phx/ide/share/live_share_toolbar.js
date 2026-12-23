@@ -23,9 +23,6 @@ export function createLiveShareToolbarController(ctx, shareState) {
             viewerCount > 0
               ? `Live (${viewerCount}, ${pendingCount} waiting)`
               : `Live (${pendingCount} waiting)`;
-        } else if (isMember) {
-          p2pLivePillLabel.textContent =
-            viewerCount > 0 ? `Live (member, ${viewerCount})` : "Live (member)";
         } else {
           p2pLivePillLabel.textContent = viewerCount > 0 ? `Live (${viewerCount})` : "Live";
         }
@@ -106,9 +103,6 @@ export function createLiveShareToolbarController(ctx, shareState) {
       if (!shareState.state.previewCopyTimer && previewShareCopyLabel) {
         if (signalingOffline) {
           previewShareCopyLabel.textContent = "Signaling offline";
-        } else if (isMember) {
-          previewShareCopyLabel.textContent =
-            viewerCount > 0 ? `Live (member, ${viewerCount})` : "Live (member)";
         } else {
           previewShareCopyLabel.textContent = viewerCount > 0 ? `Live (${viewerCount})` : "Live";
         }

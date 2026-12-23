@@ -21,7 +21,7 @@ export const SIGN_CSR_ROLE_OPTIONS = Object.freeze([
   { value: "web", label: "Assign Web Node" },
   { value: "worker", label: "Assign Worker Node" },
   { value: "db", label: "Assign Database Node" },
-  { value: "control", label: "Assign Control Plane" },
+  { value: "control", label: "Assign Admin Web Node" },
 ]);
 
 export const DEPLOYMENT_SLOT_OPTIONS = Object.freeze([

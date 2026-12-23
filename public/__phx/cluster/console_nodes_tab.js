@@ -278,7 +278,7 @@ export function createNodesTab({
     dbHintBar.classList.toggle("hidden", !showSqliteHint);
     if (showMemberSqliteHint) {
       dbHintText.textContent =
-        "Cluster is using SQLite. Switch to PostgreSQL 17 on the control tab to upgrade all nodes.";
+        "Cluster is using SQLite. Switch to PostgreSQL 17 on a tab with the cluster key to upgrade all nodes.";
       btnSwitchPg17.classList.add("hidden");
     } else if (showControllerSqliteHint) {
       dbHintText.textContent =

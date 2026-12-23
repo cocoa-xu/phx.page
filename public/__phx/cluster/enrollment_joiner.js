@@ -213,7 +213,7 @@ export function createEnrollmentJoiner({
       };
 
       overallTimer = setTimeout(() => {
-        fail(new Error("Enrollment timed out waiting for Control Plane approval"));
+        fail(new Error("Enrollment timed out waiting for cluster approval"));
       }, timeoutMs);
       overallTimer.unref?.();
 
@@ -255,7 +255,7 @@ export function createEnrollmentJoiner({
                   session = res.session;
                   await framer.sendJson(res.message);
 
-                  emitJoinStatus("awaiting_approval", "Verify SAS code on Control Plane tab");
+                  emitJoinStatus("awaiting_approval", "Verify SAS code on an existing cluster tab");
                   try {
                     onSasReady?.(session.sasCode, {
                       sasCode: session.sasCode,

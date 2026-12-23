@@ -454,7 +454,7 @@ export function createAddNodeControls({
   certImportBlock.appendChild(el(doc, "div", "cc-offline-title", "Import Signed Cert on Joining Tab"));
   const certImportArea = el(doc, "textarea", "cc-textarea");
   certImportArea.rows = 3;
-  certImportArea.placeholder = "Paste signed certificate bundle JSON from the Control Plane";
+  certImportArea.placeholder = "Paste signed certificate bundle JSON from your cluster";
   const certImportBtns = el(doc, "div", "cc-inline-actions");
   const btnImportCert = el(doc, "button", "btn sm primary", "Import Signed Cert");
   btnImportCert.type = "button";

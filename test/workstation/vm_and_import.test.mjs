@@ -2438,7 +2438,8 @@ test("25.2 Stage 3 Unified Live Share toolbar/modal wiring, zero dual-host confl
     "#p2p-share-modal visible UI must contain zero PQC algorithm buzzwords"
   );
   assert.ok(shareRenderSrc.includes('"Stop serving from this tab"'), "2+ node Stop button must say Stop serving from this tab");
-  assert.ok(shareToolbarSrc.includes('"Live (member)"'), "Member tabs must display Live (member)");
+  assert.equal(shareToolbarSrc.includes('"Live (member)"'), false, "Peer web tabs must display clean Live without member badge");
+  assert.equal(shareRenderSrc.includes('"Live (member)"'), false, "Modal status must display clean Live without member badge");
   assert.ok(shareRenderSrc.includes('"Remove & reset link"'), "Open mode connected viewer action must say Remove & reset link");
   assert.match(
     exportActionsSrc,

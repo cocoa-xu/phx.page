@@ -166,6 +166,7 @@ export function createManagerAdapters(ctx) {
         broadcastFrame: (msgType, payload, opts) =>
           meshInst.broadcastTagCodeFrame?.(msgType, payload, opts) ?? Promise.resolve([]),
         getPeers: () => meshInst.getCodeSyncPeers?.() || [],
+        getTopologyPeerCount: () => meshInst.getKnownTopologyCodeSyncPeerCount?.() ?? 0,
       },
       signRebaseCmd: signRebaseFn,
       verifyRebaseCmd: (payload, sigBytes, opts) => verifyTagRebaseCmd(payload, sigBytes, opts),
@@ -596,6 +597,7 @@ export function createManagerAdapters(ctx) {
       return await codeSyncEngine.syncTagFrom(targetTag, sourceTag);
     },
     notifyLocalCodeChange: (relPaths = []) => codeSyncEngine?.noteLocalChange?.(relPaths),
+    refreshCodeSyncManifest: () => codeSyncEngine?.rescanLocalManifestSilently?.(),
     flushLocalCodeSync: async (opts = {}) => (codeSyncEngine ? await codeSyncEngine.flushLocal(opts) : null),
     getTagCodeState: () => (codeSyncEngine ? codeSyncEngine.getTagCodeState() : {}),
     getTagReleaseStatus: () => (codeSyncEngine ? codeSyncEngine.getTagReleaseStatus() : {}),

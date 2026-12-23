@@ -238,6 +238,14 @@ export function createCodeSyncJoin(ctx) {
 
     const peers = st.getConnectedCodeSyncPeers();
     if (peers.length === 0) {
+      const topoPeerCount =
+        typeof cfg.transport?.getTopologyPeerCount === "function"
+          ? Number(cfg.transport.getTopologyPeerCount()) || 0
+          : 0;
+      if (topoPeerCount > 0) {
+        armJoinSettleTimerIfMissing();
+        return;
+      }
       const persistedLone = st.persistedLocalTagStates.get(st.localTag) || null;
       if (
         persistedLone &&

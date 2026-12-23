@@ -103,7 +103,6 @@ export function createPgTunnelController({
       }
       const pRole = peer.pgAnnounced.role;
       if (pRole !== "db" && pRole !== "control") continue;
-      if (myRole === "control" && pRole !== "db") continue;
       candidates.push({
         peer,
         providerNodeId: peer.nodeId,
@@ -326,7 +325,6 @@ export function createPgTunnelController({
       return;
     }
     if (myRole === "db") return;
-    if (myRole === "control" && peerRole !== "db") return;
     if (!payload || payload.byteLength > 512) return;
 
     let msg;

@@ -9,6 +9,7 @@ import * as cryptoCore from "../../public/cluster_crypto.js";
 import { createClusterStore } from "../../public/cluster_store.js";
 import { createClusterManager } from "../../public/cluster_manager.js";
 import { createClusterMesh } from "../../public/cluster_mesh.js";
+import { createCodeSyncEngine } from "../../public/cluster_code_sync.js";
 import { createClusterConsole } from "../../public/cluster_console.js";
 import { sortNodesForDisplay } from "../../public/__phx/cluster/ui_helpers.js";
 import { createClusterCodeSyncAdapter } from "../../public/__phx/ide/share/cluster_code_sync_adapter.js";
@@ -419,4 +420,100 @@ test("22.6 Static check: zero banned punctuation in peer_ops_sync.js and share.h
   assert.ok(bannerMatch[0].includes("New version available"));
   assert.ok(bannerMatch[0].includes("Refresh"));
   assert.equal(/blue|green|node|pool/i.test(bannerMatch[0]), false, "Viewer update banner must not expose internal pool/node jargon");
+});
+
+test("22.7 Multi-master control joiner waits for peer ANNOUNCE when topologyPeerCount > 0 instead of minting rival codeEpoch=1", async () => {
+  const vm2 = {
+    async scanManifest() {
+      const hash = "b".repeat(64);
+      return {
+        entries: [{ path: "config/dev.exs", size: 10, sha256: hash }],
+        codeHash: hash,
+      };
+    },
+  };
+  const eng = createCodeSyncEngine({
+    clusterId: "a".repeat(26),
+    selfNodeId: "zzzzzzzzzzzzzzzz", // lexically higher than node-1!
+    selfRole: "control",
+    selfVariant: "blue",
+    isController: true,
+    localTag: "blue",
+    joinSettleMs: 5000,
+    vm: vm2,
+    transport: {
+      sendFrame: async () => true,
+      broadcastFrame: async () => [],
+      getPeers: () => [],
+      getTopologyPeerCount: () => 1,
+    },
+  });
+  await eng.start();
+  const snap = eng.getSnapshot();
+  assert.equal(snap.tagCodeState.blue, undefined, "Multi-master joiner with online topology peers must NOT self-seed genesis codeEpoch=1");
+  eng.destroy();
+});
+
+test("22.8 Multi-master control node without local PG attaches to another control node hosting PG 17", async () => {
+  const root = cryptoCore.generateClusterRoot();
+  const rootPub = cryptoCore.base64UrlToBytes(root.rootPubKeyB64);
+  const rootSec = cryptoCore.base64UrlToBytes(root.rootSecretKeyB64);
+  const nowMs = Date.now();
+  const makeCtrl = (label) => {
+    const id = cryptoCore.generateNodeIdentity(nowMs);
+    const cert = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+      clusterId: root.clusterId,
+      nodePubKeyBytes: cryptoCore.base64UrlToBytes(id.nodePubKeyB64),
+      label,
+      role: "control",
+      variant: "blue",
+      allowedPorts: [4000, 5432],
+      issuedAt: nowMs,
+      notBefore: nowMs - 60_000,
+      expiresAt: nowMs + 86_400_000,
+      revocationEpoch: 1,
+    });
+    return { id, cert, label };
+  };
+  const c1 = makeCtrl("node-1");
+  const c2 = makeCtrl("node-2");
+  const { MockRTCPeerConnection } = createMockRtcEnvironment();
+  const meshes = new Map();
+  let c2RemotePg = null;
+  let c1RemotePg = null;
+
+  const m1 = createClusterMesh({
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+    deferBeamBootstrap: true,
+    sendNodeSignal: (targetId, payload) => queueMicrotask(() => meshes.get(targetId)?.handleNodeSignal(c1.id.nodeId, payload)),
+    onClusterPgChange: (info) => { c1RemotePg = info; },
+  });
+  const m2 = createClusterMesh({
+    RTCPeerConnectionImpl: MockRTCPeerConnection,
+    deferBeamBootstrap: true,
+    sendNodeSignal: (targetId, payload) => queueMicrotask(() => meshes.get(targetId)?.handleNodeSignal(c2.id.nodeId, payload)),
+    onClusterPgChange: (info) => { c2RemotePg = info; },
+  });
+  meshes.set(c1.id.nodeId, m1);
+  meshes.set(c2.id.nodeId, m2);
+
+  m1.start({ clusterId: root.clusterId, nodeId: c1.id.nodeId, role: "control", nodeCert: c1.cert, nodeSecretKeyB64: c1.id.nodeSecretKeyB64, rootPubHash: root.rootPubHash });
+  m2.start({ clusterId: root.clusterId, nodeId: c2.id.nodeId, role: "control", nodeCert: c2.cert, nodeSecretKeyB64: c2.id.nodeSecretKeyB64, rootPubHash: root.rootPubHash });
+  m1.setLocalPgProvider({ active: true, dbName: "demo_dev" });
+
+  const topo = [
+    { nodeId: c1.id.nodeId, role: "control", variant: "blue", label: "node-1" },
+    { nodeId: c2.id.nodeId, role: "control", variant: "blue", label: "node-2" },
+  ];
+  m1.syncTopology(topo);
+  m2.syncTopology(topo);
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !c2RemotePg) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(c2RemotePg && c2RemotePg.active && c2RemotePg.providerNodeId === c1.id.nodeId, "Second control tab without local PG must attach to node-1 shared PG 17");
+  assert.equal(c1RemotePg, null, "Hosting control tab must remain on its own local PG 17");
+  m1.stop();
+  m2.stop();
 });
