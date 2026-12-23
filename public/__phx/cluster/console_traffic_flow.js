@@ -1,5 +1,6 @@
-// Visual Live Traffic Flow Diagram (Visitors -> Weighted Wires -> Blue/Green/Canary Pools)
-// with Option A explicit "Sync from <liveTag>" on Stale standby and local Retry Sync.
+// Visual Live Traffic Flow Diagram with smooth SVG Bezier curves connecting
+// Visitors -> Weighted Pool Lanes (Blue/Green/Canary), floating percentage pills,
+// explicit "Sync from <liveTag>" on Stale standby, and local Retry Sync.
 
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
 import {
@@ -10,11 +11,28 @@ import {
   createDom, getSlotPair, plural, sumViewers, makeAct, createRetrySyncBtn,
 } from "./console_onboarding.js";
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+const FLOW_SVG_W = 88;
+const TONE_STROKES = Object.freeze({
+  blue: "#52a8ff",
+  green: "#45d483",
+  canary: "#f5a524",
+  fallback: "#f5a524",
+  muted: "rgba(255, 255, 255, 0.18)",
+});
+
 const makeLane = (fields) => ({
   tag: null, percent: 0, nodes: [], isAccepting: false, isFallback: false,
   standbyReady: false, isStale: false, badgeText: "Standby, 0% traffic", quickAddPool: null, quickAddLabel: "",
   ...fields,
 });
+
+function svgEl(doc, tag, attrs = {}) {
+  if (!doc || typeof doc.createElementNS !== "function") return null;
+  const node = doc.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+  return node;
+}
 
 export function createTrafficFlowDiagram({
   doc, manager, inFlightActions, runExclusive, setNotice, onOpenAddNodeForPool,
@@ -23,7 +41,17 @@ export function createTrafficFlowDiagram({
   const act = makeAct(runExclusive, setNotice);
   const trafficFlowEl = d.h("div", "cc-flow-diagram");
   let lastTrafficFlowFp = "";
+  let resizeObs = null;
+  let rafId = null;
   const pendingRebaseTags = new Map();
+
+  function clearObservers() {
+    if (resizeObs) { try { resizeObs.disconnect(); } catch {} resizeObs = null; }
+    if (rafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
 
   function buildLanes(state, webNodes, pol, activeModeTab, tagReleaseStatus) {
     const [activeSlot, standbySlot] = getSlotPair(pol);
@@ -109,6 +137,105 @@ export function createTrafficFlowDiagram({
     return lanes;
   }
 
+  function drawBezierConnectors(svgCol, sourceCard, poolCards, lanes, pillEls) {
+    if (!svgCol || typeof doc.createElementNS !== "function") return;
+    const oldSvg = svgCol.querySelector?.("svg.cc-flow-svg");
+    if (oldSvg) { try { oldSvg.remove(); } catch {} }
+
+    const colRect = typeof svgCol.getBoundingClientRect === "function" ? svgCol.getBoundingClientRect() : null;
+    const w = colRect && colRect.width > 10 ? Math.round(colRect.width) : FLOW_SVG_W;
+    const fallbackH = Math.max(96, lanes.length * 76);
+    const h = colRect && colRect.height > 10 ? Math.round(colRect.height) : fallbackH;
+
+    let y0 = h / 2;
+    if (colRect && colRect.height > 10 && typeof sourceCard?.getBoundingClientRect === "function") {
+      const sr = sourceCard.getBoundingClientRect();
+      if (sr.height > 0) y0 = sr.top - colRect.top + sr.height / 2;
+    }
+
+    const svg = svgEl(doc, "svg", {
+      class: "cc-flow-svg",
+      viewBox: `0 0 ${w} ${h}`,
+      width: w,
+      height: h,
+      "aria-hidden": "true",
+    });
+    if (!svg) return;
+
+    const xEnd = w - 6;
+    const cx1 = Math.round(w * 0.48);
+    const cx2 = Math.round(w * 0.52);
+
+    // Draw inactive paths first so active colored curves always render crisply on top
+    const ordered = lanes
+      .map((lane, idx) => ({ lane, idx, live: Boolean(lane.isAccepting || lane.isFallback) }))
+      .sort((a, b) => Number(a.live) - Number(b.live));
+
+    for (const { lane, idx, live } of ordered) {
+      let y1 = ((idx + 0.5) / Math.max(1, lanes.length)) * h;
+      const card = poolCards[idx];
+      if (colRect && colRect.height > 10 && typeof card?.getBoundingClientRect === "function") {
+        const cr = card.getBoundingClientRect();
+        if (cr.height > 0) y1 = cr.top - colRect.top + cr.height / 2;
+      }
+      const dPath = `M 2 ${y0.toFixed(1)} C ${cx1} ${y0.toFixed(1)}, ${cx2} ${y1.toFixed(1)}, ${xEnd} ${y1.toFixed(1)}`;
+      const stroke = live
+        ? (lane.isFallback ? TONE_STROKES.fallback : TONE_STROKES[lane.tone] || TONE_STROKES.blue)
+        : TONE_STROKES.muted;
+
+      if (live) {
+        svg.appendChild(svgEl(doc, "path", {
+          d: dPath, fill: "none", stroke, "stroke-width": "6", "stroke-linecap": "round", opacity: "0.14",
+        }));
+      }
+      svg.appendChild(svgEl(doc, "path", {
+        d: dPath,
+        fill: "none",
+        stroke,
+        "stroke-width": live ? "2" : "1.4",
+        "stroke-linecap": "round",
+        ...(live ? {} : { "stroke-dasharray": "4 4" }),
+      }));
+      if (live) {
+        svg.appendChild(svgEl(doc, "path", {
+          d: dPath,
+          fill: "none",
+          stroke: "#ffffff",
+          "stroke-width": "1.6",
+          "stroke-linecap": "round",
+          "stroke-dasharray": "4 18",
+          opacity: "0.55",
+          class: "cc-flow-pulse",
+        }));
+      }
+      const ay = y1.toFixed(1);
+      svg.appendChild(svgEl(doc, "polygon", {
+        points: `${xEnd - 1},${(y1 - 3.6).toFixed(1)} ${w - 1},${ay} ${xEnd - 1},${(y1 + 3.6).toFixed(1)}`,
+        fill: stroke,
+        opacity: live ? "1" : "0.55",
+      }));
+
+      // Position floating percentage pill squarely along the curve near the pool side
+      const pill = pillEls[idx];
+      if (pill) {
+        // Cubic Bezier at t = 0.62 sits gracefully clear of the branching origin
+        const t = 0.62;
+        const mt = 1 - t;
+        const py = (mt * mt * mt * y0) + (3 * mt * mt * t * y0) + (3 * mt * t * t * y1) + (t * t * t * y1);
+        pill.style.top = `${Math.round(py)}px`;
+        pill.style.left = `${Math.round(w * 0.54)}px`;
+      }
+    }
+
+    // Source hub anchor dot
+    const anyLive = ordered.some((o) => o.live);
+    svg.appendChild(svgEl(doc, "circle", {
+      cx: "3", cy: y0.toFixed(1), r: "3",
+      fill: anyLive ? "#8ee6b4" : "rgba(255, 255, 255, 0.35)",
+    }));
+    svgCol.insertBefore ? svgCol.insertBefore(svg, svgCol.firstChild) : svgCol.appendChild(svg);
+  }
+
   function render(state, webNodes, pol, activeModeTab, isController, canManageTraffic = isController) {
     const [activeSlot] = getSlotPair(pol);
     const totalViewers = sumViewers(webNodes);
@@ -144,8 +271,21 @@ export function createTrafficFlowDiagram({
     if (fp === lastTrafficFlowFp) return;
     lastTrafficFlowFp = fp;
 
+    clearObservers();
     clearChildren(trafficFlowEl);
+
+    const sourceCard = d.h(
+      "div",
+      "cc-flow-source",
+      d.h("span", "cc-flow-source-kicker", "Visitors"),
+      d.h("strong", "cc-flow-source-count", plural(totalViewers, "viewer")),
+      d.h("span", "cc-flow-source-sub", activeModeTab === "manual-pin" ? "Pinned to 1 node" : "Least-loaded per pool")
+    );
+    const sourceCol = d.h("div", "cc-flow-source-col", sourceCard);
+    const svgCol = d.h("div", "cc-flow-svg-col");
     const lanesCol = d.h("div", "cc-flow-lanes");
+    const poolCards = [];
+    const pillEls = [];
 
     for (const lane of lanes) {
       const laneRel = lane.tag ? tagReleaseStatus[lane.tag] || null : null;
@@ -222,49 +362,55 @@ export function createTrafficFlowDiagram({
             ]
       );
 
-      lanesCol.appendChild(d.h(
+      const pillTone = lane.isAccepting ? ` is-live is-${lane.tone}` : lane.isFallback ? " is-live is-fallback" : "";
+      const pctPill = d.h("span", `cc-flow-pct-pill${pillTone}`, `${lane.percent}%`);
+      pillEls.push(pctPill);
+      svgCol.appendChild(pctPill);
+
+      const poolCard = d.h(
         "div",
-        "cc-flow-lane",
+        `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.isFallback ? " is-fallback" : ""}${lane.isStale ? " is-stale" : ""}${lane.standbyReady ? " is-ready" : ""}`,
+        lane.tag ? { data: { tag: lane.tag } } : null,
         d.h(
           "div",
-          `cc-flow-wire is-${lane.tone}${lane.isAccepting ? " is-live" : ""}`,
-          d.h("span", "cc-flow-wire-line"),
-          d.h("span", "cc-flow-pct", `${lane.percent}%`),
-          d.h("span", "cc-flow-arrow", ">")
-        ),
-        d.h(
-          "div",
-          `cc-flow-pool is-${lane.tone}${lane.isAccepting ? " is-accepting" : ""}${lane.isFallback ? " is-fallback" : ""}${lane.isStale ? " is-stale" : ""}${lane.standbyReady ? " is-ready" : ""}`,
-          lane.tag ? { data: { tag: lane.tag } } : null,
+          "cc-flow-pool-top",
           d.h(
             "div",
-            "cc-flow-pool-top",
-            d.h(
-              "div",
-              "cc-flow-pool-title-group",
-              d.h("span", "cc-flow-pool-name", lane.title),
-              showLaneSyncPill && createCodeSyncPill(doc, laneRel, laneCode),
-              badge
-            ),
-            actionItems.length > 0 && d.h("div", "cc-flow-pool-actions", ...actionItems)
+            "cc-flow-pool-title-group",
+            d.h("span", "cc-flow-pool-name", lane.title),
+            showLaneSyncPill && createCodeSyncPill(doc, laneRel, laneCode),
+            badge
           ),
-          chipsRow
-        )
-      ));
+          actionItems.length > 0 && d.h("div", "cc-flow-pool-actions", ...actionItems)
+        ),
+        chipsRow
+      );
+      poolCards.push(poolCard);
+      lanesCol.appendChild(poolCard);
     }
 
-    d.append(
-      trafficFlowEl,
-      d.h(
-        "div",
-        "cc-flow-source",
-        d.h("span", "cc-flow-source-kicker", "Visitors"),
-        d.h("span", "cc-flow-source-count", plural(totalViewers, "viewer")),
-        d.h("span", "cc-flow-source-sub", "Least-loaded per pool")
-      ),
-      lanesCol
-    );
+    d.append(trafficFlowEl, sourceCol, svgCol, lanesCol);
+    const redraw = () => drawBezierConnectors(svgCol, sourceCard, poolCards, lanes, pillEls);
+    redraw();
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => { rafId = null; redraw(); });
+    }
+    const RO = doc.defaultView?.ResizeObserver || (typeof ResizeObserver !== "undefined" ? ResizeObserver : null);
+    if (RO && typeof svgCol.getBoundingClientRect === "function") {
+      try {
+        resizeObs = new RO(() => redraw());
+        resizeObs.observe(trafficFlowEl);
+        resizeObs.observe(lanesCol);
+      } catch {}
+    }
   }
 
-  return { el: trafficFlowEl, render, destroy: () => pendingRebaseTags.clear() };
+  return {
+    el: trafficFlowEl,
+    render,
+    destroy() {
+      clearObservers();
+      pendingRebaseTags.clear();
+    },
+  };
 }

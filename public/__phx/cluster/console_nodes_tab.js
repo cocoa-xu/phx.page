@@ -26,7 +26,42 @@ export function createNodesTab({
   let lastNodesListFp = "";
   let localJoinPreferred = null;
   let lastLocalJoinClusterId = null;
+  let lockProbeClusterId = null;
+  let lockProbeInFlight = false;
+  let lockProbeLastMs = 0;
+  let otherTabHoldingCluster = null; // null (unknown/unsupported) | boolean
   const activeNodeSyncPills = [];
+
+  function probeOtherTabClusterLock(clusterId) {
+    const webLocks = doc?.defaultView?.navigator?.locks;
+    if (!clusterId || !webLocks || typeof webLocks.query !== "function") {
+      otherTabHoldingCluster = null;
+      return;
+    }
+    const now = Date.now();
+    if (lockProbeInFlight && lockProbeClusterId === clusterId) return;
+    if (lockProbeClusterId === clusterId && now - lockProbeLastMs < 400) return;
+    lockProbeClusterId = clusterId;
+    lockProbeInFlight = true;
+    lockProbeLastMs = now;
+    const prefix = `phx_cluster_node_${clusterId}_`;
+    void webLocks.query()
+      .then((snap) => {
+        if (lockProbeClusterId !== clusterId) return;
+        const held = Array.isArray(snap?.held) ? snap.held : [];
+        const next = held.some((entry) => typeof entry?.name === "string" && entry.name.startsWith(prefix));
+        if (next !== otherTabHoldingCluster) {
+          otherTabHoldingCluster = next;
+          requestRender();
+        }
+      })
+      .catch(() => {
+        if (lockProbeClusterId === clusterId) otherTabHoldingCluster = null;
+      })
+      .finally(() => {
+        if (lockProbeClusterId === clusterId) lockProbeInFlight = false;
+      });
+  }
 
   function resolveLocalJoinInfo(state) {
     const active = state?.activeCluster || null;
@@ -98,6 +133,25 @@ export function createNodesTab({
     }), (res) => `Connected this tab as ${res.label} (${capitalizeWord(res.variant)})`, `Failed to join as ${info.nodeDisplay}`);
   });
 
+  const resumeStripTitle = d.h("span", "cc-local-join-title", "Resume cluster on this tab");
+  const btnResumeCluster = d.btn("btn sm primary cc-resume-cluster-btn", "Resume Cluster", () => {
+    setNotice("");
+    const st = getState();
+    if (!st.activeClusterId) return;
+    void act(
+      "connect-toggle",
+      () => manager.connectCluster(st.activeClusterId, { serveWeb: isWebRole(st.activeCluster?.role) }),
+      null,
+      "Failed to resume cluster"
+    );
+  });
+  const localResumeStrip = d.h(
+    "div",
+    "cc-local-resume-strip hidden",
+    d.h("div", "cc-local-join-copy", resumeStripTitle, d.h("span", "cc-note", "No other tab is currently running this cluster. Resume as your primary node.")),
+    d.h("div", "cc-inline-actions cc-local-join-actions", btnResumeCluster)
+  );
+
   const localJoinStrip = d.h(
     "div",
     "cc-local-join-strip hidden",
@@ -105,10 +159,12 @@ export function createNodesTab({
     d.h("div", "cc-inline-actions cc-local-join-actions", localJoinSeg.el, btnJoinNode2)
   );
 
+  const topJoinContainer = d.h("div", "cc-top-join-wrap", localResumeStrip, localJoinStrip);
+
   // Add Node / SAS Approval / Offline CSR Controls
   const addNodeControls = createAddNodeControls({
     doc, manager, getState, getDbInfo, inFlightActions,
-    runExclusive, setNotice, requestRender, topStripEl: localJoinStrip,
+    runExclusive, setNotice, requestRender, topStripEl: topJoinContainer,
   });
 
   // TAB 1: NODES PANE
@@ -312,13 +368,33 @@ export function createNodesTab({
     if (lastLocalJoinClusterId !== active.clusterId) {
       lastLocalJoinClusterId = active.clusterId;
       localJoinPreferred = null;
+      lockProbeClusterId = null;
+      lockProbeLastMs = 0;
+      otherTabHoldingCluster = null;
     }
+    const isOffline = (state.connectionState || "offline") !== "connected";
+    if (isOffline && isController && !active.isEphemeral && isVaultSaved) {
+      probeOtherTabClusterLock(active.clusterId);
+    } else {
+      lockProbeClusterId = null;
+      lockProbeLastMs = 0;
+      otherTabHoldingCluster = null;
+    }
+    const baseCanLocalAction = Boolean(
+      isController && !active.isEphemeral && isVaultSaved && isOffline && !tainted
+    );
+    const canResumeSolo = Boolean(baseCanLocalAction && otherTabHoldingCluster === false);
     const canJoinNode2 = Boolean(
-      isController && !active.isEphemeral && isVaultSaved &&
-      (state.connectionState || "offline") !== "connected" && !tainted &&
+      baseCanLocalAction && otherTabHoldingCluster !== false &&
       typeof manager.joinLocalClusterAsMember === "function"
     );
+    show(localResumeStrip, canResumeSolo);
+    if (canResumeSolo) {
+      resumeStripTitle.textContent = `Resume "${active.name}"`;
+      btnResumeCluster.disabled = inFlightActions.has("connect-toggle");
+    }
     show(localJoinStrip, canJoinNode2);
+    show(topJoinContainer, canResumeSolo || canJoinNode2);
     if (canJoinNode2) {
       const info = resolveLocalJoinInfo(state);
       const busy = inFlightActions.has("join-node-2");

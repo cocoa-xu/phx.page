@@ -1593,12 +1593,71 @@ test("21.11 Browser Vault unlocks pasted recovery key with whitespace, supports 
 
   const clearBtn = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Reset & Clear Vault")[0];
   assert.ok(clearBtn, "Locked Browser Vault must expose Reset & Clear Vault button");
+  // Clicking twice rapidly must NEVER wipe without typing RESET (protects against double-clicking mice)
   clearBtn.click();
-  assert.equal(clearBtn.textContent, "Confirm Clear Vault", "First click must arm 2-step confirmation");
-  clearBtn.click();
+  const clearConfirmBtn = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Clear Browser Vault")[0];
+  assert.ok(clearConfirmBtn && clearConfirmBtn.disabled, "Clear Browser Vault must stay disabled until RESET is typed");
+  clearConfirmBtn.click();
+  assert.equal(clearCalls, 0, "Disabled confirm button must not clear vault on accidental click");
+  const resetInput = findAll(rootEl, (n) => n.tagName === "INPUT" && n.placeholder === "Type RESET to confirm")[0];
+  resetInput.value = "RESET";
+  resetInput.dispatch("input");
+  assert.equal(clearConfirmBtn.disabled, false, "Typing RESET must enable Clear Browser Vault");
+  clearConfirmBtn.click();
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(clearCalls, 1, "Second click must call manager.clearEncryptedVault()");
+  assert.equal(clearCalls, 1, "Confirming with RESET must call manager.clearEncryptedVault()");
 
+  // Local-only key custody note must be visible inside Browser Vault
+  assert.ok(
+    rootEl.textContent.includes("phx.page servers never store your keys"),
+    "Browser Vault must clearly state keys stay strictly local in this browser"
+  );
+
+  // Delete Cluster must require typing the exact cluster name before confirming
+  let deletedCid = null;
+  const activeState = {
+    clusters: [{ clusterId: "c".repeat(26), name: "Prod App", isController: true, role: "control", variant: "blue", label: "node-1", nodeId: "n1" }],
+    activeClusterId: "c".repeat(26),
+    activeCluster: { clusterId: "c".repeat(26), name: "Prod App", isController: true, role: "control", variant: "blue", label: "node-1", nodeId: "n1" },
+    connectionState: "connected",
+    nodes: [{ nodeId: "n1", label: "node-1", role: "control", variant: "blue", viewerCount: 0 }],
+    routingPolicy: { payload: { policyEpoch: 1, mode: "blue-green", activeVariant: "blue", weights: { blue: 100, green: 0 } } },
+    pendingEnrollments: [],
+  };
+  const modalEl2 = doc.createElement("div");
+  const rootEl2 = doc.createElement("div");
+  const ui2 = createClusterConsole({
+    modalEl: modalEl2, rootEl: rootEl2, doc,
+    manager: { getState: () => activeState, deleteCluster: async (cid) => { deletedCid = cid; } },
+  });
+  ui2.open();
+  ui2.switchTab("keys");
+  const delBtn = findAll(rootEl2, (n) => n.tagName === "BUTTON" && n.textContent === "Delete Cluster")[0];
+  delBtn.click();
+  const delConfirm = findAll(rootEl2, (n) => n.tagName === "BUTTON" && n.textContent === "Confirm Delete")[0];
+  assert.ok(delConfirm && delConfirm.disabled, "Confirm Delete must stay disabled until exact cluster name is typed");
+  const delInput = findAll(rootEl2, (n) => n.tagName === "INPUT" && n.placeholder === "Prod App")[0];
+  delInput.value = "wrong";
+  delInput.dispatch("input");
+  assert.equal(delConfirm.disabled, true);
+  delInput.value = "Prod App";
+  delInput.dispatch("input");
+  assert.equal(delConfirm.disabled, false);
+  delConfirm.click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(deletedCid, "c".repeat(26));
+
+  // Traffic Flow uses SVG Bezier connectors + percentage pills (zero ASCII > arrows) and marks previewed draft mode
+  ui2.switchTab("traffic");
+  const svgs = findAll(rootEl2, (n) => n.getAttribute?.("class") === "cc-flow-svg");
+  assert.equal(svgs.length, 1, "Traffic Flow must render smooth SVG Bezier connector graphic");
+  assert.equal(findAll(rootEl2, (n) => n.classList?.contains("cc-flow-arrow")).length, 0, "Old ASCII > flow arrows must be gone");
+  const abTabBtn = findAll(rootEl2, (n) => n.tagName === "BUTTON" && n.dataset?.mode === "ab-weighted")[0];
+  abTabBtn.click();
+  const draftBanner = findAll(rootEl2, (n) => n.classList?.contains("cc-mode-draft-note"))[0];
+  assert.ok(draftBanner && !draftBanner.classList.contains("hidden") && draftBanner.textContent.includes("Previewing A/B Split"));
+
+  ui2.destroy();
   ui.destroy();
   mgr.destroy();
 });

@@ -62,6 +62,13 @@ export function createTrafficTab({
       })
     ),
   });
+  const modeLiveDots = new Map();
+  for (const [k, btn] of modeSeg.buttons.entries()) {
+    const dot = d.h("span", "cc-mode-live-dot hidden", { attrs: { "aria-hidden": "true" } });
+    btn.appendChild(dot);
+    modeLiveDots.set(k, dot);
+  }
+  const modeDraftBanner = d.h("div", "cc-mode-draft-note hidden", "");
 
   const trafficFlow = createTrafficFlowDiagram({
     doc, manager, inFlightActions, runExclusive, setNotice, onOpenAddNodeForPool,
@@ -215,7 +222,7 @@ export function createTrafficTab({
     cls: "cc-panel hidden",
     right: routerEpochPill,
     children: [
-      modeSeg.el, trafficFlow.el, bgPane, abPane, pinPane,
+      modeSeg.el, modeDraftBanner, trafficFlow.el, bgPane, abPane, pinPane,
       d.h("div", "cc-traffic-slots",
         d.h(
           "div",
@@ -297,8 +304,17 @@ export function createTrafficTab({
       weights: { blue: 100, green: 0 }, sticky: true, pinnedNodeId: null,
     };
     routerEpochPill.textContent = `Policy v${pol.policyEpoch || 1}`;
-    const activeModeTab = selectedRouterTab || pol.mode || "blue-green";
+    const livePolicyMode = pol.mode || "blue-green";
+    const activeModeTab = selectedRouterTab || livePolicyMode;
     modeSeg.setActive(activeModeTab, "active", "aria-selected");
+    for (const [k, dot] of modeLiveDots.entries()) show(dot, k === livePolicyMode);
+    const isPreviewingOtherMode = activeModeTab !== livePolicyMode;
+    show(modeDraftBanner, isPreviewingOtherMode);
+    if (isPreviewingOtherMode) {
+      const modeName = { "blue-green": "Blue / Green", "ab-weighted": "A/B Split", "manual-pin": "Single Node" }[activeModeTab] || activeModeTab;
+      const actionName = { "blue-green": "Switch", "ab-weighted": "Apply Split", "manual-pin": "Use Single Node" }[activeModeTab] || "Apply";
+      modeDraftBanner.textContent = `Previewing ${modeName}. Live traffic stays unchanged until you click ${actionName}.`;
+    }
 
     trafficFlow.render(state, webNodes, pol, activeModeTab, isController, canControl);
     show(bgPane, activeModeTab === "blue-green");

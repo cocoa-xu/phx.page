@@ -66,7 +66,11 @@ export function createNodeCard({
 
   let codePill = null;
   if (nodeCodeRelStatus && nodeCodeRelStatus.status !== "Live" && nodeCodeRelStatus.status !== "Synced") {
-    codePill = createCodeSyncPill(doc, nodeCodeRelStatus, nodeCodeState);
+    const displayRel =
+      nodeCodeRelStatus.reason === "LIVE_UNKNOWN"
+        ? { ...nodeCodeRelStatus, label: "Awaiting live pool" }
+        : nodeCodeRelStatus;
+    codePill = createCodeSyncPill(doc, displayRel, nodeCodeState);
     if (codePill) onSyncPill?.({ el: codePill, slot: effectiveSlot });
   }
 

@@ -27,6 +27,11 @@ export function createKeysTab({
   // 1. Browser Vault (Keep permanent links saved in THIS browser across reloads)
   const vaultStatusPill = d.h("span", "cc-vault-pill", "Session only");
   const vaultDescNote = d.h("p", "cc-note", "");
+  const vaultCustodyNote = d.h(
+    "p",
+    "cc-note cc-custody-note",
+    "All cluster keys stay strictly in this browser. phx.page servers never store your keys or passphrases, so a forgotten passphrase cannot be recovered remotely."
+  );
   const vaultTaintNote = d.h("div", "cc-taint-note hidden", "Vault unlock is disabled after importing external code. Reload this tab to use saved links.");
   const vaultChangedNote = d.h("div", "cc-taint-note hidden", "Vault changed in another tab. Re-enter your passphrase or recovery key to unlock.");
   const vaultErrorNote = d.h("div", "ai-form-error hidden", { attrs: { role: "alert" } });
@@ -75,27 +80,57 @@ export function createKeysTab({
   vaultKeyField.input.addEventListener("input", () => setVaultError(""));
   const vaultSubmitRow = d.h("div", "cc-inline-actions", btnVaultUnlockSubmit);
 
-  const runClearVault = () => {
+  const openClearVaultConfirm = () => {
     setNotice("");
     setVaultError("");
     if (isTainted()) return setNotice("Reload this tab before modifying the vault after importing external code", true);
-    if (!showClearVaultConfirm) {
-      showClearVaultConfirm = true;
-      showReplaceVaultForm = false;
-      return requestRender();
+    showClearVaultConfirm = !showClearVaultConfirm;
+    showReplaceVaultForm = false;
+    clearVaultInput.value = "";
+    requestRender();
+    if (showClearVaultConfirm) clearVaultInput.focus?.();
+  };
+
+  const executeClearVault = () => {
+    setNotice("");
+    setVaultError("");
+    if (isTainted()) return setNotice("Reload this tab before modifying the vault after importing external code", true);
+    if (clearVaultInput.value.trim() !== "RESET") {
+      return setNotice("Type RESET to confirm clearing this browser vault", true);
     }
     if (typeof manager.clearEncryptedVault !== "function") return setNotice("Clearing the browser vault is unavailable", true);
     void act("vault-clear", async () => {
       await manager.clearEncryptedVault();
       vaultKeyField.clear();
       replaceKeyField.clear();
+      clearVaultInput.value = "";
       showClearVaultConfirm = false;
       showReplaceVaultForm = false;
     }, "Cleared browser vault back to Session only", "Failed to clear browser vault");
   };
 
-  const btnClearVaultLocked = d.btn("btn ai-delete-btn", "Reset & Clear Vault", runClearVault);
-  const btnClearVaultCancel = d.btn("btn hidden", "Cancel", () => { showClearVaultConfirm = false; requestRender(); });
+  const clearVaultInput = d.input("ai-field-input", "text", "Type RESET to confirm", {
+    value: "",
+    autocomplete: "off",
+    spellcheck: false,
+    on: {
+      input: () => { btnClearVaultConfirm.disabled = String(clearVaultInput.value || "").trim() !== "RESET" || inFlightActions.has("vault-clear"); },
+      keydown: (ev) => { if (ev.key === "Enter" && String(clearVaultInput.value || "").trim() === "RESET") { ev.preventDefault?.(); executeClearVault(); } },
+    },
+  });
+  const btnClearVaultConfirm = d.btn("btn ai-delete-btn", "Clear Browser Vault", executeClearVault, { disabled: true });
+  const clearVaultBox = d.h(
+    "div", "cc-confirm-danger-box hidden",
+    d.h("p", "cc-note", "Type RESET below to permanently wipe this browser's encrypted vault and return to Session only."),
+    d.h(
+      "div", "cc-form-row",
+      clearVaultInput,
+      d.btn("btn", "Cancel", () => { showClearVaultConfirm = false; clearVaultInput.value = ""; requestRender(); }),
+      btnClearVaultConfirm
+    )
+  );
+
+  const btnClearVaultLocked = d.btn("btn ai-delete-btn", "Reset & Clear Vault", openClearVaultConfirm);
   const btnReplaceVaultToggle = d.btn("btn", "Replace with New Passphrase", () => {
     showReplaceVaultForm = !showReplaceVaultForm;
     showClearVaultConfirm = false;
@@ -104,7 +139,7 @@ export function createKeysTab({
   const vaultRecoveryRow = d.h(
     "div", "cc-vault-recovery-row hidden",
     d.h("span", "cc-note", "Forgot your passphrase or recovery key? Wipe the saved browser vault or set a new passphrase."),
-    d.h("div", "cc-inline-actions", btnClearVaultLocked, btnClearVaultCancel, btnReplaceVaultToggle)
+    d.h("div", "cc-inline-actions", btnClearVaultLocked, btnReplaceVaultToggle)
   );
 
   const submitReplaceVault = () => {
@@ -146,19 +181,18 @@ export function createKeysTab({
   const btnVaultLock = d.btn("btn", "Lock & Clear RAM", () =>
     act("vault-lock", () => manager.lockEncryptedVault(), "Vault locked, in-memory keys cleared, and any live temporary link stopped", "Failed to lock vault")
   );
-  const btnClearVaultUnlocked = d.btn("btn ai-delete-btn", "Reset & Clear Vault", runClearVault);
-  const btnClearVaultUnlockedCancel = d.btn("btn hidden", "Cancel", () => { showClearVaultConfirm = false; requestRender(); });
+  const btnClearVaultUnlocked = d.btn("btn ai-delete-btn", "Reset & Clear Vault", openClearVaultConfirm);
   const vaultLockRow = d.h(
     "div", "cc-inline-actions hidden",
-    btnVaultLock, btnClearVaultUnlocked, btnClearVaultUnlockedCancel
+    btnVaultLock, btnClearVaultUnlocked
   );
 
   const vaultSection = d.panel("Browser Vault", {
     right: vaultStatusPill,
     children: [
-      vaultDescNote, vaultTaintNote, vaultChangedNote, vaultErrorNote,
+      vaultDescNote, vaultCustodyNote, vaultTaintNote, vaultChangedNote, vaultErrorNote,
       vaultKeyField.row, vaultKeyField.box, vaultSubmitRow,
-      vaultRecoveryRow, replaceVaultBox, vaultLockRow,
+      vaultRecoveryRow, replaceVaultBox, vaultLockRow, clearVaultBox,
     ],
   });
 
@@ -289,17 +323,58 @@ export function createKeysTab({
   const btnRotateKey = d.btn("btn", "Rotate Share Link", () =>
     act("rotate-key", () => manager.rotateViewerKey(), "Rotated share link and pushed signed viewer key update", "Failed to rotate share link")
   );
+  const deletePromptText = d.h("p", "cc-note", "");
+  const executeDeleteCluster = () => {
+    const active = getState().activeCluster;
+    if (!active?.clusterId) return;
+    const expectedName = String(active.name || active.clusterId).trim();
+    if (deleteConfirmInput.value.trim() !== expectedName) {
+      return setNotice(`Type "${expectedName}" to confirm deleting this cluster`, true);
+    }
+    void act("delete-cluster", async () => {
+      await manager.deleteCluster(active.clusterId);
+      deleteConfirmInput.value = "";
+      showDeleteConfirm = false;
+    }, "Cluster deleted from browser", "Failed to delete cluster");
+  };
+  const syncDeleteConfirmBtn = () => {
+    const active = getState().activeCluster;
+    const expected = String(active?.name || active?.clusterId || "").trim();
+    btnDeleteClusterConfirm.disabled = !expected || String(deleteConfirmInput.value || "").trim() !== expected || inFlightActions.has("delete-cluster");
+  };
+  const deleteConfirmInput = d.input("ai-field-input", "text", "Type cluster name to confirm", {
+    value: "",
+    autocomplete: "off",
+    spellcheck: false,
+    on: {
+      input: syncDeleteConfirmBtn,
+      keydown: (ev) => { if (ev.key === "Enter" && !btnDeleteClusterConfirm.disabled) { ev.preventDefault?.(); executeDeleteCluster(); } },
+    },
+  });
+  const btnDeleteClusterConfirm = d.btn("btn ai-delete-btn", "Confirm Delete", executeDeleteCluster, { disabled: true });
+  const deleteConfirmBox = d.h(
+    "div", "cc-confirm-danger-box hidden",
+    deletePromptText,
+    d.h(
+      "div", "cc-form-row",
+      deleteConfirmInput,
+      d.btn("btn", "Cancel", () => { showDeleteConfirm = false; deleteConfirmInput.value = ""; requestRender(); }),
+      btnDeleteClusterConfirm
+    )
+  );
   const btnDeleteCluster = d.btn("btn ai-delete-btn", "Delete Cluster", () => {
     if (!getState().activeClusterId) return;
-    if (!showDeleteConfirm) { showDeleteConfirm = true; return requestRender(); }
-    void act("delete-cluster", async () => { await manager.deleteCluster(getState().activeClusterId); showDeleteConfirm = false; },
-      "Cluster deleted from browser", "Failed to delete cluster");
+    showDeleteConfirm = !showDeleteConfirm;
+    deleteConfirmInput.value = "";
+    requestRender();
+    if (showDeleteConfirm) deleteConfirmInput.focus?.();
   });
   const dangerSection = d.panel("Share Link & Danger Zone", {
     cls: "cc-panel hidden",
     children: [
       d.h("p", "cc-note", "Rotating the share link invalidates old visitor URLs immediately. Deleting removes this cluster from this browser."),
       d.h("div", "cc-inline-actions cc-spread", btnRotateKey, btnDeleteCluster),
+      deleteConfirmBox,
     ],
   });
 
@@ -344,12 +419,7 @@ export function createKeysTab({
       show(vaultLockRow, isSaved);
       show(vaultRecoveryRow, lockedExisting);
       show(replaceVaultBox, lockedExisting && showReplaceVaultForm);
-
-      const clearLabel = showClearVaultConfirm ? "Confirm Clear Vault" : "Reset & Clear Vault";
-      btnClearVaultLocked.textContent = clearLabel;
-      btnClearVaultUnlocked.textContent = clearLabel;
-      show(btnClearVaultCancel, lockedExisting && showClearVaultConfirm);
-      show(btnClearVaultUnlockedCancel, isSaved && showClearVaultConfirm);
+      show(clearVaultBox, (lockedExisting || isSaved) && showClearVaultConfirm);
 
       const unlockBusy = tainted || inFlightActions.has("vault-unlock");
       const replaceBusy = tainted || inFlightActions.has("vault-replace");
@@ -358,6 +428,7 @@ export function createKeysTab({
       vaultKeyField.genBtn.disabled = unlockBusy;
       btnClearVaultLocked.disabled = clearBusy;
       btnClearVaultUnlocked.disabled = clearBusy;
+      btnClearVaultConfirm.disabled = clearBusy || String(clearVaultInput.value || "").trim() !== "RESET";
       btnReplaceVaultToggle.disabled = replaceBusy;
       btnReplaceVaultConfirm.disabled = replaceBusy;
       btnVaultLock.disabled = inFlightActions.has("vault-lock");
@@ -390,11 +461,17 @@ export function createKeysTab({
       btnRotateKey.disabled = inFlightActions.has("rotate-key");
       show(btnDeleteCluster, Boolean(active));
       btnDeleteCluster.disabled = inFlightActions.has("delete-cluster");
-      btnDeleteCluster.textContent = showDeleteConfirm ? "Confirm Delete" : "Delete Cluster";
+      show(deleteConfirmBox, Boolean(active && showDeleteConfirm));
+      if (active && showDeleteConfirm) {
+        const expectedName = String(active.name || active.clusterId).trim();
+        deletePromptText.textContent = `Type "${expectedName}" to permanently remove this cluster from this browser.`;
+        deleteConfirmInput.placeholder = expectedName;
+        syncDeleteConfirmBtn();
+      }
     },
     focusVaultPassInput: () => vaultKeyField.input.focus(),
     focusBackupBlobTextarea: () => { backupMode = "import"; backupDetails.open = true; userToggledBackup = true; requestRender(); backupBlobTextarea.focus(); },
-    resetDeleteConfirm: () => { showDeleteConfirm = false; showClearVaultConfirm = false; },
+    resetDeleteConfirm: () => { showDeleteConfirm = false; showClearVaultConfirm = false; clearVaultInput.value = ""; deleteConfirmInput.value = ""; },
     destroy: () => backupScopeDropdown.destroy(),
   };
 }
