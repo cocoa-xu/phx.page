@@ -14,11 +14,24 @@ import {
   MESH_MSG_GUEST_DECISION,
   MESH_MSG_ENROLL_PENDING,
   MESH_MSG_ENROLL_DECISION,
+  MESH_MSG_ADMIN_CMD,
+  MESH_MSG_ADMIN_ACK,
   utf8Dec,
   utf8Enc,
 } from "./mesh_codec.js";
 
 const WEB_ROLES = Object.freeze(new Set(["control", "web"]));
+const ALLOWED_ADMIN_CMDS = Object.freeze(
+  new Set([
+    "setBlueGreen",
+    "setAbWeights",
+    "setManualPin",
+    "setSticky",
+    "assignNodeSlot",
+    "triggerRerouteViewers",
+    "syncTagFrom",
+  ])
+);
 const PEER_ID_RE = /^p_[a-zA-Z0-9_-]{3,64}$/;
 const ENROLL_ID_RE = /^[a-z0-9_-]{8,64}$/i;
 const MAX_PEERS_PER_NODE = 32;
@@ -108,6 +121,7 @@ export function createPeerOpsSyncController({
   onRemoteApprovalMode = null,
   onRemoteGuestDecision = null,
   onRemoteEnrollDecision = null,
+  onRemoteAdminCmd = null,
   emitMeshState,
   log,
 }) {
@@ -121,6 +135,17 @@ export function createPeerOpsSyncController({
   let localEnrollFp = "";
   let localApprovals = [];
   const remoteApprovals = new Map(); // inviterNodeId -> { seq, approvals }
+  let adminReqSeq = 0;
+  const pendingAdminReqs = new Map(); // reqId -> { peerId, resolve, reject, timer }
+
+  function rejectPendingAdminReqs(filterPeerId = null, reason = "Cluster control peer disconnected") {
+    for (const [reqId, entry] of Array.from(pendingAdminReqs.entries())) {
+      if (filterPeerId && entry.peerId !== filterPeerId) continue;
+      clearTimeout(entry.timer);
+      pendingAdminReqs.delete(reqId);
+      entry.reject(new Error(reason));
+    }
+  }
 
   function isPeerReady(peer) {
     return Boolean(
@@ -189,9 +214,11 @@ export function createPeerOpsSyncController({
     localEnrollFp = "";
     localApprovals = [];
     remoteApprovals.clear();
+    rejectPendingAdminReqs(null, "Cluster mesh restarted");
   }
 
   function resetOnStop() {
+    rejectPendingAdminReqs(null, "Cluster mesh stopped");
     remoteRosters.clear();
     remoteApprovals.clear();
     localRoster = { pendingPeers: [], activePeers: [] };
@@ -228,10 +255,56 @@ export function createPeerOpsSyncController({
   }
 
   function onPeerDisconnected(peerNodeId) {
+    rejectPendingAdminReqs(peerNodeId, "Cluster control peer went offline");
     let changed = false;
     if (remoteRosters.delete(peerNodeId)) changed = true;
     if (remoteApprovals.delete(peerNodeId)) changed = true;
     if (changed) emitMeshState();
+  }
+
+  function pickOnlineControlPeer() {
+    const candidates = [];
+    for (const peer of getPeers().values()) {
+      if (!isPeerReady(peer)) continue;
+      if (peerRoleOf(peer) === "control") candidates.push(peer);
+    }
+    if (candidates.length === 0) return null;
+    candidates.sort((a, b) => (a.nodeId < b.nodeId ? -1 : a.nodeId > b.nodeId ? 1 : 0));
+    return candidates[0];
+  }
+
+  function hasOnlineControlPeer() {
+    return Boolean(pickOnlineControlPeer());
+  }
+
+  function sendAdminCmd(cmd, args = {}, timeoutMs = 12_000) {
+    const st = getState();
+    if (!st.active || !WEB_ROLES.has(st.myRole)) {
+      return Promise.reject(new Error("Connect to the cluster before changing cluster settings"));
+    }
+    if (!ALLOWED_ADMIN_CMDS.has(cmd)) {
+      return Promise.reject(new Error(`Unsupported cluster command (${String(cmd || "")})`));
+    }
+    const targetPeer = pickOnlineControlPeer();
+    if (!targetPeer) {
+      return Promise.reject(new Error("No tab holding the cluster key is online right now"));
+    }
+    const reqId = `adm_${++adminReqSeq}_${Date.now()}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (pendingAdminReqs.delete(reqId)) {
+          reject(new Error("Timed out waiting for cluster update confirmation"));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+      pendingAdminReqs.set(reqId, { peerId: targetPeer.nodeId, resolve, reject, timer });
+      const sent = sendJsonToPeer(targetPeer, MESH_MSG_ADMIN_CMD, { reqId, cmd, args: args || {} });
+      if (!sent) {
+        clearTimeout(timer);
+        pendingAdminReqs.delete(reqId);
+        reject(new Error("Failed sending cluster command over encrypted mesh"));
+      }
+    });
   }
 
   function publishApprovalMode(nextMode) {
@@ -435,6 +508,42 @@ export function createPeerOpsSyncController({
           action: data.action,
         });
       } catch {}
+      return;
+    }
+
+    if (msgType === MESH_MSG_ADMIN_CMD) {
+      if (st.myRole !== "control" || !WEB_ROLES.has(pRole)) return;
+      const reqId = typeof data.reqId === "string" ? data.reqId.slice(0, 64) : "";
+      const cmd = typeof data.cmd === "string" ? data.cmd : "";
+      const args = data.args && typeof data.args === "object" && !Array.isArray(data.args) ? data.args : {};
+      if (!reqId || !ALLOWED_ADMIN_CMDS.has(cmd)) return;
+      void (async () => {
+        try {
+          if (typeof onRemoteAdminCmd !== "function") {
+            throw new Error("Cluster command handler unavailable");
+          }
+          await onRemoteAdminCmd({ fromNodeId: peer.nodeId, cmd, args });
+          sendJsonToPeer(peer, MESH_MSG_ADMIN_ACK, { reqId, ok: true });
+        } catch (err) {
+          sendJsonToPeer(peer, MESH_MSG_ADMIN_ACK, {
+            reqId,
+            ok: false,
+            error: String(err?.message || err || "Cluster command failed").slice(0, 200),
+          });
+        }
+      })();
+      return;
+    }
+
+    if (msgType === MESH_MSG_ADMIN_ACK) {
+      if (peerRoleOf(peer) !== "control") return;
+      const reqId = typeof data.reqId === "string" ? data.reqId : "";
+      const pending = pendingAdminReqs.get(reqId);
+      if (!pending || pending.peerId !== peer.nodeId) return;
+      clearTimeout(pending.timer);
+      pendingAdminReqs.delete(reqId);
+      if (data.ok === true) pending.resolve({ ok: true, relayedTo: peer.nodeId });
+      else pending.reject(new Error(typeof data.error === "string" && data.error ? data.error : "Cluster command failed"));
     }
   }
 
@@ -455,6 +564,7 @@ export function createPeerOpsSyncController({
     return {
       approvalMode: approvalState.mode,
       approvalEpoch: approvalState.epoch,
+      hasOnlineControlPeer: hasOnlineControlPeer(),
       remoteRosters: rosters,
       remoteEnrollApprovals: approvals,
     };
@@ -470,6 +580,8 @@ export function createPeerOpsSyncController({
     sendGuestDecision,
     publishLocalEnrollApprovals,
     sendEnrollDecision,
+    hasOnlineControlPeer,
+    sendAdminCmd,
     handleFrame,
     getSnapshot,
   };

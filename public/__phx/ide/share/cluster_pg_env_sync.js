@@ -335,6 +335,14 @@ export function createClusterPgEnvSync(ctx) {
     }
 
     const lastDbInfo = ctx.stores.dbStore.getLastDbInfo();
+    const storageState = ctx.stores.storageStore.getState();
+    const hasRemotePgProvider =
+      Boolean(st.mesh?.pg?.remote) ||
+      (Array.isArray(st.mesh?.pg?.providers) && st.mesh.pg.providers.some((p) => !p.isSelf));
+    const isEphemeralSecondaryPgTab = Boolean(
+      !storageState.opfsMountedInVm &&
+        (storageState.opfsHeldByOtherTab || ctx.state.joinPrefersPgPreboot)
+    );
     const liveNodeCount = Array.isArray(st.nodes) ? st.nodes.length : 0;
     if (
       liveNodeCount >= 2 &&
@@ -342,7 +350,9 @@ export function createClusterPgEnvSync(ctx) {
       lastDbInfo.engine === "postgres" &&
       lastDbInfo.postgresRunning &&
       !lastDbInfo.remoteClusterPg &&
-      !st.mesh?.pg?.providing
+      !st.mesh?.pg?.providing &&
+      !hasRemotePgProvider &&
+      !isEphemeralSecondaryPgTab
     ) {
       const dbName = lastDbInfo.dbName || "demo_dev";
       const key = `${ctx.state.bootGen}:${st.activeCluster.clusterId || ""}:${st.activeCluster.nodeId || ""}:${dbName}`;

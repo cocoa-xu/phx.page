@@ -119,12 +119,14 @@ export function createTrafficTab({
   btnBgMigrate.type = "button";
   btnBgMigrate.addEventListener("click", () => {
     setNotice("");
-    try {
-      manager.triggerRerouteViewers();
-      setNotice("Moving remaining viewers to the active pool");
-    } catch (err) {
-      setNotice(err?.message || "Failed to move connected viewers", true);
-    }
+    void runExclusive("router-reroute", async () => {
+      try {
+        await manager.triggerRerouteViewers();
+        setNotice("Moving remaining viewers to the active pool");
+      } catch (err) {
+        setNotice(err?.message || "Failed to move connected viewers", true);
+      }
+    });
   });
 
   bgActionsRow.appendChild(btnBgSwitch);
@@ -397,9 +399,10 @@ export function createTrafficTab({
     }
   }
 
-  function render(state, { isController }) {
+  function render(state, { isController, canManageTraffic = isController }) {
     const active = state.activeCluster;
     const connState = state.connectionState || "offline";
+    const canControl = Boolean(canManageTraffic);
     const trafficWebNodes = getDisplayNodes(state, active).filter((n) => {
       if (!n || !n.nodeId) return false;
       const r = n.role || "web";
@@ -427,7 +430,7 @@ export function createTrafficTab({
       btn.setAttribute("aria-selected", isAct ? "true" : "false");
     }
 
-    trafficFlow.render(state, trafficWebNodes, pol, activeModeTab, isController);
+    trafficFlow.render(state, trafficWebNodes, pol, activeModeTab, isController, canControl);
 
     bgPane.classList.toggle("hidden", activeModeTab !== "blue-green");
     abPane.classList.toggle("hidden", activeModeTab !== "ab-weighted");
@@ -456,19 +459,19 @@ export function createTrafficTab({
         : standbyReadyCount > 0
           ? `Switch to ${capitalizeWord(standbySlot)} (${standbyReadyCount} ${standbyReadyCount === 1 ? "node" : "nodes"})`
           : `Stage a ${capitalizeWord(standbySlot)} node first`;
-    btnBgSwitch.disabled = !isController || standbyReadyCount === 0 || inFlightActions.has("router-bg");
+    btnBgSwitch.disabled = !canControl || standbyReadyCount === 0 || inFlightActions.has("router-bg");
     const showMigrateBtn = standbyViewerCount > 0 && activeReadyCount > 0;
     btnBgMigrate.classList.toggle("hidden", !showMigrateBtn);
     if (showMigrateBtn) {
       btnBgMigrate.textContent = `Move ${standbyViewerCount} ${capitalizeWord(standbySlot)} ${standbyViewerCount === 1 ? "viewer" : "viewers"} to ${capitalizeWord(activeSlot)}`;
     }
-    btnBgMigrate.disabled = !isController || connState !== "connected" || !showMigrateBtn;
+    btnBgMigrate.disabled = !canControl || connState !== "connected" || !showMigrateBtn || inFlightActions.has("router-reroute");
     bgBriefNote.classList.toggle("hidden", !showMigrateBtn);
     if (showMigrateBtn) {
       bgBriefNote.textContent = `Viewers on ${capitalizeWord(standbySlot)} see a refresh prompt, or move them now.`;
     }
 
-    renderTrafficSlotAssignments(state, trafficWebNodes, isController);
+    renderTrafficSlotAssignments(state, trafficWebNodes, canControl);
 
     if (doc.activeElement !== abSlider && doc.activeElement !== abCanaryInput) {
       abDraftBlue = Number(pol.weights?.blue) || 0;
@@ -483,11 +486,11 @@ export function createTrafficTab({
       abCanaryInput.value = String(abDraftCanary);
       syncAbDraftVisuals();
     }
-    abSlider.disabled = !isController;
-    abCanaryInput.disabled = !isController;
+    abSlider.disabled = !canControl;
+    abCanaryInput.disabled = !canControl;
     stickyCheckbox.checked = pol.sticky !== false;
-    stickyCheckbox.disabled = !isController || inFlightActions.has("router-sticky");
-    btnApplyAb.disabled = !isController || inFlightActions.has("router-ab");
+    stickyCheckbox.disabled = !canControl || inFlightActions.has("router-sticky");
+    btnApplyAb.disabled = !canControl || inFlightActions.has("router-ab");
 
     const pinFp = JSON.stringify({
       pinned: pol.pinnedNodeId || "",
@@ -518,13 +521,13 @@ export function createTrafficTab({
         nextPinVal
       );
     }
-    pinNodeDropdown.setDisabled(!isController || trafficWebNodes.length === 0);
+    pinNodeDropdown.setDisabled(!canControl || trafficWebNodes.length === 0);
     btnApplyPin.disabled =
-      !isController || trafficWebNodes.length === 0 || inFlightActions.has("router-pin");
+      !canControl || trafficWebNodes.length === 0 || inFlightActions.has("router-pin");
 
-    routerReadonlyNote.textContent = isController
+    routerReadonlyNote.textContent = canControl
       ? "Signed routing policy"
-      : "Read-only view (routing changes require cluster key)";
+      : "Cluster key tab offline, routing changes paused";
   }
 
   function setSelectedRouterTab(mode) {

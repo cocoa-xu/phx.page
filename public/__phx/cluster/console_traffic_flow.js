@@ -23,7 +23,7 @@ export function createTrafficFlowDiagram({
   let lastTrafficFlowFp = "";
   const pendingRebaseTags = new Map();
 
-  function render(state, webNodes, pol, activeModeTab, isController) {
+  function render(state, webNodes, pol, activeModeTab, isController, canManageTraffic = isController) {
     const activeSlot = pol.activeVariant === "green" ? "green" : "blue";
     const standbySlot = activeSlot === "green" ? "blue" : "green";
     const totalViewers = webNodes.reduce(
@@ -226,6 +226,7 @@ export function createTrafficFlowDiagram({
     const fp = JSON.stringify({
       activeModeTab,
       isController,
+      canManageTraffic,
       activeRole: state.activeCluster?.role || "",
       localEffectiveTag,
       totalViewers,
@@ -333,7 +334,7 @@ export function createTrafficFlowDiagram({
         lane.tag !== activeSlot &&
         lane.tag !== localEffectiveTag &&
         Boolean(tagCodeState[activeSlot]?.codeHash);
-      if (isController && lane.tag && (canRebaseStale || canRebaseRemoteError)) {
+      if (canManageTraffic && lane.tag && (canRebaseStale || canRebaseRemoteError)) {
         const sourceTag = canRebaseStale ? laneRelStatus.action.sourceTag : activeSlot;
         const btnSyncFrom = el(
           doc,

@@ -20,6 +20,7 @@ export function createAddNodeControls({
   doc,
   manager,
   getState,
+  getDbInfo = null,
   inFlightActions,
   runExclusive,
   setNotice,
@@ -249,15 +250,25 @@ export function createAddNodeControls({
   btnGenInvite.type = "button";
   btnGenInvite.addEventListener("click", () => {
     setNotice("");
+    const stNow = getState();
     const role = invRoleDropdown.getValue() || "web";
-    const poolInfo = resolveInvitePoolIntent(getState());
+    const poolInfo = resolveInvitePoolIntent(stNow);
     const explicitVariant = role === "web" ? poolInfo.targetSlot : undefined;
+    const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
+    const clusterUsesPg = Boolean(
+      stNow?.mesh?.pg?.providing ||
+        (Array.isArray(stNow?.mesh?.pg?.providers) && stNow.mesh.pg.providers.length > 0) ||
+        (stNow?.mesh?.pg?.remote && stNow.mesh.pg.remote.active !== false) ||
+        liveDb?.engine === "postgres" ||
+        liveDb?.remoteClusterPg
+    );
     void runExclusive("gen-invite", async () => {
       try {
         await manager.startEnrollmentInvite({
           role,
           variant: explicitVariant,
           label: invLabelInput.value.trim() || undefined,
+          db: role === "db" || clusterUsesPg ? "pg" : null,
         });
         const slotHint =
           role === "web"

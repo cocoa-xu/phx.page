@@ -49,7 +49,7 @@ export function createManagerAdapters(ctx) {
     PcCtor, deferBeamBootstrap = false, getApprovalMode, getActiveClusterId, getActiveNodeId = null,
     getConnectionState, getCachedClusters, getActiveRecordCached, refreshClustersCache, sendClusterWs,
     onLastViewerLeft, onClusterPgChange = null, onSlotEnvChange = null,
-    onRemoteApprovalMode = null, onRemoteEnrollDecision = null, emitState, log,
+    onRemoteApprovalMode = null, onRemoteEnrollDecision = null, onRemoteAdminCmd = null, emitState, log,
   } = ctx;
 
   let currentVm = null;
@@ -279,6 +279,7 @@ export function createManagerAdapters(ctx) {
         else if (action === "kick") void p2pHost?.kickPeer?.(peerId);
       },
       onRemoteEnrollDecision: (ev) => { try { onRemoteEnrollDecision?.(ev); } catch {} },
+      onRemoteAdminCmd: (ev) => (typeof onRemoteAdminCmd === "function" ? onRemoteAdminCmd(ev) : Promise.reject(new Error("Unavailable"))),
       onStatusLog: (line) => log(line),
     });
     if (rec) ensureCodeSyncEngine(rec, clusterMesh);
@@ -565,6 +566,9 @@ export function createManagerAdapters(ctx) {
     publishLocalEnrollApprovals: (list) => clusterMesh?.publishLocalEnrollApprovals?.(list),
     sendEnrollDecision: (inviterId, enrollId, action) =>
       clusterMesh?.sendEnrollDecision?.(inviterId, enrollId, action) ?? false,
+    hasOnlineControlPeer: () => Boolean(clusterMesh?.hasOnlineControlPeer?.()),
+    sendAdminCmd: (cmd, args) =>
+      clusterMesh?.sendAdminCmd?.(cmd, args) ?? Promise.reject(new Error("No cluster control peer online")),
     admitPeer: admitPeerCluster,
     denyPeer: denyPeerCluster,
     admitAllPending: admitAllPendingCluster,

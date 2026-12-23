@@ -209,6 +209,7 @@ export function createClusterManagerCore({
       clusters: cachedClusters.map(summarizeCluster),
       activeClusterId,
       activeCluster: activeSummary,
+      canControlCluster: Boolean(activeSummary?.isController || adapters.hasOnlineControlPeer()),
       connectionState,
       shareState,
       signalingOffline: Boolean(connectionState === "error" && hostSnap.viewerCount > 0),
@@ -303,6 +304,16 @@ export function createClusterManagerCore({
         ? enrollCtrl.approvePendingEnrollment(enrollId)
         : enrollCtrl.rejectPendingEnrollment(enrollId, "Rejected by cluster node");
       void Promise.resolve(op).catch((err) => log(`[cluster] Remote enroll ${action} failed (${err?.message || err})`));
+    },
+    onRemoteAdminCmd: async ({ cmd, args = {} }) => {
+      if (cmd === "setBlueGreen") return await policyCtrl.setBlueGreen(args.variant);
+      if (cmd === "setAbWeights") return await policyCtrl.setAbWeights(args);
+      if (cmd === "setManualPin") return await policyCtrl.setManualPin(args.nodeId);
+      if (cmd === "setSticky") return await policyCtrl.setSticky(args.sticky);
+      if (cmd === "assignNodeSlot") return await policyCtrl.assignNodeSlot(args.nodeId, args.slot);
+      if (cmd === "triggerRerouteViewers") return policyCtrl.triggerRerouteViewers();
+      if (cmd === "syncTagFrom") return await adapters.syncTagFrom(args.targetTag, args.sourceTag);
+      throw new Error("Unsupported cluster command");
     },
   });
   policyCtrl = createPolicyController({
@@ -594,6 +605,8 @@ export function createClusterManagerCore({
     return { clusterId, nodeId: nodeIdentity.nodeId, cert, role, variant: resolvedVariant, label: cleanLabel };
   }
 
+  const runOrRelay = (cmd, args, localFn) =>
+    getActiveRecordCached()?.isController ? localFn() : adapters.sendAdminCmd(cmd, args);
   function destroy() {
     signalTransport.disconnectCluster();
     adapters.resetMeshAndCache();
@@ -607,7 +620,9 @@ export function createClusterManagerCore({
     unlockEncryptedVault, resetEncryptedVault, lockEncryptedVault, hasEncryptedVault, getVaultStatus, destroy,
     setVm: adapters.setVm, notifyGuestBeamRestarted: adapters.notifyGuestBeamRestarted,
     notifyCodeSyncVmReady: adapters.notifyCodeSyncVmReady, setLocalPgProvider: adapters.setLocalPgProvider,
-    setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter, syncTagFrom: adapters.syncTagFrom,
+    setCodeSyncVmAdapter: adapters.setCodeSyncVmAdapter,
+    syncTagFrom: (targetTag, sourceTag) =>
+      runOrRelay("syncTagFrom", { targetTag, sourceTag }, () => adapters.syncTagFrom(targetTag, sourceTag)),
     notifyLocalCodeChange: adapters.notifyLocalCodeChange, refreshCodeSyncManifest: adapters.refreshCodeSyncManifest, flushLocalCodeSync: adapters.flushLocalCodeSync,
     getTagCodeState: adapters.getTagCodeState, getTagReleaseStatus: adapters.getTagReleaseStatus,
     retryTagCodeSync: adapters.retryTagCodeSync, stageSlotEnv: adapters.stageSlotEnv,
@@ -618,18 +633,16 @@ export function createClusterManagerCore({
     stopSharing: signalTransport.stopSharing, resumeSignaling: signalTransport.resumeSignaling,
     acquireFirstAvailableNodeLock: nodeLock.acquireFirstAvailableNodeLock,
     releaseNodeLock: nodeLock.releaseActiveNodeLock,
-    setBlueGreen: policyCtrl.setBlueGreen, setAbWeights: policyCtrl.setAbWeights,
-    setManualPin: policyCtrl.setManualPin, setSticky: policyCtrl.setSticky,
-    assignNodeSlot: policyCtrl.assignNodeSlot, triggerRerouteViewers: policyCtrl.triggerRerouteViewers,
+    setBlueGreen: (variant, opts) => runOrRelay("setBlueGreen", { variant }, () => policyCtrl.setBlueGreen(variant, opts)),
+    setAbWeights: (w, opts) => runOrRelay("setAbWeights", w, () => policyCtrl.setAbWeights(w, opts)),
+    setManualPin: (nodeId, opts) => runOrRelay("setManualPin", { nodeId }, () => policyCtrl.setManualPin(nodeId, opts)),
+    setSticky: (sticky, opts) => runOrRelay("setSticky", { sticky }, () => policyCtrl.setSticky(sticky, opts)),
+    assignNodeSlot: (nodeId, slot, opts) => runOrRelay("assignNodeSlot", { nodeId, slot }, () => policyCtrl.assignNodeSlot(nodeId, slot, opts)),
+    triggerRerouteViewers: () => runOrRelay("triggerRerouteViewers", {}, () => policyCtrl.triggerRerouteViewers()),
     revokeNode: policyCtrl.revokeNode, toggleDrain: policyCtrl.toggleDrain, rotateViewerKey: policyCtrl.rotateViewerKey,
-    startEnrollmentInvite: enrollCtrl.startEnrollmentInvite,
-    approvePendingEnrollment,
-    rejectPendingEnrollment,
-    cancelEnrollmentInvite: enrollCtrl.cancelEnrollmentInvite,
-    joinViaEnrollmentUrl: enrollJoiner.joinViaEnrollmentUrl,
-    generateManualCsr: manualCsr.generateManualCsr,
-    signManualCsr: manualCsr.signManualCsr,
-    importManualCert: manualCsr.importManualCert,
+    startEnrollmentInvite: enrollCtrl.startEnrollmentInvite, approvePendingEnrollment, rejectPendingEnrollment,
+    cancelEnrollmentInvite: enrollCtrl.cancelEnrollmentInvite, joinViaEnrollmentUrl: enrollJoiner.joinViaEnrollmentUrl,
+    generateManualCsr: manualCsr.generateManualCsr, signManualCsr: manualCsr.signManualCsr, importManualCert: manualCsr.importManualCert,
   };
 }
 

@@ -245,7 +245,7 @@ export function parseClusterShareLocation(
 
 export function buildEnrollmentUrl(
   ideOrigin,
-  { enrollId, enrollSecret, clusterId, rootPubHash, role, variant = "primary", label = "" } = {}
+  { enrollId, enrollSecret, clusterId, rootPubHash, role, variant = "primary", label = "", db = null } = {}
 ) {
   if (typeof enrollSecret !== "string" || enrollSecret.length < 16 || /[\s\u0000-\u001F\u007F]/.test(enrollSecret)) {
     throw new Error("Invalid enrollSecret");
@@ -285,6 +285,9 @@ export function buildEnrollmentUrl(
   if (resolvedLabel) {
     u.searchParams.set("label", resolvedLabel);
   }
+  if (db === "pg") {
+    u.searchParams.set("db", "pg");
+  }
 
   const hashParams = new URLSearchParams();
   hashParams.set("ek", enrollSecret);
@@ -307,6 +310,7 @@ export function parseEnrollmentLocation(locationLike) {
   const rawVariant = (searchParams.get("variant") || "").trim();
   const variant = rawVariant || "primary";
   const label = (searchParams.get("label") || "").trim();
+  const db = searchParams.get("db") === "pg" ? "pg" : null;
 
   const hashParams = new URLSearchParams(hash.replace(/^#/, ""));
   const enrollSecret = (hashParams.get("ek") || "").trim();
@@ -349,5 +353,6 @@ export function parseEnrollmentLocation(locationLike) {
     role,
     variant,
     label,
+    ...(db ? { db } : {}),
   };
 }

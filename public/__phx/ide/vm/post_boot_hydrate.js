@@ -364,6 +364,10 @@ export function createVmBootController(ctx) {
     if (opfsOwn.aborted) return;
     const usePersistentOpfsDisk = opfsOwn.usePersistentOpfsDisk;
 
+    let joinUrlWantsPg = false;
+    try {
+      joinUrlWantsPg = new URLSearchParams(ctx.win?.location?.search || "").get("db") === "pg";
+    } catch {}
     const bootPlan = resolveBootPresetConfig({
       presetKey,
       manifest: ctx.state.manifest,
@@ -372,6 +376,7 @@ export function createVmBootController(ctx) {
       effectiveForceTemporary,
       sandboxStorageLocked: trustStore.isSandboxLocked(),
       lastDbPref: readPref(LAST_DB_ENGINE_PREF_KEY),
+      clusterJoinPrefersPg: Boolean(ctx.state.joinPrefersPgPreboot || joinUrlWantsPg),
       manifestBaseUrl: runtimeEnv.MANIFEST_BASE_URL,
       currentOrigin: ctx.win?.location?.origin,
     });

@@ -13,6 +13,7 @@ import { createCodeSyncEngine } from "../../public/cluster_code_sync.js";
 import { createClusterConsole } from "../../public/cluster_console.js";
 import { sortNodesForDisplay } from "../../public/__phx/cluster/ui_helpers.js";
 import { createClusterCodeSyncAdapter } from "../../public/__phx/ide/share/cluster_code_sync_adapter.js";
+import { resolveBootPresetConfig } from "../../public/__phx/ide/vm/disk_specs.js";
 import { createMockRtcEnvironment } from "../helpers/cluster_fixtures.mjs";
 
 const BANNED_PUNCT_RE = /[\u2013\u2014\u00b7\uff1a]/;
@@ -516,4 +517,236 @@ test("22.8 Multi-master control node without local PG attaches to another contro
   assert.equal(c1RemotePg, null, "Hosting control tab must remain on its own local PG 17");
   m1.stop();
   m2.stop();
+});
+
+test("22.9 Non-vault web node relays Switch Blue/Green and Sync Tag commands over encrypted PQC mesh to online control peer", async () => {
+  const root = cryptoCore.generateClusterRoot();
+  const rootPub = cryptoCore.base64UrlToBytes(root.rootPubKeyB64);
+  const rootSec = cryptoCore.base64UrlToBytes(root.rootSecretKeyB64);
+  const nowMs = Date.now();
+  const makeNode = (label, role, variant) => {
+    const id = cryptoCore.generateNodeIdentity(nowMs);
+    const cert = cryptoCore.signNodeCertificate(rootSec, rootPub, {
+      clusterId: root.clusterId,
+      nodePubKeyBytes: cryptoCore.base64UrlToBytes(id.nodePubKeyB64),
+      label,
+      role,
+      variant,
+      allowedPorts: role === "db" ? [] : [4000, 5432],
+      issuedAt: nowMs,
+      notBefore: nowMs - 60_000,
+      expiresAt: nowMs + 86_400_000,
+      revocationEpoch: 1,
+    });
+    return { id, cert, role, variant, label };
+  };
+  const nCtrl = makeNode("node-1", "control", "blue");
+  const nWeb = makeNode("node-3", "web", "green");
+  const nDb = makeNode("db-1", "db", "primary");
+
+  const { MockRTCPeerConnection } = createMockRtcEnvironment();
+  const meshes = new Map();
+  const executed = [];
+
+  const mk = (node, extra = {}) => {
+    const m = createClusterMesh({
+      RTCPeerConnectionImpl: MockRTCPeerConnection,
+      deferBeamBootstrap: true,
+      sendNodeSignal: (targetId, payload) =>
+        queueMicrotask(() => meshes.get(targetId)?.handleNodeSignal(node.id.nodeId, payload)),
+      ...extra,
+    });
+    meshes.set(node.id.nodeId, m);
+    m.start({
+      clusterId: root.clusterId,
+      nodeId: node.id.nodeId,
+      role: node.role,
+      nodeCert: node.cert,
+      nodeSecretKeyB64: node.id.nodeSecretKeyB64,
+      rootPubHash: root.rootPubHash,
+    });
+    return m;
+  };
+
+  const mCtrl = mk(nCtrl, {
+    onRemoteAdminCmd: async ({ fromNodeId, cmd, args }) => {
+      executed.push({ fromNodeId, cmd, args });
+      if (cmd === "syncTagFrom" && args.targetTag === "bad") throw new Error("Cannot rebase live tag");
+    },
+  });
+  const mWeb = mk(nWeb);
+  const mDb = mk(nDb);
+
+  const topo = [nCtrl, nWeb, nDb].map((n) => ({ nodeId: n.id.nodeId, role: n.role, variant: n.variant, label: n.label }));
+  mCtrl.syncTopology(topo);
+  mWeb.syncTopology(topo);
+  mDb.syncTopology(topo);
+
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline && !mWeb.hasOnlineControlPeer()) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(mWeb.hasOnlineControlPeer(), true, "Web peer must detect online control peer over PQC mesh");
+
+  const ack1 = await mWeb.sendAdminCmd("setBlueGreen", { variant: "green" });
+  assert.equal(ack1.ok, true);
+  assert.equal(executed.length, 1);
+  assert.equal(executed[0].cmd, "setBlueGreen");
+  assert.equal(executed[0].args.variant, "green");
+
+  await assert.rejects(
+    () => mWeb.sendAdminCmd("syncTagFrom", { targetTag: "bad", sourceTag: "green" }),
+    /Cannot rebase live tag/
+  );
+  await assert.rejects(() => mDb.sendAdminCmd("setBlueGreen", { variant: "blue" }), /Connect to the cluster/);
+
+  // Once control peer disconnects, hasOnlineControlPeer drops to false and command fails cleanly
+  mCtrl.stop();
+  const d2 = Date.now() + 2000;
+  while (Date.now() < d2 && mWeb.hasOnlineControlPeer()) {
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal(mWeb.hasOnlineControlPeer(), false);
+  await assert.rejects(() => mWeb.sendAdminCmd("setBlueGreen", { variant: "blue" }), /cluster key is online/i);
+
+  mWeb.stop();
+  mDb.stop();
+});
+
+test("22.10 Enrollment db=pg hint round-trips cleanly and resolveBootPresetConfig preboots PG 17 for joiners/tab-2 while blocking sandboxes", () => {
+  const root = cryptoCore.generateClusterRoot();
+  const { enrollId, enrollSecret } = cryptoCore.generateEnrollmentSecret();
+  const url = cryptoCore.buildEnrollmentUrl("https://staging.phx.page", {
+    enrollId,
+    enrollSecret,
+    clusterId: root.clusterId,
+    rootPubHash: root.rootPubHash,
+    role: "web",
+    variant: "green",
+    label: "node-3",
+    db: "pg",
+  });
+  assert.ok(url.includes("db=pg"), "Enrollment URL must include db=pg when cluster uses PG 17");
+  const parsed = cryptoCore.parseEnrollmentLocation(url);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.db, "pg");
+
+  const fakeManifest = {
+    postgres: { url: "https://images.example/pg17.erofs", sha256: "1".repeat(64) },
+    presets: {
+      "4c-1g": {
+        cpus: 4,
+        memoryMiB: 1024,
+        shm: true,
+        url: "https://images.example/sqlite.kwsnap",
+        postgres: { url: "https://images.example/pg.kwsnap", rawSha256: "2".repeat(64) },
+      },
+    },
+  };
+
+  // Joiner with db=pg (no OPFS disk) preboots PG 17 snapshot -> zero compile!
+  const joinerPlan = resolveBootPresetConfig({
+    presetKey: "4c-1g",
+    manifest: fakeManifest,
+    crossOriginIsolated: true,
+    usePersistentOpfsDisk: false,
+    effectiveForceTemporary: false,
+    sandboxStorageLocked: false,
+    lastDbPref: null,
+    clusterJoinPrefersPg: true,
+  });
+  assert.equal(joinerPlan.usePgPreboot, true, "PG cluster joiner must boot from precompiled PG 17 snapshot");
+
+  // Same-browser tab 2 (no OPFS lock, lastDbPref === postgres) preboots PG 17 snapshot -> zero compile!
+  const tab2Plan = resolveBootPresetConfig({
+    presetKey: "4c-1g",
+    manifest: fakeManifest,
+    crossOriginIsolated: true,
+    usePersistentOpfsDisk: false,
+    effectiveForceTemporary: false,
+    sandboxStorageLocked: false,
+    lastDbPref: "postgres",
+    clusterJoinPrefersPg: false,
+  });
+  assert.equal(tab2Plan.usePgPreboot, true, "Same-browser tab 2 with PG pref must boot from precompiled PG 17 snapshot");
+
+  // Sandboxed / untrusted-import temporary boot MUST NEVER enable usePgPreboot
+  const sandboxPlan = resolveBootPresetConfig({
+    presetKey: "4c-1g",
+    manifest: fakeManifest,
+    crossOriginIsolated: true,
+    usePersistentOpfsDisk: false,
+    effectiveForceTemporary: true,
+    sandboxStorageLocked: true,
+    lastDbPref: "postgres",
+    clusterJoinPrefersPg: true,
+  });
+  assert.equal(sandboxPlan.usePgPreboot, false, "Sandboxed / forced-temporary boot must strictly forbid PG preboot");
+});
+
+test("22.11 syncClusterPgWithCurrentState never advertises ephemeral secondary tab PG while advertising OPFS primary PG", async () => {
+  const { createClusterPgEnvSync } = await import(
+    "../../public/__phx/ide/share/cluster_pg_env_sync.js"
+  );
+  const makeSyncHarness = ({ opfsMountedInVm, opfsHeldByOtherTab, joinPrefersPgPreboot = false, providers = [] }) => {
+    const advertised = [];
+    const ctx = {
+      state: {
+        bootGen: 1,
+        vm: {},
+        opfsWorkspaceInitDone: true,
+        joinPrefersPgPreboot,
+        workspaceDbInstance: null,
+        clusterManagerInstance: {
+          notifyCodeSyncVmReady: () => {},
+          setLocalPgProvider: (info) => advertised.push(info),
+          getState: () => st,
+        },
+      },
+      stores: {
+        dbStore: {
+          getLastDbInfo: () => ({
+            engine: "postgres",
+            postgresRunning: true,
+            dbName: "demo_dev",
+            remoteClusterPg: null,
+          }),
+        },
+        storageStore: {
+          getState: () => ({ opfsMountedInVm, opfsHeldByOtherTab }),
+        },
+        fileBus: { runWorkspaceExclusive: (_tag, fn) => fn() },
+      },
+      actions: {},
+      modules: {},
+    };
+    const st = {
+      connectionState: "connected",
+      activeCluster: { clusterId: "c1", nodeId: "n1", role: "control", variant: "blue" },
+      nodes: [{ nodeId: "n1" }, { nodeId: "n2" }],
+      mesh: { localSlot: "blue", pg: { providing: false, remote: null, providers } },
+    };
+    const ctrl = createClusterPgEnvSync(ctx);
+    ctrl.syncClusterPgWithCurrentState(st);
+    return advertised;
+  };
+
+  assert.equal(
+    makeSyncHarness({ opfsMountedInVm: false, opfsHeldByOtherTab: true }).length,
+    0,
+    "Same-browser secondary tab holding no OPFS must NOT advertise ephemeral local PG"
+  );
+  assert.equal(
+    makeSyncHarness({ opfsMountedInVm: false, opfsHeldByOtherTab: false, joinPrefersPgPreboot: true }).length,
+    0,
+    "PG joiner tab must NOT advertise ephemeral local PG"
+  );
+  assert.equal(
+    makeSyncHarness({ opfsMountedInVm: true, opfsHeldByOtherTab: false, providers: [{ nodeId: "n0", isSelf: false }] }).length,
+    0,
+    "Node must NOT advertise duplicate local PG when a remote PG provider is already active"
+  );
+  const primaryAdv = makeSyncHarness({ opfsMountedInVm: true, opfsHeldByOtherTab: false });
+  assert.equal(primaryAdv.length, 1, "OPFS primary control node MUST advertise its real PostgreSQL 17");
+  assert.deepEqual(primaryAdv[0], { active: true, dbName: "demo_dev" });
 });

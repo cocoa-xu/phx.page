@@ -205,6 +205,10 @@ export function createClusterConsoleBridge(ctx) {
     if (!hasJoin) return;
 
     const enrollmentHref = ctx.win?.location?.href || "";
+    try {
+      const sp = new URLSearchParams(ctx.win?.location?.search || "");
+      if (sp.get("db") === "pg") ctx.state.joinPrefersPgPreboot = true;
+    } catch {}
     // Strip #ek= and join query params immediately so secrets never remain in URL or history
     try {
       const clean = new URL(enrollmentHref);
@@ -212,6 +216,7 @@ export function createClusterConsoleBridge(ctx) {
       clean.searchParams.delete("role");
       clean.searchParams.delete("variant");
       clean.searchParams.delete("label");
+      clean.searchParams.delete("db");
       clean.hash = "";
       ctx.win?.history?.replaceState?.(null, "", clean.pathname + clean.search);
     } catch {}

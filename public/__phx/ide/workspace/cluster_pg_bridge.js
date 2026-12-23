@@ -153,6 +153,9 @@ export function createClusterPgBridge(ctx) {
       try {
         emitStep("Updating DATABASE_URL to cluster PostgreSQL 17");
         await ctx.writePhxEnvFile(ctx.state.activeProject, { includePostgres: false });
+        if (!ctx.state.manualPostgresMode) {
+          await ctx.stopPostgresInternal().catch(() => {});
+        }
         emitStep("Restarting Phoenix on shared PostgreSQL 17");
         const restartRes = await ctx.restartPhoenixInternal({
           fetchDeps: false,

@@ -2826,7 +2826,7 @@ test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediation Veri
   );
   assert.match(
     diskSpecsSrc,
-    /const usePgPreboot = Boolean\(\s*usePersistentOpfsDisk\s*&&\s*!effectiveForceTemporary\s*&&\s*!sandboxStorageLocked/,
+    /const usePgPreboot = Boolean\(\s*!effectiveForceTemporary\s*&&\s*!sandboxStorageLocked/,
     "resolveBootPresetConfig must forbid usePgPreboot when effectiveForceTemporary or sandboxStorageLocked"
   );
   assert.ok(

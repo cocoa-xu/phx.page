@@ -308,6 +308,7 @@ export function createEnrollmentController(ctx) {
     role = "web",
     variant = undefined,
     label = undefined,
+    db = null,
     ttlMs = DEFAULT_ENROLL_TTL_MS,
     validDays = DEFAULT_MEMBER_CERT_DAYS,
   } = {}) {
@@ -347,6 +348,7 @@ export function createEnrollmentController(ctx) {
       role,
       variant: resolvedVariant,
       label: cleanLabel,
+      db: db === "pg" ? "pg" : null,
     });
     const qrSvg = renderQrSvg(joinUrl, {
       size: 184,

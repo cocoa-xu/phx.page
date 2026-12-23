@@ -25,7 +25,7 @@ import {
   MESH_MSG_PG_ANNOUNCE,
   MESH_MSG_SLOT_ENV,
   MESH_MSG_GUEST_ACCESS,
-  MESH_MSG_ENROLL_DECISION,
+  MESH_MSG_ADMIN_ACK,
   MESH_RECONNECT_DELAYS_MS,
   TAG_CODE_BULK_TYPES,
   VALID_MESH_ROLES,
@@ -58,6 +58,7 @@ export function createClusterMesh({
   onRemoteApprovalMode = null,
   onRemoteGuestDecision = null,
   onRemoteEnrollDecision = null,
+  onRemoteAdminCmd = null,
   onStatusLog = null,
   onPeerPqcReady = null,
   onPeerDisconnected = null,
@@ -250,6 +251,7 @@ export function createClusterMesh({
     onRemoteApprovalMode,
     onRemoteGuestDecision,
     onRemoteEnrollDecision,
+    onRemoteAdminCmd,
     emitMeshState,
     log,
   });
@@ -292,7 +294,7 @@ export function createClusterMesh({
       slotEnvSync.handleNodeEnvState(peer, payload);
       return;
     }
-    if (msgType >= MESH_MSG_GUEST_ACCESS && msgType <= MESH_MSG_ENROLL_DECISION) {
+    if (msgType >= MESH_MSG_GUEST_ACCESS && msgType <= MESH_MSG_ADMIN_ACK) {
       peerOpsSync.handleFrame(peer, msgType, payload);
       return;
     }
@@ -627,6 +629,8 @@ export function createClusterMesh({
     sendGuestDecision: peerOpsSync.sendGuestDecision,
     publishLocalEnrollApprovals: peerOpsSync.publishLocalEnrollApprovals,
     sendEnrollDecision: peerOpsSync.sendEnrollDecision,
+    hasOnlineControlPeer: peerOpsSync.hasOnlineControlPeer,
+    sendAdminCmd: peerOpsSync.sendAdminCmd,
     getPeerOpsSnapshot: peerOpsSync.getSnapshot,
     getStatus: getMeshStatus,
   };

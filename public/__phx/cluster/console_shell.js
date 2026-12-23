@@ -292,6 +292,7 @@ export function createClusterConsole({
     doc,
     manager,
     getState: () => currentState,
+    getDbInfo: () => (typeof getDbInfo === "function" ? getDbInfo() : dbInfo),
     inFlightActions,
     runExclusive,
     setNotice,
@@ -547,8 +548,9 @@ export function createClusterConsole({
       return;
     }
 
+    const canManageTraffic = Boolean(isController || st.canControlCluster);
     nodesTab.renderActive(st, { isController, isVaultSaved, tainted });
-    trafficTab.render(st, { isController });
+    trafficTab.render(st, { isController, canManageTraffic });
     syncStallTickTimer();
   }
 

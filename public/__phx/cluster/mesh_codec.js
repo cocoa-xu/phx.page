@@ -60,6 +60,8 @@ export const MESH_MSG_GUEST_ROSTER = 0x21;
 export const MESH_MSG_GUEST_DECISION = 0x22;
 export const MESH_MSG_ENROLL_PENDING = 0x23;
 export const MESH_MSG_ENROLL_DECISION = 0x24;
+export const MESH_MSG_ADMIN_CMD = 0x25;
+export const MESH_MSG_ADMIN_ACK = 0x26;
 
 const MESH_HEADER_BYTES = 7;
 

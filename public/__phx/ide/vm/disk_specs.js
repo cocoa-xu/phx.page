@@ -106,6 +106,7 @@ export function resolveBootPresetConfig({
   effectiveForceTemporary = false,
   sandboxStorageLocked = false,
   lastDbPref = null,
+  clusterJoinPrefersPg = false,
   manifestBaseUrl = null,
   currentOrigin = null,
 } = {}) {
@@ -137,10 +138,10 @@ export function resolveBootPresetConfig({
     typeof preset.postgres?.rawSha256 === "string" &&
     /^[a-f0-9]{64}$/i.test(preset.postgres.rawSha256.trim());
   const usePgPreboot = Boolean(
-    usePersistentOpfsDisk &&
-      !effectiveForceTemporary &&
+    !effectiveForceTemporary &&
       !sandboxStorageLocked &&
-      lastDbPref === "postgres" &&
+      ((usePersistentOpfsDisk && lastDbPref === "postgres") ||
+        (!usePersistentOpfsDisk && (clusterJoinPrefersPg || lastDbPref === "postgres"))) &&
       pgCfg?.url &&
       preset.postgres &&
       typeof preset.postgres.url === "string" &&
