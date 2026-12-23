@@ -62,6 +62,11 @@ export function createRuntimeEnv(win = typeof window !== "undefined" ? window : 
       ? runtimeCfg.signalUrl.trim()
       : `${loc.protocol === "https:" ? "wss:" : "ws:"}//${loc.host}/__signal`;
 
+  const mcpRelayUrl =
+    typeof runtimeCfg.mcpRelayUrl === "string" && runtimeCfg.mcpRelayUrl.trim()
+      ? normalizeHttpsOrigin(runtimeCfg.mcpRelayUrl) || ""
+      : "";
+
   const p2pShareOrigin =
     typeof runtimeCfg.shareOrigin === "string" && runtimeCfg.shareOrigin.trim()
       ? runtimeCfg.shareOrigin.trim().replace(/\/+$/, "")
@@ -206,6 +211,7 @@ export function createRuntimeEnv(win = typeof window !== "undefined" ? window : 
     MANIFEST_URL: manifestUrl,
     MANIFEST_BASE_URL: manifestBaseUrl,
     P2P_SIGNAL_URL: p2pSignalUrl,
+    MCP_RELAY_URL: mcpRelayUrl,
     P2P_SHARE_ORIGIN: p2pShareOrigin,
     CLUSTER_SHARE_BASE_HOST: clusterShareBaseHost,
     PKG_MIRROR_BASE: pkgMirrorBase,

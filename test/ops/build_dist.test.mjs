@@ -109,11 +109,13 @@ test("renderSiteHeaders, renderShareHeaders, and runtime_config preserve staging
   const prodShareCfg = renderShareRuntimeConfig(ENVIRONMENTS.prod);
   assert.ok(prodSiteCfg.includes('clusterShareBaseHost: "phx.direct"'));
   assert.ok(prodShareCfg.includes('clusterShareBaseHost: "phx.direct"'));
+  assert.equal(prodSiteCfg.includes("mcpRelayUrl"), false, "Prod runtime_config must NOT enable mcpRelayUrl yet");
 
   const stSiteCfg = renderSiteRuntimeConfig(ENVIRONMENTS.staging);
   const stShareCfg = renderShareRuntimeConfig(ENVIRONMENTS.staging);
   assert.equal(stSiteCfg.includes("clusterShareBaseHost"), false);
   assert.equal(stShareCfg.includes("clusterShareBaseHost"), false);
+  assert.ok(stSiteCfg.includes('mcpRelayUrl: "https://mcp-staging.phx.page"'), "Staging runtime_config must expose mcpRelayUrl");
 
   const preloaded = injectModulePreloads(
     '<head><link rel="modulepreload" href="/app.js" /></head>',

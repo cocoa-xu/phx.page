@@ -1,0 +1,32 @@
+{
+  // phx.page Staging-ONLY Browser-Tab MCP Streamable HTTP Relay Worker
+  // Isolated Durable Object (mcp-staging.phx.page) with zero Production rollout.
+  "name": "phx-page-mcp-staging",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "observability": {
+    "enabled": false
+  },
+  "routes": [
+    { "pattern": "mcp-staging.phx.page", "custom_domain": true }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MCP_ROOMS",
+        "class_name": "McpRelayRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["McpRelayRoom"]
+    }
+  ],
+  "vars": {
+    "ALLOWED_HOSTS": "mcp-staging.phx.page",
+    "HOST_ALLOWED_ORIGINS": "https://staging.phx.page,https://sandbox-staging.phx.page"
+  }
+}

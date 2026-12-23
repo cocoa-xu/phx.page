@@ -23,6 +23,7 @@ test("all public/__phx/** and infra/{shared,signal-worker/src,images-worker/src}
     path.join(ROOT, "infra/shared"),
     path.join(ROOT, "infra/signal-worker/src"),
     path.join(ROOT, "infra/images-worker/src"),
+    path.join(ROOT, "infra/mcp-worker/src"),
   ];
   const files = dirs.flatMap((d) => walkJs(d)).filter((p) => !p.includes(`${path.sep}vendor${path.sep}`));
   assert.ok(files.length >= 25, `Expected >= 25 modular JS files, got ${files.length}`);

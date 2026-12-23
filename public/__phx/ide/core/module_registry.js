@@ -18,6 +18,7 @@ export function createModuleRegistry(ctx) {
   let hexPickerModulePromise = null;
   let qrSvgModulePromise = null;
   let clusterModulesPromise = null;
+  let mcpHostPromise = null;
 
   function getTerminalModule() {
     if (!terminalModulePromise) {
@@ -67,6 +68,16 @@ export function createModuleRegistry(ctx) {
       });
     }
     return qrSvgModulePromise;
+  }
+
+  function getMcpHost() {
+    if (!mcpHostPromise) {
+      mcpHostPromise = import("../../mcp/mcp_modal_ui.js").catch((err) => {
+        mcpHostPromise = null;
+        throw err;
+      });
+    }
+    return mcpHostPromise;
   }
 
   function getClusterModules() {
@@ -496,6 +507,7 @@ export function createModuleRegistry(ctx) {
     getEnvPanelModule,
     getQrSvgModule,
     getClusterModules,
+    getMcpHost,
     loadWorkspaceDbModule,
     disposeWorkspaceDbInstance,
     waitForOpfsWorkspaceReady,

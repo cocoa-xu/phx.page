@@ -5351,3 +5351,73 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 .cc-db-adv-field > .cc-dd-wrap {
   width: 100%;
 }
+
+/* Browser-Tab MCP Modal (inherits Cluster Console cc-panel / cc-mode-seg chrome) */
+.mcp-trust-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.mcp-trust-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #f8c667;
+}
+.mcp-scope-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.mcp-sub-check {
+  padding-left: 20px;
+}
+.mcp-ttl-seg {
+  grid-template-columns: repeat(4, 1fr);
+}
+.mcp-snippet-pre {
+  margin: 0;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hi);
+  background: rgba(0, 0, 0, 0.36);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.mcp-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+.mcp-audit-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(10, 10, 13, 0.52);
+  font-size: 11px;
+}
+.mcp-audit-tool {
+  font-family: var(--mono);
+  font-weight: 600;
+  color: var(--text);
+}
+.mcp-audit-summary {
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

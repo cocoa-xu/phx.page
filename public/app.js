@@ -46,6 +46,7 @@ import { createLiveShareModalController } from "./__phx/ide/share/live_share_mod
 import { bindLiveShareVaultViews } from "./__phx/ide/share/live_share_vault_views.js";
 import { createClusterCodeSyncAdapter } from "./__phx/ide/share/cluster_code_sync_adapter.js";
 import { createClusterConsoleBridge } from "./__phx/ide/share/cluster_console_bridge.js";
+import { createMcpHostBridge } from "./__phx/ide/ai/mcp_host_bridge.js";
 
 const runtimeEnv = createRuntimeEnv(typeof window !== "undefined" ? window : null);
 const {
@@ -131,6 +132,7 @@ const shareModal = createLiveShareModalController(ctx, shareState);
 bindLiveShareVaultViews(ctx, shareState, shareModal);
 createClusterCodeSyncAdapter(ctx);
 createClusterConsoleBridge(ctx);
+createMcpHostBridge(ctx);
 createVmBootController(ctx);
 
 async function init() {

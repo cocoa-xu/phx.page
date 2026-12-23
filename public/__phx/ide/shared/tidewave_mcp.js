@@ -16,7 +16,9 @@ const BLOCKED_TIDEWAVE_TOOL_SET = new Set(BLOCKED_TIDEWAVE_TOOLS);
 
 export function isBlockedTidewaveTool(name) {
   if (typeof name !== "string") return false;
-  return BLOCKED_TIDEWAVE_TOOL_SET.has(name.trim().toLowerCase());
+  const norm = name.trim().toLowerCase();
+  if (BLOCKED_TIDEWAVE_TOOL_SET.has(norm)) return true;
+  return /(^|__)browser_eval$/.test(norm);
 }
 
 export function filterTidewaveTools(tools) {
@@ -373,6 +375,9 @@ export class TidewaveMcpClient {
   }
 
   async callTool(name, args = {}, signal = null) {
+    if (isBlockedTidewaveTool(name)) {
+      throw new Error(`Tidewave tool "${name}" is blocked for host browser security`);
+    }
     if (!this.initialized) await this.connect(signal);
     return this.rpc("tools/call", { name, arguments: args }, signal);
   }

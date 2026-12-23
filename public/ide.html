@@ -74,6 +74,13 @@
         </svg>
       </button>
       <div id="export-dropdown"></div>
+      <button id="btn-mcp-host" class="topbar-ghost-btn cc-topbar-btn hidden" type="button" title="Expose this browser tab over MCP (Staging)" aria-haspopup="dialog" aria-label="Browser-Tab MCP">
+        <svg class="mc-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5.5 4.25L2.25 8l3.25 3.75M10.5 4.25L13.75 8l-3.25 3.75M9 3l-2 10"/>
+        </svg>
+        <span>MCP</span>
+        <span id="mcp-btn-dot" class="cc-topbar-dot hidden" aria-hidden="true"></span>
+      </button>
       <button id="btn-cluster-console" class="topbar-ghost-btn cc-topbar-btn" type="button" title="Open Cluster Console" aria-haspopup="dialog" aria-label="Cluster Console">
         <svg class="mc-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="8" cy="3.25" r="1.75"/>
@@ -1639,6 +1646,11 @@
   <!-- Cluster Console Modal -->
   <div id="cluster-console-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-console-title">
     <div id="cluster-console-root" class="modal-card ai-modal-card cc-modal-card"></div>
+  </div>
+
+  <!-- Browser-Tab MCP Modal (Staging) -->
+  <div id="mcp-host-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mcp-host-title">
+    <div id="mcp-host-root" class="modal-card ai-modal-card cc-modal-card"></div>
   </div>
 
   <!-- Cluster Node Enrollment Joiner Dialog -->

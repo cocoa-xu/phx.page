@@ -22,6 +22,7 @@ export const ENVIRONMENTS = Object.freeze({
     shareOutName: ".dist-live-staging",
     manifestUrl: "https://images-staging.phx.page/staging/manifest.json",
     signalUrl: "wss://signal-staging.phx.page/__signal",
+    mcpRelayUrl: "https://mcp-staging.phx.page",
     shareOrigin: "https://live-staging.phx.page",
     sandboxOrigin: "https://sandbox-staging.phx.page",
     primaryOrigin: "https://staging.phx.page",
@@ -40,6 +41,7 @@ export const ENVIRONMENTS = Object.freeze({
     shareOutName: ".dist-live-prod",
     manifestUrl: "https://images.phx.page/v1/manifest.json",
     signalUrl: "wss://signal.phx.page/__signal",
+    mcpRelayUrl: null,
     shareOrigin: "https://live.phx.page",
     sandboxOrigin: "https://sandbox.phx.page",
     primaryOrigin: "https://phx.page",
@@ -139,6 +141,9 @@ export function renderSiteRuntimeConfig(cfg) {
   ];
   if (cfg.clusterShareBaseHost) {
     lines.push(`  clusterShareBaseHost: ${JSON.stringify(cfg.clusterShareBaseHost)},`);
+  }
+  if (cfg.mcpRelayUrl) {
+    lines.push(`  mcpRelayUrl: ${JSON.stringify(cfg.mcpRelayUrl)},`);
   }
   lines.push(`  pkgMirrorBase: ${JSON.stringify(cfg.pkgMirrorBase)},`);
   lines.push(`  gitMirrorBase: ${JSON.stringify(cfg.gitMirrorBase)},`);

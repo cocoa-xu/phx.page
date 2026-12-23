@@ -115,6 +115,7 @@ export function createIdeContext({
     clusterManagerInstance: null,
     clusterConsoleInstance: null,
     clusterJoinDialogInstance: null,
+    mcpHostInstance: null,
     p2pRenderQrSvg: null,
     p2pCancelGen: 0,
     terminalSessions: new Map(),

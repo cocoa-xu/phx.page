@@ -142,6 +142,7 @@ function classifyPublicLayer(relPath) {
   if (relPath.startsWith("__phx/cluster/")) return "cluster";
   if (relPath.startsWith("__phx/p2p/")) return "p2p";
   if (relPath.startsWith("__phx/share/")) return "share";
+  if (relPath.startsWith("__phx/mcp/")) return "mcp";
   if (relPath.startsWith("__phx/ide/")) return "ide";
   if (relPath.startsWith("vendor/")) return "vendor";
   if (SHARED_LEAF_TOP_LEVEL.has(relPath)) return "shared-leaf";
@@ -171,7 +172,10 @@ function isLayerImportAllowed(fromLayer, toLayer) {
     return toLayer === "p2p" || toLayer === "shared" || toLayer === "shared-leaf";
   }
   if (fromLayer === "share") {
-    return toLayer !== "ide";
+    return toLayer !== "ide" && toLayer !== "mcp";
+  }
+  if (fromLayer === "mcp") {
+    return toLayer !== "share";
   }
   if (fromLayer === "ide") {
     return toLayer !== "share";

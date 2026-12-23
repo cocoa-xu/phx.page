@@ -14,7 +14,7 @@
   },
   "scripts": {
     "dev": "node scripts/dev_server.mjs",
-    "test": "node --test 'test/**/*.test.mjs' && node --test infra/signal-worker/test/signal_worker.test.mjs infra/images-worker/test/images_worker.test.mjs infra/site/test/share_worker.test.mjs infra/site/test/dns_hardening.test.mjs",
+    "test": "node --test 'test/**/*.test.mjs' && node --test infra/signal-worker/test/signal_worker.test.mjs infra/mcp-worker/test/mcp_worker.test.mjs infra/images-worker/test/images_worker.test.mjs infra/site/test/share_worker.test.mjs infra/site/test/dns_hardening.test.mjs",
     "test:cluster": "node --test 'test/cluster/*.test.mjs'",
     "build:editor": "node scripts/build_editor_vendor.mjs",
     "build:pqc": "node scripts/build_pqc_vendor.mjs",
