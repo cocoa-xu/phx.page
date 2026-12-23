@@ -11,6 +11,8 @@ import {
   createPaneCrdtLifecycle,
 } from "./cm6_dock_pane.js";
 
+const normalizeLineEndings = (text) => String(text ?? "").replace(/\r\n?/g, "\n");
+
 export function createCm6DockHost({
   docObj, winObj, dock = null, cm = null, tm = null, readFile, writeFile, callbacks, treeSync,
 }) {
@@ -103,17 +105,18 @@ export function createCm6DockHost({
         contentStale: false,
       });
     }
+    const crdtPanes = [];
     forEachPane((ref) => {
       if (ref.path !== path || !ref.view) return;
-      if (ref.yjsBinding) {
-        crdtCtrl.rebuildPaneState(ref, content);
-        if (crdtCtrl.hasBridge()) {
-          ref.crdtBindPromise = crdtCtrl.bindPane(ref, { existingDocKey: nextDocKey || null });
-        }
-      } else {
-        syncViewToContent(ref.view, content, primitives);
-      }
+      if (ref.yjsBinding || ref.crdtBindPromise) { crdtCtrl.rebuildPaneState(ref, content); crdtPanes.push(ref); }
+      else syncViewToContent(ref.view, content, primitives);
     });
+    if (crdtPanes.length > 0) {
+      crdtCtrl.closePath(path);
+      if (crdtCtrl.hasBridge()) {
+        for (const ref of crdtPanes) ref.crdtBindPromise = crdtCtrl.bindPane(ref, { existingDocKey: nextDocKey || null, skipProbe: !nextDocKey });
+      }
+    }
     updateDirtyVisuals(path);
   }
 
@@ -206,7 +209,7 @@ export function createCm6DockHost({
       existing.savedContent =
         kind === "deleted" ? null : typeof remoteContent === "string" ? remoteContent : null;
       const curText = getDocText(path, existing);
-      existing.dirty = existing.savedContent === null ? true : curText !== existing.savedContent;
+      existing.dirty = existing.savedContent === null ? true : normalizeLineEndings(curText) !== normalizeLineEndings(existing.savedContent);
       if (existing.dirty) localEditedPaths.add(path);
       else localEditedPaths.delete(path);
       updateDirtyVisuals(path);
@@ -221,6 +224,9 @@ export function createCm6DockHost({
     getLspFactory: () => lspExtensionFactory,
     getDocText, savePath, updateDirtyVisuals, forEachPane,
     onSaveMetric: callbacks.onSaveMetric,
+    onUnboundBindConflict: (p, remoteContent) => {
+      codeSyncConflicts.showCodeSyncConflictBanner([{ path: p, kind: "modified", tag: "", remoteContent }]);
+    },
     getCacheGen: () => cacheGen,
     isDestroyed: () => destroyed,
   });
@@ -404,51 +410,71 @@ export function createCm6DockHost({
     const mySeq = (doc.saveSeq || 0) + 1;
     doc.saveSeq = mySeq;
     const savedText = getDocText(path, doc);
+    const paneRef = dockPanes.get(filePanelId(path));
+    const isCrdtSave = Boolean(crdtCtrl.hasBridge() && paneRef?.yjsBinding);
+    let checkpointedEarly = false, crdtCheckpointed = false;
+    const runCheckpoint = async () => {
+      const cpRes = await crdtCtrl.checkpointSave(path, savedText, paneRef);
+      if (cpRes && cpRes.ok !== false && cpRes.status !== "not_open") crdtCheckpointed = true;
+      return cpRes;
+    };
     callbacks.onSaveMetric(`Saving ${basenameOf(path)}...`, "pending");
-    const res = await writeFile(path, savedText);
+    const res = isCrdtSave
+      ? await writeFile(path, savedText, { notifyCodeSync: false, onAfterDiskWrite: async () => { checkpointedEarly = true; await runCheckpoint(); } })
+      : await writeFile(path, savedText);
     if (myGen !== cacheGen || docs.get(path) !== doc) return;
-    if (doc.saveSeq === mySeq) {
-      doc.savedContent = savedText;
-    }
+    if (doc.saveSeq === mySeq) doc.savedContent = savedText;
     const latestText = getDocText(path, doc);
-    doc.dirty = latestText !== doc.savedContent;
-    if (!doc.dirty) {
-      localEditedPaths.delete(path);
-      codeSyncConflicts.clearPathConflict(path);
-    }
+    doc.dirty = normalizeLineEndings(latestText) !== normalizeLineEndings(doc.savedContent);
+    if (!doc.dirty) { localEditedPaths.delete(path); codeSyncConflicts.clearPathConflict(path); }
     updateDirtyVisuals(path);
-    await crdtCtrl.checkpointSave(path, savedText, dockPanes.get(filePanelId(path)));
+    if (isCrdtSave && !checkpointedEarly) await runCheckpoint();
+    if (isCrdtSave && !crdtCheckpointed) callbacks.onCrdtSaveFallback?.(path);
     callbacks.onDocSaved(path, latestText);
     const timing =
       res && typeof res.totalMs === "number"
         ? ` (${res.totalMs} ms${typeof res.reloaderMs === "number" ? `, reloader ${res.reloaderMs} ms` : ""})`
         : "";
     callbacks.onSaveMetric(`Saved ${basenameOf(path)}${timing}`, "ok");
+    return { ok: true, path, crdtCheckpointed };
   }
 
   function syncExternalFile(rawPath, content, { force = false, docKey = null, isSameDocCheckpoint = false } = {}) {
     const path = normalizeRelPath(rawPath);
     if (!path) return "not_open";
     const paneRef = dockPanes.get(filePanelId(path));
-    if (isSameDocCheckpoint && paneRef?.yjsBinding && (!docKey || paneRef.yjsBinding.docKey === docKey)) {
-      const d = docs.get(path);
-      if (d) {
+    const d = docs.get(path);
+    const hasOpenDoc = Boolean(paneRef && d && !d.loading);
+    if (hasOpenDoc) {
+      const curText = getDocText(path, d);
+      const sameText = normalizeLineEndings(curText) === normalizeLineEndings(content);
+      if (sameText) {
         d.savedContent = content;
-        const curText = getDocText(path, d);
-        const differs = curText !== d.savedContent;
+        d.dirty = false;
+        localEditedPaths.delete(path);
+        codeSyncConflicts.clearPathConflict(path);
+        updateDirtyVisuals(path);
+        return "checkpointed";
+      }
+      if (isSameDocCheckpoint && paneRef.yjsBinding && (!docKey || paneRef.yjsBinding.docKey === docKey)) {
+        d.savedContent = content;
+        const differs = normalizeLineEndings(curText) !== normalizeLineEndings(content);
         if (!differs) localEditedPaths.delete(path);
         d.dirty = localEditedPaths.has(path) && differs;
-        if (!differs) codeSyncConflicts.clearPathConflict(path);
+        codeSyncConflicts.clearPathConflict(path);
         updateDirtyVisuals(path);
+        return "checkpointed";
       }
-      return "checkpointed";
+      if (!force && localEditedPaths.has(path)) {
+        return "skipped_dirty";
+      }
     }
-    if (!force && paneRef?.yjsBinding?.buffer?.isDirty?.()) {
-      return "skipped_dirty";
-    }
+    const effectiveForce = Boolean(force || !localEditedPaths.has(path));
     pendingExternalDocKey = docKey || null;
     try {
-      return codeSyncConflicts.syncExternalFile(path, content, { force });
+      const res = codeSyncConflicts.syncExternalFile(path, content, { force: effectiveForce });
+      if (res === "reloaded") codeSyncConflicts.clearPathConflict(path);
+      return res;
     } finally {
       pendingExternalDocKey = null;
     }
@@ -469,16 +495,18 @@ export function createCm6DockHost({
 
   async function saveAllDirtyOpenFiles() {
     const savedPaths = [];
+    const nonCrdtSavedPaths = [];
     const failedPaths = [];
     for (const p of getDirtyOpenPaths()) {
       try {
-        await savePath(p);
+        const res = await savePath(p);
         savedPaths.push(p);
+        if (!res?.crdtCheckpointed) nonCrdtSavedPaths.push(p);
       } catch (err) {
         failedPaths.push({ path: p, error: err?.message || String(err) });
       }
     }
-    return { savedPaths, failedPaths };
+    return { savedPaths, nonCrdtSavedPaths, failedPaths };
   }
 
   function applyRenamedPath(oldPath, newPath, isDir) {
@@ -568,7 +596,10 @@ export function createCm6DockHost({
     resolveCodeSyncConflict: (path, action) => codeSyncConflicts.resolveCodeSyncConflict(path, action),
     syncCodeSyncConflictUi,
     setCrdtBufferBridge: (bridge) => crdtCtrl.setBridge(bridge),
+    bindUnboundCrdtPanes: () => crdtCtrl.bindUnboundPanes(),
+    unbindCrdtBuffer: (rawPath) => crdtCtrl.unbindPath(normalizeRelPath(rawPath)),
     rebindCrdtBuffer: (rawPath, handle) => crdtCtrl.rebindPath(normalizeRelPath(rawPath), handle),
+    updateRemoteCursors: (rawPath, cursors) => crdtCtrl.updateRemoteCursors?.(normalizeRelPath(rawPath), cursors) ?? false,
     getActiveCrdtDocKey: (rawPath) => dockPanes.get(filePanelId(normalizeRelPath(rawPath)))?.yjsBinding?.docKey || null,
     getActiveFile,
     isPathDirty: (path) => Boolean(docs.get(path)?.dirty),

@@ -196,15 +196,18 @@ export function createModuleRegistry(ctx) {
             treeEl: ctx.$("file-tree"),
             dock: ctx.state.dock,
             readFile: (p) => ops.readFile(p),
-            writeFile: (p, content) =>
+            writeFile: (p, content, opts) =>
               ops.writeFile(p, content, {
                 syncWorkbench: false,
                 triggerReload: p !== "mix.exs" && p !== "mix.lock",
+                notifyCodeSync: opts?.notifyCodeSync ?? true,
+                onAfterDiskWrite: opts?.onAfterDiskWrite || null,
               }),
             onSaveMetric: (msg, cls) => ctx.actions.setSaveMetric?.(msg, cls),
             onDocOpened: (path, content) => ctx.state.expertLspInstance?.ensureDocOpened(path, content),
             onDocSaved: (path, content) => ctx.state.expertLspInstance?.notifyDidSave(path, content),
             onDocClosed: (path) => ctx.state.expertLspInstance?.notifyDidClose?.(path),
+            onCrdtSaveFallback: (path) => ctx.stores.fileBus.evictCodeSyncCacheAndNotify([path]),
             onCreateFile: (relPath) => ops.createFile(relPath),
             onCreateFolder: (relPath) => ops.createFolder(relPath),
             onRenamePath: (oldPath, newPath, isDir) => ops.renamePath(oldPath, newPath, isDir),

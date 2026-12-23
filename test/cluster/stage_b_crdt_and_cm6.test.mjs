@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import * as Y from "../../public/vendor/yjs.min.mjs";
 import * as CM from "../../public/vendor/cm6.min.mjs";
 import { utf8Enc, sha256HexSync } from "../../public/__phx/cluster/code_sync_paths.js";
+import { bytesToBase64Url } from "../../public/__phx/shared/bytes.js";
 import {
   MESH_MSG_TAG_CODE_CRDT,
   normalizeCrlf,
@@ -21,27 +22,66 @@ import {
   isRemoteYjsUpdate,
   bindEditorToYjsBuffer,
 } from "../../public/__phx/ide/editor/cm6_yjs_binding.js";
+import {
+  REMOTE_CURSOR_PALETTE,
+  sanitizeCursorLabel,
+  normalizeColorIndex,
+  createRemoteCursorSupport,
+} from "../../public/__phx/ide/editor/cm6_cursor_overlay.js";
+import { getCmPrimitives } from "../../public/__phx/ide/editor/cm6_theme_and_state.js";
+import { createPaneCrdtLifecycle } from "../../public/__phx/ide/editor/cm6_dock_pane.js";
+import { filePanelId } from "../../public/__phx/ide/editor/editor_helpers.js";
 
-function extractViewPlugins(ext, out = []) {
-  if (!ext) return out;
+function extractViewPlugins(ext, out = [], seen = new Set()) {
+  if (!ext || seen.has(ext)) return out;
+  if (typeof ext === "object") seen.add(ext);
   if (Array.isArray(ext)) {
-    for (const item of ext) extractViewPlugins(item, out);
-  } else if (typeof ext.create === "function") {
+    for (const item of ext) extractViewPlugins(item, out, seen);
+  } else if (ext instanceof CM.ViewPlugin) {
     out.push(ext);
+  } else if (ext.extension) {
+    extractViewPlugins(ext.extension, out, seen);
+  } else if (ext.inner) {
+    extractViewPlugins(ext.inner, out, seen);
   }
   return out;
 }
 
 /**
- * Faithful headless CM6 view harness mirroring real EditorView plugin mount
- * and teardown on Compartment.reconfigure without needing JSDOM.
+ * Faithful headless CM6 view harness mirroring real EditorView plugin mount,
+ * updateListener facet dispatch, focus changes, and teardown on Compartment.reconfigure.
  */
-function createHeadlessCmView({ doc, extensions, historyCompartment = null, onUpdate = null }) {
+function createHeadlessCmView({ doc, extensions, historyCompartment = null, onUpdate = null, hasFocus = false }) {
+  const fireUpdate = (update) => {
+    for (const p of [...view.plugins, ...view._compPlugins]) {
+      if (typeof p.update === "function") p.update(update);
+    }
+    for (const fn of view.state.facet(CM.EditorView.updateListener)) {
+      fn(update);
+    }
+    if (onUpdate) onUpdate(update);
+  };
   const view = {
     state: CM.EditorState.create({ doc, extensions }),
+    hasFocus: Boolean(hasFocus),
     plugins: [],
     destroyed: false,
     _compPlugins: [],
+    setFocus(nextFocus) {
+      const next = Boolean(nextFocus);
+      if (next === view.hasFocus) return;
+      view.hasFocus = next;
+      fireUpdate({
+        view,
+        state: view.state,
+        startState: view.state,
+        changes: view.state.changes([]),
+        docChanged: false,
+        selectionSet: false,
+        focusChanged: true,
+        transactions: [],
+      });
+    },
     dispatch(spec) {
       const tr = spec && spec.state && spec.startState && spec.changes ? spec : view.state.update(spec);
       const prevState = view.state;
@@ -59,19 +99,16 @@ function createHeadlessCmView({ doc, extensions, historyCompartment = null, onUp
         }
       }
 
-      const update = {
+      fireUpdate({
         view,
         state: tr.state,
         startState: prevState,
         changes: tr.changes,
         docChanged: tr.docChanged,
         selectionSet: Boolean(tr.selection),
+        focusChanged: false,
         transactions: [tr],
-      };
-      for (const p of [...view.plugins, ...view._compPlugins]) {
-        if (typeof p.update === "function") p.update(update);
-      }
-      if (onUpdate) onUpdate(update);
+      });
     },
     destroy() {
       if (view.destroyed) return;
@@ -93,13 +130,14 @@ function createMockMeshNetwork({ initialNowMs = 1000 } = {}) {
   let backpressurePredicate = null;
   const sentLog = [];
 
-  function addNode(nodeId, { role = "web", tag = "blue", caps = ["crdt2"], rebaseEpochs = { blue: 0, green: 0 }, syncOpts = {} } = {}) {
+  function addNode(nodeId, { role = "web", tag = "blue", label = undefined, caps = ["crdt2"], rebaseEpochs = { blue: 0, green: 0 }, syncOpts = {} } = {}) {
     const abuses = [];
     const rebounds = [];
     const conflicts = [];
     const renames = [];
     const dirtyEvents = [];
-    const peerMeta = { nodeId, role, effectiveTag: tag, caps };
+    const cursorEvents = [];
+    const peerMeta = { nodeId, role, effectiveTag: tag, caps, ...(label !== undefined ? { label } : {}) };
     const verifiedMap = new Map(Object.entries(rebaseEpochs));
 
     const sync = createCrdtBufferSync({
@@ -128,10 +166,11 @@ function createMockMeshNetwork({ initialNowMs = 1000 } = {}) {
       onExternalConflict: (p, info) => conflicts.push({ path: p, info }),
       onRemoteRename: (info) => renames.push(info),
       onDirtyChange: (p, info) => dirtyEvents.push({ path: p, ...info }),
+      onRemoteCursorsChange: (p, cursors) => cursorEvents.push({ path: p, cursors: cursors.map((c) => ({ ...c })) }),
       ...syncOpts,
     });
 
-    const rec = { nodeId, peerMeta, verifiedMap, sync, abuses, rebounds, conflicts, renames, dirtyEvents };
+    const rec = { nodeId, peerMeta, verifiedMap, sync, abuses, rebounds, conflicts, renames, dirtyEvents, cursorEvents };
     nodes.set(nodeId, rec);
     return rec;
   }
@@ -498,7 +537,8 @@ test("split docKey convergence via 10s reconcile tick and checkpoint commit, bac
   assert.equal(highNode.sync.getOpenBuffer("lib/c2.ex").getText(), "aaa_low\n");
   assert.notEqual(splitClean.docKey, splitWinner.docKey);
 
-  // Dirty split docKey on 10s reconcile tick NEVER drops local edits and fires onExternalConflict
+  // S6: Dirty split docKey on 10s reconcile tick NEVER drops local edits and NEVER emits bogus remoteContent:null conflict;
+  // clean peer converges onto dirty peer's docKey on the dirty peer's reconcile tick!
   net.setDropPredicate(() => true);
   const s1 = "111_one\n";
   const s2 = "222_two\n";
@@ -511,9 +551,12 @@ test("split docKey convergence via 10s reconcile tick and checkpoint commit, bac
   const conflictsBefore = loseN.conflicts.length;
   net.setDropPredicate(null);
   winN.sync.runReconcileTick();
-  assert.equal(loseN.conflicts.length, conflictsBefore + 1);
-  assert.equal(loseN.conflicts.at(-1).info.kind, "split_doc_key");
+  assert.equal(loseN.conflicts.length, conflictsBefore, "S6: dirty split_doc_key must NOT emit bogus remoteContent:null conflict");
   assert.equal(loseN.sync.getOpenBuffer("lib/dirty_split.ex").getText(), `UNSAVED_${loseTxt}`);
+  // Clean winN converges onto dirty loseN on loseN's next reconcile tick
+  loseN.sync.runReconcileTick();
+  assert.equal(winN.sync.getOpenBuffer("lib/dirty_split.ex").docKey, loseOpen.docKey);
+  assert.equal(winN.sync.getOpenBuffer("lib/dirty_split.ex").getText(), `UNSAVED_${loseTxt}`);
 
   net.destroyAll();
 });
@@ -782,5 +825,617 @@ test("cm6_yjs_binding swaps history Compartment cleanly, isolates local undo/dir
   bindB.unbind();
   viewA.destroy();
   viewB.destroy();
+  net.destroyAll();
+});
+
+function createFakeDomDocument() {
+  return {
+    createElement(tag) {
+      const attrs = new Map();
+      const el = {
+        tagName: String(tag).toUpperCase(),
+        className: "",
+        textContent: "",
+        children: [],
+        attrs,
+        setAttribute(k, v) { attrs.set(k, String(v)); },
+        getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+        appendChild(child) { this.children.push(child); return child; },
+      };
+      return el;
+    },
+  };
+}
+
+function collectDecorations(decoSet) {
+  const items = [];
+  if (!decoSet) return items;
+  const iter = decoSet.iter();
+  while (iter.value) {
+    items.push({ from: iter.from, to: iter.to, spec: iter.value.spec });
+    iter.next();
+  }
+  return items;
+}
+
+test("remote cursors round-trip across peers with zero drift across concurrent typing, throttling, and late-join hydration", async () => {
+  const net = createMockMeshNetwork();
+  const n1 = net.addNode("node-1", { label: "node-1" });
+  const n2 = net.addNode("node-2", { label: "node-2" });
+
+  const open1 = await n1.sync.openBuffer({ path: "lib/app.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "hello world\nsecond line\n" });
+  const open2 = await n2.sync.openBuffer({ path: "lib/app.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "hello world\nsecond line\n" });
+
+  // node-1 selects "world" (6..11)
+  assert.equal(n1.sync.publishCursor("lib/app.ex", { anchor: 6, head: 11, focused: true }), true);
+  const cursorsOn2 = n2.sync.getRemoteCursors("lib/app.ex");
+  assert.equal(cursorsOn2.length, 1);
+  assert.equal(cursorsOn2[0].peerId, "node-1");
+  assert.equal(cursorsOn2[0].label, "node-1");
+  assert.equal(cursorsOn2[0].anchor, 6);
+  assert.equal(cursorsOn2[0].head, 11);
+  assert.ok(Number.isInteger(cursorsOn2[0].colorIndex) && cursorsOn2[0].colorIndex >= 0 && cursorsOn2[0].colorIndex < 8);
+  assert.equal(n2.cursorEvents.at(-1).path, "lib/app.ex");
+  assert.deepEqual(n2.cursorEvents.at(-1).cursors, cursorsOn2);
+
+  // node-2 inserts "PREFIX " (7 chars) BEFORE node-1's selection -> RelativePosition shifts cleanly to 13..18 without drift!
+  open2.doc.transact(() => open2.yText.insert(0, "PREFIX "), "local-2");
+  const shifted = n2.sync.getRemoteCursors("lib/app.ex");
+  assert.equal(shifted.length, 1);
+  assert.equal(shifted[0].anchor, 13);
+  assert.equal(shifted[0].head, 18);
+  assert.equal(open2.buffer.getText().slice(shifted[0].anchor, shifted[0].head), "world");
+  assert.equal(n2.cursorEvents.at(-1).cursors[0].anchor, 13);
+  assert.equal(n2.cursorEvents.at(-1).cursors[0].head, 18);
+
+  // Outbound ~60ms throttle coalesces rapid cursor dragging without flooding the mesh
+  const sentBeforeDrag = net.sentLog.length;
+  net.advanceMs(100);
+  n1.sync.publishCursor("lib/app.ex", { anchor: 1, head: 1, focused: true }); // immediate send
+  n1.sync.publishCursor("lib/app.ex", { anchor: 2, head: 2, focused: true }); // throttled
+  n1.sync.publishCursor("lib/app.ex", { anchor: 3, head: 3, focused: true }); // coalesced
+  assert.equal(net.sentLog.length - sentBeforeDrag, 1, "Rapid cursor drags within 60ms must be throttled");
+  assert.equal(n2.sync.getRemoteCursors("lib/app.ex")[0].head, 1);
+  // Advance past 60ms and publish again -> sends immediately
+  net.advanceMs(70);
+  n1.sync.publishCursor("lib/app.ex", { anchor: 4, head: 4, focused: true });
+  assert.equal(n2.sync.getRemoteCursors("lib/app.ex")[0].head, 4);
+
+  // Late-opening peer node-3 receives node-1's active cursor via sv_req automatically
+  const n3 = net.addNode("node-3", { label: "node-3" });
+  const open3 = await n3.sync.openBuffer({ path: "lib/app.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "hello world\nsecond line\n" });
+  assert.equal(open3.ok, true);
+  const cursorsOn3 = n3.sync.getRemoteCursors("lib/app.ex");
+  assert.equal(cursorsOn3.length, 1);
+  assert.equal(cursorsOn3[0].peerId, "node-1");
+  assert.equal(cursorsOn3[0].head, 4);
+
+  // Blur bypasses throttle and immediately clears remote cursor everywhere
+  n1.sync.publishCursor("lib/app.ex", { anchor: 0, head: 0, focused: false });
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/app.ex"), []);
+  assert.deepEqual(n3.sync.getRemoteCursors("lib/app.ex"), []);
+  assert.equal(open1.buffer.getText(), open2.buffer.getText());
+
+  net.destroyAll();
+});
+
+test("remote cursor spoof resistance ignores forged label/color, sanitizes peer metadata, and rejects oversized or malformed relPos", async () => {
+  const net = createMockMeshNetwork();
+  const victim = net.addNode("node-2", { label: "node-2" });
+  const maliciousLabel = "\x00\x1b[31mnode-1-auth-name-that-is-way-too-long-for-pill\n\r";
+  const attacker = net.addNode("node-1", { label: maliciousLabel });
+
+  const openV = await victim.sync.openBuffer({ path: "lib/sec.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "abcdef\n" });
+  const openA = await attacker.sync.openBuffer({ path: "lib/sec.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "abcdef\n" });
+
+  const validRelB64 = bytesToBase64Url(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(openA.yText, 3)));
+  const spoofFrame = encodeCrdtFrame({
+    kind: "buf_cursor",
+    tag: "blue",
+    rebaseEpoch: 0,
+    path: "lib/sec.ex",
+    docKey: openV.docKey,
+    anchorB64: validRelB64,
+    headB64: validRelB64,
+    focused: true,
+    label: "<img src=x onerror=alert(1)>SPOOFED",
+    color: "#ff0000; background:url(javascript:alert(1))",
+    colorIndex: 999,
+  });
+  assert.equal(victim.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, spoofFrame), true);
+  const cursors = victim.sync.getRemoteCursors("lib/sec.ex");
+  assert.equal(cursors.length, 1);
+  assert.equal(cursors[0].label.includes("SPOOFED"), false, "Must NEVER trust peer-supplied label");
+  assert.equal(cursors[0].label.includes("\x00"), false, "Must strip control chars from peer metadata label");
+  assert.equal(cursors[0].label.includes("\x1b"), false);
+  assert.equal(cursors[0].label.includes("\n"), false);
+  assert.ok(cursors[0].label.length <= 32, "Must clamp label to <= 32 chars");
+  assert.equal(cursors[0].label, "[31mnode-1-auth-name-that-is-way");
+  assert.ok(cursors[0].colorIndex >= 0 && cursors[0].colorIndex < 8, "Color index must come deterministically from peerId in 0..7");
+
+  // Oversized relative position (> 128 bytes) rejected cleanly without mutating active cursor
+  const hugeB64 = bytesToBase64Url(new Uint8Array(129).fill(7));
+  const overFrame = encodeCrdtFrame({
+    kind: "buf_cursor",
+    tag: "blue",
+    rebaseEpoch: 0,
+    path: "lib/sec.ex",
+    docKey: openV.docKey,
+    anchorB64: hugeB64,
+    headB64: validRelB64,
+    focused: true,
+  });
+  assert.equal(victim.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, overFrame), false);
+  assert.equal(victim.abuses.at(-1).reason, "invalid-cursor-position");
+
+  // Malformed base64url and non-boolean focused rejected cleanly
+  const badB64 = encodeCrdtFrame({
+    kind: "buf_cursor",
+    tag: "blue",
+    rebaseEpoch: 0,
+    path: "lib/sec.ex",
+    docKey: openV.docKey,
+    anchorB64: "!!!not-base64!!!",
+    headB64: validRelB64,
+    focused: true,
+  });
+  assert.equal(victim.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, badB64), false);
+  assert.equal(victim.abuses.at(-1).reason, "invalid-cursor-position");
+
+  const badFocused = encodeCrdtFrame({
+    kind: "buf_cursor",
+    tag: "blue",
+    rebaseEpoch: 0,
+    path: "lib/sec.ex",
+    docKey: openV.docKey,
+    anchorB64: validRelB64,
+    headB64: validRelB64,
+    focused: "yes",
+  });
+  assert.equal(victim.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, badFocused), false);
+  assert.equal(victim.abuses.at(-1).reason, "invalid-cursor-frame");
+
+  // Relative position pointing to a different Y.Text root key is never resolved onto buf.yText
+  const otherText = openA.doc.getText("other_root");
+  otherText.insert(0, "zzz");
+  const wrongRootB64 = bytesToBase64Url(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(otherText, 1)));
+  const wrongRootFrame = encodeCrdtFrame({
+    kind: "buf_cursor",
+    tag: "blue",
+    rebaseEpoch: 0,
+    path: "lib/sec.ex",
+    docKey: openV.docKey,
+    anchorB64: wrongRootB64,
+    headB64: wrongRootB64,
+    focused: true,
+  });
+  assert.equal(victim.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, wrongRootFrame), true);
+  assert.deepEqual(victim.sync.getRemoteCursors("lib/sec.ex"), []);
+
+  net.destroyAll();
+});
+
+test("remote cursor ACL isolation (cross-tag, db role, rebaseEpoch) and auto-clear on blur, close, disconnect, tag switch, and 15s staleness", async () => {
+  const net = createMockMeshNetwork();
+  const n1 = net.addNode("node-1", { label: "node-1", tag: "blue", rebaseEpochs: { blue: 2, green: 0 } });
+  const n2 = net.addNode("node-2", { label: "node-2", tag: "blue", rebaseEpochs: { blue: 2, green: 0 } });
+  const nDb = net.addNode("node-db", { label: "db-1", role: "db", tag: "blue", rebaseEpochs: { blue: 2 } });
+  const nGreen = net.addNode("node-green", { label: "green-1", tag: "green", rebaseEpochs: { blue: 2, green: 0 } });
+
+  const open1 = await n1.sync.openBuffer({ path: "lib/acl.ex", tag: "blue", rebaseEpoch: 2, rawBytes: "line1\nline2\n" });
+  const open2 = await n2.sync.openBuffer({ path: "lib/acl.ex", tag: "blue", rebaseEpoch: 2, rawBytes: "line1\nline2\n" });
+  const rel0 = bytesToBase64Url(Y.encodeRelativePosition(Y.createRelativePositionFromTypeIndex(open1.yText, 2)));
+
+  // db role and cross-tag peer cannot inject buf_cursor
+  const dbCursor = encodeCrdtFrame({ kind: "buf_cursor", tag: "blue", rebaseEpoch: 2, path: "lib/acl.ex", docKey: open2.docKey, anchorB64: rel0, headB64: rel0, focused: true });
+  assert.equal(n2.sync.handleIncomingFrame("node-db", MESH_MSG_TAG_CODE_CRDT, dbCursor), false);
+  assert.equal(n2.sync.handleIncomingFrame("node-green", MESH_MSG_TAG_CODE_CRDT, dbCursor), false);
+  assert.equal(n2.abuses.at(-1).reason, "cross-tag-mismatch");
+
+  // Stale rebaseEpoch rejected
+  const staleEpoch = encodeCrdtFrame({ kind: "buf_cursor", tag: "blue", rebaseEpoch: 1, path: "lib/acl.ex", docKey: open2.docKey, anchorB64: rel0, headB64: rel0, focused: true });
+  assert.equal(n2.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, staleEpoch), false);
+  assert.equal(n2.abuses.at(-1).reason, "rebase-epoch-mismatch");
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/acl.ex"), []);
+
+  // Outbound publishCursor NEVER sends to db or green peers
+  net.sentLog.length = 0;
+  assert.equal(n1.sync.publishCursor("lib/acl.ex", { anchor: 2, head: 4, focused: true }), true);
+  assert.deepEqual(net.sentLog.filter((m) => m.from === "node-1").map((m) => m.to), ["node-2"]);
+  assert.equal(n2.sync.getRemoteCursors("lib/acl.ex").length, 1);
+  assert.equal(nDb.sync.getRemoteCursors("lib/acl.ex").length, 0);
+  assert.equal(nGreen.sync.getRemoteCursors("lib/acl.ex").length, 0);
+
+  // Auto-clear #1: peer disconnect immediately clears remote cursor
+  n2.sync.onPeerDisconnected("node-1");
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/acl.ex"), []);
+  assert.deepEqual(n2.cursorEvents.at(-1).cursors, []);
+
+  // Auto-clear #2: buffer close on sender broadcasts focused=false to peer
+  net.advanceMs(100);
+  n1.sync.publishCursor("lib/acl.ex", { anchor: 1, head: 3, focused: true });
+  assert.equal(n2.sync.getRemoteCursors("lib/acl.ex").length, 1);
+  assert.equal(n1.sync.closeBuffer("lib/acl.ex"), true);
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/acl.ex"), []);
+
+  // Reopen node-1 and test Auto-clear #3: tag switch (peer changes effectiveTag to green)
+  await n1.sync.openBuffer({ path: "lib/acl.ex", tag: "blue", rebaseEpoch: 2, rawBytes: "line1\nline2\n" });
+  net.advanceMs(100);
+  n1.sync.publishCursor("lib/acl.ex", { anchor: 0, head: 2, focused: true });
+  assert.equal(n2.sync.getRemoteCursors("lib/acl.ex").length, 1);
+  n1.peerMeta.effectiveTag = "green";
+  n2.sync.runReconcileTick();
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/acl.ex"), []);
+  assert.deepEqual(n2.cursorEvents.at(-1).cursors, []);
+
+  // Switch back to blue and test Auto-clear #4: 15s staleness expiry
+  n1.peerMeta.effectiveTag = "blue";
+  net.advanceMs(100);
+  n1.sync.publishCursor("lib/acl.ex", { anchor: 3, head: 3, focused: true });
+  assert.equal(n2.sync.getRemoteCursors("lib/acl.ex").length, 1);
+  net.advanceMs(14_999);
+  n2.sync.runReconcileTick();
+  assert.equal(n2.sync.getRemoteCursors("lib/acl.ex").length, 1, "Cursor stays alive before 15s TTL");
+  net.advanceMs(2);
+  n2.sync.runReconcileTick();
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/acl.ex"), [], "Cursor expires after 15s staleness TTL");
+  assert.deepEqual(n2.cursorEvents.at(-1).cursors, []);
+
+  net.destroyAll();
+});
+
+test("cm6_cursor_overlay renders safe DOM caret + node-label + selection + line-1 flip, and integrates with binding and dock lifecycle", async () => {
+  assert.equal(REMOTE_CURSOR_PALETTE.length, 8);
+  assert.equal(sanitizeCursorLabel("\x00\x07node-1\n"), "node-1");
+  assert.equal(normalizeColorIndex(-1), 7);
+  assert.equal(normalizeColorIndex(9), 1);
+
+  const support = createRemoteCursorSupport(CM);
+  const primitives = getCmPrimitives(CM);
+  assert.ok(primitives.ideDarkTheme);
+
+  const fakeDoc = createFakeDomDocument();
+  const fakeView = { dom: { ownerDocument: fakeDoc } };
+
+  // Test RemoteCaretWidget.eq and safe DOM rendering (textContent only, line-1 flip class)
+  const w1 = new support.RemoteCaretWidget("node-1", 2, true);
+  const w2 = new support.RemoteCaretWidget("node-1", 2, true);
+  const w3 = new support.RemoteCaretWidget("node-1", 2, false);
+  assert.equal(w1.eq(w2), true);
+  assert.equal(w1.eq(w3), false);
+
+  const domLine1 = w1.toDOM(fakeView);
+  assert.equal(domLine1.tagName, "SPAN");
+  assert.equal(domLine1.className, "cm-phx-remote-caret cm-phx-peer-c2 is-first-line");
+  assert.equal(domLine1.getAttribute("aria-hidden"), "true");
+  assert.equal(domLine1.children.length, 1);
+  assert.equal(domLine1.children[0].className, "cm-phx-remote-label");
+  assert.equal(domLine1.children[0].textContent, "node-1");
+
+  const domLine2 = w3.toDOM(fakeView);
+  assert.equal(domLine2.className, "cm-phx-remote-caret cm-phx-peer-c2");
+  assert.equal(domLine2.className.includes("is-first-line"), false);
+
+  // Verify untrusted HTML characters stay inert in textContent
+  const xssWidget = new support.RemoteCaretWidget("<script>alert(1)</script>", 0, false);
+  const xssDom = xssWidget.toDOM(fakeView);
+  assert.equal(xssDom.children[0].textContent, "<script>alert(1)</script>");
+
+  // End-to-end 2-editor live cursor + selection + unbind cleanup test
+  const net = createMockMeshNetwork();
+  const n1 = net.addNode("node-1", { label: "node-1" });
+  const n2 = net.addNode("node-2", { label: "node-2" });
+  const open1 = await n1.sync.openBuffer({ path: "lib/live.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "first line\nsecond line\n" });
+  const open2 = await n2.sync.openBuffer({ path: "lib/live.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "first line\nsecond line\n" });
+
+  const hist1 = createHistoryCompartment(CM);
+  const hist2 = createHistoryCompartment(CM);
+  const view1 = createHeadlessCmView({ doc: "first line\nsecond line\n", extensions: [hist1.initialExtension], historyCompartment: hist1, hasFocus: true });
+  const view2 = createHeadlessCmView({ doc: "first line\nsecond line\n", extensions: [hist2.initialExtension], historyCompartment: hist2, hasFocus: false });
+
+  const emittedFrom1 = [];
+  const bind1 = bindEditorToYjsBuffer({
+    Y,
+    cm: CM,
+    view: view1,
+    historyCompartment: hist1,
+    yText: open1.yText,
+    cursorThrottleMs: 0,
+    onLocalCursorChange: (pos) => {
+      emittedFrom1.push(pos);
+      n1.sync.publishCursor("lib/live.ex", pos);
+    },
+  });
+
+  // Wire node-2 via createPaneCrdtLifecycle to verify dock pane cursor hydration and updateRemoteCursors
+  const dockPanes = new Map();
+  const panelId = filePanelId("lib/live.ex");
+  const pane2 = {
+    panelId,
+    path: "lib/live.ex",
+    view: view2,
+    historyCompartment: hist2,
+    langCompartment: new CM.Compartment(),
+    lspCompartment: new CM.Compartment(),
+    yjsBinding: null,
+    crdtBindSeq: 0,
+    crdtBindPromise: null,
+  };
+  dockPanes.set(panelId, pane2);
+  const docs = new Map([["lib/live.ex", { content: "first line\nsecond line\n", savedContent: "first line\nsecond line\n", dirty: false }]]);
+  const crdtCtrl = createPaneCrdtLifecycle({
+    cm: CM,
+    tm: null,
+    primitives,
+    docs,
+    localEditedPaths: new Set(),
+    dockPanes,
+    getLspFactory: () => null,
+    getDocText: (p) => docs.get(p)?.content || "",
+    savePath: async () => {},
+    updateDirtyVisuals: () => {},
+    forEachPane: (fn) => dockPanes.forEach(fn),
+    onSaveMetric: () => {},
+    getCacheGen: () => 1,
+    isDestroyed: () => false,
+  });
+  crdtCtrl.setBridge({
+    Y,
+    cm: CM,
+    openBuffer: async () => ({ docKey: open2.docKey, yText: open2.yText }),
+    publishCursor: (p, pos) => n2.sync.publishCursor(p, pos),
+    getRemoteCursors: (p) => n2.sync.getRemoteCursors(p),
+  });
+  await pane2.crdtBindPromise;
+  assert.ok(pane2.yjsBinding?.isBound());
+
+  // Initial focused cursor from view1 (offset 0 on line 1) was hydrated onto view2 with .is-first-line!
+  let decos2 = collectDecorations(view2.state.field(support.remoteCursorsField, false));
+  assert.equal(decos2.length, 1, "Caret only (no selection mark when anchor === head)");
+  assert.equal(decos2[0].from, 0);
+  assert.equal(decos2[0].spec.widget.label, "node-1");
+  assert.equal(decos2[0].spec.widget.isFirstLine, true);
+
+  // Move view1 selection onto line 2 ("second": anchor=17, head=11 backwards selection!) and forward via crdtCtrl.updateRemoteCursors
+  net.advanceMs(100);
+  view1.dispatch({ selection: { anchor: 17, head: 11 } });
+  assert.equal(crdtCtrl.updateRemoteCursors("lib/live.ex", n2.sync.getRemoteCursors("lib/live.ex")), true);
+
+  decos2 = collectDecorations(view2.state.field(support.remoteCursorsField, false));
+  const mark2 = decos2.find((d) => d.spec.class?.includes("cm-phx-remote-sel"));
+  const caret2 = decos2.find((d) => d.spec.widget instanceof support.RemoteCaretWidget);
+  assert.ok(mark2, "Selection mark must render when anchor !== head");
+  assert.equal(mark2.from, 11);
+  assert.equal(mark2.to, 17);
+  assert.ok(caret2, "Caret widget must render at head");
+  assert.equal(caret2.from, 11);
+  assert.equal(caret2.spec.widget.isFirstLine, false, "Line 2 caret must NOT have is-first-line");
+  assert.equal(caret2.spec.widget.label, "node-1");
+
+  // Out-of-bounds cursor offsets are clamped safely without throwing
+  assert.equal(crdtCtrl.updateRemoteCursors("lib/live.ex", [{ peerId: "node-x", label: "node-x", colorIndex: 3, anchor: -50, head: 9999 }]), true);
+  const clamped = collectDecorations(view2.state.field(support.remoteCursorsField, false));
+  const clampedMark = clamped.find((d) => d.spec.class?.includes("cm-phx-remote-sel"));
+  assert.equal(clampedMark.from, 0);
+  assert.equal(clampedMark.to, view2.state.doc.length);
+
+  // Blurring view1 immediately emits focused=false and clears node-1 cursor on node-2
+  view1.setFocus(false);
+  assert.deepEqual(emittedFrom1.at(-1), { anchor: 0, head: 0, focused: false });
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/live.ex"), []);
+
+  // Unbinding view2 removes remoteCursorsField cleanly from EditorState
+  crdtCtrl.unbindPane(pane2);
+  assert.equal(view2.state.field(support.remoteCursorsField, false), undefined, "unbind() must remove remoteCursorsField");
+
+  // Unbinding view1 emits focused=false and stops emitting on subsequent solo selection edits
+  view1.setFocus(true);
+  const beforeUnbind = emittedFrom1.length;
+  bind1.unbind();
+  assert.deepEqual(emittedFrom1.at(-1), { anchor: 0, head: 0, focused: false });
+  const afterUnbind = emittedFrom1.length;
+  assert.equal(afterUnbind, beforeUnbind + 1);
+  view1.dispatch({ selection: { anchor: 2 } });
+  assert.equal(emittedFrom1.length, afterUnbind, "No cursor updates emitted after unbind()");
+
+  view1.destroy();
+  view2.destroy();
+  net.destroyAll();
+});
+
+test("Fable 5.2 S3-hook (canAnswerPeers) and S4 (unknown seedUtf16Length fallback + hydrating 2s timeout retry and fallback)", async () => {
+  // 1. S3-hook: canAnswerPeers=false suppresses buf_probe_res, sv_res, and buf_reconcile
+  const netS3 = createMockMeshNetwork();
+  let readyA = false;
+  const nA = netS3.addNode("node-a", { syncOpts: { canAnswerPeers: () => readyA } });
+  const nB = netS3.addNode("node-b");
+
+  const openA = await nA.sync.openBuffer({ path: "lib/s3.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "from_a\n" });
+  assert.equal(openA.buffer.phase, "live");
+  netS3.sentLog.length = 0;
+  nA.sync.runReconcileTick();
+  assert.equal(netS3.sentLog.length, 0, "canAnswerPeers()=false must suppress outbound buf_reconcile");
+
+  const probeFrame = encodeCrdtFrame({ kind: "buf_probe", tag: "blue", rebaseEpoch: 0, path: "lib/s3.ex", reqId: "p1" });
+  assert.equal(nA.sync.handleIncomingFrame("node-b", MESH_MSG_TAG_CODE_CRDT, probeFrame), false);
+  const svReqFrame = encodeCrdtFrame(
+    { kind: "sv_req", tag: "blue", rebaseEpoch: 0, path: "lib/s3.ex", docKey: openA.docKey, reqId: "s1", seedUtf16Length: 7 },
+    new Uint8Array(0)
+  );
+  assert.equal(nA.sync.handleIncomingFrame("node-b", MESH_MSG_TAG_CODE_CRDT, svReqFrame), false);
+  assert.equal(netS3.sentLog.length, 0, "canAnswerPeers()=false must not answer buf_probe or sv_req");
+
+  // Once canAnswerPeers() flips true, probe, sv_req, and reconcile all answer cleanly
+  readyA = true;
+  assert.equal(nA.sync.handleIncomingFrame("node-b", MESH_MSG_TAG_CODE_CRDT, probeFrame), true);
+  assert.equal(nA.sync.handleIncomingFrame("node-b", MESH_MSG_TAG_CODE_CRDT, svReqFrame), true);
+  netS3.sentLog.length = 0;
+  nA.sync.runReconcileTick();
+  assert.equal(netS3.sentLog.length, 1, "canAnswerPeers()=true must emit buf_reconcile for live buffers");
+  netS3.destroyAll();
+
+  // 2. S4 part A: checkpointSave with foreign docKey and NO seedUtf16Length NEVER creates seedUtf16Length:0 blank buffer
+  const netS4 = createMockMeshNetwork();
+  const committer = netS4.addNode("committer");
+  const receiver = netS4.addNode("receiver");
+
+  netS4.setDropPredicate(() => true);
+  const openCom = await committer.sync.openBuffer({ path: "lib/s4.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "genesis_v0_text\n" });
+  openCom.doc.transact(() => openCom.yText.insert(openCom.yText.length, "edited_v1\n"), "local");
+  const committedText = openCom.buffer.getText();
+  const committedSha = sha256HexSync(committedText);
+
+  const openRec = await receiver.sync.openBuffer({ path: "lib/s4.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "stale_local_disk\n" });
+  assert.notEqual(openRec.docKey, openCom.docKey);
+  netS4.setDropPredicate(null);
+
+  // Production code_sync_scan.js calls checkpointSave with foreign docKey and NO seedUtf16Length!
+  const cp = receiver.sync.checkpointSave("lib/s4.ex", {
+    committedSha256: committedSha,
+    committedNormalizedSha: committedSha,
+    docKey: openCom.docKey,
+    rawBytes: utf8Enc.encode(committedText),
+    peerId: "committer",
+  });
+  assert.equal(cp.status, "rebound");
+  const recBuf = receiver.sync.getOpenBuffer("lib/s4.ex");
+  assert.equal(recBuf.phase, "live", "S4: must fall through to live local-seeded buffer instead of unhydrated seedUtf16Length:0");
+  assert.equal(recBuf.getText(), committedText, "S4: editor must immediately show committed text and NEVER stay blank");
+  assert.equal(recBuf.seedUtf16Length, committedText.length);
+  assert.equal(receiver.abuses.length, 0, "S4: honest committer must NEVER be abuse-flagged");
+  netS4.destroyAll();
+
+  // 3. S4 part B: hydrating buffer (joined via buf_probe with verified seedUtf16Length while sv_res drops)
+  // retries sv_req once after 2000ms and falls back cleanly to a fresh local-seeded live docKey if retry fails
+  const timers = [];
+  const fakeTimers = {
+    setTimeoutFn: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimeoutFn: (t) => { if (t) t.cleared = true; },
+  };
+  const netHyd = createMockMeshNetwork();
+  const host = netHyd.addNode("host");
+  const joiner = netHyd.addNode("joiner", {
+    syncOpts: { hydrationTimeoutMs: 2000, ...fakeTimers },
+  });
+
+  const hostOpen = await host.sync.openBuffer({ path: "lib/hyd.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "host_genesis\n" });
+  hostOpen.doc.transact(() => hostOpen.yText.insert(hostOpen.yText.length, "live_edit\n"), "local");
+
+  // Drop ONLY sv_res so buf_probe succeeds with verified seedUtf16Length, leaving joiner in phase="hydrating"
+  netHyd.setDropPredicate((_from, _to, _t, payload) => {
+    const f = decodeCrdtFrame(payload);
+    return f.ok && f.header.kind === "sv_res";
+  });
+  const joinOpen = await joiner.sync.openBuffer({ path: "lib/hyd.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "local_disk_v2\n" });
+  assert.equal(joinOpen.ok, true);
+  assert.equal(joinOpen.buffer.phase, "hydrating");
+  assert.equal(joinOpen.buffer.getText(), "");
+
+  // Hydrating buffer must NOT flip to live on local mutation or answer buf_probe
+  const hydTimer1 = timers.find((t) => !t.cleared && t.ms === 2000);
+  assert.ok(hydTimer1, "Hydrating buffer must arm 2000ms timeout");
+
+  // First timeout fires -> retries sv_req once (still dropped), arms 2nd 2000ms timer
+  const svReqsBefore = netHyd.sentLog.length;
+  hydTimer1.fn();
+  assert.ok(netHyd.sentLog.length > svReqsBefore, "1st hydration timeout must retry sv_req");
+  assert.equal(joiner.sync.getOpenBuffer("lib/hyd.ex").phase, "hydrating");
+  const hydTimer2 = timers.filter((t) => !t.cleared && t.ms === 2000).at(-1);
+  assert.ok(hydTimer2 && hydTimer2 !== hydTimer1, "2nd hydration timeout must be armed after retry");
+
+  // Second timeout fires -> falls back cleanly to fresh local-seeded live docKey with fallbackText!
+  const reboundsBefore = joiner.rebounds.length;
+  hydTimer2.fn();
+  const recovered = joiner.sync.getOpenBuffer("lib/hyd.ex");
+  assert.equal(recovered.phase, "live", "2nd timeout must fall back to live local-seeded doc");
+  assert.equal(recovered.getText(), "local_disk_v2\n", "Fallback buffer must preserve local disk text");
+  assert.notEqual(recovered.docKey, hostOpen.docKey);
+  assert.equal(joiner.rebounds.length, reboundsBefore + 1, "Fallback must trigger onBufferRebound");
+
+  // Also test successful hydration on 1st retry when sv_res heals before 1st timeout
+  timers.length = 0;
+  const hostOpen2 = await host.sync.openBuffer({ path: "lib/hyd2.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "host2_seed\n" });
+  hostOpen2.doc.transact(() => hostOpen2.yText.insert(hostOpen2.yText.length, "extra\n"), "local");
+  const joinOpen2 = await joiner.sync.openBuffer({ path: "lib/hyd2.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "disk2_v2\n" });
+  assert.equal(joinOpen2.buffer.phase, "hydrating");
+  netHyd.setDropPredicate(null);
+  const retryTimer = timers.find((t) => !t.cleared && t.ms === 2000);
+  assert.ok(retryTimer);
+  retryTimer.fn();
+  assert.equal(joiner.sync.getOpenBuffer("lib/hyd2.ex").phase, "live");
+  assert.equal(joiner.sync.getOpenBuffer("lib/hyd2.ex").getText(), "host2_seed\nextra\n");
+
+  netHyd.destroyAll();
+});
+
+test("Fable 5.2 C1 (local docChanged recomputes line-1 flip), C2 (rebindCleanBuffer broadcasts blur on old docKey), C3 (onPeerDisconnected prunes peerBuckets)", async () => {
+  // C1: Local tr.docChanged without setRemoteCursorsEffect recomputes isFirstLine
+  const support = createRemoteCursorSupport(CM);
+  const view = createHeadlessCmView({
+    doc: "line one\nline two\n",
+    extensions: [support.extension],
+  });
+  // Place remote caret on line 1 (offset 4) and a second remote cursor with selection on line 2 (anchor 14, head 11)
+  view.dispatch({
+    effects: support.setRemoteCursorsEffect.of([
+      { peerId: "peer-1", label: "peer-1", colorIndex: 0, anchor: 4, head: 4 },
+      { peerId: "peer-2", label: "peer-2", colorIndex: 1, anchor: 14, head: 11 },
+    ]),
+  });
+  let decos = collectDecorations(view.state.field(support.remoteCursorsField));
+  let c1 = decos.find((d) => d.spec.widget?.label === "peer-1");
+  let c2 = decos.find((d) => d.spec.widget?.label === "peer-2");
+  assert.equal(c1.spec.widget.isFirstLine, true);
+  assert.equal(c2.spec.widget.isFirstLine, false);
+
+  // Local edit inserts a newline at offset 0 -> peer-1 moves from line 1 to line 2!
+  view.dispatch({ changes: { from: 0, insert: "\n" } });
+  decos = collectDecorations(view.state.field(support.remoteCursorsField));
+  c1 = decos.find((d) => d.spec.widget?.label === "peer-1");
+  c2 = decos.find((d) => d.spec.widget?.label === "peer-2");
+  let sel2 = decos.find((d) => d.spec.class?.includes("cm-phx-remote-sel"));
+  assert.equal(c1.spec.widget.isFirstLine, false, "C1: inserting newline above line 1 must flip isFirstLine true -> false");
+  assert.equal(c2.spec.widget.isFirstLine, false);
+  assert.ok(sel2 && sel2.to > sel2.from, "Selection mark must be preserved across decoration rebuild");
+
+  // Delete first two lines ("\nline one\n") -> peer-2 moves onto line 1!
+  view.dispatch({ changes: { from: 0, to: 10, insert: "" } });
+  decos = collectDecorations(view.state.field(support.remoteCursorsField));
+  c2 = decos.find((d) => d.spec.widget?.label === "peer-2");
+  assert.equal(c2.spec.widget.isFirstLine, true, "C1: deleting line above peer-2 must flip isFirstLine false -> true");
+  view.destroy();
+
+  // C2: rebindCleanBuffer broadcasts focused=false on OLD docKey BEFORE destroying old doc
+  const net = createMockMeshNetwork();
+  const n1 = net.addNode("node-1", { label: "node-1" });
+  const n2 = net.addNode("node-2", { label: "node-2" });
+  const open1 = await n1.sync.openBuffer({ path: "lib/c2.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "old_text\n" });
+  const open2 = await n2.sync.openBuffer({ path: "lib/c2.ex", tag: "blue", rebaseEpoch: 0, rawBytes: "old_text\n" });
+  assert.equal(open1.docKey, open2.docKey);
+  assert.equal(n1.sync.publishCursor("lib/c2.ex", { anchor: 2, head: 4, focused: true }), true);
+  assert.equal(n2.sync.getRemoteCursors("lib/c2.ex").length, 1);
+
+  // Clean n1 rebinds to a new docKey while n2 stays on the old docKey -> n2 must immediately lose n1's ghost caret!
+  const newText = "external_new_text\n";
+  const newSha = sha256HexSync(newText);
+  const rebindRes = n1.sync.checkpointSave("lib/c2.ex", { committedSha256: newSha, committedNormalizedSha: newSha, rawBytes: newText });
+  assert.equal(rebindRes.status, "rebound");
+  assert.deepEqual(n2.sync.getRemoteCursors("lib/c2.ex"), [], "C2: rebindCleanBuffer must broadcast focused=false on old docKey");
+
+  // C3: onPeerDisconnected prunes peerBuckets (verified behaviorally without advancing clock)
+  const dk2 = open2.docKey;
+  const chunk200k = new Uint8Array(200 * 1024);
+  const recFrame = encodeCrdtFrame(
+    { kind: "buf_reconcile", tag: "blue", rebaseEpoch: 0, path: "lib/c2.ex", docKey: dk2, seedUtf16Length: "old_text\n".length, contentSha256: sha256HexSync("old_text\n") },
+    chunk200k
+  );
+  assert.equal(n2.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, recFrame), true);
+  assert.equal(n2.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, recFrame), true);
+  assert.equal(n2.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, recFrame), false);
+  assert.equal(n2.abuses.at(-1).reason, "rate-limit-exceeded");
+  // Disconnect without advancing clock -> peerBuckets.delete("node-1") frees the depleted bucket
+  n2.sync.onPeerDisconnected("node-1");
+  assert.equal(n2.sync.handleIncomingFrame("node-1", MESH_MSG_TAG_CODE_CRDT, recFrame), true, "C3: disconnected peer must have its peerBuckets entry pruned");
+
   net.destroyAll();
 });

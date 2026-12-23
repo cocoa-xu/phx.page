@@ -3,9 +3,11 @@
 
 import { createClusterCodeSyncAdapter } from "./cluster_code_sync_adapter.js";
 import { createClusterPgEnvSync } from "./cluster_pg_env_sync.js";
+import { ensureClusterPgPhaseController } from "../workspace/cluster_pg_phase.js";
 
 export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}) {
   let clusterSuitePromise = null;
+  const pgPhase = ensureClusterPgPhaseController(ctx);
   const pgEnvSync = createClusterPgEnvSync(ctx);
   const {
     handleClusterPgChange,
@@ -200,33 +202,57 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
   }
 
   function cancelPendingClusterPgEnrollment(reason) {
-    ctx.state.clusterPgEnrollmentPending = false;
-    if (ctx.state.deferredClusterPgActive) {
+    const { effects } = pgPhase.dispatch({
+      type: "enrollment_failed",
+      bootGen: ctx.state.bootGen,
+      reason,
+    });
+    if (
+      effects.some((e) => e.type === "start_local_pg_fallback") &&
+      !pgPhase.hasEffectListeners()
+    ) {
       void ctx.actions.triggerLocalPgFallback?.(reason);
     }
   }
 
   async function handleStartupClusterEnrollment() {
-    ctx.state.clusterPgEnrollmentPending = false;
-    ctx.state.clusterEnrollmentConnected = false;
     let hasJoin = false;
     try {
       hasJoin = new URLSearchParams(ctx.win?.location?.search || "").has("join");
     } catch {
+      pgPhase.dispatch({
+        type: "enrollment_started",
+        bootGen: ctx.state.bootGen,
+        wantsPg: false,
+        isDbRole: false,
+      });
       return;
     }
-    if (!hasJoin) return;
+    if (!hasJoin) {
+      pgPhase.dispatch({
+        type: "enrollment_started",
+        bootGen: ctx.state.bootGen,
+        wantsPg: false,
+        isDbRole: false,
+      });
+      return;
+    }
 
     const enrollmentHref = ctx.win?.location?.href || "";
+    let wantsPg = false;
+    let isDbRole = false;
     try {
       const sp = new URLSearchParams(ctx.win?.location?.search || "");
-      const wantsPg = sp.get("db") === "pg";
-      const isDbRole = (sp.get("role") || "").trim() === "db";
+      wantsPg = sp.get("db") === "pg";
+      isDbRole = (sp.get("role") || "").trim() === "db";
       if (wantsPg) ctx.state.joinPrefersPgPreboot = true;
-      if (wantsPg && !isDbRole) {
-        ctx.state.clusterPgEnrollmentPending = true;
-      }
     } catch {}
+    pgPhase.dispatch({
+      type: "enrollment_started",
+      bootGen: ctx.state.bootGen,
+      wantsPg,
+      isDbRole,
+    });
     // Strip #ek= and join query params immediately so secrets never remain in URL or history
     try {
       const clean = new URL(enrollmentHref);
@@ -301,7 +327,7 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
         "Approved and connected as a live cluster node"
       );
       if (parsed.role !== "db") {
-        ctx.state.clusterEnrollmentConnected = true;
+        pgPhase.dispatch({ type: "enrollment_connected", bootGen: ctx.state.bootGen });
         ctx.actions.onClusterEnrollmentConnected?.();
       }
     } catch (err) {

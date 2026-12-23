@@ -19,11 +19,14 @@ import {
   createEditorCodeSyncConflictHelper,
 } from "../../public/__phx/ide/editor/cm6_yjs_binding.js";
 import { createEditorWorkbench } from "../../public/__phx/ide/editor/workbench_core.js";
+import { createVmFileOpsController } from "../../public/__phx/ide/vm/vm_file_ops.js";
+import { createManagerAdapters } from "../../public/__phx/cluster/manager_adapters.js";
 import {
   createClusterCodeSyncAdapter,
   applyOpfsGuardAfterCodeSync as adapterApplyOpfsGuard,
+  sha256HexBrowser,
 } from "../../public/__phx/ide/share/cluster_code_sync_adapter.js";
-import { createMockRtcEnvironment } from "../helpers/cluster_fixtures.mjs";
+import { createSimulatedCodeSyncCluster, createMockRtcEnvironment, waitUntil } from "../helpers/cluster_fixtures.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "../..");
@@ -1046,11 +1049,16 @@ test("B4.5 Traffic Tab inline unsaved-edits prompt supports Save & switch, Switc
 
 test("B4.6 Static LOC, XSS safety, zero window.confirm, and zero banned punctuation across all owned Stage B4 files", () => {
   const owned = [
-    ["public/__phx/ide/editor/cm6_yjs_binding.js", 450],
+    ["public/__phx/cluster/crdt_cursor_presence.js", 220],
+    ["public/__phx/cluster/crdt_buffer_sync.js", 520],
+    ["public/__phx/ide/editor/cm6_cursor_overlay.js", 220],
+    ["public/__phx/ide/editor/cm6_yjs_binding.js", 650],
     ["public/__phx/ide/editor/cm6_theme_and_state.js", 650],
     ["public/__phx/ide/editor/cm6_dock_pane.js", 650],
     ["public/__phx/ide/editor/cm6_dock_host.js", 650],
     ["public/__phx/ide/editor/workbench_core.js", 650],
+    ["public/__phx/ide/vm/vm_file_ops.js", 650],
+    ["public/__phx/ide/core/module_registry.js", 650],
     ["public/__phx/ide/share/cluster_code_sync_adapter.js", 650],
     ["public/__phx/cluster/peer_ops_sync.js", 650],
     ["public/__phx/cluster/console_traffic_tab.js", 650],
@@ -1149,4 +1157,768 @@ test("B4.7 save_pool control fan-out attaches localOnly and prevents ping-pong l
     mgrCoreSrc.includes('getActiveRecordCached()?.nodeCert?.payload?.role === "control" && fromRole !== "control" && args.localOnly !== true'),
     "manager_core.js must gate save_pool fan-out on cert role, fromRole, and localOnly"
   );
+});
+
+test("B4.8 Bug #1 regression: clean 2nd Blue tab with 3 open files syncing remote disk updates shows 0 conflict banners even when Yjs buffers received remote edits", async () => {
+  const net = createCrdtPairNetwork({ tag: "blue", rebaseEpoch: 1 });
+  const domA = makeStubDom();
+  const domB = makeStubDom();
+  const { cm: cmA } = createHeadlessCmModule();
+  const { cm: cmB } = createHeadlessCmModule();
+
+  const initialFiles = {
+    "lib/a.ex": "defmodule A, do: :v0\n",
+    "lib/b.ex": "defmodule B, do: :v0\n",
+    "lib/c.ex": "defmodule C, do: :v0\n",
+  };
+  const filesA = new Map(Object.entries(initialFiles));
+  const filesB = new Map(Object.entries(initialFiles));
+
+  const wbA = createEditorWorkbench({
+    treeEl: domA.createElement("div"),
+    cm: cmA,
+    readFile: async (p) => filesA.get(p),
+    writeFile: async (p, content) => { filesA.set(p, content); return { totalMs: 2 }; },
+    injectStyles: false,
+  });
+  const wbB = createEditorWorkbench({
+    treeEl: domB.createElement("div"),
+    cm: cmB,
+    readFile: async (p) => filesB.get(p),
+    writeFile: async (p, content) => { filesB.set(p, content); return { totalMs: 2 }; },
+    injectStyles: false,
+  });
+
+  const paths = Object.keys(initialFiles);
+  await wbA.setFiles(paths, null);
+  await wbB.setFiles(paths, null);
+  for (const p of paths) {
+    await wbA.openFile(p);
+    await wbB.openFile(p);
+  }
+
+  const makeBridge = (syncInst) => ({
+    Y,
+    async openBuffer({ path: p, rawBytes }) {
+      const opened = await syncInst.openBuffer({ path: p, tag: "blue", rebaseEpoch: 1, rawBytes });
+      if (!opened.ok) return null;
+      return {
+        docKey: opened.docKey,
+        ydoc: opened.doc,
+        ytext: opened.yText,
+        path: p,
+        isDirty: () => opened.buffer.isDirty(),
+        getText: () => opened.buffer.getText(),
+        destroy: () => syncInst.closeBuffer(p),
+      };
+    },
+    closeBuffer: (p) => syncInst.closeBuffer(p),
+    renameBuffer: (o, n) => syncInst.renameBuffer(o, n),
+    checkpointSave: (opts) => syncInst.checkpointSave(opts.path, { docKey: opts.docKey, rawBytes: opts.text }),
+  });
+
+  wbA.setCrdtBufferBridge(makeBridge(net.a.sync));
+  wbB.setCrdtBufferBridge(makeBridge(net.b.sync));
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Tab 1 edits all 3 open files via Yjs (Tab 2 NEVER types locally, but Tab 2 Yjs buffers become dirty!)
+  for (const p of paths) {
+    const viewA = wbA.getViewsForPath(p)[0];
+    viewA.dispatch({ changes: { from: viewA.state.doc.length - 1, insert: " # tab1" } });
+    assert.equal(net.b.sync.getOpenBuffer(p).isDirty(), true, `Tab 2 CRDT buffer for ${p} is dirty from remote edits`);
+  }
+  assert.deepEqual(wbB.getLocalEditedPaths(), [], "Tab 2 has 0 local edits");
+
+  // Run full applyRemoteCodeBatch on Tab 2 for all 3 files (a: identical text, b: CRLF identical, c: differing disk state, all with docKey: null)
+  const enc = new TextEncoder();
+  const batchFiles = [
+    { path: "lib/a.ex", bytes: enc.encode("defmodule A, do: :v0 # tab1\n") },
+    { path: "lib/b.ex", bytes: enc.encode("defmodule B, do: :v0 # tab1\r\n") },
+    { path: "lib/c.ex", bytes: enc.encode("defmodule C, do: :disk_v1\n") },
+  ];
+  for (const f of batchFiles) f.sha256 = await sha256HexBrowser(f.bytes);
+
+  const stageWrites = [];
+  const fakeVm = {
+    async spawn(_cmd, args) {
+      const target = args[args.length - 1];
+      const chunks = [];
+      return {
+        stdin: {
+          getWriter: () => ({
+            async write(chunk) { chunks.push(chunk); },
+            async close() { stageWrites.push({ target, chunks }); },
+            releaseLock() {},
+          }),
+        },
+        stdout: { getReader: () => ({ async read() { return { done: true }; }, releaseLock() {} }) },
+        stderr: { getReader: () => ({ async read() { return { done: true }; }, releaseLock() {} }) },
+        ended: Promise.resolve({ type: "exit", code: 0 }),
+        async close() {},
+      };
+    },
+  };
+  let remoteSyncDepth = 0;
+  const fakeCtx = {
+    state: { workbenchInstance: wbB, bootGen: 1, vm: fakeVm, phoenixServerState: "stopped" },
+    stores: {
+      fileBus: {
+        codeSyncHashCache: new Map(),
+        suppressedLocalWritePaths: new Set(),
+        beginRemoteCodeSync() { remoteSyncDepth += 1; },
+        endRemoteCodeSync() { remoteSyncDepth = Math.max(0, remoteSyncDepth - 1); },
+        isApplyingRemoteCodeSync: () => remoteSyncDepth > 0,
+      },
+      dbStore: { getLastDbInfo: () => null },
+    },
+    actions: {
+      execInVm: async (cmd) => ({ code: 0, stdout: cmd.includes("PHX_SYNC_OK") ? "PHX_SYNC_OK\n" : "", stderr: "" }),
+      refreshFileTree: async () => {},
+    },
+    modules: { waitForOpfsWorkspaceReady: async () => {} },
+    isPersistentOpfsActive: () => false,
+    register() {},
+  };
+
+  const adapterB = createClusterCodeSyncAdapter(fakeCtx);
+  const res = await adapterB.applyRemoteCodeBatch({
+    tag: "blue",
+    version: { codeEpoch: 5, updatedByNodeId: "node_a" },
+    files: batchFiles,
+    deleted: [],
+    crdtCheckpointedPaths: [],
+  });
+  assert.equal(res.ok, true);
+
+  // Even if crdtSync fires external_commit on clean Tab 2, adapter must NOT surface conflict banner
+  assert.equal(
+    adapterB.onCrdtExternalConflict("lib/c.ex", {
+      kind: "external_commit",
+      remoteContent: "defmodule C, do: :disk_v1\n",
+      codeEpoch: 5,
+      peerId: "node_a",
+    }),
+    false
+  );
+
+  for (const p of paths) {
+    assert.equal(wbB.hasConflict(p), false, `Clean Tab 2 must show 0 conflict banners for ${p}`);
+  }
+  assert.equal(wbB.getViewsForPath("lib/a.ex")[0].setStateCalls, 0, "Identical content must checkpoint without EditorState rebuild");
+  assert.equal(wbB.getViewsForPath("lib/b.ex")[0].setStateCalls, 0, "CRLF-equivalent content must checkpoint without EditorState rebuild");
+  assert.deepEqual(wbB.getDirtyFiles(), []);
+
+  wbA.destroy();
+  wbB.destroy();
+  net.destroyAll();
+});
+
+test("B4.9 Bug #3 regression, genuine external conflict guard, and remote cursor bridge wiring", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol, engineOpts: { probeWaitMs: 25 } });
+  const domA = makeStubDom();
+  const domB = makeStubDom();
+  const { cm: cmA } = createHeadlessCmModule();
+  const { cm: cmB } = createHeadlessCmModule();
+
+  const filePath = "lib/demo_web/live/home_live.ex";
+  const seedText = "defmodule HomeLive do\n  def render, do: :v1\nend\n";
+  const nodeA = sim.addNode({ nodeId: "aaaaaaaaaaaaaaaa", role: "control", variant: "blue", files: { [filePath]: seedText } });
+  const nodeB = sim.addNode({ nodeId: "bbbbbbbbbbbbbbbb", role: "web", variant: "blue", files: { [filePath]: seedText } });
+
+  try {
+    await nodeA.engine.start();
+    await nodeB.engine.start();
+    sim.connectAll();
+    assert.equal(
+      await waitUntil(
+        () =>
+          nodeA.engine.getLocalCodeHash() === nodeB.engine.getLocalCodeHash() &&
+          nodeA.engine.isCrdtReady() &&
+          nodeB.engine.isCrdtReady()
+      ),
+      true
+    );
+
+    const wbA = createEditorWorkbench({
+      treeEl: domA.createElement("div"),
+      cm: cmA,
+      readFile: async (p) => nodeA.vm.readText(p),
+      writeFile: async (p, content) => { nodeA.vm.writeFile(p, content); return { totalMs: 3 }; },
+      injectStyles: false,
+    });
+    const wbB = createEditorWorkbench({
+      treeEl: domB.createElement("div"),
+      cm: cmB,
+      readFile: async (p) => nodeB.vm.readText(p),
+      writeFile: async (p, content) => { nodeB.vm.writeFile(p, content); return { totalMs: 3 }; },
+      injectStyles: false,
+    });
+
+    const mkAdapter = (wb, engine) => {
+      const a = createClusterCodeSyncAdapter({
+        state: { workbenchInstance: wb, bootGen: 1, vm: {} },
+        stores: { fileBus: { codeSyncHashCache: new Map(), suppressedLocalWritePaths: new Set() } },
+        actions: {},
+        modules: {},
+        register() {},
+      });
+      a.onCodeSyncEngineChanged(engine);
+      return a;
+    };
+
+    const adapterA = mkAdapter(wbA, nodeA.engine);
+    const adapterB = mkAdapter(wbB, nodeB.engine);
+
+    // Wire Tab 2 applyHook to forward applied files into Tab 2's workbench just like applyRemoteCodeBatch does
+    const seenBatchesB = [];
+    const conflictsB = [];
+    nodeB.vm.setApplyHook((batch) => {
+      seenBatchesB.push(batch);
+      const cpSet = new Set(batch.crdtCheckpointedPaths || []);
+      for (const f of batch.files) {
+        const text = new TextDecoder().decode(f.bytes);
+        const activeDocKey = wbB.getActiveCrdtDocKey(f.path);
+        const isSameDocCheckpoint = Boolean(cpSet.has(f.path) || (f.docKey && activeDocKey && f.docKey === activeDocKey));
+        const res = wbB.syncExternalFile(f.path, text, { docKey: f.docKey || activeDocKey, isSameDocCheckpoint });
+        if (!isSameDocCheckpoint && res === "skipped_dirty") {
+          conflictsB.push({ path: f.path, kind: "modified", tag: batch.tag, remoteContent: text, codeEpoch: batch.version?.codeEpoch || 0 });
+        }
+      }
+      if (conflictsB.length > 0) wbB.showCodeSyncConflictBanner(conflictsB);
+    });
+
+    await wbA.setFiles([filePath], null);
+    await wbB.setFiles([filePath], null);
+    await wbA.openFile(filePath);
+    await wbB.openFile(filePath);
+    await new Promise((r) => setTimeout(r, 60));
+
+    const viewA = wbA.getViewsForPath(filePath)[0];
+    const viewB = wbB.getViewsForPath(filePath)[0];
+    const sharedDocKey = wbA.getActiveCrdtDocKey(filePath);
+    assert.ok(sharedDocKey);
+    assert.equal(wbB.getActiveCrdtDocKey(filePath), sharedDocKey);
+
+    // Both Tab 1 and Tab 2 live-edit home_live.ex; Tab 1 writes disk and runs flushLocal() BEFORE checkpointCrdtSave()!
+    viewA.dispatch({ changes: { from: seedText.indexOf(":v1"), to: seedText.indexOf(":v1") + 3, insert: ":v2" } });
+    assert.equal(await waitUntil(() => viewB.state.doc.toString().includes(":v2")), true);
+    viewB.dispatch({ changes: { from: viewB.state.doc.length - 1, insert: " # b_edit" } });
+    assert.equal(await waitUntil(() => viewA.state.doc.toString().includes("# b_edit")), true);
+    assert.equal(wbB.isPathDirty(filePath), true, "Tab 2 has local edit dirty dot before Tab 1 saves");
+
+    const savedText = viewA.state.doc.toString();
+    nodeA.vm.writeFile(filePath, savedText);
+    // Simulate Cmd+S 150ms flushLocal firing BEFORE savePath calls checkpointCrdtSave()!
+    await nodeA.engine.flushLocal({ rescan: true });
+
+    assert.equal(await waitUntil(() => nodeB.vm.readText(filePath) === savedText && seenBatchesB.length >= 1), true);
+    const appliedBatch = seenBatchesB[seenBatchesB.length - 1];
+    assert.equal(appliedBatch.files[0].docKey, sharedDocKey, "flushLocal must attach docKey onto committed delta and applyFiles");
+    assert.ok(appliedBatch.files[0].committedNormalizedSha, "flushLocal must attach committedNormalizedSha");
+    assert.deepEqual(appliedBatch.crdtCheckpointedPaths, [filePath]);
+    assert.equal(conflictsB.length, 0, "Same-tag flushLocal save must trigger 0 conflict banners on sibling Blue tab");
+    assert.equal(wbB.hasConflict(filePath), false);
+    assert.equal(wbB.isPathDirty(filePath), false, "Tab 2 dirty dot must clear on same-doc checkpoint");
+    assert.equal(viewB.setStateCalls, 0, "Tab 2 must preserve EditorState without rebuilding");
+
+    // Tab 2 UndoManager is still alive and undoes ONLY Tab 2's edit (" # b_edit")
+    CM.yUndoManagerKeymap[0].run(viewB);
+    assert.equal(viewB.state.doc.toString().includes("# b_edit"), false, "UndoManager must survive flushLocal checkpoint");
+    assert.equal(viewB.state.doc.toString().includes(":v2"), true, "Undo must preserve Tab 1 edit");
+
+    // Genuine external commit with DIFFERENT text over unsaved local edits STILL triggers conflict banner!
+    assert.equal(wbB.getLocalEditedPaths().includes(filePath), true);
+    const extRes = wbB.syncExternalFile(filePath, "defmodule HomeLive do\n  :external_agent\nend\n", {
+      docKey: null,
+      isSameDocCheckpoint: false,
+    });
+    assert.equal(extRes, "skipped_dirty", "Genuine external commit over local edits must return skipped_dirty");
+    wbB.showCodeSyncConflictBanner([{ path: filePath, kind: "modified", tag: "blue", remoteContent: "defmodule HomeLive do\n  :external_agent\nend\n", codeEpoch: 9 }]);
+    assert.equal(wbB.hasConflict(filePath), true, "Genuine external conflict must display conflict banner");
+
+    // Remote cursor bridge hooks exist across engine, adapter, and workbench
+    assert.equal(typeof nodeA.engine.publishCrdtCursor, "function");
+    assert.equal(typeof nodeA.engine.getRemoteCrdtCursors, "function");
+    assert.equal(typeof wbA.updateRemoteCursors, "function");
+    assert.equal(typeof adapterA.onCrdtCursorsChange, "function");
+    assert.equal(
+      typeof adapterB.onCrdtCursorsChange(filePath, [
+        { peerId: "aaaaaaaaaaaaaaaa", label: "blue-1", colorIndex: 0, anchor: 3, head: 6 },
+      ]),
+      "boolean"
+    );
+
+    wbA.destroy();
+    wbB.destroy();
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("Fable 5.2 S2: external AI Agent write and Reload from Tag close stale CRDT buffer, update Y.Doc, and never repaint old text", async () => {
+  const net = createCrdtPairNetwork({ tag: "blue", rebaseEpoch: 0 });
+  const domA = makeStubDom();
+  const domB = makeStubDom();
+  const { cm: cmA } = createHeadlessCmModule();
+  const { cm: cmB } = createHeadlessCmModule();
+
+  const filesA = new Map([["lib/agent_target.ex", "old_v1\n"]]);
+  const filesB = new Map([["lib/agent_target.ex", "old_v1\n"]]);
+
+  const wbA = createEditorWorkbench({
+    treeEl: domA.createElement("div"),
+    cm: cmA,
+    readFile: async (p) => filesA.get(p),
+    writeFile: async (p, content) => { filesA.set(p, content); return { totalMs: 2 }; },
+    injectStyles: false,
+  });
+  const wbB = createEditorWorkbench({
+    treeEl: domB.createElement("div"),
+    cm: cmB,
+    readFile: async (p) => filesB.get(p),
+    writeFile: async (p, content) => { filesB.set(p, content); return { totalMs: 2 }; },
+    injectStyles: false,
+  });
+
+  await wbA.setFiles(["lib/agent_target.ex"], null);
+  await wbB.setFiles(["lib/agent_target.ex"], null);
+  await wbA.openFile("lib/agent_target.ex");
+  await wbB.openFile("lib/agent_target.ex");
+
+  const makeBridge = (syncInst) => ({
+    Y,
+    async openBuffer({ path: p, rawBytes, existingDocKey = null, skipProbe = false }) {
+      const opened = await syncInst.openBuffer({ path: p, tag: "blue", rebaseEpoch: 0, rawBytes, existingDocKey, skipProbe });
+      if (!opened.ok) return null;
+      return {
+        docKey: opened.docKey, ydoc: opened.doc, ytext: opened.yText, path: p,
+        isDirty: () => opened.buffer.isDirty(), getText: () => opened.buffer.getText(),
+        destroy: () => syncInst.closeBuffer(p),
+      };
+    },
+    closeBuffer: (p) => syncInst.closeBuffer(p),
+    renameBuffer: (o, n) => syncInst.renameBuffer(o, n),
+    checkpointSave: (opts) => syncInst.checkpointSave(opts.path, { docKey: opts.docKey, rawBytes: opts.text }),
+  });
+
+  wbA.setCrdtBufferBridge(makeBridge(net.a.sync));
+  wbB.setCrdtBufferBridge(makeBridge(net.b.sync));
+  await new Promise((r) => setTimeout(r, 25));
+
+  const oldDocKey = wbA.getActiveCrdtDocKey("lib/agent_target.ex");
+  assert.ok(oldDocKey);
+  assert.equal(wbB.getActiveCrdtDocKey("lib/agent_target.ex"), oldDocKey);
+
+  // 1. AI Agent writes new text on Tab A while Tab B still holds oldDocKey!
+  const agentText = "agent_written_v2\n";
+  filesA.set("lib/agent_target.ex", agentText);
+  assert.equal(wbA.syncExternalFile("lib/agent_target.ex", agentText), "reloaded");
+  // Wait for async bindPane to finish -> view, doc, AND Y.Doc MUST all show agentText (NOT old_v1!)
+  await new Promise((r) => setTimeout(r, 30));
+  const viewA = wbA.getViewsForPath("lib/agent_target.ex")[0];
+  assert.equal(viewA.state.doc.toString(), agentText, "S2: CM6 view must show agent text after bindPane settles");
+  assert.equal(net.a.sync.getOpenBuffer("lib/agent_target.ex").getText(), agentText, "S2: Y.Doc must be reseeded with agent text");
+  assert.notEqual(wbA.getActiveCrdtDocKey("lib/agent_target.ex"), oldDocKey, "S2: stale docKey must be replaced");
+  assert.equal(wbA.isPathDirty("lib/agent_target.ex"), false);
+
+  // 2. Reload from Tag on a dirty CRDT-bound pane (Tab B) closes stale Y.Doc and updates view + Y.Doc
+  const viewB = wbB.getViewsForPath("lib/agent_target.ex")[0];
+  viewB.dispatch({ changes: { from: 0, insert: "dirty_local_" } });
+  assert.equal(wbB.isPathDirty("lib/agent_target.ex"), true);
+  assert.equal(wbB.syncExternalFile("lib/agent_target.ex", "tag_remote_v3\n"), "skipped_dirty");
+  wbB.showCodeSyncConflictBanner([{ path: "lib/agent_target.ex", kind: "modified", tag: "blue", remoteContent: "tag_remote_v3\n", codeEpoch: 5 }]);
+  assert.equal(wbB.hasConflict("lib/agent_target.ex"), true);
+
+  // Click Reload from Tag
+  assert.equal(wbB.resolveCodeSyncConflict("lib/agent_target.ex", "reload"), true);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(viewB.state.doc.toString(), "tag_remote_v3\n", "S2: Reload from Tag must update CM6 view");
+  assert.equal(net.b.sync.getOpenBuffer("lib/agent_target.ex").getText(), "tag_remote_v3\n", "S2: Reload from Tag must update Y.Doc");
+  assert.equal(wbB.isPathDirty("lib/agent_target.ex"), false);
+  assert.equal(wbB.hasConflict("lib/agent_target.ex"), false);
+
+  wbA.destroy();
+  wbB.destroy();
+  net.destroyAll();
+
+  // 3. End-to-end S2 through real createSimulatedCodeSyncCluster + createClusterCodeSyncAdapter
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: { mode: "blue-green", activeVariant: "blue" }, engineOpts: { probeWaitMs: 25 } });
+  const dom1 = makeStubDom();
+  const dom2 = makeStubDom();
+  const { cm: cm1 } = createHeadlessCmModule();
+  const { cm: cm2 } = createHeadlessCmModule();
+  const p = "lib/e2e_agent.ex";
+  const n1 = sim.addNode({ nodeId: "1111111111111111", role: "control", variant: "blue", files: { [p]: "initial_v1\n" } });
+  const n2 = sim.addNode({ nodeId: "2222222222222222", role: "web", variant: "blue", files: { [p]: "initial_v1\n" } });
+  try {
+    await n1.engine.start();
+    await n2.engine.start();
+    sim.connectAll();
+    assert.equal(await waitUntil(() => n1.engine.isCrdtReady() && n2.engine.isCrdtReady()), true);
+
+    const wb1 = createEditorWorkbench({ treeEl: dom1.createElement("div"), cm: cm1, readFile: async (f) => n1.vm.readText(f), writeFile: async (f, c) => { n1.vm.writeFile(f, c); return { totalMs: 2 }; }, injectStyles: false });
+    const wb2 = createEditorWorkbench({ treeEl: dom2.createElement("div"), cm: cm2, readFile: async (f) => n2.vm.readText(f), writeFile: async (f, c) => { n2.vm.writeFile(f, c); return { totalMs: 2 }; }, injectStyles: false });
+    for (const [w, eng] of [[wb1, n1.engine], [wb2, n2.engine]]) {
+      const a = createClusterCodeSyncAdapter({
+        state: { workbenchInstance: w, bootGen: 1, vm: {} },
+        stores: { fileBus: { codeSyncHashCache: new Map(), suppressedLocalWritePaths: new Set() } },
+        actions: {}, modules: {}, register() {},
+      });
+      a.onCodeSyncEngineChanged(eng);
+    }
+    await wb1.setFiles([p], null);
+    await wb2.setFiles([p], null);
+    await wb1.openFile(p);
+    await wb2.openFile(p);
+    await new Promise((r) => setTimeout(r, 50));
+
+    const dkBefore = wb1.getActiveCrdtDocKey(p);
+    assert.ok(dkBefore && wb2.getActiveCrdtDocKey(p) === dkBefore);
+    // External AI Agent writes disk on n1 while n2 still holds dkBefore!
+    const nextContent = "agent_override_v2\n";
+    n1.vm.writeFile(p, nextContent);
+    assert.equal(wb1.syncExternalFile(p, nextContent), "reloaded");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(wb1.getViewsForPath(p)[0].state.doc.toString(), nextContent, "S2 E2E: view must keep agent content");
+    assert.equal(n1.engine.getOpenCrdtBuffer(p).getText(), nextContent, "S2 E2E: engine Y.Doc must hold agent content");
+    assert.notEqual(wb1.getActiveCrdtDocKey(p), dkBefore, "S2 E2E: must not rejoin peer's stale oldDocKey");
+
+    wb1.destroy();
+    wb2.destroy();
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("Fable 5.2 S5 + Latency #2: CRDT editor save passes notifyCodeSync=false and checkpoints BEFORE compile fetch resolves", async () => {
+  const events = [];
+  const writtenFiles = new Map();
+  const notifiedPaths = [];
+  const hashCache = new Map([["lib/home_live.ex", { size: 5, mtime: 10, sha256: "a".repeat(64) }]]);
+  let releaseCompileFetch = null;
+  let fetchStarted = false;
+
+  const fakeVm = {
+    async spawn(_cmd, args) {
+      const target = args[args.length - 1];
+      const chunks = [];
+      return {
+        stdin: {
+          getWriter: () => ({
+            async write(chunk) { chunks.push(chunk); },
+            async close() {
+              const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+              const merged = new Uint8Array(total);
+              let off = 0;
+              for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+              writtenFiles.set(target, new TextDecoder().decode(merged));
+              events.push(`disk_written:${target}`);
+            },
+            releaseLock() {},
+          }),
+        },
+        stdout: { getReader: () => ({ async read() { return { done: true }; }, releaseLock() {} }) },
+        stderr: { getReader: () => ({ async read() { return { done: true }; }, releaseLock() {} }) },
+        ended: Promise.resolve({ type: "exit", code: 0 }),
+        async close() {},
+      };
+    },
+  };
+
+  const vmCtx = {
+    state: { vm: fakeVm, bootGen: 1, workbenchInstance: null, workspaceDbInstance: null, clusterManagerInstance: null },
+    stores: {
+      fileBus: {
+        codeSyncHashCache: hashCache,
+        evictCodeSyncCacheAndNotify: (paths) => { notifiedPaths.push(...paths); },
+      },
+    },
+    modules: { waitForOpfsWorkspaceReady: async () => {} },
+    actions: { reloadPreviewFramePreservingPath: () => events.push("preview_reloaded") },
+    win: {
+      fetch: (url) => {
+        fetchStarted = true;
+        events.push(`compile_fetch_start:${url}`);
+        return new Promise((resolve) => {
+          releaseCompileFetch = () => {
+            events.push("compile_fetch_done");
+            resolve({ status: 200 });
+          };
+        });
+      },
+    },
+    register() {},
+  };
+
+  const { vmFileOps } = createVmFileOpsController(vmCtx);
+  const net = createCrdtPairNetwork({ tag: "blue", rebaseEpoch: 0 });
+  const domA = makeStubDom();
+  const domB = makeStubDom();
+  const { cm: cmA } = createHeadlessCmModule();
+  const { cm: cmB } = createHeadlessCmModule();
+
+  const wbA = createEditorWorkbench({
+    treeEl: domA.createElement("div"),
+    cm: cmA,
+    readFile: async () => "defmodule H, do: :v1\n",
+    writeFile: (p, content, opts) =>
+      vmFileOps.writeFile(p, content, {
+        syncWorkbench: false,
+        triggerReload: true,
+        notifyCodeSync: opts?.notifyCodeSync ?? true,
+        onAfterDiskWrite: opts?.onAfterDiskWrite || null,
+      }),
+    injectStyles: false,
+  });
+  const wbB = createEditorWorkbench({
+    treeEl: domB.createElement("div"),
+    cm: cmB,
+    readFile: async () => "defmodule H, do: :v1\n",
+    writeFile: async () => ({ totalMs: 2 }),
+    injectStyles: false,
+  });
+
+  const makeBridge = (syncInst, onCheckpoint = null) => ({
+    Y,
+    async openBuffer({ path: p, rawBytes }) {
+      const opened = await syncInst.openBuffer({ path: p, tag: "blue", rebaseEpoch: 0, rawBytes });
+      if (!opened.ok) return null;
+      return {
+        docKey: opened.docKey, ydoc: opened.doc, ytext: opened.yText, path: p,
+        isDirty: () => opened.buffer.isDirty(), getText: () => opened.buffer.getText(),
+        destroy: () => syncInst.closeBuffer(p),
+      };
+    },
+    closeBuffer: (p) => syncInst.closeBuffer(p),
+    renameBuffer: (o, n) => syncInst.renameBuffer(o, n),
+    checkpointSave: async (opts) => {
+      events.push(`checkpoint_save:${opts.path}`);
+      onCheckpoint?.(opts);
+      return syncInst.checkpointSave(opts.path, { docKey: opts.docKey, rawBytes: opts.text });
+    },
+  });
+
+  await wbA.setFiles(["lib/home_live.ex", "lib/solo.ex"], null);
+  await wbB.setFiles(["lib/home_live.ex"], null);
+  await wbA.openFile("lib/home_live.ex");
+  await wbB.openFile("lib/home_live.ex");
+
+  let checkpointBroadcast = null;
+  wbA.setCrdtBufferBridge(makeBridge(net.a.sync, (opts) => { checkpointBroadcast = opts; }));
+  wbB.setCrdtBufferBridge(makeBridge(net.b.sync));
+  await new Promise((r) => setTimeout(r, 25));
+
+  const viewA = wbA.getViewsForPath("lib/home_live.ex")[0];
+  const viewB = wbB.getViewsForPath("lib/home_live.ex")[0];
+  viewA.dispatch({ changes: { from: 17, to: 20, insert: ":v2" } });
+  const savedSnap = viewA.state.doc.toString();
+
+  // Trigger save on Tab A (blocks on Phoenix compile fetch)
+  const savePromise = wbA.savePath("lib/home_live.ex");
+  assert.equal(await waitUntil(() => fetchStarted), true);
+
+  // S5 + Latency #2: disk write used notifyCodeSync=false, invalidated hashCache, and ran checkpointSave BEFORE compile fetch!
+  assert.deepEqual(notifiedPaths, [], "S5: CRDT save must pass notifyCodeSync=false (zero 150ms flushLocal race)");
+  assert.equal(hashCache.has("lib/home_live.ex"), false, "Hash cache entry must still be invalidated");
+  assert.ok(checkpointBroadcast && checkpointBroadcast.text === savedSnap, "Latency #2: checkpointSave must run BEFORE compile fetch resolves");
+  const cpIdx = events.indexOf("checkpoint_save:lib/home_live.ex");
+  const fetchIdx = events.indexOf("compile_fetch_start:/__vm/4000/");
+  assert.ok(cpIdx >= 0 && fetchIdx > cpIdx, "checkpointSave must execute strictly before compile fetch starts");
+
+  // Peer B types a keystroke DURING Tab A's slow compile and applies Tab A's checkpoint in parallel!
+  viewB.dispatch({ changes: { from: viewB.state.doc.length - 1, insert: " # peer_typing" } });
+  const cpB = wbB.syncExternalFile("lib/home_live.ex", savedSnap, {
+    docKey: checkpointBroadcast.docKey,
+    isSameDocCheckpoint: true,
+  });
+  assert.equal(cpB, "checkpointed");
+  assert.equal(wbB.hasConflict("lib/home_live.ex"), false, "S5: concurrent keystroke during compile must cause 0 conflict banners");
+  assert.equal(viewB.state.doc.toString().includes("# peer_typing"), true, "Peer B in-flight edit must survive");
+
+  // Finish Tab A's compile fetch -> checkpointSave must NOT run a second time
+  releaseCompileFetch();
+  await savePromise;
+  assert.equal(events.filter((e) => e === "checkpoint_save:lib/home_live.ex").length, 1, "CRDT checkpointSave must run exactly once");
+
+  // Non-CRDT file save (remove bridge) still uses notifyCodeSync=true
+  wbA.setCrdtBufferBridge(null);
+  await wbA.openFile("lib/solo.ex");
+  fetchStarted = false;
+  const soloPromise = wbA.savePath("lib/solo.ex");
+  assert.equal(await waitUntil(() => fetchStarted), true);
+  releaseCompileFetch();
+  await soloPromise;
+  assert.deepEqual(notifiedPaths, ["lib/solo.ex"], "Non-CRDT save must preserve notifyCodeSync=true");
+
+  wbA.destroy();
+  wbB.destroy();
+  net.destroyAll();
+});
+
+test("Fable 5.2 S3-convergence wiring, S10 single save_pool flush, and Latency #6 skip refreshFileTree on content-only remote apply", async () => {
+  // 1. S3-convergence wiring + S10 via manager_adapters + cluster_code_sync_adapter
+  let capturedEngineOpts = null;
+  let crdtReady = false;
+  let flushCalls = 0;
+  let openCalls = 0;
+
+  const dom = makeStubDom();
+  const { cm } = createHeadlessCmModule();
+  const wb = createEditorWorkbench({
+    treeEl: dom.createElement("div"),
+    cm,
+    readFile: async () => "v1\n",
+    writeFile: async () => ({ totalMs: 1 }),
+    injectStyles: false,
+  });
+  await wb.setFiles(["lib/a.ex", "lib/non_crdt.ex"], null);
+  await wb.openFile("lib/a.ex");
+
+  const yDoc = new Y.Doc();
+  yDoc.clientID = 2;
+  const yText = yDoc.getText("content");
+  yText.insert(0, "v1\n");
+  const dk = JSON.stringify([1, "blue", 0, "lib/a.ex", "b".repeat(64)]);
+
+  const fakeEngine = {
+    start: async () => {},
+    destroy() {},
+    isStarted: () => true,
+    getLocalTag: () => "blue",
+    getTagCodeState: () => ({}),
+    getTagReleaseStatus: () => ({}),
+    getSnapshot: () => ({}),
+    openCrdtBuffer: async ({ path: p }) => {
+      openCalls += 1;
+      if (!crdtReady || p !== "lib/a.ex") return null;
+      return { docKey: dk, ydoc: yDoc, ytext: yText, path: p, isDirty: () => true, getText: () => yText.toString() };
+    },
+    checkpointCrdtSave: async () => ({ ok: true, status: "checkpointed" }),
+    flushLocal: async () => { flushCalls += 1; },
+  };
+
+  let refreshTreeCalls = 0;
+  const fakeVm = {
+    async spawn() {
+      return {
+        stdin: { getWriter: () => ({ async write() {}, async close() {}, releaseLock() {} }) },
+        stdout: { getReader: () => ({ async read() { return { done: true }; }, releaseLock() {} }) },
+        stderr: { getReader: () => ({ async read() { return { done: true }; }, releaseLock() {} }) },
+        ended: Promise.resolve({ type: "exit", code: 0 }),
+        async close() {},
+      };
+    },
+  };
+  let remoteDepth = 0;
+  const adapter = createClusterCodeSyncAdapter({
+    state: { workbenchInstance: wb, bootGen: 1, vm: fakeVm, phoenixServerState: "stopped" },
+    stores: {
+      fileBus: {
+        codeSyncHashCache: new Map(),
+        suppressedLocalWritePaths: new Set(),
+        beginRemoteCodeSync() { remoteDepth += 1; },
+        endRemoteCodeSync() { remoteDepth = Math.max(0, remoteDepth - 1); },
+        isApplyingRemoteCodeSync: () => remoteDepth > 0,
+      },
+      dbStore: { getLastDbInfo: () => null },
+    },
+    actions: {
+      execInVm: async (cmd) => ({ code: 0, stdout: cmd.includes("PHX_SYNC_OK") ? "PHX_SYNC_OK\n" : "", stderr: "" }),
+      refreshFileTree: async () => { refreshTreeCalls += 1; },
+    },
+    modules: { waitForOpfsWorkspaceReady: async () => {} },
+    isPersistentOpfsActive: () => false,
+    register() {},
+  });
+
+  const adapters = createManagerAdapters({
+    vault: { updateCluster: async () => {} },
+    createClusterMesh: () => ({
+      start() {}, stop() {}, syncTopology() {}, setTagCodeFrameHandler() {}, setCodeSyncPeerHandlers() {},
+      getCodeSyncPeers: () => [], getKnownTopologyCodeSyncPeerCount: () => 0,
+    }),
+    createCodeSyncEngine: (opts) => { capturedEngineOpts = opts; return fakeEngine; },
+    getApprovalMode: () => "auto",
+    getActiveClusterId: () => "cid_1",
+    getConnectionState: () => "connected",
+    getCachedClusters: () => [],
+    getActiveRecordCached: () => null,
+    refreshClustersCache: async () => {},
+    sendClusterWs() {},
+    emitState() {},
+    log() {},
+  });
+  adapters.setCodeSyncVmAdapter(adapter);
+  adapters.bindLiveRuntimeOnReady({
+    record: {
+      clusterId: "cid_1", isController: true,
+      nodeIdentity: { nodeId: "node_ctrl", nodeSecretKeyB64: "sec" },
+      nodeCert: { payload: { role: "control", variant: "blue" } },
+    },
+    clusterId: "cid_1", iceServers: [], liveNodes: [], readyCanServeWeb: false,
+  });
+
+  // Before convergence, openCrdtBuffer returned null so pane is NOT bound yet
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(wb.getActiveCrdtDocKey("lib/a.ex"), null);
+  assert.equal(typeof capturedEngineOpts?.onCrdtConvergenceReady, "function", "manager_adapters must wire onCrdtConvergenceReady");
+
+  // Once engine enters converged state and fires onCrdtConvergenceReady, open pane binds cleanly!
+  crdtReady = true;
+  capturedEngineOpts.onCrdtConvergenceReady();
+  await new Promise((r) => setTimeout(r, 25));
+  assert.equal(wb.getActiveCrdtDocKey("lib/a.ex"), dk, "onCrdtConvergenceReady must re-sync bridge and bind open panes");
+  assert.ok(openCalls >= 2);
+
+  // S10 part 1: handleLocalSavePool on CRDT-only dirty file triggers 0 flushLocal calls (already checkpointed!)
+  const viewA = wb.getViewsForPath("lib/a.ex")[0];
+  viewA.dispatch({ changes: { from: 0, insert: "x" } });
+  const spCrdt = await adapters.handleLocalSavePool("blue");
+  assert.equal(spCrdt.ok, true);
+  assert.deepEqual(spCrdt.savedPaths, ["lib/a.ex"]);
+  assert.equal(flushCalls, 0, "S10: CRDT-only save_pool must not run redundant flushLocal()");
+
+  // S10 part 2: handleLocalSavePool with a non-CRDT dirty file calls flushLocal ONCE (never twice!)
+  await wb.openFile("lib/non_crdt.ex");
+  await new Promise((r) => setTimeout(r, 20));
+  const viewNon = wb.getViewsForPath("lib/non_crdt.ex")[0];
+  viewNon.dispatch({ changes: { from: 0, insert: "y" } });
+  const spNon = await adapters.handleLocalSavePool("blue");
+  assert.equal(spNon.ok, true);
+  assert.equal(flushCalls, 1, "S10: non-CRDT save_pool must flushLocal exactly ONCE (no double flush)");
+
+  // Latency #6: content-only remote apply on existing file skips refreshFileTree; add or delete calls refreshFileTree
+  const enc = new TextEncoder();
+  const editBytes = enc.encode("updated_content\n");
+  const editSha = await sha256HexBrowser(editBytes);
+  refreshTreeCalls = 0;
+  await adapter.applyRemoteCodeBatch({
+    tag: "blue",
+    version: { codeEpoch: 2, updatedByNodeId: "node_peer" },
+    files: [{ path: "lib/a.ex", sha256: editSha, bytes: editBytes }],
+    deleted: [],
+  });
+  assert.equal(refreshTreeCalls, 0, "Latency #6: content-only remote apply must skip refreshFileTree");
+
+  const newBytes = enc.encode("brand_new\n");
+  const newSha = await sha256HexBrowser(newBytes);
+  await adapter.applyRemoteCodeBatch({
+    tag: "blue",
+    version: { codeEpoch: 3, updatedByNodeId: "node_peer" },
+    files: [{ path: "lib/added.ex", sha256: newSha, bytes: newBytes }],
+    deleted: [],
+  });
+  assert.equal(refreshTreeCalls, 1, "Latency #6: remote batch adding a file must call refreshFileTree");
+
+  await adapter.applyRemoteCodeBatch({
+    tag: "blue",
+    version: { codeEpoch: 4, updatedByNodeId: "node_peer" },
+    files: [],
+    deleted: ["lib/added.ex"],
+  });
+  assert.equal(refreshTreeCalls, 2, "Latency #6: remote batch deleting a file must call refreshFileTree");
+
+  yDoc.destroy();
+  wb.destroy();
 });

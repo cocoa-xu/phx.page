@@ -14,6 +14,7 @@ import {
   createSoloHistoryExtensions,
   isRemoteYjsTransaction,
 } from "./cm6_yjs_binding.js";
+import { REMOTE_CURSOR_PALETTE } from "./cm6_cursor_overlay.js";
 
 const cmPrimitivesCache = new WeakMap();
 
@@ -47,6 +48,13 @@ export function getCmPrimitives(cm) {
     },
     provide: (f) => EditorView.decorations.from(f),
   });
+
+  const peerColorRules = Object.fromEntries(
+    REMOTE_CURSOR_PALETTE.map((entry) => [
+      `.cm-phx-peer-c${entry.index}`,
+      { "--phx-peer-color": entry.color, "--phx-peer-bg": entry.bg },
+    ])
+  );
 
   const ideDarkTheme = EditorView.theme(
     {
@@ -138,6 +146,48 @@ export function getCmPrimitives(cm) {
         backgroundColor: "rgba(99, 102, 241, 0.28)",
         color: "#ffffff",
       },
+      ".cm-phx-remote-caret": {
+        position: "relative",
+        display: "inline-block",
+        width: "0px",
+        height: "1.18em",
+        marginLeft: "-1px",
+        marginRight: "-1px",
+        borderLeft: "2px solid var(--phx-peer-color, #38bdf8)",
+        verticalAlign: "text-bottom",
+        pointerEvents: "none",
+        userSelect: "none",
+        zIndex: "15",
+      },
+      ".cm-phx-remote-label": {
+        position: "absolute",
+        left: "-2px",
+        bottom: "calc(100% + 1px)",
+        backgroundColor: "var(--phx-peer-color, #38bdf8)",
+        color: "#090c12",
+        fontFamily: "inherit",
+        fontSize: "10px",
+        fontWeight: "600",
+        lineHeight: "1.2",
+        letterSpacing: "0.01em",
+        padding: "1px 5px",
+        borderRadius: "3px 3px 3px 0",
+        whiteSpace: "nowrap",
+        pointerEvents: "none",
+        userSelect: "none",
+        zIndex: "20",
+        boxShadow: "0 2px 6px rgba(0, 0, 0, 0.45)",
+      },
+      ".cm-phx-remote-caret.is-first-line .cm-phx-remote-label": {
+        bottom: "auto",
+        top: "calc(100% + 1px)",
+        borderRadius: "0 3px 3px 3px",
+      },
+      ".cm-phx-remote-sel": {
+        backgroundColor: "var(--phx-peer-bg, rgba(56, 189, 248, 0.22))",
+        borderRadius: "2px",
+      },
+      ...peerColorRules,
     },
     { dark: true }
   );

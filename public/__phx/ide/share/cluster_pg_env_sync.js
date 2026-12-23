@@ -1,6 +1,8 @@
 // Cluster shared PostgreSQL 17 loopback attach/detach queue, slot environment
 // drain queue, dedicated DB node auto-start, and state synchronization.
 
+import { ensureClusterPgPhaseController } from "../workspace/cluster_pg_phase.js";
+
 const VALID_CLUSTER_SLOTS = ["blue", "green", "canary"];
 
 export function resolveClusterNodeSlotFallback(node, policy) {
@@ -15,6 +17,9 @@ export function resolveClusterNodeSlotFallback(node, policy) {
 }
 
 export function createClusterPgEnvSync(ctx) {
+  const pgPhase = ensureClusterPgPhaseController(ctx);
+  const isSlotEnvHeld = () =>
+    Boolean(pgPhase.getState().slotEnvHeld || ctx.state.deferredClusterPgActive);
   let clusterPgSyncInFlight = false;
   let clusterPgSyncPending = false;
   let clusterPgDesiredInfo = null;
@@ -87,38 +92,36 @@ export function createClusterPgEnvSync(ctx) {
           }
 
           if (desired?.active) {
-            ctx.actions.cancelDeferredPgGraceTimer?.();
-            ctx.state.clusterPgAttachInFlight = true;
-            ctx.actions.logVm?.(
-              `[cluster-pg] Attaching shared PostgreSQL 17 (${desired.dbName}) via ${desired.providerNodeId} on 127.0.0.1:${desired.port}`
+            const stBeforeQueue = pgPhase.getState();
+            const wasDeferred = Boolean(
+              stBeforeQueue.previewParked || ctx.state.deferredClusterPgActive
             );
             const lastDb = ctx.stores.dbStore?.getLastDbInfo?.() || null;
             const localPgStartedOpt =
-              typeof ctx.state.localPgDaemonStarted === "boolean"
-                ? ctx.state.localPgDaemonStarted ||
-                  Boolean(lastDb?.postgresRunning && !lastDb?.remoteClusterPg)
-                : lastDb?.postgresRunning === true && !lastDb?.remoteClusterPg
-                  ? true
-                  : undefined;
-            let res;
-            try {
-              res = await ctx.stores.fileBus.runWorkspaceExclusive("cluster_pg_attach", () =>
-                wdb.attachRemoteClusterPostgres(desired, {
-                  deferredClusterPgActive: Boolean(ctx.state.deferredClusterPgActive),
-                  localPgDaemonStarted: localPgStartedOpt,
-                  onOutput: (chunk) => ctx.actions.appendStreamingVmLog?.(chunk),
-                  onStep: (stepText) => {
-                    if (myGen === ctx.state.bootGen) {
-                      ctx.actions.setSaveMetric?.(stepText, "pending");
-                    }
-                  },
-                })
-              );
-            } finally {
-              ctx.state.clusterPgAttachInFlight = false;
-            }
+              stBeforeQueue.localPgRunning ||
+              Boolean(lastDb?.postgresRunning && !lastDb?.remoteClusterPg);
+            pgPhase.dispatch({ type: "pg_attach_start", bootGen: myGen });
+            ctx.actions.logVm?.(
+              `[cluster-pg] Attaching shared PostgreSQL 17 (${desired.dbName}) via ${desired.providerNodeId} on 127.0.0.1:${desired.port}`
+            );
+            const res = await ctx.stores.fileBus.runWorkspaceExclusive("cluster_pg_attach", () => {
+              pgPhase.dispatch({ type: "pg_attach_start", bootGen: myGen });
+              return wdb.attachRemoteClusterPostgres(desired, {
+                deferredClusterPgActive: wasDeferred,
+                localPgDaemonStarted: localPgStartedOpt,
+                onOutput: (chunk) => ctx.actions.appendStreamingVmLog?.(chunk),
+                onStep: (stepText) => {
+                  if (myGen === ctx.state.bootGen) {
+                    ctx.actions.setSaveMetric?.(stepText, "pending");
+                  }
+                },
+              });
+            });
             ctx.actions.flushStreamingVmLog?.();
-            if (myGen !== ctx.state.bootGen) continue;
+            if (myGen !== ctx.state.bootGen) {
+              clusterPgSyncPending = true;
+              continue;
+            }
             ctx.state.remoteClusterPg = wdb.getRemoteClusterPg?.() || {
               host: desired.host,
               port: desired.port,
@@ -126,7 +129,6 @@ export function createClusterPgEnvSync(ctx) {
               providerNodeId: String(desired.providerNodeId || ""),
               providerRole: String(desired.providerRole || "control"),
             };
-            ctx.state.localPgDaemonStarted = false;
             if (Array.isArray(res?.changedFiles) && res.changedFiles.length > 0) {
               await ctx.state.clusterManagerInstance?.refreshCodeSyncManifest?.();
             }
@@ -135,7 +137,11 @@ export function createClusterPgEnvSync(ctx) {
               Boolean(res?.switched),
               `Connected to cluster PostgreSQL 17 (${desired.dbName})`
             );
-            ctx.actions.completeDeferredClusterPgAttach?.(ctx.state.remoteClusterPg);
+            if (typeof ctx.actions.completeDeferredClusterPgAttach === "function") {
+              ctx.actions.completeDeferredClusterPgAttach(ctx.state.remoteClusterPg);
+            } else {
+              pgPhase.dispatch({ type: "pg_attach_ok", bootGen: myGen });
+            }
           } else if (wdb.getRemoteClusterPg?.()) {
             const disconnectedFromCluster =
               ctx.state.clusterManagerInstance?.getState?.()?.connectionState !== "connected";
@@ -156,9 +162,16 @@ export function createClusterPgEnvSync(ctx) {
               })
             );
             ctx.actions.flushStreamingVmLog?.();
-            if (myGen !== ctx.state.bootGen) continue;
+            if (myGen !== ctx.state.bootGen) {
+              clusterPgSyncPending = true;
+              continue;
+            }
             ctx.state.remoteClusterPg = null;
-            if (res?.db?.postgresRunning) ctx.state.localPgDaemonStarted = true;
+            pgPhase.dispatch({
+              type: "pg_detached",
+              bootGen: myGen,
+              localPgRunning: Boolean(res?.db?.postgresRunning),
+            });
             if (Array.isArray(res?.changedFiles) && res.changedFiles.length > 0) {
               await ctx.state.clusterManagerInstance?.refreshCodeSyncManifest?.();
             }
@@ -166,9 +179,13 @@ export function createClusterPgEnvSync(ctx) {
           }
           ctx.state.envPanelInstance?.updateState();
         } catch (err) {
+          pgPhase.dispatch({ type: "pg_attach_failed", bootGen: myGen });
           ctx.state.clusterPgAttachInFlight = false;
           ctx.actions.flushStreamingVmLog?.();
-          if (err?.code === "WORKSPACE_DISPOSED" || myGen !== ctx.state.bootGen) continue;
+          if (err?.code === "WORKSPACE_DISPOSED" || myGen !== ctx.state.bootGen) {
+            if (myGen !== ctx.state.bootGen) clusterPgSyncPending = true;
+            continue;
+          }
           const msg = err?.message || String(err);
           ctx.actions.logVm?.(`[cluster-pg] Shared PostgreSQL sync failed (${msg})`);
           ctx.actions.setSaveMetric?.(`Cluster PostgreSQL sync failed (${msg})`, "err");
@@ -186,7 +203,7 @@ export function createClusterPgEnvSync(ctx) {
         clusterSlotEnvPending &&
         ctx.state.vm &&
         ctx.state.bootGen > 0 &&
-        !ctx.state.deferredClusterPgActive
+        !isSlotEnvHeld()
       ) {
         void drainClusterSlotEnvQueue();
       }
@@ -202,19 +219,19 @@ export function createClusterPgEnvSync(ctx) {
     };
     clusterSlotEnvPending = true;
     if (clusterPgSyncInFlight || clusterPgSyncPending) return;
-    if (ctx.state.deferredClusterPgActive) return;
+    if (isSlotEnvHeld()) return;
     if (clusterSlotEnvInFlight) return;
     void drainClusterSlotEnvQueue();
   }
 
   async function drainClusterSlotEnvQueue() {
     if (clusterSlotEnvInFlight) return;
-    if (ctx.state.deferredClusterPgActive) return;
+    if (isSlotEnvHeld()) return;
     if (clusterPgSyncInFlight || clusterPgSyncPending) return;
     clusterSlotEnvInFlight = true;
     try {
       while (clusterSlotEnvPending) {
-        if (ctx.state.deferredClusterPgActive) break;
+        if (isSlotEnvHeld()) break;
         if (clusterPgSyncInFlight || clusterPgSyncPending) break;
         const myGen = ctx.state.bootGen;
         if (!ctx.state.vm || myGen <= 0) break;
@@ -229,7 +246,7 @@ export function createClusterPgEnvSync(ctx) {
               if (
                 myGen !== ctx.state.bootGen ||
                 !ctx.state.vm ||
-                ctx.state.deferredClusterPgActive ||
+                isSlotEnvHeld() ||
                 clusterPgSyncInFlight ||
                 clusterPgSyncPending
               ) {
@@ -240,7 +257,7 @@ export function createClusterPgEnvSync(ctx) {
               if (
                 myGen !== ctx.state.bootGen ||
                 !ctx.state.vm ||
-                ctx.state.deferredClusterPgActive ||
+                isSlotEnvHeld() ||
                 clusterPgSyncInFlight ||
                 clusterPgSyncPending
               ) {
@@ -285,7 +302,7 @@ export function createClusterPgEnvSync(ctx) {
       clusterSlotEnvInFlight = false;
       if (
         clusterSlotEnvPending &&
-        !ctx.state.deferredClusterPgActive &&
+        !isSlotEnvHeld() &&
         ctx.state.vm &&
         ctx.state.bootGen > 0 &&
         !clusterPgSyncInFlight &&
@@ -313,6 +330,7 @@ export function createClusterPgEnvSync(ctx) {
       );
       const pgRes = await wdb.startPostgres({ dbName: "demo_dev", ensureDb: true });
       if (myGen !== ctx.state.bootGen) return;
+      pgPhase.dispatch({ type: "opfs_local_pg_started", bootGen: myGen });
       if (pgRes?.db) ctx.actions.renderMachineDbStatus?.(pgRes.db);
       const curState = ctx.state.clusterManagerInstance?.getState?.();
       if (curState?.connectionState === "connected" && curState?.activeCluster?.role === "db") {
@@ -339,7 +357,7 @@ export function createClusterPgEnvSync(ctx) {
         void drainClusterPgChangeQueue();
       } else if (
         clusterSlotEnvPending &&
-        !ctx.state.deferredClusterPgActive &&
+        !isSlotEnvHeld() &&
         !clusterPgSyncInFlight &&
         !clusterSlotEnvInFlight
       ) {
@@ -357,7 +375,7 @@ export function createClusterPgEnvSync(ctx) {
       clusterDbAutoStartAttemptedKey = "";
       clusterCtrlPgAutoShareKey = "";
       if (!clusterEnvSyncBusy && wdb && !wdb.isDisposed?.() && wdb.getClusterSlot?.()) {
-        void wdb.setClusterSlot("", { restartIfChanged: false }).catch(() => {});
+        void wdb.setClusterSlot?.("", { restartIfChanged: false })?.catch?.(() => {});
       }
       return;
     }
@@ -378,7 +396,7 @@ export function createClusterPgEnvSync(ctx) {
       ctx.state.opfsWorkspaceInitDone &&
       activeSlot !== (wdb.getClusterSlot?.() || "")
     ) {
-      void wdb.setClusterSlot(activeSlot, { restartIfChanged: false }).catch(() => {});
+      void wdb.setClusterSlot?.(activeSlot, { restartIfChanged: false })?.catch?.(() => {});
     }
 
     const lastDbInfo = ctx.stores.dbStore.getLastDbInfo();
@@ -386,8 +404,16 @@ export function createClusterPgEnvSync(ctx) {
     const hasRemotePgProvider =
       Boolean(st.mesh?.pg?.remote) ||
       (Array.isArray(st.mesh?.pg?.providers) && st.mesh.pg.providers.some((p) => !p.isSelf));
+    if (st.mesh && (st.mesh.pg || Array.isArray(st.nodes))) {
+      pgPhase.dispatch({
+        type: "mesh_roster_seen",
+        bootGen: ctx.state.bootGen,
+        hasProvider: hasRemotePgProvider,
+      });
+    }
     const isEphemeralSecondaryPgTab = Boolean(
       ctx.state.joinPrefersPgPreboot ||
+        ctx.state.activeBootJoinPrefersPg ||
         (!storageState.opfsMountedInVm && storageState.opfsHeldByOtherTab)
     );
     const liveNodeCount = Array.isArray(st.nodes) ? st.nodes.length : 0;

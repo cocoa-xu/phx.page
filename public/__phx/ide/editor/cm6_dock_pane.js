@@ -419,10 +419,12 @@ export function createPaneCrdtLifecycle({
   updateDirtyVisuals,
   forEachPane,
   onSaveMetric,
+  onUnboundBindConflict = null,
   getCacheGen,
   isDestroyed,
 }) {
   let crdtBridge = null;
+  const normEol = (s) => String(s ?? "").replace(/\r\n?/g, "\n");
 
   function unbindPane(paneRef) {
     if (!paneRef) return;
@@ -460,7 +462,7 @@ export function createPaneCrdtLifecycle({
     return true;
   }
 
-  async function bindPane(paneRef, { existingDocKey = null, bufferHandle = null } = {}) {
+  async function bindPane(paneRef, { existingDocKey = null, bufferHandle = null, skipProbe = false } = {}) {
     if (!paneRef?.view || !paneRef.historyCompartment || isDestroyed()) return null;
     if (!bufferHandle && typeof crdtBridge?.openBuffer !== "function") return null;
 
@@ -476,23 +478,44 @@ export function createPaneCrdtLifecycle({
       dockPanes.get(paneRef.panelId) !== paneRef;
 
     let handle = bufferHandle;
+    const d0 = docs.get(paneRef.path);
+    const curText0 = getDocText(paneRef.path);
+    const savedText0 = typeof d0?.savedContent === "string" ? d0.savedContent : curText0;
+    const normCur0 = normEol(curText0), normSaved0 = normEol(savedText0);
+    const hadLocalUnsaved = Boolean(d0 && !d0.loading && (d0.dirty || normCur0 !== normSaved0));
     if (!handle) {
-      const initialText = getDocText(paneRef.path);
+      const openText = hadLocalUnsaved ? savedText0 : curText0;
       try {
         handle = await crdtBridge.openBuffer({
-          path: paneRef.path,
-          rawBytes: initialText,
-          text: initialText,
-          existingDocKey,
+          path: paneRef.path, rawBytes: openText, text: openText, existingDocKey, skipProbe,
         });
-      } catch {
-        return null;
-      }
+      } catch { return null; }
       if (isStale()) return null;
     }
     const yText = handle?.ytext || handle?.yText || null;
     const docKey = typeof handle?.docKey === "string" && handle.docKey ? handle.docKey : null;
     if (!yText || !yText.doc || !docKey) return null;
+    if (handle.phase === "hydrating" || handle.isHydrating?.()) {
+      if (hadLocalUnsaved) {
+        try { crdtBridge?.closeBuffer?.(paneRef.path); } catch {}
+        onUnboundBindConflict?.(paneRef.path, null);
+      }
+      return null;
+    }
+    if (hadLocalUnsaved) {
+      const liveNorm = normEol(yText.toString());
+      if (liveNorm !== normSaved0 && liveNorm !== normCur0) {
+        try { crdtBridge?.closeBuffer?.(paneRef.path); } catch {}
+        onUnboundBindConflict?.(paneRef.path, yText.toString());
+        return null;
+      }
+      if (liveNorm === normSaved0 && normCur0 !== normSaved0) {
+        yText.doc.transact(() => {
+          if (yText.length > 0) yText.delete(0, yText.length);
+          if (normCur0.length > 0) yText.insert(0, normCur0);
+        });
+      }
+    }
 
     if (paneRef.yjsBinding?.docKey === docKey && paneRef.yjsBinding.isBound?.()) {
       paneRef.yjsBinding.buffer = handle;
@@ -525,6 +548,9 @@ export function createPaneCrdtLifecycle({
       historyCompartment: paneRef.historyCompartment,
       yText,
       syncAnnotation: primitives?.syncAnnotation || null,
+      onLocalCursorChange: (pos) => {
+        try { crdtBridge?.publishCursor?.(paneRef.path, pos); } catch {}
+      },
       onLocalDirtyChange: () => {
         const curPath = paneRef.path;
         const d = docs.get(curPath);
@@ -532,7 +558,7 @@ export function createPaneCrdtLifecycle({
         d.contentStale = true;
         const prevDirty = Boolean(d.dirty);
         const curText = paneRef.view ? paneRef.view.state.doc.toString() : yText.toString();
-        const nextDirty = curText !== d.savedContent;
+        const nextDirty = normEol(curText) !== normEol(d.savedContent);
         d.dirty = nextDirty;
         if (nextDirty) localEditedPaths.add(curPath);
         else localEditedPaths.delete(curPath);
@@ -543,41 +569,50 @@ export function createPaneCrdtLifecycle({
       docKey,
       buffer: handle,
       undoManager: binding.undoManager,
+      setRemoteCursors: binding.setRemoteCursors,
       unbind: binding.unbind,
       isBound: binding.isBound,
     };
+    const initialCursors = crdtBridge?.getRemoteCursors?.(paneRef.path);
+    if (Array.isArray(initialCursors) && initialCursors.length > 0) {
+      binding.setRemoteCursors?.(initialCursors);
+    }
     return paneRef.yjsBinding;
   }
 
-  function setBridge(bridge) {
+  function bindUnboundPanes() {
+    if (!crdtBridge || typeof crdtBridge.openBuffer !== "function") return;
     for (const ref of dockPanes.values()) {
-      unbindPane(ref);
+      if (ref.yjsBinding?.isBound?.()) continue;
+      ref.crdtBindPromise = bindPane(ref);
     }
+  }
+
+  function setBridge(bridge) {
+    if (bridge && bridge === crdtBridge) { bindUnboundPanes(); return; }
+    for (const ref of dockPanes.values()) unbindPane(ref);
     crdtBridge = bridge || null;
-    if (crdtBridge && typeof crdtBridge.openBuffer === "function") {
-      for (const ref of dockPanes.values()) {
-        ref.crdtBindPromise = bindPane(ref);
-      }
-    }
+    bindUnboundPanes();
+  }
+
+  function unbindPath(path) {
+    const paneRef = dockPanes.get(filePanelId(path));
+    if (!paneRef) return false;
+    unbindPane(paneRef);
+    return true;
   }
 
   function rebindPath(path, bufferHandle) {
     const paneRef = dockPanes.get(filePanelId(path));
     if (!paneRef || !paneRef.view || !bufferHandle) return false;
-    const yText = bufferHandle.ytext || bufferHandle.yText || null;
-    const nextText =
-      typeof bufferHandle.getText === "function"
-        ? bufferHandle.getText()
-        : yText
-          ? yText.toString()
-          : getDocText(path);
-    const d = docs.get(path);
-    if (d && !d.loading) {
-      d.content = nextText;
-      d.savedContent = nextText;
-      d.dirty = false;
-      d.contentStale = false;
+    if (bufferHandle.phase === "hydrating" || bufferHandle.isHydrating?.()) {
+      unbindPane(paneRef);
+      return false;
     }
+    const yText = bufferHandle.ytext || bufferHandle.yText || null;
+    const nextText = typeof bufferHandle.getText === "function" ? bufferHandle.getText() : yText ? yText.toString() : getDocText(path);
+    const d = docs.get(path);
+    if (d && !d.loading) Object.assign(d, { content: nextText, savedContent: nextText, dirty: false, contentStale: false });
     localEditedPaths.delete(path);
     rebuildPaneState(paneRef, nextText);
     updateDirtyVisuals(path);
@@ -587,11 +622,11 @@ export function createPaneCrdtLifecycle({
 
   return {
     hasBridge: () => Boolean(crdtBridge && typeof crdtBridge.openBuffer === "function"),
-    setBridge,
-    bindPane,
-    unbindPane,
-    rebuildPaneState,
-    rebindPath,
+    setBridge, bindUnboundPanes, unbindPath, bindPane, unbindPane, rebuildPaneState, rebindPath,
+    updateRemoteCursors: (path, cursors) => {
+      const paneRef = path ? dockPanes.get(filePanelId(path)) : null;
+      return Boolean(paneRef?.yjsBinding?.setRemoteCursors?.(Array.isArray(cursors) ? cursors : []));
+    },
     closePath: (path) => {
       try { crdtBridge?.closeBuffer?.(path); } catch {}
     },

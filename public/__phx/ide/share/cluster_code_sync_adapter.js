@@ -1,7 +1,7 @@
 // VM adapter for tag-scoped multi-tab code sync with SHA-256 verification,
 // atomic staging and rollback, symlink guards, and editor/OPFS reconciliation.
 
-import { MAX_SYNC_FILE_BYTES } from "../../cluster/code_sync_constants.js";
+import { MAX_SYNC_FILE_BYTES, isValidTag } from "../../cluster/code_sync_constants.js";
 import { isSyncablePath, validateBatch, classifyPostApply, resolveSmartPostApplyPlan, shouldMigrate } from "../../cluster/code_sync_paths.js";
 import { buildManifestScanCommand, parseManifestScanOutput, buildGuestPathGuardSh as buildCodeSyncGuestPathGuardSh } from "../../cluster/code_sync_scan.js";
 import { applyOpfsGuardAfterCodeSync } from "../editor/cm6_yjs_binding.js";
@@ -162,6 +162,7 @@ function buildAtomicSwapScript(stageDir, pathGuards) {
     '    printf \'MTIME\\t%s\\n\' "$st_row"',
     '  fi',
     'done < "$ST/MOVES"',
+    'if [ -s "$ST/ADDED" ]; then echo PHX_SYNC_ADDED; fi',
     'rm -rf -- "$ST"',
     "echo PHX_SYNC_OK",
   ].join("\n");
@@ -179,17 +180,31 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
   const utf8FatalDecoder = new TextDecoder("utf-8", { fatal: true });
   let activeEngine = null;
   let boundWorkbench = null;
+  let cachedBridgeEngine = null;
+  let cachedBridge = null;
 
   function buildCrdtBufferBridge(engine) {
     return {
-      async openBuffer({ path, rawBytes, text, genesisSha, existingDocKey } = {}) {
+      async openBuffer({ path, rawBytes, text, genesisSha, existingDocKey, skipProbe = false } = {}) {
         if (!isSyncablePath(path) || typeof engine?.openCrdtBuffer !== "function") return null;
         const bytes = rawBytes instanceof Uint8Array ? rawBytes : utf8Encoder.encode(String(text ?? rawBytes ?? ""));
         const sha =
           typeof genesisSha === "string" && HEX64_RE.test(genesisSha)
             ? genesisSha.toLowerCase()
-            : codeSyncHashCache.get(path)?.sha256 || (await sha256HexBrowser(bytes));
-        return await engine.openCrdtBuffer({ path, rawBytes: bytes, genesisSha: sha, existingDocKey });
+            : await sha256HexBrowser(bytes);
+        let resolvedDocKey = existingDocKey || null;
+        if (skipProbe && !resolvedDocKey) {
+          const tag = engine?.getLocalTag?.();
+          const ep = engine?.getTagCodeState?.()?.[tag]?.rebaseEpoch;
+          if (isValidTag(tag) && Number.isSafeInteger(ep) && ep >= 0) {
+            resolvedDocKey = JSON.stringify([1, tag, ep, path, sha]);
+          }
+        }
+        let opened = await engine.openCrdtBuffer({ path, rawBytes: bytes, genesisSha: sha, existingDocKey: resolvedDocKey });
+        if (!opened && skipProbe && resolvedDocKey && !existingDocKey) {
+          opened = await engine.openCrdtBuffer({ path, rawBytes: bytes, genesisSha: sha, existingDocKey: null });
+        }
+        return opened;
       },
       closeBuffer: (path) => engine?.closeCrdtBuffer?.(path) ?? false,
       renameBuffer: (oldPath, newPath) => engine?.renameCrdtBuffer?.(oldPath, newPath) ?? false,
@@ -202,6 +217,8 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
       },
       getOpenBuffer: (path) => engine?.getOpenCrdtBuffer?.(path) ?? null,
       getDirtyOpenCount: (tag) => engine?.getDirtyOpenCount?.(tag) ?? 0,
+      publishCursor: (path, pos) => engine?.publishCrdtCursor?.(path, pos) ?? false,
+      getRemoteCursors: (path) => engine?.getRemoteCrdtCursors?.(path) || [],
     };
   }
 
@@ -210,25 +227,47 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
     if (!activeEngine || typeof activeEngine.openCrdtBuffer !== "function") {
       wb.setCrdtBufferBridge(null);
       if (boundWorkbench === wb) boundWorkbench = null;
+      cachedBridgeEngine = null;
+      cachedBridge = null;
       return false;
     }
-    wb.setCrdtBufferBridge(buildCrdtBufferBridge(activeEngine));
+    if (cachedBridgeEngine !== activeEngine || !cachedBridge) {
+      cachedBridgeEngine = activeEngine;
+      cachedBridge = buildCrdtBufferBridge(activeEngine);
+    }
+    if (boundWorkbench === wb && typeof wb.bindUnboundCrdtPanes === "function") {
+      wb.bindUnboundCrdtPanes();
+      return true;
+    }
+    wb.setCrdtBufferBridge(cachedBridge);
     boundWorkbench = wb;
     return true;
   }
 
   const adapter = {
     onCodeSyncEngineChanged(engine) {
+      const changed = activeEngine !== (engine || null);
       activeEngine = engine || null;
+      if (changed) { cachedBridgeEngine = null; cachedBridge = null; }
       if (!activeEngine && boundWorkbench) {
         boundWorkbench.setCrdtBufferBridge?.(null);
         boundWorkbench = null;
         return;
       }
+      if (changed) boundWorkbench = null;
       syncWorkbenchCrdtBridge(ctx.state.workbenchInstance);
     },
 
     syncWorkbenchCrdtBridge,
+
+    onCrdtConvergenceReady() {
+      return syncWorkbenchCrdtBridge(ctx.state.workbenchInstance);
+    },
+
+    onCrdtBufferClosed(path) {
+      if (!path) return false;
+      return Boolean(ctx.state.workbenchInstance?.unbindCrdtBuffer?.(path));
+    },
 
     onCrdtBufferRebound(pathOrEv, maybeHandle = null) {
       const path = typeof pathOrEv === "string" ? pathOrEv : pathOrEv?.path || "";
@@ -241,12 +280,17 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
       const info = typeof pathOrEv === "string" ? maybeInfo || {} : pathOrEv || {};
       const path = typeof pathOrEv === "string" ? pathOrEv : info.path || "";
       if (!path) return false;
+      const wb = ctx.state.workbenchInstance;
+      if (info.kind === "external_commit" && wb && typeof wb.getLocalEditedPaths === "function") {
+        const localEdited = wb.getLocalEditedPaths();
+        if (Array.isArray(localEdited) && !localEdited.includes(path)) return false;
+      }
       let remoteContent = typeof info.remoteContent === "string" ? info.remoteContent : null;
       if (remoteContent === null && info.rawBytes instanceof Uint8Array) {
         try { remoteContent = utf8FatalDecoder.decode(info.rawBytes); } catch { remoteContent = null; }
       }
       return Boolean(
-        ctx.state.workbenchInstance?.showCodeSyncConflictBanner?.([
+        wb?.showCodeSyncConflictBanner?.([
           {
             path,
             kind: info.kind === "deleted" ? "deleted" : "modified",
@@ -265,6 +309,10 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
       return true;
     },
 
+    onCrdtCursorsChange(path, cursors) {
+      return Boolean(ctx.state.workbenchInstance?.updateRemoteCursors?.(path, cursors));
+    },
+
     async savePoolDirtyFiles(targetTag = "") {
       const wb = ctx.state.workbenchInstance;
       if (activeEngine && wb && boundWorkbench !== wb) syncWorkbenchCrdtBridge(wb);
@@ -275,10 +323,14 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
       if (Array.isArray(res?.failedPaths) && res.failedPaths.length > 0) {
         throw new Error(`Failed saving ${res.failedPaths.map((f) => f.path).join(", ")}`);
       }
-      if (typeof activeEngine?.flushLocal === "function") {
+      const savedPaths = Array.isArray(res?.savedPaths) ? res.savedPaths : [];
+      const hasNonCrdtSaved = Array.isArray(res?.nonCrdtSavedPaths)
+        ? res.nonCrdtSavedPaths.length > 0
+        : savedPaths.some((p) => !wb.getActiveCrdtDocKey?.(p));
+      if (hasNonCrdtSaved && typeof activeEngine?.flushLocal === "function") {
         await activeEngine.flushLocal();
       }
-      return { ok: true, targetTag, savedPaths: res?.savedPaths || [] };
+      return { ok: true, targetTag, savedPaths };
     },
 
     onProtocolMismatch(info = {}) {
@@ -342,7 +394,13 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
         const bytes = f.bytes instanceof Uint8Array ? f.bytes : new Uint8Array(f.bytes || 0);
         const actualSha = await sha256HexBrowser(bytes);
         if (actualSha !== String(f.sha256 || "").toLowerCase()) throw new Error(`SHA-256 verification failed for ${f.path}`);
-        normalizedFiles.push({ path: f.path, sha256: actualSha, bytes, docKey: typeof f.docKey === "string" && f.docKey ? f.docKey : null });
+        normalizedFiles.push({
+          path: f.path,
+          sha256: actualSha,
+          bytes,
+          docKey: typeof f.docKey === "string" && f.docKey ? f.docKey : null,
+          committedNormalizedSha: typeof f.committedNormalizedSha === "string" && f.committedNormalizedSha ? f.committedNormalizedSha : null,
+        });
       }
 
       const deletedRelPaths = deleted.slice();
@@ -366,6 +424,7 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
         const mkRes = await ctx.actions.execInVm(`mkdir -p -- ${shellQuote(`${stageDir}/files`)}`);
         if (mkRes.code !== 0) throw new Error(mkRes.stderr?.trim() || "Failed creating sync staging directory");
 
+        let hasTreeShapeChange = deletedRelPaths.length > 0;
         try {
           for (const f of normalizedFiles) {
             if (myGen !== ctx.state.bootGen) {
@@ -388,6 +447,15 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
             throw new Error(swapRes.stderr?.trim() || `Atomic code sync swap failed (exit=${swapRes.code})`);
           }
           if (myGen !== ctx.state.bootGen) return { ok: false, aborted: true };
+
+          const wbPre = ctx.state.workbenchInstance;
+          const existingTreeFiles = typeof wbPre?.getAllFiles === "function" ? new Set(wbPre.getAllFiles()) : null;
+          hasTreeShapeChange =
+            deletedRelPaths.length > 0 ||
+            swapRes.stdout.includes("PHX_SYNC_ADDED") ||
+            (existingTreeFiles
+              ? writtenRelPaths.some((p) => !existingTreeFiles.has(p))
+              : writtenRelPaths.some((p) => !codeSyncHashCache.has(p)));
 
           const statByPath = new Map();
           for (const line of swapRes.stdout.split(/\r?\n/)) {
@@ -423,12 +491,13 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
           }
         }
         if (lspWrites.length > 0 && myGen === ctx.state.bootGen) ctx.state.expertLspInstance?.syncExternalWrites?.(lspWrites);
-        await ctx.actions.refreshFileTree?.({ defaultOpen: null });
+        if (hasTreeShapeChange) await ctx.actions.refreshFileTree?.({ defaultOpen: null });
         if (myGen !== ctx.state.bootGen) return { ok: false, aborted: true };
 
         const wb = ctx.state.workbenchInstance;
         if (activeEngine && wb && boundWorkbench !== wb) syncWorkbenchCrdtBridge(wb);
         const dirtySet = new Set(wb?.getDirtyFiles?.() || []);
+        const localEditedSet = new Set(wb?.getLocalEditedPaths?.() || dirtySet);
         const checkpointedSet = new Set(Array.isArray(crdtCheckpointedPaths) ? crdtCheckpointedPaths : []);
         const conflicts = [];
         const codeEpoch = Number.isSafeInteger(version?.codeEpoch) ? version.codeEpoch : 0;
@@ -439,7 +508,7 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
 
         for (const f of normalizedFiles) {
           if (!decodedTexts.has(f.path)) {
-            if (dirtySet.has(f.path)) pushConflict(f.path, "modified", null);
+            if (localEditedSet.has(f.path) && dirtySet.has(f.path)) pushConflict(f.path, "modified", null);
             else wb?.closeStaleNonTextPath?.(f.path);
             continue;
           }
@@ -449,16 +518,16 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
           const isSameDocCheckpoint = Boolean(
             checkpointedSet.has(f.path) || (commitDocKey && activeDocKey && commitDocKey === activeDocKey)
           );
-          if (isSameDocCheckpoint) {
-            wb?.syncExternalFile?.(f.path, text, { docKey: commitDocKey || activeDocKey, isSameDocCheckpoint: true });
-          } else if (dirtySet.has(f.path)) {
-            pushConflict(f.path, "modified", text);
-          } else if (wb?.syncExternalFile?.(f.path, text, { docKey: commitDocKey, isSameDocCheckpoint: false }) === "skipped_dirty") {
+          const syncRes = wb?.syncExternalFile?.(f.path, text, {
+            docKey: isSameDocCheckpoint ? commitDocKey || activeDocKey : commitDocKey,
+            isSameDocCheckpoint,
+          });
+          if (!isSameDocCheckpoint && (syncRes === "skipped_dirty" || (syncRes === undefined && localEditedSet.has(f.path) && dirtySet.has(f.path)))) {
             pushConflict(f.path, "modified", text);
           }
         }
         for (const delPath of deletedRelPaths) {
-          if (dirtySet.has(delPath)) pushConflict(delPath, "deleted", null);
+          if (localEditedSet.has(delPath) && dirtySet.has(delPath)) pushConflict(delPath, "deleted", null);
           else wb?.handleDeletedPath?.(delPath, false);
         }
         if (conflicts.length > 0) wb?.showCodeSyncConflictBanner?.(conflicts);
@@ -522,7 +591,10 @@ export function createClusterCodeSyncAdapter(ctx, { onProtocolMismatch = null } 
           return { ok: true };
         };
 
-        if (plan.tier === "restart") {
+        const pgDeferred = Boolean(ctx.state.deferredClusterPgActive || ctx.state.clusterPgPhase?.previewParked);
+        if (pgDeferred) {
+          // PG attach/fallback will configure Ecto and start Phoenix once ready
+        } else if (plan.tier === "restart") {
           const restartRes = await ctx.actions.restartPhoenixServerUnlocked?.({
             fetchDeps: plan.fetchDeps, runMigrations: doMigrate, needCompile: true,
             openLogs: plan.fetchDeps, reason: `Synced ${tag || "tag"} rev ${codeEpoch}`,

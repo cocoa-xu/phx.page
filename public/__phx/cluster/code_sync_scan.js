@@ -7,35 +7,17 @@
 
 import { isPlainObject, concatUint8Arrays } from "../shared/bytes.js";
 import {
-  BUILTIN_TAGS,
-  isValidTag,
-  EMPTY_CODE_HASH,
-  MAX_SYNC_FILE_BYTES,
-  SYNC_CHUNK_BYTES,
-  TC_JSON_MAX,
-  TC_FLAG_FINAL,
-  HEX64_RE,
-  NODE_ID_SYNC_RE,
-  MAX_CODE_EPOCH,
-  MAX_REBASE_EPOCH,
-  MAX_FILES_REQ_WANT,
+  BUILTIN_TAGS, isValidTag, EMPTY_CODE_HASH, MAX_SYNC_FILE_BYTES, SYNC_CHUNK_BYTES,
+  TC_JSON_MAX, TC_BODY_MAX, TC_FLAG_FINAL, MESH_MSG_TAG_CODE_ANNOUNCE,
+  MESH_MSG_TAG_CODE_DELTA, MESH_MSG_TAG_CODE_MANIFEST_RES, MESH_MSG_TAG_CODE_FILES_CHUNK,
+  HEX64_RE, NODE_ID_SYNC_RE, MAX_CODE_EPOCH, MAX_REBASE_EPOCH, MAX_FILES_REQ_WANT,
 } from "./code_sync_constants.js";
 import {
-  utf8Enc,
-  utf8Dec,
-  toBytesOrEmpty,
-  sha256HexSync,
-  isSyncablePath,
-  validateBatch,
-  compareUtf8Bytes,
-  compareCodeVersion,
-  computeCodeHash,
-  diffManifests,
-  isVmNotReadyError,
-  MAX_MANIFEST_BYTES,
-  MAX_MANIFEST_SEQS,
-  MAX_BLOB_CACHE_BYTES,
+  utf8Enc, utf8Dec, toBytesOrEmpty, sha256HexSync, isSyncablePath, validateBatch,
+  compareUtf8Bytes, compareCodeVersion, computeCodeHash, diffManifests, deriveTagReleaseStatus,
+  isVmNotReadyError, MAX_MANIFEST_BYTES, MAX_MANIFEST_SEQS, MAX_BLOB_CACHE_BYTES,
 } from "./code_sync_paths.js";
+import { encodeTagCodeFrame } from "./code_sync_codec.js";
 
 function shellSingleQuote(str) {
   return `'${String(str).replace(/'/g, "'\\''")}'`;
@@ -47,33 +29,21 @@ export function buildManifestScanCommand(knownCacheRows = [], nowSec = Math.floo
   const rowsIter = knownCacheRows instanceof Map ? Array.from(knownCacheRows.entries()) : knownCacheRows || [];
 
   for (const row of rowsIter) {
-    let rel;
-    let size;
-    let mtime;
+    let rel, size, mtime;
     if (Array.isArray(row) && row.length === 2 && typeof row[0] === "string" && isPlainObject(row[1])) {
-      rel = row[0];
-      size = row[1].size;
-      mtime = row[1].mtime;
+      rel = row[0]; size = row[1].size; mtime = row[1].mtime;
     } else if (Array.isArray(row) && row.length >= 3) {
-      size = row[0];
-      mtime = row[1];
-      rel = row[2];
+      size = row[0]; mtime = row[1]; rel = row[2];
     } else if (isPlainObject(row)) {
-      rel = row.path;
-      size = row.size;
-      mtime = row.mtime;
-    } else {
-      continue;
-    }
+      rel = row.path; size = row.size; mtime = row.mtime;
+    } else continue;
     if (typeof rel !== "string") continue;
     const stripped = rel.startsWith("./") ? rel.slice(2) : rel;
-    if (!isSyncablePath(stripped)) continue;
-    if (/[\t\r\n]/.test(stripped)) continue;
+    if (!isSyncablePath(stripped) || /[\t\r\n]/.test(stripped)) continue;
     if (!Number.isSafeInteger(size) || size < 0 || size > MAX_SYNC_FILE_BYTES) continue;
     if (!Number.isSafeInteger(mtime) || mtime < 0) continue;
     const line = `${size}\t${mtime}\t./${stripped}`;
-    if (line.includes("__PHX_KNOWN__")) continue;
-    lines.push(line);
+    if (!line.includes("__PHX_KNOWN__")) lines.push(line);
   }
 
   const heredocBody = lines.length > 0 ? `${lines.join("\n")}\n` : "";
@@ -83,7 +53,7 @@ export function buildManifestScanCommand(knownCacheRows = [], nowSec = Math.floo
     "K=$(mktemp); S=$(mktemp); trap 'rm -f \"$K\" \"$S\"' EXIT",
     `cat > "$K" <<'__PHX_KNOWN__'\n#K\n${heredocBody}__PHX_KNOWN__`,
     "BAD_CHARS=$(printf '*[\\t\\n\\r]*')",
-    "find . -maxdepth 12 \\( -type d \\( -name _build -o -name deps -o -name .git -o -name .expert -o -name .elixir_ls -o -name node_modules -o -name .opfs_deps -o -name .opfs_build -o -name .phx_sync_stage -o -path ./mnt -o -name \"$BAD_CHARS\" \\) \\) -prune -o \\( -type f ! -name \"$BAD_CHARS\" ! -name .DS_Store ! -name .phx_project.json ! -name .seed_complete ! -name .env ! -name '.env.*' ! -name '*.db' ! -name '*.db-wal' ! -name '*.db-shm' ! -name '*.db-journal' ! -name '*.sqlite*' ! -name '*.phx_tmp.*' \\) -print0 | xargs -0 -r stat --printf '%s\\t%Y\\t%n\\n' 2>/dev/null > \"$S\" || true",
+    "find . -maxdepth 12 \\( -type d \\( -name _build -o -name deps -o -name .git -o -name .expert -o -name .elixir_ls -o -name node_modules -o -name .opfs_deps -o -name .opfs_build -o -name .phx_sync_stage -o -path ./mnt -o -name \"$BAD_CHARS\" \\) \\) -prune -o \\( -type f ! -name \"$BAD_CHARS\" ! -name .DS_Store ! -name .phx_project.json ! -name .seed_complete ! -name .env ! -name '.env.*' ! -name '*.db' ! -name '*.db-wal' ! -name '*.db-shm' ! -name '*.db-journal' ! -name '*.sqlite*' ! -name '*.phx_tmp.*' ! -name '*.tmp.*' \\) -print0 | xargs -0 -r stat --printf '%s\\t%Y\\t%n\\n' 2>/dev/null > \"$S\" || true",
     "echo '#STAT'; cat \"$S\"; echo '#HASH'",
     `awk -F'\\t' -v racy=$((${safeNowSec} - 2)) -v max=${MAX_SYNC_FILE_BYTES} 'NR==FNR{if($0!="#K")k[$3]=$1"\\t"$2;next} $1<=max && (k[$3]!=$1"\\t"$2 || $2>=racy){print $3}' "$K" "$S" | tr '\\n' '\\0' | xargs -0 -r sha256sum 2>/dev/null || true`,
     "echo '#END'",
@@ -91,190 +61,110 @@ export function buildManifestScanCommand(knownCacheRows = [], nowSec = Math.floo
 }
 
 export function parseManifestScanOutput(stdout, prevHashCache = null) {
-  if (typeof stdout !== "string") {
-    throw new Error("ScanIncomplete");
-  }
-  const lines = stdout.split(/\r?\n/);
-  let section = null;
-  let sawStat = false;
-  let sawHash = false;
-  let sawEnd = false;
-  const statRows = [];
-  const freshHashes = new Map();
-
+  if (typeof stdout !== "string") throw new Error("ScanIncomplete");
+  const lines = stdout.split(/\r?\n/), statRows = [], freshHashes = new Map();
+  let section = null, sawStat = false, sawHash = false, sawEnd = false;
   for (const rawLine of lines) {
-    if (rawLine === "#STAT") {
-      section = "stat";
-      sawStat = true;
-      continue;
-    }
-    if (rawLine === "#HASH") {
-      section = "hash";
-      sawHash = true;
-      continue;
-    }
-    if (rawLine === "#END") {
-      sawEnd = true;
-      section = "end";
-      break;
-    }
+    if (rawLine === "#STAT") { section = "stat"; sawStat = true; continue; }
+    if (rawLine === "#HASH") { section = "hash"; sawHash = true; continue; }
+    if (rawLine === "#END") { sawEnd = true; section = "end"; break; }
     if (!rawLine) continue;
     if (section === "stat") {
-      const firstTab = rawLine.indexOf("\t");
-      const secondTab = firstTab >= 0 ? rawLine.indexOf("\t", firstTab + 1) : -1;
+      const firstTab = rawLine.indexOf("\t"), secondTab = firstTab >= 0 ? rawLine.indexOf("\t", firstTab + 1) : -1;
       if (firstTab < 0 || secondTab < 0) continue;
-      const size = Number(rawLine.slice(0, firstTab));
-      const mtime = Number(rawLine.slice(firstTab + 1, secondTab));
-      const rawPath = rawLine.slice(secondTab + 1);
-      const rel = rawPath.startsWith("./") ? rawPath.slice(2) : rawPath;
-      if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(mtime) || mtime < 0) {
-        continue;
-      }
-      if (!isSyncablePath(rel)) continue;
+      const size = Number(rawLine.slice(0, firstTab)), mtime = Number(rawLine.slice(firstTab + 1, secondTab));
+      const rawPath = rawLine.slice(secondTab + 1), rel = rawPath.startsWith("./") ? rawPath.slice(2) : rawPath;
+      if (!Number.isSafeInteger(size) || size < 0 || !Number.isSafeInteger(mtime) || mtime < 0 || !isSyncablePath(rel)) continue;
       statRows.push({ path: rel, size, mtime });
     } else if (section === "hash") {
       const m = /^([0-9a-fA-F]{64}) [ *](.+)$/.exec(rawLine);
       if (!m) continue;
-      const hash = m[1].toLowerCase();
-      const rawPath = m[2];
-      const rel = rawPath.startsWith("./") ? rawPath.slice(2) : rawPath;
-      if (!isSyncablePath(rel)) continue;
-      freshHashes.set(rel, hash);
+      const hash = m[1].toLowerCase(), rel = m[2].startsWith("./") ? m[2].slice(2) : m[2];
+      if (isSyncablePath(rel)) freshHashes.set(rel, hash);
     }
   }
-
-  if (!sawStat || !sawHash || !sawEnd) {
-    throw new Error("ScanIncomplete");
-  }
-
+  if (!sawStat || !sawHash || !sawEnd) throw new Error("ScanIncomplete");
   const prevMap = prevHashCache instanceof Map ? prevHashCache : new Map();
-  const nextCache = new Map();
-  const entries = [];
-  const skippedOversize = [];
-
+  const nextCache = new Map(), entries = [], skippedOversize = [];
   for (const row of statRows) {
-    if (row.size > MAX_SYNC_FILE_BYTES) {
-      skippedOversize.push({ path: row.path, size: row.size });
-      continue;
-    }
+    if (row.size > MAX_SYNC_FILE_BYTES) { skippedOversize.push({ path: row.path, size: row.size }); continue; }
     let sha256 = freshHashes.get(row.path) || null;
     if (!sha256) {
       const cached = prevMap.get(row.path);
-      if (
-        cached &&
-        cached.size === row.size &&
-        cached.mtime === row.mtime &&
-        typeof cached.sha256 === "string" &&
-        HEX64_RE.test(cached.sha256)
-      ) {
-        sha256 = cached.sha256;
-      }
+      if (cached && cached.size === row.size && cached.mtime === row.mtime && typeof cached.sha256 === "string" && HEX64_RE.test(cached.sha256)) sha256 = cached.sha256;
     }
-    if (!sha256) {
-      // Transient file vanished between stat and sha256sum; skip safely
-      continue;
-    }
+    if (!sha256) continue;
     nextCache.set(row.path, { size: row.size, mtime: row.mtime, sha256 });
     entries.push({ path: row.path, size: row.size, sha256 });
   }
-
   if (prevHashCache instanceof Map) {
     prevHashCache.clear();
-    for (const [k, v] of nextCache.entries()) {
-      prevHashCache.set(k, v);
-    }
+    for (const [k, v] of nextCache.entries()) prevHashCache.set(k, v);
   }
-
   entries.sort((a, b) => compareUtf8Bytes(a.path, b.path));
-  const codeHash = computeCodeHash(entries);
-  return {
-    entries,
-    codeHash,
-    hashCache: prevHashCache instanceof Map ? prevHashCache : nextCache,
-    skippedOversize,
-    rehashedCount: freshHashes.size,
-  };
+  return { entries, codeHash: computeCodeHash(entries), hashCache: prevHashCache instanceof Map ? prevHashCache : nextCache, skippedOversize, rehashedCount: freshHashes.size };
 }
 
 export function buildGuestPathGuardSh(relPaths = []) {
   const prefixes = new Set();
   for (const raw of relPaths || []) {
-    if (!isSyncablePath(raw)) {
-      throw new Error(`Unsafe syncable path for guest guard (${String(raw || "")})`);
-    }
-    const segs = raw.split("/");
+    if (!isSyncablePath(raw)) throw new Error(`Unsafe syncable path for guest guard (${String(raw || "")})`);
     let cur = "";
-    for (const s of segs) {
-      cur = cur ? `${cur}/${s}` : s;
-      prefixes.add(cur);
-    }
+    for (const s of raw.split("/")) { cur = cur ? `${cur}/${s}` : s; prefixes.add(cur); }
   }
   const lines = ['[ ! -L "$APP" ] && [ -d "$APP" ] || exit 42'];
-  const sortedPrefixes = Array.from(prefixes).sort((a, b) => compareUtf8Bytes(a, b));
-  for (const p of sortedPrefixes) {
-    lines.push(`[ ! -L "$APP"/${shellSingleQuote(p)} ] || exit 42`);
-  }
+  for (const p of Array.from(prefixes).sort((a, b) => compareUtf8Bytes(a, b))) lines.push(`[ ! -L "$APP"/${shellSingleQuote(p)} ] || exit 42`);
   return lines.join("\n");
 }
 
-export async function scanLocalManifestFromVm(
-  vm,
-  {
-    rescan = true,
-    fallbackManifest = [],
-    fallbackCodeHash = null,
-    fallbackSkippedOversize = [],
-    sha256 = null,
-    hashBytes = null,
-  } = {}
-) {
+export async function scanLocalManifestFromVm(vm, { rescan = true, fallbackManifest = [], fallbackCodeHash = null, fallbackSkippedOversize = [], sha256 = null, hashBytes = null } = {}) {
   if (!vm || typeof vm.scanManifest !== "function") {
-    return {
-      entries: fallbackManifest,
-      codeHash: fallbackCodeHash ?? EMPTY_CODE_HASH,
-      skippedOversize: fallbackSkippedOversize,
-    };
+    return { entries: fallbackManifest, codeHash: fallbackCodeHash ?? EMPTY_CODE_HASH, skippedOversize: fallbackSkippedOversize };
   }
   const res = await vm.scanManifest({ rescan });
-  const rawEntries = Array.isArray(res?.entries) ? res.entries : [];
-  const entries = rawEntries
+  const entries = (Array.isArray(res?.entries) ? res.entries : [])
     .filter((e) => e && isSyncablePath(e.path) && HEX64_RE.test(String(e.sha256 || "").toLowerCase()))
     .map((e) => ({ path: e.path, size: e.size, sha256: e.sha256.toLowerCase() }))
     .sort((a, b) => compareUtf8Bytes(a.path, b.path));
-  const codeHash =
-    typeof res?.codeHash === "string" && HEX64_RE.test(res.codeHash)
-      ? res.codeHash
-      : await computeCodeHash(entries, sha256 ? hashBytes : null);
-  const skippedOversize = Array.isArray(res?.skippedOversize) ? res.skippedOversize : [];
-  return { entries, codeHash, skippedOversize };
+  const codeHash = typeof res?.codeHash === "string" && HEX64_RE.test(res.codeHash) ? res.codeHash : await computeCodeHash(entries, sha256 ? hashBytes : null);
+  return { entries, codeHash, skippedOversize: Array.isArray(res?.skippedOversize) ? res.skippedOversize : [] };
 }
 
-export function applyOpfsGuardAfterCodeSync({
-  isPersistentOpfsActive,
-  myGen,
-  getBootGen,
-  touchedPaths = [],
-  onCheckStoragePressure = null,
-  scheduleSyncToOpfs = null,
-} = {}) {
-  const persistent =
-    typeof isPersistentOpfsActive === "function"
-      ? Boolean(isPersistentOpfsActive())
-      : Boolean(isPersistentOpfsActive);
+export function applyOpfsGuardAfterCodeSync({ isPersistentOpfsActive, myGen, getBootGen, touchedPaths = [], onCheckStoragePressure = null, scheduleSyncToOpfs = null } = {}) {
+  const persistent = typeof isPersistentOpfsActive === "function" ? Boolean(isPersistentOpfsActive()) : Boolean(isPersistentOpfsActive);
   const currentGen = typeof getBootGen === "function" ? getBootGen() : myGen;
-  const cleanPaths = Array.isArray(touchedPaths)
-    ? touchedPaths.filter((p) => typeof p === "string" && p.length > 0)
-    : [];
-  if (!persistent || myGen !== currentGen || cleanPaths.length === 0) {
-    return { synced: false, paths: [] };
-  }
-  if (typeof onCheckStoragePressure === "function") {
-    onCheckStoragePressure();
-  }
-  if (typeof scheduleSyncToOpfs === "function") {
-    scheduleSyncToOpfs(cleanPaths);
-  }
+  const cleanPaths = Array.isArray(touchedPaths) ? touchedPaths.filter((p) => typeof p === "string" && p.length > 0) : [];
+  if (!persistent || myGen !== currentGen || cleanPaths.length === 0) return { synced: false, paths: [] };
+  onCheckStoragePressure?.();
+  scheduleSyncToOpfs?.(cleanPaths);
   return { synced: true, paths: cleanPaths };
+}
+
+export async function attachCrdtMetadataToChanges({ changes, crdtSync, vm, hashBytes, normalizeCrlf, blobCache, shouldAbort = null }) {
+  for (const c of changes) {
+    if (c.deleted) continue;
+    const ob = crdtSync.getOpenBuffer(c.path);
+    if (!ob) continue;
+    const obText = ob.getText(), obBytes = utf8Enc.encode(obText), obNormSha = sha256HexSync(normalizeCrlf(obText));
+    let matched = sha256HexSync(obBytes) === c.sha256, cpBytes = obBytes, diskNormSha = obNormSha, diskValidUtf8 = matched;
+    if (!matched && vm?.readFileBytes) {
+      try {
+        const diskBytes = toBytesOrEmpty(await vm.readFileBytes(c.path));
+        if ((await hashBytes(diskBytes)) === c.sha256) {
+          cpBytes = diskBytes; diskNormSha = sha256HexSync(normalizeCrlf(utf8Dec.decode(diskBytes))); diskValidUtf8 = true;
+          if (diskNormSha === obNormSha) matched = true;
+        }
+      } catch {}
+    }
+    if (shouldAbort?.()) return false;
+    if (matched || (ob.isDirty() && (diskValidUtf8 || !vm?.readFileBytes))) {
+      const committedNorm = diskValidUtf8 ? diskNormSha : c.sha256;
+      c.docKey = ob.docKey; c.committedNormalizedSha = committedNorm;
+      if (diskValidUtf8) blobCache.set(c.sha256, cpBytes);
+      crdtSync.checkpointSave(c.path, { committedSha256: c.sha256, committedNormalizedSha: committedNorm, docKey: ob.docKey, rawBytes: diskValidUtf8 ? cpBytes : null });
+    }
+  }
+  return true;
 }
 
 const isNonNegInt = (n) => Number.isSafeInteger(n) && n >= 0;
@@ -403,6 +293,22 @@ export function parsePeerAnnounceHeader(peerId, h, res, nowMs) {
   };
 }
 
+export function computeManifestDiffChanges(scanEntries, baseManifest, curReg = null) {
+  const baseByPath = new Map((baseManifest || []).map((e) => [e.path, e]));
+  const scanByPath = new Map((scanEntries || []).map((e) => [e.path, e]));
+  const changes = [];
+  for (const e of scanEntries || []) {
+    const prev = baseByPath.get(e.path);
+    if (!prev || prev.sha256 !== e.sha256 || prev.size !== e.size) {
+      changes.push({ path: e.path, sha256: e.sha256, size: e.size, kind: curReg?.get?.(e.path)?.kind || "text" });
+    }
+  }
+  for (const prev of baseManifest || []) {
+    if (!scanByPath.has(prev.path)) changes.push({ path: prev.path, deleted: true });
+  }
+  return changes;
+}
+
 export function computeLocalRegisterChanges(scanEntries, curReg) {
   const nextByPath = new Map(scanEntries.map((e) => [e.path, e]));
   const changes = [];
@@ -469,6 +375,7 @@ export function wrapCrdtBufferHandle(b, closeFn) {
     get docKey() { return b.docKey; }, get ydoc() { return b.doc; }, get doc() { return b.doc; },
     get ytext() { return b.yText; }, get yText() { return b.yText; }, get path() { return b.path; },
     get tag() { return b.tag; }, get rebaseEpoch() { return b.rebaseEpoch; }, get dirty() { return b.dirty; },
+    get phase() { return b.phase; }, isHydrating: () => b.phase === "hydrating",
     isDirty: () => b.isDirty(), getText: () => b.getText(), destroy: () => closeFn(b.path),
   };
 }
@@ -538,14 +445,17 @@ export async function fetchMissingBlobsFromPeers({
   for (const cand of candidates) {
     lastErr = null;
     const ac = new AbortController();
-    setAbort?.(ac);
+    setAbort?.(ac, ac);
     try {
       for (const chunk of chunks) {
         const resMap = await blobFetch.fetchBlobs({ peerId: cand.nodeId, tag: blobTag, rebaseEpoch: blobEpoch, wants: chunk, signal: ac.signal });
         for (const [h, b] of resMap.entries()) { fetched.set(h, b); blobCache.set(h, b); }
       }
       return { ok: true, fetched, neededNetwork: true };
-    } catch (err) { lastErr = err; } finally { setAbort?.(null); }
+    } catch (err) {
+      lastErr = err;
+      if (ac.signal.aborted) break;
+    } finally { setAbort?.(null, ac); }
   }
   return { ok: false, error: lastErr, fetched };
 }
@@ -554,17 +464,25 @@ export async function resolveAndApplyDiskBatch({
   vm, hashBytes, localManifest, curEntries, curReg, fetched, blobCache, crdtSync,
   targetTag, version, hintPeerId, onBeginApply, onEndApply,
 }) {
+  if (!vm) return { status: "vm_not_ready" };
   const freshDiff = diffManifests(localManifest, curEntries), applyFiles = [], crdtCheckpointedPaths = [];
+  let localCopyMissed = false;
   for (const op of freshDiff.localCopyOps) {
-    if (!fetched.has(op.sha256) && vm.readFileBytes) {
-      try { const b = toBytesOrEmpty(await vm.readFileBytes(op.fromPath)); if ((await hashBytes(b)) === op.sha256) fetched.set(op.sha256, b); } catch {}
+    if (!fetched.has(op.sha256) && typeof vm.readFileBytes === "function") {
+      try {
+        const b = toBytesOrEmpty(await vm.readFileBytes(op.fromPath));
+        if ((await hashBytes(b)) === op.sha256) fetched.set(op.sha256, b);
+        else localCopyMissed = true;
+      } catch { localCopyMissed = true; }
     }
   }
   for (const p of freshDiff.put) {
     const b = fetched.get(p.sha256) || blobCache.get(p.sha256);
-    if (!b) return { status: "requeue" };
-    applyFiles.push({ path: p.path, sha256: p.sha256, size: b.byteLength, bytes: b });
-    if (crdtSync.getOpenBuffer(p.path)?.docKey === curReg.get(p.path)?.docKey && curReg.get(p.path)?.docKey) {
+    if (!b) return { status: localCopyMissed ? "missing_local_copy" : "requeue" };
+    const re = curReg.get(p.path);
+    const docKey = re?.docKey || null;
+    applyFiles.push({ path: p.path, sha256: p.sha256, size: b.byteLength, bytes: b, docKey, committedNormalizedSha: re?.committedNormalizedSha || null });
+    if (docKey && crdtSync.getOpenBuffer(p.path)?.docKey === docKey) {
       crdtCheckpointedPaths.push(p.path);
     }
   }
@@ -581,10 +499,25 @@ export async function resolveAndApplyDiskBatch({
   if (applyRes?.aborted) return { status: "aborted" };
   if (applyRes?.ok === false) return { status: "error", code: applyRes.code || "apply_failed", detail: String(applyRes.error || "Remote apply failed") };
   for (const f of applyFiles) {
-    const re = curReg.get(f.path);
+    const re = curReg.get(f.path), ob = crdtSync.getOpenBuffer(f.path);
+    let docKey = re?.docKey || null, decodedNorm = null, normSha = null;
+    try { decodedNorm = utf8Dec.decode(f.bytes).replace(/\r\n?/g, "\n"); normSha = sha256HexSync(decodedNorm); } catch {}
+    if (!docKey && ob && decodedNorm !== null) {
+      try { if (String(ob.getText()).replace(/\r\n?/g, "\n") === decodedNorm) docKey = ob.docKey; } catch {}
+    }
+    let seedUtf16Length = null;
+    if (decodedNorm !== null) {
+      if (!docKey) seedUtf16Length = decodedNorm.length;
+      else {
+        let dkArr = null;
+        try { dkArr = JSON.parse(docKey); } catch {}
+        const genSha = Array.isArray(dkArr) && dkArr.length === 5 ? dkArr[4] : null;
+        if (genSha && (genSha === f.sha256 || genSha === normSha)) seedUtf16Length = decodedNorm.length;
+      }
+    }
     crdtSync.checkpointSave(f.path, {
-      committedSha256: f.sha256, committedNormalizedSha: re?.committedNormalizedSha,
-      docKey: re?.docKey || null, rawBytes: f.bytes, peerId: hintPeerId || null,
+      committedSha256: f.sha256, committedNormalizedSha: re?.committedNormalizedSha || normSha || null,
+      docKey, rawBytes: f.bytes, seedUtf16Length, peerId: hintPeerId || null,
     });
   }
   for (const d of freshDiff.deleted) {
@@ -634,4 +567,53 @@ export function pushOrphanRecord(tagCodeOrphans, maxPerTag, tag, state, snap, re
   ring.push({ codeHash: state.codeHash, codeEpoch: state.codeEpoch, rebaseEpoch: state.rebaseEpoch, atMs: nowMs, reason, fileCount: snap?.length || 0 });
   while (ring.length > maxPerTag) ring.shift();
   tagCodeOrphans.set(tag, ring);
+}
+
+export function buildTagReleaseStatusMap({ tagCodeState, routingPolicy, memberViews, nowMs, tag }) {
+  const out = {};
+  for (const t of Object.keys(memberViews)) {
+    const s = deriveTagReleaseStatus(t, { tagCodeState, routingPolicy, memberViews, nowMs });
+    if (s) out[t] = s;
+  }
+  return tag !== undefined ? (Object.hasOwn(out, tag) ? out[tag] : null) : out;
+}
+
+export function buildNextTagMeta({ localTag, prev, peerAnn, digest, rebaseEpoch, reg, selfNodeId, nowMs, rebased, baseCodeHash, lastRebaseFromTag, codeEpoch, updatedByNodeId }) {
+  return {
+    tag: localTag, rebaseEpoch, codeHash: digest, updatedAtMs: nowMs,
+    codeEpoch: Math.max(codeEpoch || 0, maxLamportOf(reg), prev?.codeEpoch || 0, 1),
+    baseCodeHash: baseCodeHash !== undefined ? baseCodeHash : rebased ? digest : (prev ? prev.baseCodeHash : (peerAnn?.baseCodeHash ?? null)),
+    updatedByNodeId: updatedByNodeId || peerAnn?.updatedByNodeId || selfNodeId,
+    lastRebaseFromTag: lastRebaseFromTag !== undefined ? lastRebaseFromTag : (prev ? prev.lastRebaseFromTag : (peerAnn?.lastRebaseFromTag ?? null)),
+  };
+}
+
+const BULK_FRAME_TYPES = new Set([MESH_MSG_TAG_CODE_DELTA, MESH_MSG_TAG_CODE_MANIFEST_RES, MESH_MSG_TAG_CODE_FILES_CHUNK]);
+
+export function createTagCodeFrameSender({ transport, compress, isDestroyed, isSyncEnabledRole, isPeerCrdt2, getConnectedPeers, buildAnnounceHeader }) {
+  async function sendOrBroadcastWire(msgType, wire, filter = null) {
+    if (isDestroyed()) return;
+    if (typeof transport?.broadcastFrame === "function") return transport.broadcastFrame(msgType, wire, { filter, bulk: false });
+    for (const p of getConnectedPeers()) if (!filter || filter(p.nodeId, p)) await transport?.sendFrame?.(p.nodeId, msgType, 0, wire, { bulk: false });
+  }
+  async function sendEncodedFrame(peerId, msgType, frame) {
+    if (isDestroyed() || !isSyncEnabledRole() || !transport?.sendFrame) return false;
+    if (msgType !== MESH_MSG_TAG_CODE_ANNOUNCE && (!isPeerCrdt2(peerId) || !getConnectedPeers().some((p) => p.nodeId === peerId))) return false;
+    const bodyBytes = toBytesOrEmpty(frame?.body);
+    if (bodyBytes.byteLength > TC_BODY_MAX) return false;
+    const hdr = msgType === MESH_MSG_TAG_CODE_ANNOUNCE ? (buildAnnounceHeader({ allowUnsettled: true }) || frame.header) : frame.header;
+    if (utf8Enc.encode(JSON.stringify(hdr || {})).byteLength > TC_JSON_MAX) return false;
+    const isBulk = BULK_FRAME_TYPES.has(msgType);
+    const wire = await encodeTagCodeFrame({ flags: frame.flags ?? TC_FLAG_FINAL, header: hdr, body: bodyBytes, compress, peerSupportsDeflate: Boolean(isBulk && (typeof compress === "function" || typeof globalThis.CompressionStream === "function")) });
+    return isDestroyed() ? false : Boolean(await transport.sendFrame(peerId, msgType, 0, wire, { bulk: isBulk }));
+  }
+  async function sendAnnounce(peerId = null, { filter = null, allowUnsettled = false } = {}) {
+    const hdr = !isDestroyed() && isSyncEnabledRole() ? buildAnnounceHeader({ allowUnsettled }) : null;
+    if (!hdr) return false;
+    const wire = await encodeTagCodeFrame({ flags: TC_FLAG_FINAL, header: hdr });
+    if (isDestroyed()) return false;
+    if (peerId) return Boolean(await transport?.sendFrame?.(peerId, MESH_MSG_TAG_CODE_ANNOUNCE, 0, wire, { bulk: false }));
+    await sendOrBroadcastWire(MESH_MSG_TAG_CODE_ANNOUNCE, wire, filter); return true;
+  }
+  return { sendOrBroadcastWire, sendEncodedFrame, sendAnnounce };
 }

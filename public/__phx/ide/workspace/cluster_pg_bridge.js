@@ -98,6 +98,8 @@ export function createClusterPgBridge(ctx) {
     } = {}
   ) {
     ctx.assertNotDisposed("attachRemoteClusterPostgres");
+    const pgFsm = ctx.state.clusterPgFsm || null;
+    const pgFsmGen = pgFsm ? pgFsm.getState().bootGen : undefined;
     if (typeof deferredClusterPgActive === "boolean") {
       ctx.state.deferredClusterPgActive = deferredClusterPgActive;
     }
@@ -145,11 +147,13 @@ export function createClusterPgBridge(ctx) {
       ctx.state.activeProject.dbEngine === "postgres"
     ) {
       ctx.state.deferredClusterPgActive = false;
+      pgFsm?.dispatch?.({ type: "pg_attach_ok", bootGen: pgFsmGen });
       const db = await ctx.inspectDatabaseInternal();
       return { ok: true, switched: false, alreadyActive: true, changedFiles: [], db };
     }
 
     emitStep("Inspecting project for cluster PostgreSQL 17");
+    pgFsm?.dispatch?.({ type: "pg_attach_start", bootGen: pgFsmGen });
     const repoInfo = await ctx.inspectProjectRepoInternal();
 
     if (repoInfo.adapter === "postgres") {
@@ -198,37 +202,37 @@ export function createClusterPgBridge(ctx) {
             );
           }
         }
+        const fsmLocalRunning = pgFsm ? pgFsm.getState().localPgRunning : undefined;
+        const effectiveLocalRunning =
+          typeof ctx.state.localPgDaemonStarted === "boolean"
+            ? ctx.state.localPgDaemonStarted
+            : fsmLocalRunning;
         const shouldStopLocalPg =
           !ctx.state.manualPostgresMode &&
-          (ctx.state.localPgDaemonStarted === true ||
-            (ctx.state.localPgDaemonStarted === undefined && !ctx.state.deferredClusterPgActive));
+          (effectiveLocalRunning === true ||
+            (effectiveLocalRunning === undefined && !ctx.state.deferredClusterPgActive));
         if (shouldStopLocalPg) {
           await ctx.stopPostgresInternal().catch(() => {});
           ctx.state.localPgDaemonStarted = false;
+          pgFsm?.dispatch?.({ type: "local_pg_stopped", bootGen: pgFsmGen });
         }
         const wasDeferredAttach = Boolean(ctx.state.deferredClusterPgActive);
         ctx.state.deferredClusterPgActive = false;
+        pgFsm?.dispatch?.({ type: "pg_attach_ok", bootGen: pgFsmGen });
         const db = await ctx.inspectDatabaseInternal();
-        if (wasDeferredAttach && typeof ctx.actions?.completeDeferredClusterPgAttach === "function") {
-          queueMicrotask(() => {
-            if (!ctx.isControllerDisposed?.()) {
-              try {
-                ctx.actions.completeDeferredClusterPgAttach(nextRemote);
-              } catch {}
-            }
-          });
-        }
         return {
           ok: true,
           switched: true,
           fastPath: true,
           hotRebound,
+          wasDeferredAttach,
           changedFiles: [],
           db,
           restart: restartRes,
         };
       } catch (err) {
         if (err?.code === "WORKSPACE_DISPOSED") throw err;
+        pgFsm?.dispatch?.({ type: "pg_attach_failed", bootGen: pgFsmGen });
         ctx.state.remoteClusterPg = prevRemote;
         ctx.state.clusterCustomEnv = prevEnv;
         ctx.state.clusterEffectiveSlot = prevSlot;
@@ -410,6 +414,7 @@ export function createClusterPgBridge(ctx) {
 
       restarted = true;
       ctx.state.preRemotePgBackup = savedBackup;
+      pgFsm?.dispatch?.({ type: "pg_attach_ok", bootGen: pgFsmGen });
       const changedFiles = patchPlan.map((p) => ({ path: p.relPath, content: p.next }));
       const db = await ctx.inspectDatabaseInternal();
       return {
@@ -421,6 +426,7 @@ export function createClusterPgBridge(ctx) {
       };
     } catch (err) {
       if (err?.code === "WORKSPACE_DISPOSED") throw err;
+      pgFsm?.dispatch?.({ type: "pg_attach_failed", bootGen: pgFsmGen });
       ctx.log(`Rolling back failed remote cluster PG attach (${err?.message || err})...`);
       for (const item of patchPlan) {
         await writeWorkspaceTextFileAtomic(
@@ -558,6 +564,11 @@ export function createClusterPgBridge(ctx) {
       });
     }
     const db = await ctx.inspectDatabaseInternal().catch(() => null);
+    ctx.state.clusterPgFsm?.dispatch?.({
+      type: "pg_detached",
+      bootGen: ctx.state.clusterPgFsm.getState().bootGen,
+      localPgRunning: Boolean(ctx.state.localPgDaemonStarted),
+    });
     return {
       ok: restartRes ? Boolean(restartRes.ok) : true,
       detached: true,

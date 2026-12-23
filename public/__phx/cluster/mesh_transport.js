@@ -350,6 +350,7 @@ export function createClusterMesh({
             nodeId: peer.nodeId,
             role: peer.session.peerCert.role,
             variant: peer.session.peerCert.variant || "primary",
+            label: peer.session.peerCert.label || peer.nodeId,
           });
         } catch {}
       }
@@ -408,6 +409,7 @@ export function createClusterMesh({
         nodeId: peer.nodeId,
         role: peer.session.peerCert.role,
         variant: peer.session.peerCert.variant || "primary",
+        label: peer.session.peerCert.label || peer.nodeId,
         pqcState: peer.pqcState,
       };
       if (typeof filter === "function" && !filter(peer.nodeId, peerInfo)) continue;
@@ -434,6 +436,7 @@ export function createClusterMesh({
         nodeId: peer.nodeId,
         role: peer.session.peerCert.role,
         variant: peer.session.peerCert.variant || "primary",
+        label: peer.session.peerCert.label || peer.nodeId,
         pqcState: peer.pqcState,
       });
     }

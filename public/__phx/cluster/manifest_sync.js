@@ -1,5 +1,5 @@
-// Per-path Lamport merge register, protocol version gate, and join settle
-// guard for Stage B cluster code synchronization.
+// Per-path Lamport merge register and crdt2 protocol version gate for Stage B
+// cluster code synchronization.
 
 import { isPlainObject, concatUint8Arrays } from "../shared/bytes.js";
 import {
@@ -16,24 +16,20 @@ import {
 
 export const CRDT2_CAP = "crdt2";
 export const JOIN_SETTLE_MS = 3000;
-export const PROTOCOL_MISMATCH_MESSAGE =
-  "Cluster peer is running an incompatible sync version, reload that tab";
+export const PROTOCOL_MISMATCH_MESSAGE = "Cluster peer is running an incompatible sync version, reload that tab";
 
-const MAX_TOMBSTONES = MAX_SYNC_FILES * 2;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
-const INLINE_DELTA_JSON_MAX = 6 * 1024;
+const MAX_TOMBSTONES = MAX_SYNC_FILES * 2, CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/, INLINE_DELTA_JSON_MAX = 6 * 1024;
 const fail = (code, detail) => ({ ok: false, code, detail });
 const isNonNegInt = (n) => Number.isSafeInteger(n) && n >= 0;
+const maxLamportOf = (reg) => { let m = 0; for (const e of reg.values()) if (e.lamport > m) m = e.lamport; return m; };
+const parseJsonBytes = (bytes) => { try { return { ok: true, data: JSON.parse(utf8Dec.decode(bytes)) }; } catch { return { ok: false }; } };
 
 function normalizeEntries(input) {
   if (input == null) return { ok: true, pairs: [] };
   if (input instanceof Map) return { ok: true, pairs: Array.from(input.entries()) };
   if (Array.isArray(input)) {
     const pairs = [];
-    for (const item of input) {
-      if (!isPlainObject(item) || typeof item.path !== "string") return fail("invalid_entry", "Item missing path");
-      pairs.push([item.path, item]);
-    }
+    for (const item of input) { if (!isPlainObject(item) || typeof item.path !== "string") return fail("invalid_entry", "Item missing path"); pairs.push([item.path, item]); }
     return { ok: true, pairs };
   }
   return isPlainObject(input) ? { ok: true, pairs: Object.keys(input).map((p) => [p, input[p]]) } : fail("invalid_entry", "Unsupported register collection");
@@ -81,11 +77,7 @@ export function mergeRegisterEntries(baseRegister, incomingEntries) {
   if (!baseNorm.ok) return baseNorm;
   if (!incNorm.ok) return incNorm;
   const merged = new Map(), changedPaths = [], contentChangedPaths = [], seen = new Set();
-  for (const [p, raw] of baseNorm.pairs) {
-    const chk = validateRegisterEntry(p, raw);
-    if (!chk.ok) return chk;
-    merged.set(p, chk.entry);
-  }
+  for (const [p, raw] of baseNorm.pairs) { const chk = validateRegisterEntry(p, raw); if (!chk.ok) return chk; merged.set(p, chk.entry); }
   for (const [p, raw] of incNorm.pairs) {
     const chk = validateRegisterEntry(p, raw);
     if (!chk.ok) return chk;
@@ -93,8 +85,7 @@ export function mergeRegisterEntries(baseRegister, incomingEntries) {
     seen.add(p);
     const inc = chk.entry, cur = merged.get(p);
     if (!cur || compareRegisterEntry(inc, cur) > 0) {
-      merged.set(p, inc);
-      changedPaths.push(p);
+      merged.set(p, inc); changedPaths.push(p);
       const changed = !cur ? inc.deleted !== true : Boolean(cur.deleted) !== Boolean(inc.deleted) || (inc.deleted !== true && (cur.sha256 !== inc.sha256 || cur.size !== inc.size));
       if (changed) contentChangedPaths.push(p);
     }
@@ -119,9 +110,6 @@ export function canSendStageBFrame({ msgType, peerCaps, peerRole = "web" } = {})
   return peerCaps instanceof Set ? peerCaps.has(CRDT2_CAP) : Array.isArray(peerCaps) && peerCaps.includes(CRDT2_CAP);
 }
 
-const maxLamportOf = (reg) => { let m = 0; for (const e of reg.values()) if (e.lamport > m) m = e.lamport; return m; };
-const parseJsonBytes = (bytes) => { try { return { ok: true, data: JSON.parse(utf8Dec.decode(bytes)) }; } catch { return { ok: false }; } };
-
 export function createManifestSync({
   localNodeId, getRoutingPolicy = () => null, getLocalTag = () => "blue",
   getVerifiedRebaseEpoch = () => 0, sendFrame = null, onEntriesMerged = null,
@@ -140,6 +128,7 @@ export function createManifestSync({
   const verifiedEpochFor = (tag) => { const ext = getVerifiedRebaseEpoch?.(tag), loc = verifiedEpochByTag.get(tag) || 0; return isNonNegInt(ext) ? Math.max(ext, loc) : loc; };
   const getScopeReg = (tag, epoch = verifiedEpochFor(tag)) => registersByScope.get(scopeKey(tag, epoch)) || new Map();
   const isPeerCrdt2 = (peerId) => Boolean(peerCaps.get(peerId)?.has(CRDT2_CAP));
+  const clearJoinTimer = () => { if (joinTimer) { clearTimeoutFn(joinTimer); joinTimer = null; } };
   const notifyMismatch = (peerId, capsArr) => {
     if (mismatchNotified.has(peerId)) return;
     mismatchNotified.add(peerId);
@@ -152,8 +141,7 @@ export function createManifestSync({
       if (CODE_SYNC_ROLES.has(peerRole) && msgType !== MESH_MSG_TAG_CODE_ANNOUNCE) notifyMismatch(peerId, caps ? [...caps] : []);
       return false;
     }
-    await sendFrame(peerId, msgType, frame);
-    return true;
+    await sendFrame(peerId, msgType, frame); return true;
   }
   function updateLiveUnknownGuard() {
     const tag = activeTag(), { liveSet, refLiveTag } = liveTagsOf(getRoutingPolicy?.());
@@ -185,16 +173,10 @@ export function createManifestSync({
     if (!isNonNegInt(epoch) || epoch !== verifiedEpochFor(tag)) return { ok: false, reason: "epoch_mismatch" };
     return { ok: true, header, tag, rebaseEpoch: epoch };
   }
-  const completeJoinSettle = () => {
-    if (destroyed || joinSettled) return;
-    joinSettled = true;
-    if (joinTimer) { clearTimeoutFn(joinTimer); joinTimer = null; }
-    updateLiveUnknownGuard();
-  };
+  const completeJoinSettle = () => { if (!destroyed && !joinSettled) { joinSettled = true; clearJoinTimer(); updateLiveUnknownGuard(); } };
   function beginJoinSettle({ expectedPeerIds = [] } = {}) {
     if (destroyed) return;
-    if (joinTimer) { clearTimeoutFn(joinTimer); joinTimer = null; }
-    joinSettled = false; joinExpected.clear(); joinReceived.clear();
+    clearJoinTimer(); joinSettled = false; joinExpected.clear(); joinReceived.clear();
     for (const id of expectedPeerIds) if (typeof id === "string" && id !== localNodeId) { joinExpected.add(id); if (peerAnnounces.has(id)) joinReceived.add(id); }
     if (joinExpected.size > 0 && joinReceived.size >= joinExpected.size) return completeJoinSettle();
     joinTimer = setTimeoutFn(() => { joinTimer = null; completeJoinSettle(); }, joinSettleMs);
@@ -203,9 +185,7 @@ export function createManifestSync({
     if (destroyed || !isValidTag(tag) || !isNonNegInt(rebaseEpoch)) return { ok: false, adopted: false, reason: destroyed ? "destroyed" : "invalid_scope" };
     const merged = mergeRegisterEntries(new Map(), entries);
     if (!merged.ok) return { ok: false, adopted: false, code: merged.code, detail: merged.detail };
-    if (diskDigest != null && (typeof diskDigest !== "string" || !HEX64_RE.test(diskDigest) || merged.digest !== diskDigest)) {
-      return { ok: false, adopted: false, reason: "disk_digest_mismatch", manifestDigest: merged.digest, diskDigest };
-    }
+    if (diskDigest != null && (typeof diskDigest !== "string" || !HEX64_RE.test(diskDigest) || merged.digest !== diskDigest)) return { ok: false, adopted: false, reason: "disk_digest_mismatch", manifestDigest: merged.digest, diskDigest };
     verifiedEpochByTag.set(tag, Math.max(verifiedEpochByTag.get(tag) || 0, rebaseEpoch));
     commitScopeReg(tag, rebaseEpoch, merged.register);
     return { ok: true, adopted: true, tag, rebaseEpoch, digest: merged.digest };
@@ -240,13 +220,9 @@ export function createManifestSync({
     let fileCount = 0, totalBytes = 0;
     for (const e of reg.values()) if (e.deleted !== true) { fileCount += 1; totalBytes += e.size; }
     const maxLamport = Math.max(lamportByTag.get(tag) || 0, maxLamportOf(reg)), digest = computeManifestDigest(reg);
-    return {
-      tag, rebaseEpoch, digest, codeHash: digest, maxLamport, entryCount: reg.size, fileCount, totalBytes,
-      updatedAtMs: now(), v: { rebaseEpoch, codeEpoch: maxLamport, updatedByNodeId: localNodeId, codeHash: digest }, caps: [CRDT2_CAP],
-    };
+    return { tag, rebaseEpoch, digest, codeHash: digest, maxLamport, entryCount: reg.size, fileCount, totalBytes, updatedAtMs: now(), v: { rebaseEpoch, codeEpoch: maxLamport, updatedByNodeId: localNodeId, codeHash: digest }, caps: [CRDT2_CAP] };
   }
-  const sendAnnounce = (peerId, peerRole = "web") =>
-    emitFrame(peerId, peerRole, MESH_MSG_TAG_CODE_ANNOUNCE, { flags: TC_FLAG_FINAL, header: buildAnnounceHeader() });
+  const sendAnnounce = (peerId, peerRole = "web") => emitFrame(peerId, peerRole, MESH_MSG_TAG_CODE_ANNOUNCE, { flags: TC_FLAG_FINAL, header: buildAnnounceHeader() });
   async function handleAnnounce(peerId, peerRole, peerVariant, frame) {
     if (destroyed || !CODE_SYNC_ROLES.has(peerRole)) return { ok: false, reason: destroyed ? "destroyed" : "role_denied" };
     if (typeof peerId !== "string" || !NODE_ID_SYNC_RE.test(peerId) || peerId === localNodeId || !isPlainObject(frame?.header)) return { ok: false, reason: "bad_frame" };
@@ -278,11 +254,7 @@ export function createManifestSync({
     for (let seq = 0; seq < totalChunks; seq++) {
       if (destroyed) return { ok: false, reason: "destroyed" };
       const start = seq * SYNC_CHUNK_BYTES, final = seq === totalChunks - 1;
-      await emitFrame(peerId, peerRole, MESH_MSG_TAG_CODE_MANIFEST_RES, {
-        flags: final ? TC_FLAG_FINAL : 0,
-        header: { tag: v.tag, rebaseEpoch: v.rebaseEpoch, digest, seq, totalChunks, final },
-        body: bodyBytes.subarray(start, Math.min(bodyBytes.byteLength, start + SYNC_CHUNK_BYTES)),
-      });
+      await emitFrame(peerId, peerRole, MESH_MSG_TAG_CODE_MANIFEST_RES, { flags: final ? TC_FLAG_FINAL : 0, header: { tag: v.tag, rebaseEpoch: v.rebaseEpoch, digest, seq, totalChunks, final }, body: bodyBytes.subarray(start, Math.min(bodyBytes.byteLength, start + SYNC_CHUNK_BYTES)) });
     }
     return { ok: true, chunksSent: totalChunks, digest };
   }
@@ -317,16 +289,13 @@ export function createManifestSync({
     const parsed = parseJsonBytes(body);
     return parsed.ok ? applyIncoming(peerId, v.tag, v.rebaseEpoch, parsed.data) : { ok: false, reason: "bad_json" };
   }
-  const getRegister = (tag = activeTag()) =>
-    new Map(isValidTag(tag) ? Array.from(getScopeReg(tag).entries(), ([p, e]) => [p, { ...e }]) : []);
+  const getRegister = (tag = activeTag()) => new Map(isValidTag(tag) ? Array.from(getScopeReg(tag).entries(), ([p, e]) => [p, { ...e }]) : []);
   function getMissingBlobs(localHashSet = new Set(), tag = activeTag()) {
-    const have = localHashSet instanceof Set ? localHashSet : new Set(localHashSet || []);
-    const reg = getScopeReg(tag), seen = new Set(), missing = [];
+    const have = localHashSet instanceof Set ? localHashSet : new Set(localHashSet || []), reg = getScopeReg(tag), seen = new Set(), missing = [];
     for (const p of Array.from(reg.keys()).sort(compareUtf8Bytes)) {
       const e = reg.get(p);
       if (!e || e.deleted === true || have.has(e.sha256) || seen.has(e.sha256)) continue;
-      seen.add(e.sha256);
-      missing.push({ path: p, sha256: e.sha256, size: e.size, kind: e.kind });
+      seen.add(e.sha256); missing.push({ path: p, sha256: e.sha256, size: e.size, kind: e.kind });
     }
     return missing;
   }
@@ -342,16 +311,22 @@ export function createManifestSync({
     commitScopeReg(tag, rebaseEpoch, merged.register, tag === activeTag() ? merged : null, { rebased: true });
     return { ok: true, tag, rebaseEpoch, digest: merged.digest, changedPaths: merged.changedPaths };
   }
+  function handlePeerDisconnected(peerId) {
+    if (destroyed || typeof peerId !== "string" || !peerId) return;
+    peerCaps.delete(peerId); peerMeta.delete(peerId); peerAnnounces.delete(peerId);
+    mismatchNotified.delete(peerId); joinExpected.delete(peerId); joinReceived.delete(peerId);
+    for (const k of Array.from(inboundStreams.keys())) if (k.startsWith(`${peerId}|`)) inboundStreams.delete(k);
+    updateLiveUnknownGuard();
+  }
   function destroy() {
     if (destroyed) return;
-    destroyed = true;
-    if (joinTimer) { clearTimeoutFn(joinTimer); joinTimer = null; }
-    for (const col of [registersByScope, peerCaps, peerMeta, peerAnnounces, inboundStreams, joinExpected, joinReceived]) col.clear();
+    destroyed = true; clearJoinTimer();
+    for (const col of [registersByScope, peerCaps, peerMeta, peerAnnounces, mismatchNotified, inboundStreams, joinExpected, joinReceived]) col.clear();
   }
   updateLiveUnknownGuard();
   return {
     setLocalState, commitLocalChanges, buildAnnounceHeader, sendAnnounce, handleAnnounce,
-    handleManifestReq, handleManifestRes, handleRegisterDelta, getRegister, getMissingBlobs,
+    handleManifestReq, handleManifestRes, handleRegisterDelta, handlePeerDisconnected, getRegister, getMissingBlobs,
     isPeerCrdt2, applyVerifiedRebase, beginJoinSettle, isJoinSettled: () => joinSettled, isLiveUnknown: () => waitingLiveUnknown, destroy,
   };
 }

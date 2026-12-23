@@ -1,6 +1,8 @@
 // CodeMirror 6 Yjs binding helpers with zero top-level DOM, storage, or vendor
 // imports. Accepts { Y, cm } or loads them lazily via loadYjsAndCm6().
 
+import { createRemoteCursorSupport } from "./cm6_cursor_overlay.js";
+
 let cachedModules = null;
 let loadingPromise = null;
 let lastCm = null;
@@ -92,6 +94,11 @@ export function bindEditorToYjsBuffer({
   historyCompartment,
   yText,
   onLocalDirtyChange = null,
+  onLocalCursorChange = null,
+  cursorThrottleMs = 60,
+  now = () => Date.now(),
+  setTimeoutFn = (fn, ms) => { const t = setTimeout(fn, ms); t?.unref?.(); return t; },
+  clearTimeoutFn = (t) => clearTimeout(t),
   captureTimeout = undefined,
   syncAnnotation = null,
 } = {}) {
@@ -132,11 +139,81 @@ export function bindEditorToYjsBuffer({
   }
 
   const collabExtensions = cm.yCollab(yText, null, { undoManager });
-  view.dispatch({
-    effects: comp.reconfigure([collabExtensions, cm.keymap.of(cm.yUndoManagerKeymap)]),
-  });
+  const remoteCursorSupport =
+    cm.StateEffect && cm.StateField && cm.Decoration && cm.WidgetType && cm.EditorView
+      ? createRemoteCursorSupport(cm)
+      : null;
 
   let unbound = false;
+  let cursorTimer = null;
+  let pendingCursor = null;
+  let lastCursorEmitMs = -Infinity;
+  let lastEmittedFocused = false;
+
+  const emitLocalCursor = (pos) => {
+    if (typeof onLocalCursorChange !== "function") return;
+    try { onLocalCursorChange(pos); } catch {}
+  };
+
+  const scheduleLocalCursor = (state, focused) => {
+    if (unbound) return;
+    if (!focused) {
+      if (cursorTimer) { clearTimeoutFn(cursorTimer); cursorTimer = null; }
+      pendingCursor = null;
+      lastEmittedFocused = false;
+      emitLocalCursor({ anchor: 0, head: 0, focused: false });
+      return;
+    }
+    const main = state.selection.main;
+    const pos = { anchor: main.anchor, head: main.head, focused: true };
+    lastEmittedFocused = true;
+    const elapsed = now() - lastCursorEmitMs;
+    if (cursorThrottleMs <= 0 || elapsed >= cursorThrottleMs) {
+      if (cursorTimer) { clearTimeoutFn(cursorTimer); cursorTimer = null; }
+      pendingCursor = null;
+      lastCursorEmitMs = now();
+      emitLocalCursor(pos);
+      return;
+    }
+    pendingCursor = pos;
+    if (!cursorTimer) {
+      cursorTimer = setTimeoutFn(() => {
+        cursorTimer = null;
+        const next = pendingCursor;
+        pendingCursor = null;
+        if (!unbound && next && lastEmittedFocused) {
+          lastCursorEmitMs = now();
+          emitLocalCursor(next);
+        }
+      }, Math.max(1, cursorThrottleMs - elapsed));
+    }
+  };
+
+  const localCursorListener =
+    typeof onLocalCursorChange === "function" && cm.EditorView?.updateListener
+      ? cm.EditorView.updateListener.of((update) => {
+          if (unbound) return;
+          if (!update.selectionSet && !update.focusChanged && !update.docChanged) return;
+          const focused = Boolean(update.view?.hasFocus ?? view.hasFocus);
+          if (focused) {
+            scheduleLocalCursor(update.state, true);
+          } else if (update.focusChanged || lastEmittedFocused) {
+            scheduleLocalCursor(update.state, false);
+          }
+        })
+      : null;
+
+  const boundExtensions = [collabExtensions, cm.keymap.of(cm.yUndoManagerKeymap)];
+  if (remoteCursorSupport) boundExtensions.push(remoteCursorSupport.extension);
+  if (localCursorListener) boundExtensions.push(localCursorListener);
+
+  view.dispatch({
+    effects: comp.reconfigure(boundExtensions),
+  });
+  if (localCursorListener && Boolean(view.hasFocus)) {
+    scheduleLocalCursor(view.state, true);
+  }
+
   const onDocUpdate = (update, origin, _doc, tr) => {
     if (unbound || !tr || tr.local !== true) return;
     if (typeof onLocalDirtyChange === "function") {
@@ -151,9 +228,27 @@ export function bindEditorToYjsBuffer({
   };
   doc.on("update", onDocUpdate);
 
+  function setRemoteCursors(cursors) {
+    if (unbound || !remoteCursorSupport || view.destroyed || typeof view.dispatch !== "function") {
+      return false;
+    }
+    try {
+      view.dispatch({
+        effects: remoteCursorSupport.setRemoteCursorsEffect.of(Array.isArray(cursors) ? cursors : []),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function unbind() {
     if (unbound) return;
     unbound = true;
+    if (cursorTimer) { clearTimeoutFn(cursorTimer); cursorTimer = null; }
+    pendingCursor = null;
+    lastEmittedFocused = false;
+    emitLocalCursor({ anchor: 0, head: 0, focused: false });
     doc.off("update", onDocUpdate);
     if (!view.destroyed && typeof view.dispatch === "function") {
       try {
@@ -170,6 +265,8 @@ export function bindEditorToYjsBuffer({
     yText,
     doc,
     collabExtensions,
+    remoteCursorSupport,
+    setRemoteCursors,
     isBound: () => !unbound,
     unbind,
   };

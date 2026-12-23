@@ -62,6 +62,14 @@ import {
 } from "../../public/cluster_mesh.js";
 import * as codeSync from "../../public/cluster_code_sync.js";
 import { mergeRegisterEntries } from "../../public/__phx/cluster/manifest_sync.js";
+import {
+  CODE_SYNC_PHASES,
+  MAX_POSTPONED,
+  createInitialCodeSyncFsmState,
+  canUseCrdt,
+  stepCodeSyncFsm,
+  createCodeSyncMailbox,
+} from "../../public/__phx/cluster/code_sync_fsm.js";
 import { encodeChunkedFrames, decodeFrame, ChunkReassembler } from "../../public/p2p_protocol.js";
 import {
   createEnvPanel,
@@ -1056,6 +1064,7 @@ test("20.S1 Static security and punctuation audit on Wave 1 & Wave 2 files", () 
     "public/__phx/cluster/code_sync_codec.js",
     "public/__phx/cluster/code_sync_scan.js",
     "public/__phx/cluster/code_sync_rebase.js",
+    "public/__phx/cluster/code_sync_fsm.js",
     "public/__phx/cluster/code_sync_engine.js",
     "public/__phx/cluster/manifest_sync.js",
     "public/__phx/cluster/blob_fetch.js",
@@ -2823,6 +2832,669 @@ test("20.B1 Stage B per-path concurrent saves, identical machine writes, CRDT op
     assert.equal(g1.engine.closeCrdtBuffer("lib/shared_v2.ex"), true);
     assert.equal(g2.engine.closeCrdtBuffer("lib/shared_v2.ex"), true);
     assert.equal(g1.engine.getDirtyOpenCount(), 0);
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("20.B2 flushLocal attaches docKey for open CRDT buffers (including CRLF), preserves live Y.Doc with 0 conflicts, and getCodeSyncPeers includes verified cert label", async () => {
+  // Part 1: flushLocal attaches docKey + committedNormalizedSha before checkpointCrdtSave runs
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol, engineOpts: { probeWaitMs: 25 } });
+  try {
+    const conflictsB = [];
+    const appliedBatchesB = [];
+    const b1 = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/home_live.ex": "defmodule HomeLive, do: :v1\n" },
+    });
+    const b2 = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "blue",
+      files: { "lib/home_live.ex": "defmodule HomeLive, do: :v1\n" },
+      extraOpts: {
+        onCrdtExternalConflict: (p, info) => conflictsB.push({ path: p, info }),
+      },
+    });
+    b2.vm.setApplyHook((batch) => appliedBatchesB.push(batch));
+
+    await b1.engine.start();
+    await b2.engine.start();
+    sim.connectAll();
+    assert.equal(await waitUntil(() => b1.engine.isCrdtReady() && b2.engine.isCrdtReady() && b1.engine.getLocalCodeHash() === b2.engine.getLocalCodeHash()), true);
+
+    const buf1 = await b1.engine.openCrdtBuffer({ path: "lib/home_live.ex", rawBytes: "defmodule HomeLive, do: :v1\n" });
+    const buf2 = await b2.engine.openCrdtBuffer({ path: "lib/home_live.ex", rawBytes: "defmodule HomeLive, do: :v1\n" });
+    assert.equal(buf1.docKey, buf2.docKey);
+    const liveDoc2 = buf2.ydoc;
+
+    // Live edit on b1 -> synced to b2 -> b1 writes disk and flushes BEFORE checkpointCrdtSave()
+    buf1.ydoc.transact(() => buf1.ytext.insert(buf1.getText().indexOf(":v1") + 3, "2"), "local-b1");
+    assert.equal(await waitUntil(() => buf2.getText() === "defmodule HomeLive, do: :v12\n"), true);
+    b1.vm.writeFile("lib/home_live.ex", "defmodule HomeLive, do: :v12\n");
+    await b1.engine.flushLocal({ rescan: true });
+
+    assert.equal(await waitUntil(() => b2.vm.readText("lib/home_live.ex") === "defmodule HomeLive, do: :v12\n"), true);
+    assert.equal(buf1.isDirty(), false, "flushLocal must checkpoint local open CRDT buffer");
+    assert.equal(buf2.isDirty(), false, "Sibling open CRDT buffer must checkpoint cleanly");
+    assert.equal(b2.engine.getOpenCrdtBuffer("lib/home_live.ex").ydoc, liveDoc2, "Live Y.Doc must be preserved");
+    assert.equal(conflictsB.length, 0, "Same-doc flushLocal save must trigger 0 external conflicts");
+    assert.equal(appliedBatchesB[appliedBatchesB.length - 1].files[0].docKey, buf1.docKey);
+    assert.ok(appliedBatchesB[appliedBatchesB.length - 1].files[0].committedNormalizedSha);
+    assert.deepEqual(appliedBatchesB[appliedBatchesB.length - 1].crdtCheckpointedPaths, ["lib/home_live.ex"]);
+
+    // CRLF disk write matching LF CRDT buffer also attaches docKey cleanly
+    buf1.ydoc.transact(() => buf1.ytext.insert(buf1.getText().indexOf(":v12") + 4, "3"), "local-b1");
+    assert.equal(await waitUntil(() => buf2.getText() === "defmodule HomeLive, do: :v123\n"), true);
+    b1.vm.writeFile("lib/home_live.ex", "defmodule HomeLive, do: :v123\r\n");
+    await b1.engine.flushLocal({ rescan: true });
+    assert.equal(await waitUntil(() => b2.vm.readText("lib/home_live.ex") === "defmodule HomeLive, do: :v123\r\n"), true);
+    assert.equal(appliedBatchesB[appliedBatchesB.length - 1].files[0].docKey, buf1.docKey);
+    assert.equal(conflictsB.length, 0);
+
+    // Genuine external disk write (different content from open buffer) must NOT attach docKey
+    b1.vm.writeFile("lib/home_live.ex", "defmodule HomeLive, do: :external_agent\n");
+    await b1.engine.flushLocal({ rescan: true });
+    assert.equal(await waitUntil(() => b2.vm.readText("lib/home_live.ex") === "defmodule HomeLive, do: :external_agent\n"), true);
+    assert.equal(appliedBatchesB[appliedBatchesB.length - 1].files[0].docKey, null);
+  } finally {
+    sim.destroyAll();
+  }
+
+  // Part 2: Real PQC mesh getCodeSyncPeers() includes authenticated ML-DSA-87 cert label
+  const { MockRTCPeerConnection: Pc } = createMockRtcEnvironment();
+  const root = cryptoCore.generateClusterRoot(NOW);
+  const rSec = cryptoCore.base64UrlToBytes(root.rootSecretKeyB64);
+  const rPub = cryptoCore.base64UrlToBytes(root.rootPubKeyB64);
+  const pair = [cryptoCore.generateNodeIdentity(NOW), cryptoCore.generateNodeIdentity(NOW)].sort((a, b) =>
+    a.nodeId.localeCompare(b.nodeId)
+  );
+  const [nA, nB] = pair;
+  const certA = cryptoCore.signNodeCertificate(rSec, rPub, {
+    nodePubKeyBytes: cryptoCore.base64UrlToBytes(nA.nodePubKeyB64),
+    label: "blue-primary-tab",
+    role: "control",
+    variant: "blue",
+    allowedPorts: [4000, 4369],
+    issuedAt: NOW,
+    notBefore: NOW,
+    expiresAt: NOW + 3_600_000,
+    revocationEpoch: 1,
+  });
+  const certB = cryptoCore.signNodeCertificate(rSec, rPub, {
+    nodePubKeyBytes: cryptoCore.base64UrlToBytes(nB.nodePubKeyB64),
+    label: "blue-sibling-tab",
+    role: "web",
+    variant: "blue",
+    allowedPorts: [4000, 4369],
+    issuedAt: NOW,
+    notBefore: NOW,
+    expiresAt: NOW + 3_600_000,
+    revocationEpoch: 1,
+  });
+
+  let mA;
+  let mB;
+  mA = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    deferBeamBootstrap: true,
+    now: () => NOW + 1000,
+    sendNodeSignal: (_t, payload) => void mB.handleNodeSignal(nA.nodeId, payload),
+  });
+  mB = createClusterMesh({
+    RTCPeerConnectionImpl: Pc,
+    deferBeamBootstrap: true,
+    now: () => NOW + 1000,
+    sendNodeSignal: (_t, payload) => void mA.handleNodeSignal(nB.nodeId, payload),
+  });
+  mA.start({ clusterId: root.clusterId, nodeId: nA.nodeId, role: "control", nodeCert: certA, nodeSecretKeyB64: nA.nodeSecretKeyB64, rootPubHash: root.rootPubHash });
+  mB.start({ clusterId: root.clusterId, nodeId: nB.nodeId, role: "web", nodeCert: certB, nodeSecretKeyB64: nB.nodeSecretKeyB64, rootPubHash: root.rootPubHash });
+  const topo = [{ nodeId: nA.nodeId, role: "control" }, { nodeId: nB.nodeId, role: "web" }];
+  mA.syncTopology(topo);
+  mB.syncTopology(topo);
+  assert.equal(await waitUntil(() => mA.getCodeSyncPeers().length === 1 && mB.getCodeSyncPeers().length === 1), true);
+  assert.equal(mA.getCodeSyncPeers()[0].label, "blue-sibling-tab", "getCodeSyncPeers must expose verified cert label");
+  assert.equal(mB.getCodeSyncPeers()[0].label, "blue-primary-tab", "getCodeSyncPeers must expose verified cert label");
+  mA.stop();
+  mB.stop();
+});
+
+test("20.FSM1 Exhaustive BFS model check of code_sync_fsm invariants, generation fencing, deadlock freedom, and FIFO mailbox", () => {
+  const abstractKey = (s) =>
+    `${s.phase}|${s.hasVm ? 1 : 0}|${s.joinSettled ? 1 : 0}|${s.waitingLiveUnknown ? 1 : 0}|${s.dirtyDiskPending ? 1 : 0}|${s.pendingTagSwitch ? 1 : 0}`;
+  const postponePhases = new Set(["no_vm", "join_settling", "waiting_live", "pulling", "applying", "committing", "tag_switching"]);
+  const completionTypes = ["fetch_done", "fetch_failed", "apply_done", "apply_requeue", "apply_failed", "commit_done", "commit_failed", "tag_switch_done"];
+
+  const makeEventsForState = (s) => [
+    { type: "start", hasVm: false },
+    { type: "start", hasVm: true },
+    { type: "stop" },
+    { type: "vm_ready" },
+    { type: "vm_not_ready" },
+    { type: "join_settled", opGen: s.opGen, outcome: "converged" },
+    { type: "join_settled", opGen: s.opGen, outcome: "need_sync" },
+    { type: "join_settled", opGen: s.opGen, outcome: "waiting_live" },
+    { type: "live_unknown" },
+    { type: "need_sync" },
+    { type: "fetch_done", opGen: s.opGen, skipped: false },
+    { type: "fetch_done", opGen: s.opGen, skipped: true },
+    { type: "fetch_failed", opGen: s.opGen, noCandidates: false },
+    { type: "fetch_failed", opGen: s.opGen, noCandidates: true },
+    { type: "apply_done", opGen: s.opGen },
+    { type: "apply_done", opGen: s.opGen, postApplyError: { code: "post_apply_failed", detail: "err" } },
+    { type: "apply_requeue", opGen: s.opGen },
+    { type: "apply_failed", opGen: s.opGen, aborted: false, vmNotReady: false },
+    { type: "apply_failed", opGen: s.opGen, aborted: true },
+    { type: "apply_failed", opGen: s.opGen, vmNotReady: true },
+    { type: "local_dirty", rescan: true },
+    { type: "editor_save", payload: { path: "lib/a.ex" } },
+    { type: "commit_done", opGen: s.opGen, needSync: false },
+    { type: "commit_done", opGen: s.opGen, needSync: true },
+    { type: "commit_failed", opGen: s.opGen, vmNotReady: false },
+    { type: "commit_failed", opGen: s.opGen, vmNotReady: true },
+    { type: "tag_changed", targetTag: "green", flushFirst: false },
+    { type: "tag_changed", targetTag: "green", flushFirst: true },
+    { type: "tag_switch_done", opGen: s.opGen },
+    { type: "rebase_verified", needSync: false },
+    { type: "rebase_verified", needSync: true },
+    { type: "rebase_verified", awaitingManifest: true },
+    { type: "retry", needSync: false, waitingLive: false },
+    { type: "retry", needSync: true, waitingLive: false },
+    { type: "retry", needSync: false, waitingLive: true },
+  ];
+
+  const init = createInitialCodeSyncFsmState();
+  const visited = new Map([[abstractKey(init), init]]);
+  const edges = new Map();
+  const bfsQueue = [init];
+  const seenPhases = new Set([init.phase]);
+
+  while (bfsQueue.length > 0) {
+    const s = bfsQueue.shift();
+    const k = abstractKey(s);
+    const outKeys = new Set();
+    edges.set(k, outKeys);
+
+    // Structural invariant 1 (S3): canUseCrdt matches exact predicate and converged/committing require ready flags
+    assert.equal(CODE_SYNC_PHASES.includes(s.phase), true);
+    const expectedCrdt = (s.phase === "converged" || s.phase === "committing") && s.hasVm && s.joinSettled && !s.waitingLiveUnknown;
+    assert.equal(canUseCrdt(s), expectedCrdt);
+    if (s.phase === "converged" || s.phase === "committing") {
+      assert.equal(s.hasVm && s.joinSettled && !s.waitingLiveUnknown, true, `Unsafe CRDT state ${k}`);
+    }
+
+    // Structural invariant 2 (Postpone): local_dirty and editor_save postponed in all busy/unready phases
+    if (postponePhases.has(s.phase)) {
+      for (const evType of ["local_dirty", "editor_save"]) {
+        const res = stepCodeSyncFsm(s, { type: evType });
+        assert.equal(res.postpone, true, `${evType} must postpone in ${s.phase}`);
+        assert.equal(res.effects.length, 0);
+        assert.equal(res.state, s);
+      }
+    }
+
+    // Structural invariant 3 (Generation Fencing): stale opGen completions are pure no-ops
+    for (const cType of completionTypes) {
+      for (const badGen of [s.opGen - 1, s.opGen + 1]) {
+        const stale = stepCodeSyncFsm(s, { type: cType, opGen: badGen });
+        assert.equal(stale.state, s, `Stale ${cType}(${badGen}) must be no-op in ${k}`);
+        assert.equal(stale.effects.length, 0);
+        assert.equal(stale.postpone, false);
+      }
+    }
+
+    // tag_changed always increments tagEpoch and opGen
+    const tc = stepCodeSyncFsm(s, { type: "tag_changed", targetTag: "canary", flushFirst: false });
+    assert.equal(tc.state.tagEpoch, s.tagEpoch + 1);
+    assert.equal(tc.state.opGen, s.opGen + 1);
+
+    // stop transitions cleanly to stopped from every reachable state
+    const stopped = stepCodeSyncFsm(s, { type: "stop" });
+    assert.equal(stopped.state.phase, "stopped");
+    assert.equal(stopped.state.opGen, s.opGen + 1);
+
+    for (const ev of makeEventsForState(s)) {
+      const res = stepCodeSyncFsm(s, ev);
+      const nk = abstractKey(res.state);
+      outKeys.add(nk);
+      seenPhases.add(res.state.phase);
+      if (!visited.has(nk)) {
+        visited.set(nk, res.state);
+        bfsQueue.push(res.state);
+      }
+    }
+  }
+
+  // Every declared phase is reachable and zero deadlocks exist (every reachable state can reach converged)
+  assert.equal(seenPhases.size, CODE_SYNC_PHASES.length, "All 10 FSM phases must be reachable");
+  const revAdj = new Map();
+  for (const k of visited.keys()) revAdj.set(k, []);
+  for (const [from, tos] of edges.entries()) for (const to of tos) revAdj.get(to).push(from);
+  const canReachConverged = new Set();
+  const revQ = [];
+  for (const [k, s] of visited.entries()) {
+    if (s.phase === "converged") { canReachConverged.add(k); revQ.push(k); }
+  }
+  while (revQ.length > 0) {
+    const cur = revQ.shift();
+    for (const prev of revAdj.get(cur) || []) {
+      if (!canReachConverged.has(prev)) { canReachConverged.add(prev); revQ.push(prev); }
+    }
+  }
+  assert.equal(canReachConverged.size, visited.size, "Every reachable FSM state must have a path to converged");
+
+  // Mailbox FIFO replay, MAX_POSTPONED cap, and stop cleanup
+  const committedOrder = [];
+  const mb = createCodeSyncMailbox({
+    runEffect: (eff) => {
+      if (eff.type === "start_commit") committedOrder.push({ kind: eff.kind, seq: eff.payload?.seq, opGen: eff.opGen });
+    },
+  });
+  mb.dispatch({ type: "start", hasVm: true });
+  mb.dispatch({ type: "local_dirty", payload: { seq: 1 } });
+  mb.dispatch({ type: "editor_save", payload: { seq: 2 } });
+  mb.dispatch({ type: "local_dirty", payload: { seq: 3 } });
+  // Coalesced local_dirty + preserved editor_save
+  assert.equal(mb.getPostponedCount(), 2);
+  mb.dispatch({ type: "join_settled", opGen: mb.getState().opGen, outcome: "converged" });
+  // First postponed event starts committing immediately; remaining 1 re-postpones cleanly without looping
+  assert.equal(mb.getState().phase, "committing");
+  assert.equal(mb.getPostponedCount(), 1);
+  assert.equal(committedOrder.length, 1);
+  assert.equal(committedOrder[0].seq, 3);
+  mb.dispatch({ type: "commit_done", opGen: committedOrder[0].opGen });
+  assert.equal(committedOrder.length, 2);
+  assert.equal(committedOrder[1].seq, 2);
+  mb.dispatch({ type: "commit_done", opGen: committedOrder[1].opGen });
+  assert.equal(mb.getState().phase, "converged");
+  assert.equal(mb.getPostponedCount(), 0);
+
+  // Postpone cap bounded at MAX_POSTPONED and cleared on stop
+  mb.dispatch({ type: "need_sync" });
+  for (let i = 0; i < MAX_POSTPONED + 20; i++) mb.dispatch({ type: "editor_save", payload: { seq: i } });
+  assert.equal(mb.getPostponedCount(), MAX_POSTPONED);
+  mb.dispatch({ type: "stop" });
+  assert.equal(mb.getState().phase, "stopped");
+  assert.equal(mb.getPostponedCount(), 0);
+});
+
+test("20.F5.S1 Regression S1 gated scanManifest with concurrent remote delta preserves local write and converges both paths", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol });
+  try {
+    const a = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/a.ex": "a-old\n", "lib/c.ex": "c-old\n" },
+    });
+    const b = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "blue",
+      files: { "lib/a.ex": "a-old\n", "lib/c.ex": "c-old\n" },
+    });
+    await a.engine.start();
+    await b.engine.start();
+    sim.connectAll();
+    assert.equal(await waitUntil(() => a.engine.isCrdtReady() && b.engine.isCrdtReady()), true);
+
+    // Gate scanManifest on B so A's delta for lib/c.ex merges on B mid-scan
+    const origScanB = b.vm.adapter.scanManifest;
+    let releaseScanB = null;
+    let scanEnteredResolve = null;
+    const scanEntered = new Promise((r) => { scanEnteredResolve = r; });
+    let gateOnce = true;
+    b.vm.adapter.scanManifest = async (opts) => {
+      if (gateOnce) {
+        gateOnce = false;
+        scanEnteredResolve();
+        await new Promise((r) => { releaseScanB = r; });
+      }
+      return origScanB(opts);
+    };
+
+    // B writes lib/a.ex and enters gated scanManifest
+    b.vm.writeFile("lib/a.ex", "a-new-from-B\n");
+    const flushBP = b.engine.flushLocal({ rescan: true });
+    await scanEntered;
+
+    // While B is paused inside scanManifest, A writes lib/c.ex and delivers TAG_CODE_DELTA to B
+    a.vm.writeFile("lib/c.ex", "c-new-from-A\n");
+    await a.engine.flushLocal({ rescan: true });
+    assert.equal(
+      await waitUntil(() => b.engine.getTagCodeState().blue?.codeHash === a.engine.getLocalCodeHash()),
+      true,
+      "A delta for lib/c.ex must merge into B register while B is scanning"
+    );
+
+    // Release B scanManifest gate -> B must commit lib/a.ex AND pull lib/c.ex without clobbering lib/a.ex
+    releaseScanB();
+    await flushBP;
+
+    assert.equal(
+      await waitUntil(
+        () =>
+          b.vm.readText("lib/a.ex") === "a-new-from-B\n" &&
+          b.vm.readText("lib/c.ex") === "c-new-from-A\n" &&
+          a.vm.readText("lib/a.ex") === "a-new-from-B\n" &&
+          a.vm.readText("lib/c.ex") === "c-new-from-A\n" &&
+          a.engine.getLocalCodeHash() === b.engine.getLocalCodeHash()
+      ),
+      true,
+      "Both A and B must preserve lib/a.ex from B and lib/c.ex from A with zero overwrite"
+    );
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("20.F5.S2S5 Regression S2-engine existingDocKey passthrough and S5-engine extra keystroke after save before flushLocal", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol, engineOpts: { probeWaitMs: 25 } });
+  try {
+    const conflictsB = [];
+    const appliedB = [];
+    const a = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/live.ex": "v1\n", "lib/pass.ex": "seed\n" },
+    });
+    const b = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "blue",
+      files: { "lib/live.ex": "v1\n", "lib/pass.ex": "seed\n" },
+      extraOpts: { onCrdtExternalConflict: (p, info) => conflictsB.push({ p, info }) },
+    });
+    b.vm.setApplyHook((batch) => appliedB.push(batch));
+    await a.engine.start();
+    await b.engine.start();
+    sim.connectAll();
+    assert.equal(await waitUntil(() => a.engine.isCrdtReady() && b.engine.isCrdtReady()), true);
+
+    // S2-engine check: existingDocKey is forwarded through openCrdtBuffer
+    const passSha = a.engine.getLocalManifest().find((e) => e.path === "lib/pass.ex").sha256;
+    const explicitKey = JSON.stringify([1, "blue", 0, "lib/orig_pass.ex", passSha]);
+    const wrongTagKey = JSON.stringify([1, "green", 0, "lib/pass.ex", passSha]);
+    assert.equal(
+      await a.engine.openCrdtBuffer({ path: "lib/pass.ex", rawBytes: "seed\n", existingDocKey: wrongTagKey }),
+      null,
+      "Wrong-tag existingDocKey must reach crdtSync and be rejected"
+    );
+    const passBuf = await a.engine.openCrdtBuffer({
+      path: "lib/pass.ex",
+      rawBytes: "seed\n",
+      existingDocKey: explicitKey,
+    });
+    assert.ok(passBuf, "openCrdtBuffer with explicit existingDocKey must succeed when converged");
+    assert.equal(passBuf.docKey, explicitKey, "existingDocKey must be forwarded to crdtSync.openBuffer");
+
+    // S5-engine check: user saves snapshot v2 to disk, then types 1 extra keystroke before flushLocal
+    const bufA = await a.engine.openCrdtBuffer({ path: "lib/live.ex", rawBytes: "v1\n" });
+    const bufB = await b.engine.openCrdtBuffer({ path: "lib/live.ex", rawBytes: "v1\n" });
+    assert.equal(bufA.docKey, bufB.docKey);
+    const liveDocB = bufB.ydoc;
+
+    bufA.ydoc.transact(() => bufA.ytext.insert(2, "_saved"), "local-a");
+    assert.equal(await waitUntil(() => bufB.getText() === "v1_saved\n"), true);
+    // Write saved snapshot to disk
+    a.vm.writeFile("lib/live.ex", "v1_saved\n");
+    // Extra keystroke arrives BEFORE 150ms flushLocal fires
+    bufA.ydoc.transact(() => bufA.ytext.insert(bufA.ytext.length, "extra"), "local-a");
+    assert.equal(await waitUntil(() => bufB.getText() === "v1_saved\nextra"), true);
+
+    await a.engine.flushLocal({ rescan: true });
+    assert.equal(await waitUntil(() => b.vm.readText("lib/live.ex") === "v1_saved\n"), true);
+    assert.equal(appliedB.at(-1).files[0].docKey, bufA.docKey, "flushLocal must still attach docKey after extra keystroke");
+    assert.equal(conflictsB.length, 0, "Extra keystroke between save and flushLocal must cause 0 external conflicts");
+    assert.equal(b.engine.getOpenCrdtBuffer("lib/live.ex").ydoc, liveDocB, "Live Y.Doc must be preserved");
+    assert.equal(bufB.getText(), "v1_saved\nextra");
+    assert.equal(bufA.isDirty(), true, "Unsaved extra keystroke must keep buffer dirty");
+    assert.equal(bufB.isDirty(), true);
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("20.F5.S3 Regression S3 openCrdtBuffer returns null outside converged and fires onCrdtConvergenceReady on convergence", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol });
+  try {
+    const a = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/app.ex": "live-v2\n" },
+    });
+    let readyEvents = [];
+    const g = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "green",
+      files: { "lib/app.ex": "stale-v1\n" },
+      extraOpts: {
+        joinSettleMs: 120,
+        onCrdtConvergenceReady: (info) => readyEvents.push(info),
+      },
+    });
+
+    // Gate VM ready AND gate applyRemoteCodeBatch to inspect every non-converged phase
+    let vmReady = false;
+    const origScanG = g.vm.adapter.scanManifest;
+    g.vm.adapter.scanManifest = async (opts) => {
+      if (!vmReady) {
+        const err = new Error("VM_NOT_READY");
+        err.code = "VM_NOT_READY";
+        throw err;
+      }
+      return origScanG(opts);
+    };
+    let releaseApply = null;
+    let applyEnteredResolve = null;
+    const applyEntered = new Promise((r) => { applyEnteredResolve = r; });
+    g.vm.setApplyHook(async () => {
+      applyEnteredResolve();
+      await new Promise((r) => { releaseApply = r; });
+    });
+
+    // 1. stopped phase
+    assert.equal(g.engine.isCrdtReady(), false);
+    assert.equal(await g.engine.openCrdtBuffer({ path: "lib/app.ex", rawBytes: "stale-v1\n" }), null);
+
+    // 2. no_vm phase
+    await g.engine.start();
+    assert.equal(g.engine.getFsmState().phase, "no_vm");
+    assert.equal(g.engine.isCrdtReady(), false);
+    assert.equal(await g.engine.openCrdtBuffer({ path: "lib/app.ex", rawBytes: "stale-v1\n" }), null);
+
+    // 3. join_settling phase (VM ready, 0 peers yet -> unsettled)
+    vmReady = true;
+    await g.engine.notifyVmReady();
+    assert.equal(g.engine.getFsmState().phase, "join_settling");
+    assert.equal(g.engine.isCrdtReady(), false);
+    assert.equal(await g.engine.openCrdtBuffer({ path: "lib/app.ex", rawBytes: "stale-v1\n" }), null);
+
+    // 4. waiting_live phase (standby peer connects without blue live peer)
+    const g2 = sim.addNode({
+      nodeId: "cccccccccccccccc",
+      role: "web",
+      variant: "green",
+      files: {},
+      extraOpts: { joinSettleMs: 15 },
+    });
+    await g2.engine.start();
+    sim.partition([a.nodeId], [g.nodeId, g2.nodeId]);
+    sim.connectAll();
+    assert.equal(await waitUntil(() => g.engine.getFsmState().phase === "waiting_live"), true);
+    assert.equal(g.engine.isCrdtReady(), false);
+    assert.equal(await g.engine.openCrdtBuffer({ path: "lib/app.ex", rawBytes: "stale-v1\n" }), null);
+    assert.equal(readyEvents.length, 0);
+
+    // 5. applying phase (blue heals and starts syncing live-v2 to g)
+    await a.engine.start();
+    sim.healAll();
+    await applyEntered;
+    assert.equal(g.engine.getFsmState().phase, "applying");
+    assert.equal(g.engine.isCrdtReady(), false);
+    assert.equal(await g.engine.openCrdtBuffer({ path: "lib/app.ex", rawBytes: "stale-v1\n" }), null);
+    assert.equal(readyEvents.length, 0);
+
+    // 6. Release apply -> transitions to converged, fires onCrdtConvergenceReady, and openCrdtBuffer succeeds
+    releaseApply();
+    assert.equal(await waitUntil(() => g.engine.getFsmState().phase === "converged" && readyEvents.length === 1), true);
+    assert.equal(g.engine.isCrdtReady(), true);
+    const liveBuf = await g.engine.openCrdtBuffer({ path: "lib/app.ex", rawBytes: "live-v2\n" });
+    assert.ok(liveBuf, "openCrdtBuffer must succeed once converged");
+    assert.equal(liveBuf.getText(), "live-v2\n");
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("20.F5.S7 Regression S7 concurrent checkpointCrdtSave and applyRemoteCodeBatch serialize cleanly with zero lost state", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({ routingPolicy: pol, engineOpts: { probeWaitMs: 25 } });
+  try {
+    const a = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/shared.ex": "shared-v1\n", "lib/remote.ex": "remote-v1\n" },
+    });
+    const b = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "blue",
+      files: { "lib/shared.ex": "shared-v1\n", "lib/remote.ex": "remote-v1\n" },
+    });
+
+    // Install strict mutex tracker on B to verify non-overlapping apply and checkpointCrdtSave
+    let chain = Promise.resolve();
+    let active = 0;
+    let maxConcurrent = 0;
+    const opsOrder = [];
+    b.vm.adapter.runExclusive = (kind, fn) => {
+      const run = chain.then(async () => {
+        active += 1;
+        if (active > maxConcurrent) maxConcurrent = active;
+        opsOrder.push(`begin_${kind}`);
+        try { return await fn(); }
+        finally { opsOrder.push(`end_${kind}`); active -= 1; }
+      });
+      chain = run.catch(() => {});
+      return run;
+    };
+
+    await a.engine.start();
+    await b.engine.start();
+    sim.connectAll();
+    assert.equal(await waitUntil(() => a.engine.isCrdtReady() && b.engine.isCrdtReady()), true);
+
+    const bufB = await b.engine.openCrdtBuffer({ path: "lib/shared.ex", rawBytes: "shared-v1\n" });
+    assert.ok(bufB);
+
+    // Gate applyRemoteCodeBatch on B while A updates lib/remote.ex
+    let releaseApply = null;
+    let applyEnteredResolve = null;
+    const applyEntered = new Promise((r) => { applyEnteredResolve = r; });
+    b.vm.setApplyHook(async () => {
+      applyEnteredResolve();
+      await new Promise((r) => { releaseApply = r; });
+    });
+
+    a.vm.writeFile("lib/remote.ex", "remote-v2\n");
+    await a.engine.flushLocal({ rescan: true });
+    await applyEntered;
+    assert.equal(b.engine.getFsmState().phase, "applying");
+
+    // Trigger checkpointCrdtSave concurrently while applyRemoteCodeBatch is active
+    b.vm.writeFile("lib/shared.ex", "shared-saved-on-B\n");
+    const cpPromise = b.engine.checkpointCrdtSave({
+      path: "lib/shared.ex",
+      rawBytes: "shared-saved-on-B\n",
+      docKey: bufB.docKey,
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(maxConcurrent, 1, "checkpointCrdtSave must never overlap applyRemoteCodeBatch");
+
+    releaseApply();
+    const cpRes = await cpPromise;
+    assert.equal(cpRes.ok, true);
+    assert.equal(maxConcurrent, 1, "Workspace mutex must remain strictly serialized");
+    assert.equal(
+      await waitUntil(
+        () =>
+          b.vm.readText("lib/remote.ex") === "remote-v2\n" &&
+          b.vm.readText("lib/shared.ex") === "shared-saved-on-B\n" &&
+          a.vm.readText("lib/remote.ex") === "remote-v2\n" &&
+          a.vm.readText("lib/shared.ex") === "shared-saved-on-B\n" &&
+          a.engine.getLocalCodeHash() === b.engine.getLocalCodeHash()
+      ),
+      true,
+      "Both remote apply and concurrent checkpointCrdtSave must converge with zero lost state"
+    );
+  } finally {
+    sim.destroyAll();
+  }
+});
+
+test("20.F5.S8 Regression S8 noteLocalChange during waiting_live is postponed and flushes automatically on convergence", async () => {
+  const pol = { mode: "blue-green", activeVariant: "blue" };
+  const sim = createSimulatedCodeSyncCluster({
+    routingPolicy: pol,
+    engineOpts: { joinSettleMs: 15, localDebounceMs: 15, localMaxWaitMs: 30 },
+  });
+  try {
+    const g1 = sim.addNode({
+      nodeId: "bbbbbbbbbbbbbbbb",
+      role: "web",
+      variant: "green",
+      files: { "lib/base.ex": "live-base\n" },
+    });
+    const g2 = sim.addNode({
+      nodeId: "cccccccccccccccc",
+      role: "web",
+      variant: "green",
+      files: { "lib/base.ex": "live-base\n" },
+    });
+    await g1.engine.start();
+    await g2.engine.start();
+    sim.connectAll();
+    assert.equal(await waitUntil(() => g1.engine.getFsmState().phase === "waiting_live"), true);
+
+    // Local write + noteLocalChange during waiting_live; let debounce fire while still waiting_live
+    g1.vm.writeFile("lib/staged_while_waiting.ex", "defmodule Staged, do: :ok\n");
+    g1.engine.noteLocalChange(["lib/staged_while_waiting.ex"]);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(g1.engine.getFsmState().phase, "waiting_live");
+    assert.equal(g1.engine.getTagCodeState().green, undefined, "Must not commit while waiting_live");
+
+    // Live blue peer joins -> g1 forks live-base, converges, and automatically flushes postponed local change
+    const blue = sim.addNode({
+      nodeId: "aaaaaaaaaaaaaaaa",
+      role: "control",
+      variant: "blue",
+      files: { "lib/base.ex": "live-base\n" },
+    });
+    await blue.engine.start();
+    sim.connectAll();
+
+    assert.equal(
+      await waitUntil(
+        () =>
+          g1.engine.getFsmState().phase === "converged" &&
+          g2.vm.readText("lib/staged_while_waiting.ex") === "defmodule Staged, do: :ok\n" &&
+          g1.engine.getTagReleaseStatus().green?.status === "Staged" &&
+          blue.engine.getTagReleaseStatus().green?.status === "Staged"
+      ),
+      true,
+      "Postponed local_dirty from waiting_live must flush automatically once converged"
+    );
   } finally {
     sim.destroyAll();
   }

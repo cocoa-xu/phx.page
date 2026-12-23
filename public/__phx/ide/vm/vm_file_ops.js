@@ -259,8 +259,9 @@ export function createVmFileOpsController(ctx) {
       }
       const notifyCodeSync =
         options?.notifyCodeSync !== undefined ? Boolean(options.notifyCodeSync) : true;
-      if (notifyCodeSync && !abs.startsWith("/mnt/local") && myGen === ctx.state.bootGen) {
-        fileBus.evictCodeSyncCacheAndNotify([cleanRel]);
+      if (!abs.startsWith("/mnt/local") && myGen === ctx.state.bootGen) {
+        if (notifyCodeSync) fileBus.evictCodeSyncCacheAndNotify([cleanRel]);
+        else fileBus.codeSyncHashCache?.delete?.(cleanRel);
       }
       return { ok: true, path: cleanRel, bytes: bytes.byteLength };
     };
@@ -276,14 +277,11 @@ export function createVmFileOpsController(ctx) {
     return next;
   }
 
-  async function writeFile(
-    relPath,
-    content,
-    { allowLocalMount = true, syncWorkbench = true, triggerReload = true } = {}
-  ) {
+  async function writeFile(relPath, content, opts = {}) {
     if (!ctx.state.vm) throw new Error("VM is not running");
     const cleanRelInput = normalizeWorkspaceRel(relPath);
-    const abs = safeWorkspacePath(cleanRelInput, { allowLocalMount });
+    const abs = safeWorkspacePath(cleanRelInput, { allowLocalMount: opts.allowLocalMount !== false });
+    const { allowLocalMount = true, syncWorkbench = true, triggerReload = true, notifyCodeSync = true, onAfterDiskWrite = null } = opts;
     assertNotManagedSqlitePath(abs);
     await ctx.modules.waitForOpfsWorkspaceReady();
     const t0 = performance.now();
@@ -292,7 +290,11 @@ export function createVmFileOpsController(ctx) {
     const { path: cleanRel } = await writeFileBytes(cleanRelInput, bytes, {
       allowLocalMount,
       syncOpfs: true,
+      notifyCodeSync,
     });
+    if (typeof onAfterDiskWrite === "function") {
+      await onAfterDiskWrite({ path: cleanRel, bytes, text });
+    }
 
     let compileDt = 0;
     if (triggerReload) {

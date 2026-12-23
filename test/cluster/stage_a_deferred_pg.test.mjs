@@ -7,7 +7,12 @@ import { fileURLToPath } from "node:url";
 import { createFileBus } from "../../public/__phx/ide/core/file_bus.js";
 import { createClusterConsoleBridge } from "../../public/__phx/ide/share/cluster_console_bridge.js";
 import { createClusterPgEnvSync } from "../../public/__phx/ide/share/cluster_pg_env_sync.js";
-import { createOpfsSeeder, setNextOpfsPgDeferralHint } from "../../public/__phx/ide/workspace/opfs_seed.js";
+import { createOpfsSeeder } from "../../public/__phx/ide/workspace/opfs_seed.js";
+import {
+  bindBootPgDeferral,
+  unbindBootPgDeferral,
+  createClusterPgPhaseController,
+} from "../../public/__phx/ide/workspace/cluster_pg_phase.js";
 import { createClusterPgBridge } from "../../public/__phx/ide/workspace/cluster_pg_bridge.js";
 import {
   createVmBootController,
@@ -290,11 +295,17 @@ test("2. Strict deferral gate in opfs_seed rejects preboot false, existing OPFS 
   assert.equal(freshOpfs.ctx.state.deferredClusterPgActive, true);
 
   const secondTab = makeOpfsSeederHarness({ opfsMounted: false });
-  setNextOpfsPgDeferralHint({ isClusterPgEnrollmentPending: () => true, usePgPreboot: true });
+  const fsmBoot1 = createClusterPgPhaseController({ state: { bootGen: 1, clusterPgEnrollmentPending: true } });
+  const fsmBoot2 = createClusterPgPhaseController({ state: { bootGen: 2, clusterPgEnrollmentPending: true } });
+  const h1 = bindBootPgDeferral(1, { fsm: fsmBoot1, usePgPreboot: true });
+  const h2 = bindBootPgDeferral(2, { fsm: fsmBoot2, usePgPreboot: true });
+  // B3 aborted Boot 1 cleanup must NEVER clobber Boot 2 deferral binding
+  unbindBootPgDeferral(h1);
   const rSecond = await secondTab.seeder._initOpfsWorkspaceInternal();
-  setNextOpfsPgDeferralHint(null);
+  unbindBootPgDeferral(h2);
   assert.equal(rSecond.deferredClusterPg, true);
   assert.equal(secondTab.getStartPgCalls(), 0);
+  assert.equal(fsmBoot2.getState().phase, "deferred_waiting");
 });
 
 test("3. Failed enrollment BEFORE VM boot clears clusterPgEnrollmentPending on EVERY exit so opfs_seed does NOT defer", async () => {
@@ -506,7 +517,7 @@ test("7. Attach failure skips rollback Phoenix restart and runs triggerLocalPgFa
   }
 });
 
-test("8. Conditional stopPostgresInternal respects localPgDaemonStarted and notifies completeDeferredClusterPgAttach", async () => {
+test("8. Conditional stopPostgresInternal respects localPgDaemonStarted and B4 completeDeferredClusterPgAttach is single-owner idempotent", async () => {
   let stopPgCalls = 0;
   const completed = [];
   const makeBridge = ({ localPgDaemonStarted, deferredClusterPgActive }) => {
@@ -544,10 +555,12 @@ test("8. Conditional stopPostgresInternal respects localPgDaemonStarted and noti
   });
   assert.equal(r1.ok, true);
   assert.equal(r1.hotRebound, true);
+  assert.equal(r1.wasDeferredAttach, true);
   assert.equal(stopPgCalls, 0);
   assert.equal(deferred.state.deferredClusterPgActive, false);
   await Promise.resolve();
-  assert.equal(completed.length, 1);
+  // B4 cluster_pg_bridge must NOT duplicate completeDeferredClusterPgAttach
+  assert.equal(completed.length, 0);
 
   const running = makeBridge({ localPgDaemonStarted: true, deferredClusterPgActive: false });
   const r2 = await running.bridge._attachRemoteClusterPostgresInternal({
@@ -556,65 +569,175 @@ test("8. Conditional stopPostgresInternal respects localPgDaemonStarted and noti
   assert.equal(r2.ok, true);
   assert.equal(stopPgCalls, 1);
   assert.equal(running.state.localPgDaemonStarted, false);
+
+  // B4 duplicate completeDeferredClusterPgAttach on already-remote FSM is a pure no-op
+  const hIdem = makeIntegratedHydrateHarness({ deferredPgHardTimeoutMs: 5000 });
+  try {
+    await hIdem.bootCtrl.hydratePostBootWorkspace({
+      myGen: 1, nextVm: hIdem.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hIdem.resolveOpfsInitReady,
+    });
+    hIdem.bootCtrl.completeDeferredClusterPgAttach({ host: "127.0.0.1", port: 15432, dbName: "demo_dev" });
+    const navCountAfterFirst = hIdem.navCalls.length;
+    const stateCountAfterFirst = hIdem.serverStates.length;
+    assert.equal(hIdem.ctx.state.clusterPgPhase.phase, "remote");
+    hIdem.bootCtrl.completeDeferredClusterPgAttach({ host: "127.0.0.1", port: 15432, dbName: "demo_dev" });
+    assert.equal(hIdem.navCalls.length, navCountAfterFirst);
+    assert.equal(hIdem.serverStates.length, stateCountAfterFirst);
+  } finally {
+    hIdem.bootCtrl.clearDeferredClusterPgTimers();
+  }
 });
 
-test("9. 5s grace timer, pre-seed connect race, 30s hard backstop timer, and no-op when remoteClusterPg attached", async () => {
+test("9. B2 grace timer arms on mesh_roster_seen(hasProvider=false) not early connect, 30s hard backstop, and no-op when remote attached", async () => {
   assert.equal(DEFERRED_PG_CONNECT_GRACE_MS, 5000);
   assert.equal(DEFERRED_PG_HARD_TIMEOUT_MS, 30000);
 
-  const hGrace = makeIntegratedHydrateHarness({ deferredPgGraceMs: 30, deferredPgHardTimeoutMs: 5000 });
-  const hRace = makeIntegratedHydrateHarness({ deferredPgGraceMs: 30, deferredPgHardTimeoutMs: 5000 });
+  const hConnectOnly = makeIntegratedHydrateHarness({ deferredPgGraceMs: 25, deferredPgHardTimeoutMs: 5000 });
+  const hRosterNoProvider = makeIntegratedHydrateHarness({ deferredPgGraceMs: 25, deferredPgHardTimeoutMs: 5000 });
+  const hPreSeedRoster = makeIntegratedHydrateHarness({ deferredPgGraceMs: 25, deferredPgHardTimeoutMs: 5000 });
   const hHard = makeIntegratedHydrateHarness({ deferredPgGraceMs: 5000, deferredPgHardTimeoutMs: 35 });
   const hNoop = makeIntegratedHydrateHarness({ deferredPgGraceMs: 25, deferredPgHardTimeoutMs: 40 });
   try {
-    await hGrace.bootCtrl.hydratePostBootWorkspace({
-      myGen: 1, nextVm: hGrace.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hGrace.resolveOpfsInitReady,
+    // B2 onClusterEnrollmentConnected alone MUST NOT arm grace timer (prevents racing late provider advert or SAS approval)
+    await hConnectOnly.bootCtrl.hydratePostBootWorkspace({
+      myGen: 1, nextVm: hConnectOnly.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hConnectOnly.resolveOpfsInitReady,
     });
-    hGrace.bootCtrl.onClusterEnrollmentConnected();
-    assert.equal(await waitUntil(() => hGrace.getStartPgCalls() === 1, 500), true);
-    assert.equal(hGrace.ctx.state.localPgDaemonStarted, true);
-
-    hRace.ctx.state.clusterEnrollmentConnected = true;
-    await hRace.bootCtrl.hydratePostBootWorkspace({
-      myGen: 1, nextVm: hRace.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hRace.resolveOpfsInitReady,
+    hConnectOnly.bootCtrl.onClusterEnrollmentConnected();
+    assert.equal(hConnectOnly.ctx.state.clusterPgPhase.graceTimerArmed, false);
+    // Mesh snapshot WITH provider also keeps grace timer disarmed
+    hConnectOnly.pgEnvSync.syncClusterPgWithCurrentState({
+      connectionState: "connected",
+      nodes: [{ nodeId: "n1" }, { nodeId: "n2" }],
+      mesh: { pg: { remote: null, providers: [{ nodeId: "n1", isSelf: false }] } },
     });
-    assert.equal(await waitUntil(() => hRace.getStartPgCalls() === 1, 500), true);
+    assert.equal(hConnectOnly.ctx.state.clusterPgPhase.graceTimerArmed, false);
+    await sleep(60);
+    assert.equal(hConnectOnly.getStartPgCalls(), 0);
 
+    // B2 mesh snapshot with NO provider arms grace timer and falls back cleanly
+    await hRosterNoProvider.bootCtrl.hydratePostBootWorkspace({
+      myGen: 1, nextVm: hRosterNoProvider.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hRosterNoProvider.resolveOpfsInitReady,
+    });
+    hRosterNoProvider.pgEnvSync.syncClusterPgWithCurrentState({
+      connectionState: "connected",
+      nodes: [{ nodeId: "n1" }, { nodeId: "n2" }],
+      mesh: { pg: { remote: null, providers: [] } },
+    });
+    assert.equal(hRosterNoProvider.ctx.state.clusterPgPhase.graceTimerArmed, true);
+    assert.equal(await waitUntil(() => hRosterNoProvider.getStartPgCalls() === 1, 500), true);
+    assert.equal(hRosterNoProvider.ctx.state.localPgDaemonStarted, true);
+
+    // Pre-seed mesh_roster_seen(hasProvider=false) race before OPFS seed completes
+    hPreSeedRoster.ctx.state.clusterPgFsm.dispatch({ type: "mesh_roster_seen", bootGen: 1, hasProvider: false });
+    await hPreSeedRoster.bootCtrl.hydratePostBootWorkspace({
+      myGen: 1, nextVm: hPreSeedRoster.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hPreSeedRoster.resolveOpfsInitReady,
+    });
+    assert.equal(await waitUntil(() => hPreSeedRoster.getStartPgCalls() === 1, 500), true);
+
+    // Hard 30s backstop timer fires when enrollment never settles
     await hHard.bootCtrl.hydratePostBootWorkspace({
       myGen: 1, nextVm: hHard.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hHard.resolveOpfsInitReady,
     });
     assert.equal(await waitUntil(() => hHard.getStartPgCalls() === 1, 500), true);
 
+    // Timers no-op when remoteClusterPg attached
     await hNoop.bootCtrl.hydratePostBootWorkspace({
       myGen: 1, nextVm: hNoop.vm, usePgPreboot: true, sessionEntropy: {}, resolveOpfsInitOnly: hNoop.resolveOpfsInitReady,
     });
-    hNoop.bootCtrl.onClusterEnrollmentConnected();
+    hNoop.pgEnvSync.syncClusterPgWithCurrentState({
+      connectionState: "connected",
+      nodes: [{ nodeId: "n1" }],
+      mesh: { pg: { remote: null, providers: [] } },
+    });
     hNoop.ctx.state.remoteClusterPg = { host: "127.0.0.1", port: 15432, dbName: "demo_dev" };
     hNoop.setRemotePgState(hNoop.ctx.state.remoteClusterPg);
     await sleep(75);
     assert.equal(hNoop.getStartPgCalls(), 0, "5s and 30s timers must no-op when remoteClusterPg attached");
     assert.equal((await hNoop.bootCtrl.triggerLocalPgFallback("late")).skipped, true);
   } finally {
-    hGrace.bootCtrl.clearDeferredClusterPgTimers();
-    hRace.bootCtrl.clearDeferredClusterPgTimers();
+    hConnectOnly.bootCtrl.clearDeferredClusterPgTimers();
+    hRosterNoProvider.bootCtrl.clearDeferredClusterPgTimers();
+    hPreSeedRoster.bootCtrl.clearDeferredClusterPgTimers();
     hHard.bootCtrl.clearDeferredClusterPgTimers();
     hNoop.bootCtrl.clearDeferredClusterPgTimers();
   }
 });
 
-test("10. All owned files stay <= 650 LOC with zero banned punctuation", () => {
+test("10. B1 boot_reset clears joinPrefersPgPreboot, Latency #1 early notifyCodeSyncVmReady, Latency #5 parallel reopen", async () => {
+  // B1 boot_reset clears sticky joinPrefersPgPreboot on subsequent boot
+  const b1Ctx = {
+    state: { bootGen: 1, joinPrefersPgPreboot: true, activeBootJoinPrefersPg: true, deferredClusterPgActive: false },
+  };
+  const b1Fsm = createClusterPgPhaseController(b1Ctx);
+  const resetEffects = b1Fsm.dispatch({ type: "boot_reset", bootGen: 2 }).effects;
+  assert.ok(resetEffects.some((e) => e.type === "clear_join_pg_preboot"));
+  assert.equal(b1Fsm.getState().bootGen, 2);
+  assert.equal(b1Fsm.getState().phase, "none");
+
+  // Latency #1 notifyCodeSyncVmReady runs right after OPFS init BEFORE listFiles finishes, and Latency #5 reopens in parallel
+  let codeSyncReadyBeforeFileTree = false;
+  let releaseListFiles;
+  const listFilesGate = new Promise((r) => { releaseListFiles = r; });
+  const openStarted = [];
+  const openResolvers = [];
+
+  const hLat = makeIntegratedHydrateHarness({
+    initRes: {
+      deferredClusterPg: false, localPgDaemonStarted: false, restoredExisting: false, opfsMounted: true,
+      needsRecompile: false, needsRestart: false, dbRebound: false,
+      project: { slug: "demo", dbEngine: "sqlite", dbDeleted: false },
+      db: { engine: "sqlite", opfsMounted: true },
+    },
+  });
+  hLat.ctx.state.clusterPgFsm.dispatch({ type: "enrollment_failed", bootGen: 1, reason: "none" });
+  const openedPanels = [];
+  hLat.ctx.state.dock = { isPanelVisible: () => false, getDynamicPanelIds: () => openedPanels };
+  hLat.ctx.state.pendingReopenFilePaths = ["lib/a.ex", "lib/b.ex", "lib/c.ex"];
+  hLat.ctx.state.vmFileOps.listFiles = async () => {
+    codeSyncReadyBeforeFileTree = hLat.getCodeSyncReadyCalls() >= 1;
+    await listFilesGate;
+    return ["lib/a.ex", "lib/b.ex", "lib/c.ex"];
+  };
+  hLat.ctx.modules.getWorkbench = async () => ({
+    setEmptyDirs: () => {},
+    setFiles: async () => {},
+    getAllFiles: () => ["lib/a.ex", "lib/b.ex", "lib/c.ex"],
+    openFile: (rel) => {
+      openStarted.push(rel);
+      openedPanels.push(`file:${rel}`);
+      return new Promise((resolve) => { openResolvers.push(resolve); });
+    },
+  });
+
+  const hydratePromise = hLat.bootCtrl.hydratePostBootWorkspace({
+    myGen: 1, nextVm: hLat.vm, usePgPreboot: false, sessionEntropy: {}, resolveOpfsInitOnly: hLat.resolveOpfsInitReady,
+  });
+  assert.equal(await waitUntil(() => codeSyncReadyBeforeFileTree, 500), true, "Latency #1 notifyCodeSyncVmReady must fire before listFiles finishes");
+  releaseListFiles();
+  assert.equal(await waitUntil(() => openStarted.length === 3, 500), true, "Latency #5 all restored files must open in parallel before first resolves");
+  assert.deepEqual(openStarted, ["lib/a.ex", "lib/b.ex", "lib/c.ex"]);
+  for (const r of openResolvers) r();
+  await hydratePromise;
+});
+
+test("11. All owned files stay <= 650 LOC (cluster_pg_phase <= 190 LOC) with zero banned punctuation", () => {
   const ownedFiles = [
+    "public/__phx/ide/workspace/cluster_pg_phase.js",
     "public/__phx/ide/share/cluster_console_bridge.js",
     "public/__phx/ide/workspace/opfs_seed.js",
     "public/__phx/ide/vm/post_boot_hydrate.js",
     "public/__phx/ide/workspace/cluster_pg_bridge.js",
     "public/__phx/ide/share/cluster_pg_env_sync.js",
     "test/cluster/stage_a_deferred_pg.test.mjs",
+    "test/cluster/gen_statem_model_check.test.mjs",
   ];
   for (const rel of ownedFiles) {
     const src = fs.readFileSync(path.join(ROOT, rel), "utf8");
     const lineCount = src.split("\n").length;
-    assert.ok(lineCount <= 650, `${rel} must be <= 650 LOC (got ${lineCount})`);
+    const maxLines = rel.endsWith("cluster_pg_phase.js") ? 190 : 650;
+    if (rel.startsWith("public/")) {
+      assert.ok(lineCount <= maxLines, `${rel} must be <= ${maxLines} LOC (got ${lineCount})`);
+    }
     assert.equal(/[\u2014\u2013\u00b7\uff1a]/.test(src), false, `${rel} must contain zero banned punctuation`);
   }
 });

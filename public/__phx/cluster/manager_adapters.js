@@ -209,8 +209,11 @@ export function createManagerAdapters(ctx) {
         try { onProtocolMismatch?.(info); } catch {}
       },
       onCrdtBufferRebound: (path, buf) => { try { codeSyncVmAdapter?.onCrdtBufferRebound?.(path, buf); } catch {} },
+      onCrdtBufferClosed: (path, info) => { try { codeSyncVmAdapter?.onCrdtBufferClosed?.(path, info); } catch {} },
       onCrdtExternalConflict: (path, info) => { try { codeSyncVmAdapter?.onCrdtExternalConflict?.(path, info); } catch {} },
       onCrdtRemoteRename: (ev) => { try { codeSyncVmAdapter?.onCrdtRemoteRename?.(ev); } catch {} },
+      onCrdtCursorsChange: (path, cursors) => { try { codeSyncVmAdapter?.onCrdtCursorsChange?.(path, cursors); } catch {} },
+      onCrdtConvergenceReady: () => { try { codeSyncVmAdapter?.onCrdtConvergenceReady?.(); } catch {} },
       onLog: (line) => log(line),
     });
 
@@ -527,7 +530,6 @@ export function createManagerAdapters(ctx) {
       typeof codeSyncVmAdapter?.savePoolDirtyFiles === "function"
         ? await codeSyncVmAdapter.savePoolDirtyFiles(targetTag)
         : { ok: true, savedPaths: [] };
-    if (typeof codeSyncEngine?.flushLocal === "function") await codeSyncEngine.flushLocal();
     return { ok: true, targetTag, savedPaths: res?.savedPaths || [] };
   }
 
