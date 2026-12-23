@@ -263,12 +263,14 @@ test("19.2 Phase 2 PQC node-to-node mesh handshake, AEAD TCP tunneling on 9100, 
       this.onicecandidate = null;
       this.onconnectionstatechange = null;
       this.ondatachannel = null;
-      this._dc = null;
+      this._dcs = [];
       pcRegistry.set(this._id, this);
     }
     createDataChannel(label) {
-      this._dc = new MockDc(label);
-      return this._dc;
+      const dc = new MockDc(label);
+      this._dcs.push(dc);
+      this._dc = this._dcs[0];
+      return dc;
     }
     async createOffer() { return { type: "offer", sdp: `offer:${this._id}` }; }
     async createAnswer() { return { type: "answer", sdp: `answer:${this._id}` }; }
@@ -277,17 +279,23 @@ test("19.2 Phase 2 PQC node-to-node mesh handshake, AEAD TCP tunneling on 9100, 
       if (desc.type === "offer") {
         const offerId = desc.sdp.slice("offer:".length);
         const initPc = pcRegistry.get(offerId);
-        if (initPc && initPc._dc) {
-          const respDc = new MockDc(initPc._dc.label);
-          initPc._dc.peer = respDc;
-          respDc.peer = initPc._dc;
-          this._dc = respDc;
+        if (initPc && initPc._dcs.length) {
+          const pairs = initPc._dcs.map((ldc) => {
+            const rdc = new MockDc(ldc.label);
+            ldc.peer = rdc;
+            rdc.peer = ldc;
+            this._dcs.push(rdc);
+            return [ldc, rdc];
+          });
+          this._dc = this._dcs[0];
           queueMicrotask(() => {
-            this.ondatachannel?.({ channel: respDc });
-            initPc._dc.readyState = "open";
-            respDc.readyState = "open";
-            initPc._dc.onopen?.();
-            respDc.onopen?.();
+            for (const [ldc, rdc] of pairs) {
+              this.ondatachannel?.({ channel: rdc });
+              ldc.readyState = "open";
+              rdc.readyState = "open";
+              ldc.onopen?.();
+              rdc.onopen?.();
+            }
           });
         }
       }
@@ -295,7 +303,7 @@ test("19.2 Phase 2 PQC node-to-node mesh handshake, AEAD TCP tunneling on 9100, 
     async addIceCandidate() {}
     close() {
       this.connectionState = "closed";
-      this._dc?.close();
+      for (const dc of this._dcs) dc.close();
     }
   }
 
@@ -568,25 +576,27 @@ test("19.3 Phase 2 Security Hardening: Root Pinning (Responder & Fail-Closed), C
     }
   }
   class Pc {
-    constructor() { this._id = `pc_${seq++}`; this.connectionState = "new"; pcReg.set(this._id, this); }
-    createDataChannel(l) { this._dc = new Dc(l); return this._dc; }
+    constructor() { this._id = `pc_${seq++}`; this.connectionState = "new"; this._dcs = []; pcReg.set(this._id, this); }
+    createDataChannel(l) { const d = new Dc(l); this._dcs.push(d); this._dc = this._dcs[0]; return d; }
     async createOffer() { return { type: "offer", sdp: `o:${this._id}` }; }
     async createAnswer() { return { type: "answer", sdp: `a:${this._id}` }; }
     async setLocalDescription() {}
     async setRemoteDescription(d) {
       if (d.type === "offer") {
         const init = pcReg.get(d.sdp.slice(2));
-        const rdc = new Dc(init._dc.label);
-        init._dc.peer = rdc; rdc.peer = init._dc; this._dc = rdc;
+        const pairs = init._dcs.map((ldc) => { const rdc = new Dc(ldc.label); ldc.peer = rdc; rdc.peer = ldc; this._dcs.push(rdc); return [ldc, rdc]; });
+        this._dc = this._dcs[0];
         setImmediate(() => {
-          this.ondatachannel?.({ channel: rdc });
-          init._dc.readyState = "open"; rdc.readyState = "open";
-          init._dc.onopen?.(); rdc.onopen?.();
+          for (const [ldc, rdc] of pairs) {
+            this.ondatachannel?.({ channel: rdc });
+            ldc.readyState = "open"; rdc.readyState = "open";
+            ldc.onopen?.(); rdc.onopen?.();
+          }
         });
       }
     }
     async addIceCandidate() {}
-    close() { this.connectionState = "closed"; this._dc?.close(); }
+    close() { this.connectionState = "closed"; for (const d of this._dcs) d.close(); }
   }
 
   let fakeNow = baseNow;
@@ -825,11 +835,14 @@ test("19.5 Phase 3 Shared PostgreSQL 17 ACLs, slot env sanitization, spoof resis
     constructor() {
       this._id = `pg_pc_${seq++}`;
       this.connectionState = "new";
+      this._dcs = [];
       pcReg.set(this._id, this);
     }
     createDataChannel(label) {
-      this._dc = new Dc(label);
-      return this._dc;
+      const dc = new Dc(label);
+      this._dcs.push(dc);
+      this._dc = this._dcs[0];
+      return dc;
     }
     async createOffer() { return { type: "offer", sdp: `o:${this._id}` }; }
     async createAnswer() { return { type: "answer", sdp: `a:${this._id}` }; }
@@ -837,23 +850,29 @@ test("19.5 Phase 3 Shared PostgreSQL 17 ACLs, slot env sanitization, spoof resis
     async setRemoteDescription(desc) {
       if (desc.type === "offer") {
         const init = pcReg.get(desc.sdp.slice(2));
-        const rdc = new Dc(init._dc.label);
-        init._dc.peer = rdc;
-        rdc.peer = init._dc;
-        this._dc = rdc;
+        const pairs = init._dcs.map((ldc) => {
+          const rdc = new Dc(ldc.label);
+          ldc.peer = rdc;
+          rdc.peer = ldc;
+          this._dcs.push(rdc);
+          return [ldc, rdc];
+        });
+        this._dc = this._dcs[0];
         setImmediate(() => {
-          this.ondatachannel?.({ channel: rdc });
-          init._dc.readyState = "open";
-          rdc.readyState = "open";
-          init._dc.onopen?.();
-          rdc.onopen?.();
+          for (const [ldc, rdc] of pairs) {
+            this.ondatachannel?.({ channel: rdc });
+            ldc.readyState = "open";
+            rdc.readyState = "open";
+            ldc.onopen?.();
+            rdc.onopen?.();
+          }
         });
       }
     }
     async addIceCandidate() {}
     close() {
       this.connectionState = "closed";
-      this._dc?.close();
+      for (const dc of this._dcs) dc.close();
     }
   }
 
@@ -1336,11 +1355,14 @@ test("19.6 Phase 3 Staged/Stale/Apply protocol (MESH_MSG_NODE_ENV_STATE), auto-a
     constructor() {
       this._id = `stale_pc_${seq++}`;
       this.connectionState = "new";
+      this._dcs = [];
       pcReg.set(this._id, this);
     }
     createDataChannel(label) {
-      this._dc = new Dc(label);
-      return this._dc;
+      const dc = new Dc(label);
+      this._dcs.push(dc);
+      this._dc = this._dcs[0];
+      return dc;
     }
     async createOffer() { return { type: "offer", sdp: `o:${this._id}` }; }
     async createAnswer() { return { type: "answer", sdp: `a:${this._id}` }; }
@@ -1348,23 +1370,29 @@ test("19.6 Phase 3 Staged/Stale/Apply protocol (MESH_MSG_NODE_ENV_STATE), auto-a
     async setRemoteDescription(desc) {
       if (desc.type === "offer") {
         const init = pcReg.get(desc.sdp.slice(2));
-        const rdc = new Dc(init._dc.label);
-        init._dc.peer = rdc;
-        rdc.peer = init._dc;
-        this._dc = rdc;
+        const pairs = init._dcs.map((ldc) => {
+          const rdc = new Dc(ldc.label);
+          ldc.peer = rdc;
+          rdc.peer = ldc;
+          this._dcs.push(rdc);
+          return [ldc, rdc];
+        });
+        this._dc = this._dcs[0];
         setImmediate(() => {
-          this.ondatachannel?.({ channel: rdc });
-          init._dc.readyState = "open";
-          rdc.readyState = "open";
-          init._dc.onopen?.();
-          rdc.onopen?.();
+          for (const [ldc, rdc] of pairs) {
+            this.ondatachannel?.({ channel: rdc });
+            ldc.readyState = "open";
+            rdc.readyState = "open";
+            ldc.onopen?.();
+            rdc.onopen?.();
+          }
         });
       }
     }
     async addIceCandidate() {}
     close() {
       this.connectionState = "closed";
-      this._dc?.close();
+      for (const dc of this._dcs) dc.close();
     }
   }
 
@@ -2227,30 +2255,37 @@ test("19.7 Phase 3 Cold Red Team Remediation (HIGH-1..4 & MEDIUM-1..7)", async (
       constructor() {
         this._id = `r_pc_${seq++}`;
         this.connectionState = "new";
+        this._dcs = [];
         pcReg.set(this._id, this);
       }
-      createDataChannel(label) { this._dc = new Dc(label); return this._dc; }
+      createDataChannel(label) { const dc = new Dc(label); this._dcs.push(dc); this._dc = this._dcs[0]; return dc; }
       async createOffer() { return { type: "offer", sdp: `o:${this._id}` }; }
       async createAnswer() { return { type: "answer", sdp: `a:${this._id}` }; }
       async setLocalDescription() {}
       async setRemoteDescription(desc) {
         if (desc.type === "offer") {
           const init = pcReg.get(desc.sdp.slice(2));
-          const rdc = new Dc(init._dc.label);
-          init._dc.peer = rdc;
-          rdc.peer = init._dc;
-          this._dc = rdc;
+          const pairs = init._dcs.map((ldc) => {
+            const rdc = new Dc(ldc.label);
+            ldc.peer = rdc;
+            rdc.peer = ldc;
+            this._dcs.push(rdc);
+            return [ldc, rdc];
+          });
+          this._dc = this._dcs[0];
           setImmediate(() => {
-            this.ondatachannel?.({ channel: rdc });
-            init._dc.readyState = "open";
-            rdc.readyState = "open";
-            init._dc.onopen?.();
-            rdc.onopen?.();
+            for (const [ldc, rdc] of pairs) {
+              this.ondatachannel?.({ channel: rdc });
+              ldc.readyState = "open";
+              rdc.readyState = "open";
+              ldc.onopen?.();
+              rdc.onopen?.();
+            }
           });
         }
       }
       async addIceCandidate() {}
-      close() { this.connectionState = "closed"; this._dc?.close(); }
+      close() { this.connectionState = "closed"; for (const dc of this._dcs) dc.close(); }
     }
 
     function makePipePair() {
@@ -2629,30 +2664,37 @@ test("19.8 Delta Security & Correctness Regressions (NEW-H1, NEW-M1..M5, NEW-L1.
       constructor() {
         this._id = `d_pc_${seq++}`;
         this.connectionState = "new";
+        this._dcs = [];
         pcReg.set(this._id, this);
       }
-      createDataChannel(label) { this._dc = new Dc(label); return this._dc; }
+      createDataChannel(label) { const dc = new Dc(label); this._dcs.push(dc); this._dc = this._dcs[0]; return dc; }
       async createOffer() { return { type: "offer", sdp: `o:${this._id}` }; }
       async createAnswer() { return { type: "answer", sdp: `a:${this._id}` }; }
       async setLocalDescription() {}
       async setRemoteDescription(desc) {
         if (desc.type === "offer") {
           const init = pcReg.get(desc.sdp.slice(2));
-          const rdc = new Dc(init._dc.label);
-          init._dc.peer = rdc;
-          rdc.peer = init._dc;
-          this._dc = rdc;
+          const pairs = init._dcs.map((ldc) => {
+            const rdc = new Dc(ldc.label);
+            ldc.peer = rdc;
+            rdc.peer = ldc;
+            this._dcs.push(rdc);
+            return [ldc, rdc];
+          });
+          this._dc = this._dcs[0];
           setImmediate(() => {
-            this.ondatachannel?.({ channel: rdc });
-            init._dc.readyState = "open";
-            rdc.readyState = "open";
-            init._dc.onopen?.();
-            rdc.onopen?.();
+            for (const [ldc, rdc] of pairs) {
+              this.ondatachannel?.({ channel: rdc });
+              ldc.readyState = "open";
+              rdc.readyState = "open";
+              ldc.onopen?.();
+              rdc.onopen?.();
+            }
           });
         }
       }
       async addIceCandidate() {}
-      close() { this.connectionState = "closed"; this._dc?.close(); }
+      close() { this.connectionState = "closed"; for (const dc of this._dcs) dc.close(); }
     };
   }
   const waitUntil = async (pred, timeoutMs = 4000, msg = "timeout") => {

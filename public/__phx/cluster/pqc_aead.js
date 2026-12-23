@@ -99,6 +99,23 @@ export class PqcAeadChannel {
     return this._rxSeq;
   }
 
+  deriveSubChannel(label) {
+    if (this._closed) throw new Error("PqcAeadChannel is closed");
+    if (typeof label !== "string" || !label.trim() || label.length > 64) {
+      throw new Error("Invalid subchannel label");
+    }
+    const salt = utf8Enc.encode(`phx-subchan-v1:${this.clusterId}:${label}`);
+    const txSub = hkdf(sha512, this._txKey, salt, utf8Enc.encode(this._txDir), 32);
+    const rxSub = hkdf(sha512, this._rxKey, salt, utf8Enc.encode(this._rxDir), 32);
+    return new PqcAeadChannel({
+      clusterId: this.clusterId,
+      txKey: txSub,
+      rxKey: rxSub,
+      txDir: this._txDir,
+      rxDir: this._rxDir,
+    });
+  }
+
   get closed() {
     return this._closed;
   }

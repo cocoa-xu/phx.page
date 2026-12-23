@@ -16,7 +16,13 @@ export const utf8Dec = new TextDecoder();
 
 export const ERLANG_DIST_PORT = 9100;
 export const POSTGRES_MESH_PORT = 5432;
+export const POSTGRES_HA_APP_PORT = 5433;
+export const POSTGRES_HA_REPL_PORT = 5434;
 export const PG_TUNNEL_LOCAL_PORT = 15432;
+export const STREAM_INITIAL_CREDIT_BYTES = 512 * 1024;
+export const STREAM_CREDIT_REFILL_THRESHOLD = 256 * 1024;
+export const CREDIT_FLOW_PORTS = Object.freeze(new Set([POSTGRES_HA_APP_PORT, POSTGRES_HA_REPL_PORT]));
+export const BULK_STREAM_PORTS = Object.freeze(new Set([POSTGRES_HA_REPL_PORT]));
 export const MESH_RELAY_PORT_MIN = 19101;
 export const MESH_RELAY_PORT_MAX = 19132;
 export const PG_DB_NAME_RE = /^[a-z][a-z0-9_]{0,62}$/;
@@ -62,6 +68,13 @@ export const MESH_MSG_ENROLL_PENDING = 0x23;
 export const MESH_MSG_ENROLL_DECISION = 0x24;
 export const MESH_MSG_ADMIN_CMD = 0x25;
 export const MESH_MSG_ADMIN_ACK = 0x26;
+export const MESH_MSG_STREAM_CREDIT = 0x27;
+
+export const MESH_MSG_DB_STATUS = 0x30;
+export const MESH_MSG_DB_REPL_SECRET = 0x31;
+export const MESH_MSG_SQLITE_SNAP_REQ = 0x32;
+export const MESH_MSG_SQLITE_SNAP_CHUNK = 0x33;
+export const MESH_MSG_DB_EXTERNAL_SECRET = 0x34;
 
 const MESH_HEADER_BYTES = 7;
 
@@ -274,6 +287,16 @@ export function isMeshPortAllowedForPeer(
       ? peerCertPayload.allowedPorts
       : [];
     return providerAllowed && BEAM_ROLES.has(peerRole) && allowed.includes(POSTGRES_MESH_PORT);
+  }
+  if (targetPort === POSTGRES_HA_APP_PORT) {
+    if (!opts?.localHaAppAllowed || !VALID_MESH_ROLES.has(peerRole)) return false;
+    const allowed = Array.isArray(peerCertPayload?.allowedPorts) ? peerCertPayload.allowedPorts : [];
+    return Boolean(opts.charterAllowsAppPeer) || allowed.includes(POSTGRES_HA_APP_PORT) || allowed.includes(POSTGRES_MESH_PORT);
+  }
+  if (targetPort === POSTGRES_HA_REPL_PORT) {
+    if (!opts?.localHaReplAllowed || !VALID_MESH_ROLES.has(peerRole)) return false;
+    const allowed = Array.isArray(peerCertPayload?.allowedPorts) ? peerCertPayload.allowedPorts : [];
+    return Boolean(opts.charterAllowsReplPeer) && (allowed.includes(POSTGRES_HA_REPL_PORT) || peerRole === "db" || peerRole === "control" || peerRole === "web");
   }
   return false;
 }

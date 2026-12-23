@@ -47,6 +47,7 @@ import {
   markClusterClosedAndClose,
 } from "./cluster_room_state.js";
 import { doesViewerNeedReroute } from "./cluster_room_node.js";
+import { DB_NODE_MSG_TYPES } from "./cluster_room_db.js";
 
 export async function handleAuthenticatedClusterViewerMessage(
   ctx,
@@ -119,7 +120,8 @@ export async function handleAuthenticatedClusterViewerMessage(
     type === "cluster-node-cert-update" ||
     type === "cluster-node-state" ||
     type === "cluster-node-stop" ||
-    type === "cluster-reroute-viewers"
+    type === "cluster-reroute-viewers" ||
+    DB_NODE_MSG_TYPES.has(type)
   ) {
     if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
     safeJsonSend(ws, {

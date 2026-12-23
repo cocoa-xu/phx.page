@@ -18,6 +18,7 @@ import {
   TAG_CODE_LANE_LOW_WATER,
 } from "./mesh_codec.js";
 import { attachMeshDcFramer, pumpTagCodeLane, zeroizePeerSession } from "./mesh_dc_framer.js";
+import { BULK_DC_LABEL } from "./mesh_bulk_channel.js";
 
 export function createPeerLinkManager({
   RTCPeerConnectionImpl = null,
@@ -30,6 +31,7 @@ export function createPeerLinkManager({
   setRevocationListEpoch,
   getVm,
   relayBridge,
+  meshBulk = null,
   isPgTunnelPeer,
   onPeerHandshakeComplete,
   onPeerAeadBytes,
@@ -160,6 +162,7 @@ export function createPeerLinkManager({
 
     try { peer.channel?.destroy?.(); } catch {}
     peer.channel = null;
+    meshBulk?.teardownBulkForPeer?.(peer);
     zeroizePeerSession(peer);
 
     const freedPort = relayBridge.releaseRelayPort(peerNodeId);
@@ -298,6 +301,7 @@ export function createPeerLinkManager({
       }
       peer.session = session;
       peer.channel = session.channel;
+      meshBulk?.ensureBulkCipher?.(peer);
       peer.pqcState = "pqc_ready";
       if (peer.handshakeTimer) {
         clearTimeout(peer.handshakeTimer);
@@ -448,6 +452,7 @@ export function createPeerLinkManager({
     if (isInitiator) {
       const dc = pc.createDataChannel("phx-mesh", { ordered: true });
       attachDc(dc);
+      meshBulk?.createInitiatorBulkDc?.(peer, pc);
       void (async () => {
         try {
           const offer = await pc.createOffer();
@@ -466,7 +471,10 @@ export function createPeerLinkManager({
       })();
     } else {
       pc.ondatachannel = (ev) => {
-        if (ev?.channel) attachDc(ev.channel);
+        const ch = ev?.channel;
+        if (!ch) return;
+        if (ch.label === BULK_DC_LABEL) meshBulk?.attachBulkDc?.(peer, ch);
+        else attachDc(ch);
       };
     }
 

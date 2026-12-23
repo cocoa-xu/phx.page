@@ -47,12 +47,14 @@ function createInMemoryRtcPair() {
       this.onicecandidate = null;
       this.onconnectionstatechange = null;
       this.ondatachannel = null;
-      this._dc = null;
+      this._dcs = [];
       pcRegistry.set(this._id, this);
     }
     createDataChannel(label) {
-      this._dc = new MockDc(label);
-      return this._dc;
+      const dc = new MockDc(label);
+      this._dcs.push(dc);
+      this._dc = this._dcs[0];
+      return dc;
     }
     async createOffer() {
       return { type: "offer", sdp: `offer:${this._id}` };
@@ -65,17 +67,23 @@ function createInMemoryRtcPair() {
       if (desc.type === "offer") {
         const offerId = desc.sdp.slice("offer:".length);
         const initPc = pcRegistry.get(offerId);
-        if (initPc && initPc._dc) {
-          const respDc = new MockDc(initPc._dc.label);
-          initPc._dc.peer = respDc;
-          respDc.peer = initPc._dc;
-          this._dc = respDc;
+        if (initPc && initPc._dcs.length) {
+          const pairs = initPc._dcs.map((ldc) => {
+            const rdc = new MockDc(ldc.label);
+            ldc.peer = rdc;
+            rdc.peer = ldc;
+            this._dcs.push(rdc);
+            return [ldc, rdc];
+          });
+          this._dc = this._dcs[0];
           queueMicrotask(() => {
-            this.ondatachannel?.({ channel: respDc });
-            initPc._dc.readyState = "open";
-            respDc.readyState = "open";
-            initPc._dc.onopen?.();
-            respDc.onopen?.();
+            for (const [ldc, rdc] of pairs) {
+              this.ondatachannel?.({ channel: rdc });
+              ldc.readyState = "open";
+              rdc.readyState = "open";
+              ldc.onopen?.();
+              rdc.onopen?.();
+            }
           });
         }
       }
@@ -83,7 +91,7 @@ function createInMemoryRtcPair() {
     async addIceCandidate() {}
     close() {
       this.connectionState = "closed";
-      this._dc?.close();
+      for (const dc of this._dcs) dc.close();
     }
   }
 

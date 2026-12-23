@@ -61,6 +61,7 @@ import {
   signRevocationList,
   signRoutingPolicy,
   signViewerKeyPolicy,
+  signDbCharter,
 } from "../../../public/cluster_crypto.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1063,6 +1064,7 @@ async function authClusterNode(
     viewerKeyEpoch,
     routingPolicy,
     revocationList,
+    haProtoVersion,
     origin = "https://staging.phx.page",
   } = {}
 ) {
@@ -1095,6 +1097,7 @@ async function authClusterNode(
     ...(viewerKeyEpoch !== undefined ? { viewerKeyEpoch } : {}),
     ...(routingPolicy !== undefined ? { routingPolicy } : {}),
     ...(revocationList !== undefined ? { revocationList } : {}),
+    ...(haProtoVersion !== undefined ? { haProtoVersion } : {}),
   });
   return { ...conn, challenge };
 }
@@ -3825,4 +3828,196 @@ test("3-tier viewerKeyPolicy accessMode enforces keyless open/approval joins and
   const vKeylessAgain = await h.connect({ clusterId, role: "viewer", origin: "https://live-staging.phx.page" });
   await h.send(vKeylessAgain.serverWs, { type: "cluster-viewer-join", viewerSeedHex: "55".repeat(32) });
   assert.equal(vKeylessAgain.serverWs.sent.at(-1).type, "cluster-joined");
+});
+
+test("Database HA dbCharter and DO atomic CAS lease grant table, handoff, sync-set, lineage, alarm, and rate bucket", async () => {
+  const T0 = 1_786_000_000_000;
+  const h = createHarness({}, null, { startTime: T0 });
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const kp1 = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+
+  const ctrl = fx.createNode({ label: "node-1", role: "control", variant: "blue", ttlMs: 600_000 });
+  const db2 = fx.createNode({ label: "db-2", role: "db", variant: "blue", ttlMs: 600_000 });
+  const web3 = fx.createNode({ label: "web-3", role: "web", variant: "blue", ttlMs: 600_000 });
+  const worker4 = fx.createNode({ label: "worker-4", role: "worker", variant: "blue", ttlMs: 600_000 });
+
+  const ctrlConn = await authClusterNode(h, clusterId, ctrl, { serveWeb: true, viewerKnockHash: kp1.viewerKnockHash, ephemeral: true, haProtoVersion: 1 });
+  const db2Conn = await authClusterNode(h, clusterId, db2, { serveWeb: false, haProtoVersion: 1 });
+  const web3Conn = await authClusterNode(h, clusterId, web3, { serveWeb: true, haProtoVersion: 1 });
+  const workerConn = await authClusterNode(h, clusterId, worker4, { serveWeb: false, haProtoVersion: 1 });
+
+  // 1. Control signs dbCharter epoch 1 (replicated_ha) with bootstrap lineage -> disables clusterEphemeral!
+  const charter1 = signDbCharter(fx.rootSec, fx.rootPub, {
+    clusterId,
+    charterEpoch: 1,
+    mode: "replicated_ha",
+    engine: "postgres",
+    dbName: "demo_dev",
+    eligibleRoles: ["control", "db", "web"],
+    syncPolicy: "async",
+    leaseTtlMs: 20_000,
+    updatedAt: T0,
+  });
+
+  // Non-control cannot submit dbCharter
+  await h.send(db2Conn.serverWs, { type: "cluster-db-charter-update", reqId: "r0", dbCharter: charter1 });
+  assert.equal(db2Conn.serverWs.sent.at(-1).code, "forbidden");
+
+  await h.send(ctrlConn.serverWs, {
+    type: "cluster-db-charter-update",
+    reqId: "r1",
+    dbCharter: charter1,
+    initialLease: { systemId: "7451829301928374651", timeline: 1, flushLsn: "0/2000100" },
+  });
+  const chOk = ctrlConn.serverWs.sent.find((m) => m.type === "cluster-db-charter-ok" && m.reqId === "r1");
+  assert.ok(chOk);
+  assert.equal(chOk.lease.dbEpoch, 1);
+  assert.equal(chOk.lease.primaryNodeId, ctrl.nodeId);
+  assert.equal(chOk.lease.leaseExpiresAt, T0 + 20_000);
+  assert.equal(await h.ctx.storage.get("clusterEphemeral"), false, "HA mode must disable ephemeral idle wipe");
+
+  // Outdated node without haProtoVersion >= 1 is rejected at auth with upgrade_required
+  const oldNode = fx.createNode({ label: "old-web", role: "web", variant: "blue", ttlMs: 600_000 });
+  const oldConn = await h.connect({ clusterId, role: "node", origin: "https://staging.phx.page" });
+  const oldChal = oldConn.serverWs.sent.at(-1);
+  const oldSig = signChallenge(oldNode.sec, { purpose: "signal-node-auth", clusterId, nodeId: oldNode.nodeId, nonce: oldChal.nonce, ts: T0 });
+  await h.send(oldConn.serverWs, { type: "cluster-node-auth", cert: oldNode.cert, ts: T0, challengeSigB64: oldSig });
+  assert.equal(oldConn.serverWs.sent.at(-1).code, "upgrade_required");
+  assert.equal(oldConn.serverWs.closeCode, 1008);
+
+  // 2. D1 Grant Table: non-holder claim while lease is LIVE MUST fail with lease_held even with forceDataLoss: true!
+  await h.send(db2Conn.serverWs, {
+    type: "cluster-db-claim",
+    reqId: "c_live",
+    expectedEpoch: 1,
+    systemId: "7451829301928374651",
+    timeline: 1,
+    flushLsn: "0/2000100",
+    forceDataLoss: true,
+  });
+  const liveRej = db2Conn.serverWs.sent.at(-1);
+  assert.equal(liveRej.type, "cluster-db-claim-rejected");
+  assert.equal(liveRej.reqId, "c_live");
+  assert.equal(liveRej.code, "lease_held");
+  assert.equal(liveRej.retryAfterMs, 20_000);
+
+  // Worker role is never eligible
+  await h.send(workerConn.serverWs, { type: "cluster-db-claim", reqId: "c_wrk", expectedEpoch: 1, systemId: "7451829301928374651", timeline: 1, flushLsn: "0/2000100" });
+  assert.equal(workerConn.serverWs.sent.at(-1).code, "not_eligible");
+
+  // 3. Holder renews lease advancing flushLsn + sets 1-member sync set
+  h.advanceTime(5_000);
+  await h.send(ctrlConn.serverWs, {
+    type: "cluster-db-renew",
+    reqId: "ren1",
+    dbEpoch: 1,
+    timeline: 1,
+    flushLsn: "0/2000500",
+  });
+  const renOk = ctrlConn.serverWs.sent.at(-1);
+  assert.equal(renOk.type, "cluster-db-renew-ok");
+  assert.equal(renOk.reqId, "ren1");
+  assert.equal(renOk.lease.leaseExpiresAt, T0 + 25_000);
+  assert.equal(renOk.lease.flushLsn, "0/2000500");
+
+  await h.send(ctrlConn.serverWs, {
+    type: "cluster-db-sync-set",
+    reqId: "ss1",
+    dbEpoch: 1,
+    syncStandbySet: [db2.nodeId],
+    syncEffective: "sync",
+  });
+  assert.equal(ctrlConn.serverWs.sent.find((m) => m.type === "cluster-db-sync-set-ok").lease.syncEffective, "sync");
+
+  // 4. Advance past lease expiry -> alarm fires cluster-db-lease-expired
+  h.advanceTime(20_000);
+  await handleRoomAlarm(h.ctx, h.getNow());
+  assert.ok(db2Conn.serverWs.sent.some((m) => m.type === "cluster-db-lease-expired" && m.dbEpoch === 1));
+
+  // Non-sync member (web3) rejected with not_in_sync_set; behind lineage rejected with lineage_behind
+  await h.send(web3Conn.serverWs, {
+    type: "cluster-db-claim",
+    reqId: "c_w3",
+    expectedEpoch: 1,
+    systemId: "7451829301928374651",
+    timeline: 1,
+    flushLsn: "0/2000500",
+  });
+  assert.equal(web3Conn.serverWs.sent.at(-1).code, "not_in_sync_set");
+
+  await h.send(db2Conn.serverWs, {
+    type: "cluster-db-claim",
+    reqId: "c_behind",
+    expectedEpoch: 1,
+    systemId: "7451829301928374651",
+    timeline: 1,
+    flushLsn: "0/2000400",
+  });
+  assert.equal(db2Conn.serverWs.sent.at(-1).code, "lineage_behind");
+
+  // 5. Double-promote race: db2 wins CAS (epoch 1 -> 2), concurrent web3 (even forced) gets epoch_conflict!
+  await h.send(db2Conn.serverWs, {
+    type: "cluster-db-claim",
+    reqId: "c_win",
+    expectedEpoch: 1,
+    systemId: "7451829301928374651",
+    timeline: 1,
+    flushLsn: "0/2000500",
+  });
+  const winMsg = db2Conn.serverWs.sent.find((m) => m.type === "cluster-db-claim-ok" && m.reqId === "c_win");
+  assert.ok(winMsg);
+  assert.equal(winMsg.lease.dbEpoch, 2);
+  assert.equal(winMsg.lease.primaryNodeId, db2.nodeId);
+
+  await h.send(web3Conn.serverWs, {
+    type: "cluster-db-claim",
+    reqId: "c_lose",
+    expectedEpoch: 1,
+    systemId: "7451829301928374651",
+    timeline: 1,
+    flushLsn: "0/2000500",
+    forceDataLoss: true,
+  });
+  assert.equal(web3Conn.serverWs.sent.at(-1).code, "epoch_conflict");
+
+  // 6. DO-state handoff (db2 -> web3) rejects renew on db2 once handoff started, commits 2 -> 3 on web3!
+  await h.send(db2Conn.serverWs, {
+    type: "cluster-db-handoff",
+    reqId: "ho1",
+    expectedEpoch: 2,
+    targetNodeId: web3.nodeId,
+    systemId: "7451829301928374651",
+    timeline: 2,
+    shutdownCheckpointLsn: "0/2000900",
+  });
+  assert.ok(db2Conn.serverWs.sent.some((m) => m.type === "cluster-db-handoff-ok" && m.reqId === "ho1"));
+
+  // Renew on db2 during handoff MUST be rejected!
+  await h.send(db2Conn.serverWs, { type: "cluster-db-renew", reqId: "ren_ho", dbEpoch: 2 });
+  assert.equal(db2Conn.serverWs.sent.at(-1).code, "handoff_in_progress");
+
+  // web3 claims handoff cleanly (epoch 2 -> 3) inside live lease window!
+  await h.send(web3Conn.serverWs, {
+    type: "cluster-db-claim",
+    reqId: "c_ho",
+    mode: "handoff",
+    expectedEpoch: 2,
+    systemId: "7451829301928374651",
+    timeline: 2,
+    flushLsn: "0/2000900",
+  });
+  const hoWin = web3Conn.serverWs.sent.find((m) => m.type === "cluster-db-claim-ok" && m.reqId === "c_ho");
+  assert.ok(hoWin);
+  assert.equal(hoWin.lease.dbEpoch, 3);
+  assert.equal(hoWin.lease.primaryNodeId, web3.nodeId);
+
+  // 7. Non-closing dedicated lease rate bucket: 35 rapid renews reject with rate_limited WITHOUT closing socket!
+  let rateLimitedCount = 0;
+  for (let i = 0; i < 35; i++) {
+    await h.send(web3Conn.serverWs, { type: "cluster-db-renew", reqId: `rl_${i}`, dbEpoch: 3 });
+    if (web3Conn.serverWs.sent.at(-1).code === "rate_limited") rateLimitedCount += 1;
+  }
+  assert.ok(rateLimitedCount >= 5, "Dedicated lease bucket must reject excess frames");
+  assert.equal(web3Conn.serverWs.closed, false, "Dedicated lease bucket must NEVER close node WebSocket");
 });

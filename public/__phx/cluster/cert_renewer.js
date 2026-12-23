@@ -152,9 +152,12 @@ export function createCertRenewer({
               role,
               variant,
               meshIp: prevPayload.meshIp || "",
-              allowedPorts: Array.isArray(prevPayload.allowedPorts)
-                ? prevPayload.allowedPorts
-                : defaultAllowedPortsForRole(role),
+              allowedPorts: Array.from(
+                new Set([
+                  ...(Array.isArray(prevPayload.allowedPorts) ? prevPayload.allowedPorts : []),
+                  ...defaultAllowedPortsForRole(role),
+                ])
+              ).sort((a, b) => a - b),
               issuedAt: now,
               notBefore: now - CERT_NOT_BEFORE_BACKDATE_MS,
               expiresAt: now + DEFAULT_MEMBER_CERT_DAYS * 24 * 60 * 60 * 1000,

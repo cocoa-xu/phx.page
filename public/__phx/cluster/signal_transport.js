@@ -6,6 +6,7 @@
 // topology sync, and graceful 1-node / multi-node `stopSharing`.
 
 import { NODE_ID_RE, base64UrlToBytes, normalizeViewerAccessMode } from "./core/jcs_and_ids.js";
+import { HA_PROTO_VERSION } from "./core/db_charter.js";
 import { computeClusterViewerKnockHash } from "./crypto_identity.js";
 import { signChallenge, signViewerHostAuth } from "./crypto_sign.js";
 import { DEFAULT_ICE_SERVERS, mergeIceServers } from "../../p2p_protocol.js";
@@ -14,7 +15,7 @@ import { canRoleServeWeb, localViewerKeyMatchesPolicy } from "./policy_controlle
 
 export const CLUSTER_PING_INTERVAL_MS = 25_000;
 export const CLUSTER_CONNECT_TIMEOUT_MS = 15_000;
-export const CLUSTER_RECONNECT_DELAYS_MS = Object.freeze([2000, 5000, 10000, 15000]);
+export const CLUSTER_RECONNECT_DELAYS_MS = Object.freeze([1000, 2000, 4000, 8000]);
 
 const FATAL_SIGNAL_ERROR_CODES = new Set([
   "node_replaced", "node_revoked", "cert_expired", "cert_invalid", "auth_failed", "forbidden",
@@ -266,6 +267,7 @@ export function createSignalTransport(ctx) {
       challengeSigB64,
       ts,
       serveWeb: effectiveServeWeb,
+      haProtoVersion: HA_PROTO_VERSION,
       ephemeral: Boolean(vault.isEphemeralCluster?.(clusterId)),
       ...(effectiveServeWeb ? { viewerKeyEpoch: heldKeyEpoch } : {}),
     };

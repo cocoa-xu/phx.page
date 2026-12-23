@@ -77,6 +77,10 @@ export function createEmptyClusterState() {
     routingPolicy: null,
     viewerKeyPolicy: null,
     viewerKnockHash: null,
+    dbCharter: null,
+    dbLease: null,
+    dbEpochHighWater: 0,
+    dbCharterEpochHighWater: 0,
     ephemeral: null,
     ephemeralIdleAt: null,
   };
@@ -107,19 +111,41 @@ export async function loadClusterState(ctx) {
   const state = createEmptyClusterState();
   if (typeof ctx?.storage?.get === "function") {
     // Propagate storage errors so callers fail closed without poisoning clusterStateCache.
-    const [revList, policy, viewerKeyPolicy, knockHash, storedEphemeral, storedIdleAt] =
-      await Promise.all([
-        ctx.storage.get("clusterRevocationList"),
-        ctx.storage.get("clusterRoutingPolicy"),
-        ctx.storage.get("clusterViewerKeyPolicy"),
-        ctx.storage.get("clusterViewerKnockHash"),
-        ctx.storage.get("clusterEphemeral"),
-        ctx.storage.get("clusterEphemeralIdleAt"),
-      ]);
+    const [
+      revList,
+      policy,
+      viewerKeyPolicy,
+      knockHash,
+      storedEphemeral,
+      storedIdleAt,
+      dbCharter,
+      dbLease,
+      dbEpochHighWater,
+      dbCharterEpochHighWater,
+    ] = await Promise.all([
+      ctx.storage.get("clusterRevocationList"),
+      ctx.storage.get("clusterRoutingPolicy"),
+      ctx.storage.get("clusterViewerKeyPolicy"),
+      ctx.storage.get("clusterViewerKnockHash"),
+      ctx.storage.get("clusterEphemeral"),
+      ctx.storage.get("clusterEphemeralIdleAt"),
+      ctx.storage.get("clusterDbCharter"),
+      ctx.storage.get("clusterDbLease"),
+      ctx.storage.get("clusterDbEpochHighWater"),
+      ctx.storage.get("clusterDbCharterEpochHighWater"),
+    ]);
     if (revList && typeof revList === "object") state.revocationList = revList;
     if (policy && typeof policy === "object") state.routingPolicy = policy;
     if (viewerKeyPolicy && typeof viewerKeyPolicy === "object") {
       state.viewerKeyPolicy = viewerKeyPolicy;
+    }
+    if (dbCharter && typeof dbCharter === "object") state.dbCharter = dbCharter;
+    if (dbLease && typeof dbLease === "object") state.dbLease = dbLease;
+    if (Number.isSafeInteger(dbEpochHighWater) && dbEpochHighWater > 0) {
+      state.dbEpochHighWater = dbEpochHighWater;
+    }
+    if (Number.isSafeInteger(dbCharterEpochHighWater) && dbCharterEpochHighWater > 0) {
+      state.dbCharterEpochHighWater = dbCharterEpochHighWater;
     }
     if (typeof knockHash === "string" && SHA512_HEX_RE.test(knockHash)) {
       state.viewerKnockHash = knockHash;
@@ -404,9 +430,28 @@ export function broadcastClusterTopology(
         routingPolicy: state?.routingPolicy || null,
         revocationList: state?.revocationList || null,
         viewerKeyPolicy: state?.viewerKeyPolicy || null,
+        dbCharter: state?.dbCharter || null,
+        dbLease: state?.dbLease
+          ? {
+              dbEpoch: state.dbLease.dbEpoch,
+              charterEpoch: state.dbLease.charterEpoch,
+              primaryNodeId: state.dbLease.primaryNodeId,
+              systemId: state.dbLease.systemId || null,
+              timeline: state.dbLease.timeline || 0,
+              flushLsn: state.dbLease.flushLsn || "0/0",
+              syncStandbySet: Array.isArray(state.dbLease.syncStandbySet) ? [...state.dbLease.syncStandbySet] : [],
+              syncEffective: state.dbLease.syncEffective === "sync" ? "sync" : "async",
+              leaseTtlMs: state.dbLease.leaseTtlMs,
+              leaseIssuedAt: state.dbLease.leaseIssuedAt,
+              leaseExpiresAt: state.dbLease.leaseExpiresAt,
+              handoff: state.dbLease.handoff ? { ...state.dbLease.handoff } : null,
+            }
+          : null,
         policyEpoch: getPolicyEpoch(state),
         revocationEpoch: revEpoch,
         viewerKeyEpoch: getViewerKeyEpoch(state),
+        charterEpoch: state?.dbCharter?.payload?.charterEpoch || 0,
+        dbEpoch: state?.dbLease?.dbEpoch || 0,
       }
     : {
         type: "cluster-topology",
@@ -415,6 +460,8 @@ export function broadcastClusterTopology(
         policyEpoch: getPolicyEpoch(state),
         revocationEpoch: revEpoch,
         viewerKeyEpoch: getViewerKeyEpoch(state),
+        charterEpoch: state?.dbCharter?.payload?.charterEpoch || 0,
+        dbEpoch: state?.dbLease?.dbEpoch || 0,
       };
   const serialized = JSON.stringify(frame);
   for (const nws of getClusterNodeSockets(ctx, excludeWs)) {
@@ -495,6 +542,25 @@ export async function scheduleClusterAlarmIfNeeded(ctx, now, state = null) {
     if (desired === null || certAlarm < desired) desired = certAlarm;
   }
   const resolvedState = state || clusterStateCache.get(ctx) || null;
+  if (resolvedState?.dbLease && typeof resolvedState.dbLease === "object") {
+    const l = resolvedState.dbLease;
+    if (
+      typeof l.leaseExpiresAt === "number" &&
+      l.leaseExpiresAt > 0 &&
+      l.leaseExpiredNotifiedEpoch !== l.dbEpoch &&
+      (desired === null || l.leaseExpiresAt < desired)
+    ) {
+      desired = l.leaseExpiresAt;
+    }
+    if (
+      l.handoff &&
+      typeof l.handoff.expiresAt === "number" &&
+      l.handoff.expiresAt > 0 &&
+      (desired === null || l.handoff.expiresAt < desired)
+    ) {
+      desired = l.handoff.expiresAt;
+    }
+  }
   if (
     resolvedState?.ephemeral === true &&
     typeof resolvedState.ephemeralIdleAt === "number" &&

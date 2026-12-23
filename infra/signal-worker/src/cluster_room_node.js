@@ -51,6 +51,7 @@ import {
   persistClusterField,
   scheduleClusterAlarmIfNeeded,
 } from "./cluster_room_state.js";
+import { DB_NODE_MSG_TYPES, handleClusterDbNodeMessage } from "./cluster_room_db.js";
 
 export function doesViewerNeedReroute(vAtt, state, healthyWebNodes, healthyById) {
   if (!vAtt || vAtt.closed || !vAtt.targetNodeId) return false;
@@ -128,6 +129,15 @@ export async function handleAuthenticatedClusterNodeMessage(
   if (type === "ping") {
     if (!checkSocketRateLimit(SIGNAL_RATE_MAX_FRAMES)) return;
     safeJsonSend(ws, { type: "pong" });
+    return;
+  }
+
+  if (DB_NODE_MSG_TYPES.has(type)) {
+    await handleClusterDbNodeMessage(ctx, ws, curAtt, state, msg, {
+      now,
+      checkControlPlaneRateLimit,
+      requireMldsaBudget,
+    });
     return;
   }
 

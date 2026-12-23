@@ -2,10 +2,13 @@
 // Guest AF_VSOCK / TCP Relay Bridge & Multiplexed Mesh Stream Lifecycle
 // ============================================================================
 // Manages local guest relay port allocation (19101..19132), serialized vsock
-// relay start/stop via enqueuePortOp, and bidirectional stream bridging over
-// authenticated PQC mesh links with strict least-privilege port enforcement.
+// relay start/stop via enqueuePortOp, per-stream credit flow control (0x27)
+// for HA PG app/replication ports, optional bulk DataChannel routing (5434),
+// and bidirectional stream bridging with strict least-privilege port ACLs.
 
 import {
+  BULK_STREAM_PORTS,
+  CREDIT_FLOW_PORTS,
   MAX_MESH_CHUNK_BYTES,
   MAX_STREAMS_PER_PEER,
   MAX_STREAM_WRITE_QUEUE_BYTES,
@@ -14,12 +17,29 @@ import {
   MESH_MSG_OPEN,
   MESH_MSG_OPEN_ERR,
   MESH_MSG_OPEN_OK,
+  MESH_MSG_STREAM_CREDIT,
   MESH_RELAY_PORT_MAX,
   MESH_RELAY_PORT_MIN,
+  POSTGRES_HA_APP_PORT,
+  POSTGRES_HA_REPL_PORT,
+  STREAM_CREDIT_REFILL_THRESHOLD,
+  STREAM_INITIAL_CREDIT_BYTES,
   STREAM_OPEN_TIMEOUT_MS,
+  encodeMeshFrame,
   isMeshPortAllowedForPeer,
   isValidRelayPort,
 } from "./mesh_codec.js";
+
+function encodeCreditPayload(bytes) {
+  const out = new Uint8Array(4);
+  new DataView(out.buffer).setUint32(0, bytes >>> 0, false);
+  return out;
+}
+
+function decodeCreditPayload(payload) {
+  if (!payload || payload.byteLength !== 4) return 0;
+  return new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, false);
+}
 
 export function listenGuestVsock(vm, port, onConn) {
   if (!vm) return null;
@@ -37,11 +57,14 @@ export function createMeshRelayBridge({
   getVm,
   getMyRole,
   isLocalPgShared,
+  getHaPortPolicy = null,
+  onInboundHaStream = null,
   isPeerCertExpired,
   getPeer,
   onPeerCertExpired,
   enqueueEncryptedMeshFrame,
   sendMeshControlFrame,
+  meshBulk = null,
   log,
 }) {
   // allocated local guest relay ports (19101..19132) -> peerNodeId
@@ -137,6 +160,41 @@ export function createMeshRelayBridge({
     });
   }
 
+  function wakeCreditWaiters(entry) {
+    if (!entry?.creditWaiters?.length) return;
+    const list = entry.creditWaiters.splice(0);
+    for (const fn of list) {
+      try { fn(); } catch {}
+    }
+  }
+
+  async function waitSendCredit(peer, entry, neededBytes) {
+    if (!entry.creditControlled) return true;
+    while (!peer.closed && !entry.closed && !entry.remoteClosed) {
+      if (entry.sendCreditBytes >= neededBytes) {
+        entry.sendCreditBytes -= neededBytes;
+        return true;
+      }
+      await new Promise((resolve) => {
+        entry.creditWaiters.push(resolve);
+      });
+    }
+    return false;
+  }
+
+  function sendStreamCloseFrame(peer, entry, streamId) {
+    if (entry.usedBulkChannel && meshBulk?.isBulkReady?.(peer)) {
+      const plain = encodeMeshFrame(MESH_MSG_CLOSE, streamId, 0, null);
+      void meshBulk.sendBulkPlainFrame(peer, plain).then((sent) => {
+        if (!sent && !peer.closed) {
+          sendMeshControlFrame(peer, MESH_MSG_CLOSE, streamId, 0, null);
+        }
+      });
+      return;
+    }
+    sendMeshControlFrame(peer, MESH_MSG_CLOSE, streamId, 0, null);
+  }
+
   function closeStreamEntry(peer, streamId, { notifyRemote = false, gracefulDrain = false } = {}) {
     const entry = peer.streams.get(streamId);
     if (!entry) return;
@@ -146,6 +204,7 @@ export function createMeshRelayBridge({
     }
     if (gracefulDrain && !entry.closed && !entry.pending) {
       entry.remoteClosed = true;
+      wakeCreditWaiters(entry);
       peer.streams.delete(streamId);
       try { entry.reader?.cancel?.().catch(() => {}); } catch {}
       entry.writeQueue
@@ -159,11 +218,12 @@ export function createMeshRelayBridge({
     }
     peer.streams.delete(streamId);
     entry.closed = true;
+    wakeCreditWaiters(entry);
     try { entry.reader?.cancel?.().catch(() => {}); } catch {}
     try { entry.writer?.close?.().catch(() => {}); } catch {}
     try { entry.conn?.close?.(); } catch {}
     if (notifyRemote) {
-      sendMeshControlFrame(peer, MESH_MSG_CLOSE, streamId, 0, null);
+      sendStreamCloseFrame(peer, entry, streamId);
     }
   }
 
@@ -176,6 +236,19 @@ export function createMeshRelayBridge({
     }
   }
 
+  async function sendStreamDataChunk(peer, streamId, entry, chunk) {
+    if (entry.wantBulkChannel && meshBulk?.isBulkReady?.(peer)) {
+      entry.usedBulkChannel = true;
+      const plain = encodeMeshFrame(MESH_MSG_DATA, streamId, 0, chunk);
+      return await meshBulk.sendBulkPlainFrame(peer, plain);
+    }
+    if (entry.usedBulkChannel) {
+      // Never switch lanes mid-stream (would break SCTP byte ordering)
+      return false;
+    }
+    return await enqueueEncryptedMeshFrame(peer, MESH_MSG_DATA, streamId, 0, chunk, entry);
+  }
+
   async function pumpConnToMesh(peer, streamId, entry) {
     try {
       while (!peer.closed && !entry.closed && !entry.remoteClosed) {
@@ -186,43 +259,62 @@ export function createMeshRelayBridge({
         for (let off = 0; off < bytes.byteLength; off += MAX_MESH_CHUNK_BYTES) {
           if (peer.closed || entry.closed || entry.remoteClosed) break;
           const chunk = bytes.subarray(off, Math.min(bytes.byteLength, off + MAX_MESH_CHUNK_BYTES));
-          await enqueueEncryptedMeshFrame(peer, MESH_MSG_DATA, streamId, 0, chunk, entry);
+          const creditOk = await waitSendCredit(peer, entry, chunk.byteLength);
+          if (!creditOk) break;
+          const sent = await sendStreamDataChunk(peer, streamId, entry, chunk);
+          if (sent === false) {
+            // Reset stream on send refusal instead of dropping bytes and desyncing PG wire
+            closeStreamEntry(peer, streamId, { notifyRemote: true, gracefulDrain: false });
+            return;
+          }
         }
       }
     } catch {
     } finally {
-      if (!entry.remoteClosed) {
+      if (!entry.remoteClosed && !entry.closed) {
         closeStreamEntry(peer, streamId, { notifyRemote: true });
       }
     }
   }
 
-  function handleOutboundVsockStream(peer, targetPort, vsockConn) {
-    if (peer.closed || !peer.channel || peer.pqcState === "closed" || isPeerCertExpired(peer)) {
-      try { vsockConn.close?.(); } catch {}
-      return;
-    }
-    if (peer.streams.size >= MAX_STREAMS_PER_PEER) {
-      try { vsockConn.close?.(); } catch {}
-      return;
-    }
-    const streamId = peer.nextStreamId;
-    peer.nextStreamId = ((peer.nextStreamId + 2) >>> 0) || (peer.isInitiator ? 1 : 2);
-    const entry = {
+  function makeStreamEntry(streamId, targetPort, direction, conn) {
+    const creditControlled = CREDIT_FLOW_PORTS.has(targetPort);
+    const wantBulkChannel = BULK_STREAM_PORTS.has(targetPort);
+    return {
       streamId,
       targetPort,
-      direction: "outbound",
-      conn: vsockConn,
-      reader: vsockConn.readable.getReader(),
-      writer: vsockConn.writable.getWriter(),
+      direction,
+      conn,
+      reader: conn ? conn.readable.getReader() : null,
+      writer: conn ? conn.writable.getWriter() : null,
       writeQueue: Promise.resolve(),
       queuedBytes: 0,
-      pending: false,
+      creditControlled,
+      sendCreditBytes: creditControlled ? STREAM_INITIAL_CREDIT_BYTES : Infinity,
+      creditWaiters: [],
+      unackedRxBytes: 0,
+      wantBulkChannel,
+      usedBulkChannel: false,
+      pending: !conn,
       opened: false,
       closed: false,
       remoteClosed: false,
       openTimer: null,
     };
+  }
+
+  function handleOutboundVsockStream(peer, targetPort, vsockConn) {
+    if (peer.closed || !peer.channel || peer.pqcState === "closed" || isPeerCertExpired(peer)) {
+      try { vsockConn.close?.(); } catch {}
+      return null;
+    }
+    if (peer.streams.size >= MAX_STREAMS_PER_PEER) {
+      try { vsockConn.close?.(); } catch {}
+      return null;
+    }
+    const streamId = peer.nextStreamId;
+    peer.nextStreamId = ((peer.nextStreamId + 2) >>> 0) || (peer.isInitiator ? 1 : 2);
+    const entry = makeStreamEntry(streamId, targetPort, "outbound", vsockConn);
     entry.openTimer = setTimeout(() => {
       entry.openTimer = null;
       if (!entry.opened && !entry.closed) {
@@ -233,6 +325,7 @@ export function createMeshRelayBridge({
 
     peer.streams.set(streamId, entry);
     sendMeshControlFrame(peer, MESH_MSG_OPEN, streamId, targetPort, null);
+    return streamId;
   }
 
   async function handleInboundOpen(peer, streamId, targetPort) {
@@ -254,42 +347,46 @@ export function createMeshRelayBridge({
       sendMeshControlFrame(peer, MESH_MSG_OPEN_ERR, streamId, targetPort, null);
       return;
     }
+    const haPolicy = typeof getHaPortPolicy === "function"
+      ? (getHaPortPolicy(peer, targetPort) || {})
+      : {};
     if (
       !isMeshPortAllowedForPeer(getMyRole(), peer.session?.peerCert, targetPort, {
         localPgShared: Boolean(isLocalPgShared()),
+        localHaAppAllowed: Boolean(haPolicy.localHaAppAllowed),
+        localHaReplAllowed: Boolean(haPolicy.localHaReplAllowed),
+        charterAllowsAppPeer: Boolean(haPolicy.charterAllowsAppPeer),
+        charterAllowsReplPeer: Boolean(haPolicy.charterAllowsReplPeer),
       })
     ) {
       log(`[cluster-mesh] Blocked disallowed port ${targetPort} from peer ${peer.nodeId}`);
       sendMeshControlFrame(peer, MESH_MSG_OPEN_ERR, streamId, targetPort, null);
       return;
     }
+
+    const isHaPort = targetPort === POSTGRES_HA_APP_PORT || targetPort === POSTGRES_HA_REPL_PORT;
+    if (isHaPort && typeof onInboundHaStream !== "function") {
+      sendMeshControlFrame(peer, MESH_MSG_OPEN_ERR, streamId, targetPort, null);
+      return;
+    }
     const vm = typeof getVm === "function" ? getVm() : null;
-    if (!vm || typeof vm.connect !== "function") {
+    if (!isHaPort && (!vm || typeof vm.connect !== "function")) {
       sendMeshControlFrame(peer, MESH_MSG_OPEN_ERR, streamId, targetPort, null);
       return;
     }
 
-    // Synchronously reserve stream slot BEFORE awaiting vm.connect (prevents TOCTOU cap bypass & collisions)
-    const entry = {
-      streamId,
-      targetPort,
-      direction: "inbound",
-      conn: null,
-      reader: null,
-      writer: null,
-      writeQueue: Promise.resolve(),
-      queuedBytes: 0,
-      pending: true,
-      opened: false,
-      closed: false,
-      remoteClosed: false,
-      openTimer: null,
-    };
+    // Synchronously reserve stream slot BEFORE awaiting target connect
+    const entry = makeStreamEntry(streamId, targetPort, "inbound", null);
     peer.streams.set(streamId, entry);
 
     let sock;
     try {
-      sock = await vm.connect(targetPort);
+      sock = isHaPort
+        ? await onInboundHaStream(peer, streamId, targetPort)
+        : await vm.connect(targetPort);
+      if (!sock || !sock.readable || !sock.writable) {
+        throw new Error("Target stream rejected");
+      }
     } catch {
       if (peer.streams.get(streamId) === entry) peer.streams.delete(streamId);
       entry.closed = true;
@@ -343,6 +440,19 @@ export function createMeshRelayBridge({
       closeStreamEntry(peer, streamId, { notifyRemote: false, gracefulDrain: true });
       return true;
     }
+    if (msgType === MESH_MSG_STREAM_CREDIT) {
+      const entry = peer.streams.get(streamId);
+      if (!entry || entry.closed || !entry.creditControlled) return true;
+      const delta = decodeCreditPayload(payload);
+      if (delta > 0) {
+        entry.sendCreditBytes = Math.min(
+          entry.sendCreditBytes + delta,
+          MAX_STREAM_WRITE_QUEUE_BYTES
+        );
+        wakeCreditWaiters(entry);
+      }
+      return true;
+    }
     if (msgType === MESH_MSG_DATA) {
       const entry = peer.streams.get(streamId);
       if (!entry || entry.closed || entry.pending || entry.remoteClosed) return true;
@@ -355,9 +465,23 @@ export function createMeshRelayBridge({
       chunkCopy.set(payload);
       entry.queuedBytes += chunkCopy.byteLength;
       entry.writeQueue = entry.writeQueue
-        .then(() => {
+        .then(async () => {
           if (peer.closed || entry.closed) return;
-          return entry.writer.write(chunkCopy);
+          await entry.writer.write(chunkCopy);
+          if (entry.creditControlled && !peer.closed && !entry.closed) {
+            entry.unackedRxBytes += chunkCopy.byteLength;
+            if (entry.unackedRxBytes >= STREAM_CREDIT_REFILL_THRESHOLD) {
+              const grant = entry.unackedRxBytes;
+              entry.unackedRxBytes = 0;
+              sendMeshControlFrame(
+                peer,
+                MESH_MSG_STREAM_CREDIT,
+                streamId,
+                0,
+                encodeCreditPayload(grant)
+              );
+            }
+          }
         })
         .catch(() => {
           closeStreamEntry(peer, streamId, { notifyRemote: true });

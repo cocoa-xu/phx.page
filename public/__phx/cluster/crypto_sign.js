@@ -38,6 +38,7 @@ import {
   jcsStringify,
   utf8Enc,
 } from "./core/jcs_and_ids.js";
+import { DOM_DB_CHARTER, normalizeDbCharterFields } from "./core/db_charter.js";
 import {
   ML_DSA_87_SEC_BYTES,
   concatBytes,
@@ -558,4 +559,30 @@ export function signTagRebaseCmd(
     sigBytes,
     sigB64: bytesToBase64Url(sigBytes),
   };
+}
+
+// ----------------------------------------------------------------------------
+// ML-DSA-87 Signed Database HA Charter
+// ----------------------------------------------------------------------------
+
+export function signDbCharter(rootSecretKeyBytes, rootPubKeyBytes, fields = {}) {
+  if (!(rootSecretKeyBytes instanceof Uint8Array) || rootSecretKeyBytes.length !== ML_DSA_87_SEC_BYTES) {
+    throw new TypeError("Root secret key must be a 4896-byte ML-DSA-87 Uint8Array");
+  }
+  if (!(rootPubKeyBytes instanceof Uint8Array) || rootPubKeyBytes.length !== ML_DSA_87_PUB_BYTES) {
+    throw new TypeError("Root public key must be a 2592-byte ML-DSA-87 Uint8Array");
+  }
+  const derivedClusterId = deriveClusterId(rootPubKeyBytes);
+  if (fields.clusterId !== undefined && fields.clusterId !== derivedClusterId) {
+    throw new Error("dbCharter clusterId does not match root public key");
+  }
+  const normalized = normalizeDbCharterFields(fields);
+  const payload = {
+    ...normalized,
+    clusterId: derivedClusterId,
+    rootPubKeyB64: bytesToBase64Url(rootPubKeyBytes),
+  };
+  const signingInput = concatBytes(DOM_DB_CHARTER, utf8Enc.encode(jcsStringify(payload)));
+  const sigBytes = ml_dsa87.sign(signingInput, rootSecretKeyBytes);
+  return { payload, sigB64: bytesToBase64Url(sigBytes) };
 }

@@ -30,6 +30,11 @@ import {
 } from "./cluster_room_state.js";
 import { handleAuthenticatedClusterNodeMessage } from "./cluster_room_node.js";
 import {
+  handleDbLeaseAlarm,
+  isHaProtoSufficientForCluster,
+  sanitizePublicLease,
+} from "./cluster_room_db.js";
+import {
   handleAuthenticatedClusterViewerMessage,
   handlePendingClusterViewerJoin,
 } from "./cluster_room_viewer.js";
@@ -244,6 +249,15 @@ async function handlePendingClusterNodeAuth(
         ? msg.viewerKeyPolicy.payload.keyEpoch
         : 0;
 
+  const haProtoVersion = Number.isSafeInteger(msg.haProtoVersion) && msg.haProtoVersion >= 0 ? msg.haProtoVersion : 0;
+  if (!isHaProtoSufficientForCluster(state, haProtoVersion)) {
+    return rejectAuth(
+      "upgrade_required",
+      "Cluster requires a newer client build for Database HA mode; please reload this tab",
+      "Client upgrade required"
+    );
+  }
+
   // Bind authenticated node synchronously with serveWeb false before awaiting TURN credentials
   // so early viewers are never routed to a node before cluster-node-ready has been sent.
   writeAttachment(ws, {
@@ -260,6 +274,7 @@ async function handlePendingClusterNodeAuth(
     serveWeb: false,
     draining: false,
     viewerKeyEpoch: nodeViewerKeyEpoch,
+    haProtoVersion,
     certExpiresAt: certRes.payload.expiresAt,
     certRevocationEpoch: certRes.payload.revocationEpoch,
     viewerCount: 0,
@@ -290,6 +305,9 @@ async function handlePendingClusterNodeAuth(
     revocationEpoch: latestRev.revEpoch,
     viewerKeyPolicy: state.viewerKeyPolicy || null,
     viewerKeyEpoch: getViewerKeyEpoch(state),
+    dbCharter: state.dbCharter || null,
+    dbLease: sanitizePublicLease(state.dbLease),
+    serverNow: now,
     nodes: readyNodes,
   });
 
@@ -466,6 +484,7 @@ export function handleClusterClose(ctx, ws, att, now) {
 
 export async function handleClusterAlarm(ctx, now) {
   let kickedClusterCount = 0;
+  let dbLeaseNextAlarm = null;
   const clusterNodes = getClusterNodeSockets(ctx);
   if (clusterNodes.length > 0) {
     const firstAtt = readAttachment(clusterNodes[0]);
@@ -477,6 +496,12 @@ export async function handleClusterAlarm(ctx, now) {
       if (kickedClusterCount > 0) {
         broadcastClusterTopology(ctx, clusterId, state, now);
       }
+      dbLeaseNextAlarm = await handleDbLeaseAlarm(ctx, clusterId, state, now);
+    }
+  } else {
+    const cachedForLease = getCachedClusterState(ctx);
+    if (cachedForLease?.dbLease) {
+      dbLeaseNextAlarm = await handleDbLeaseAlarm(ctx, cachedForLease.dbCharter?.payload?.clusterId || "", cachedForLease, now);
     }
   }
 
@@ -523,6 +548,9 @@ export async function handleClusterAlarm(ctx, now) {
   if (ephemeralNextAlarm !== null) {
     const idleAlarm = Math.max(now + 1_000, ephemeralNextAlarm);
     nextAlarm = nextAlarm === null ? idleAlarm : Math.min(nextAlarm, idleAlarm);
+  }
+  if (dbLeaseNextAlarm !== null) {
+    nextAlarm = nextAlarm === null ? dbLeaseNextAlarm : Math.min(nextAlarm, dbLeaseNextAlarm);
   }
 
   return { kickedClusterCount, nextAlarm };

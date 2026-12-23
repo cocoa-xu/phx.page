@@ -895,7 +895,7 @@ test("20.M3 Fairness lane pauses bulk tag frames when bufferedAmount > 256 KiB a
   class SpyPc extends Pc {
     createDataChannel(label, opts) {
       const dc = super.createDataChannel(label, opts);
-      capturedDcA = dc;
+      if (label === "phx-mesh") capturedDcA = dc;
       return dc;
     }
   }
@@ -1776,7 +1776,7 @@ test("20.A4 Pass 1 Protocol Hardening HIGH-3 prefix collision, HIGH-5 stream cap
     class SpyPc extends Pc {
       createDataChannel(label, opts) {
         const dc = super.createDataChannel(label, opts);
-        dcA = dc;
+        if (label === "phx-mesh") dcA = dc;
         return dc;
       }
     }

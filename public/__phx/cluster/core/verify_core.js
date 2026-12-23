@@ -36,9 +36,36 @@ import {
 } from "./jcs_and_ids.js";
 import { createPayloadVerifiers } from "./payload_verifiers.js";
 import { createViewerHostAuthVerifier } from "./viewer_host_auth.js";
+import {
+  HA_PROTO_VERSION,
+  VALID_DB_MODES,
+  VALID_DB_ENGINES,
+  VALID_DB_SYNC_POLICIES,
+  VALID_DB_SYNC_DEGRADE,
+  VALID_DB_ELIGIBLE_ROLES,
+  VALID_EXTERNAL_AUTH_METHODS,
+  DB_LEASE_MIN_TTL_MS,
+  DB_LEASE_MAX_TTL_MS,
+  DB_LEASE_DEFAULT_TTL_MS,
+  DB_HANDOFF_TTL_MS,
+  DB_LEASE_SAFETY_MARGIN_MS,
+  PG_LSN_RE,
+  PG_SYSTEM_ID_RE,
+  DOM_DB_CHARTER,
+  isValidCharterDbName,
+  isValidPgLsn,
+  isValidSystemId,
+  pgLsnToBigInt,
+  compareTimelineLsn,
+  normalizeDbCharterFields,
+  isNodeEligibleForDbCharter,
+  computeExternalTargetHash,
+  createDbCharterVerifier,
+} from "./db_charter.js";
 import { getEffectiveNodeVariant, createRouteSelector } from "./route_selector.js";
 
 export * from "./jcs_and_ids.js";
+export * from "./db_charter.js";
 export { getEffectiveNodeVariant };
 
 export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null }) {
@@ -47,6 +74,10 @@ export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null }) 
   const verifyViewerHostAuth = createViewerHostAuthVerifier({
     mlDsaVerifySafe: verifiers.mlDsaVerifySafe,
     deriveNodeId: derivers.deriveNodeId,
+  });
+  const verifyDbCharter = createDbCharterVerifier({
+    mlDsaVerifySafe: verifiers.mlDsaVerifySafe,
+    deriveClusterId: derivers.deriveClusterId,
   });
   const router = createRouteSelector({
     sha512,
@@ -89,6 +120,30 @@ export function createClusterVerifier({ ml_dsa87, sha512, randomBytes = null }) 
     ...derivers,
     ...verifiers,
     verifyViewerHostAuth,
+    verifyDbCharter,
+    HA_PROTO_VERSION,
+    VALID_DB_MODES,
+    VALID_DB_ENGINES,
+    VALID_DB_SYNC_POLICIES,
+    VALID_DB_SYNC_DEGRADE,
+    VALID_DB_ELIGIBLE_ROLES,
+    VALID_EXTERNAL_AUTH_METHODS,
+    DB_LEASE_MIN_TTL_MS,
+    DB_LEASE_MAX_TTL_MS,
+    DB_LEASE_DEFAULT_TTL_MS,
+    DB_HANDOFF_TTL_MS,
+    DB_LEASE_SAFETY_MARGIN_MS,
+    PG_LSN_RE,
+    PG_SYSTEM_ID_RE,
+    DOM_DB_CHARTER,
+    isValidCharterDbName,
+    isValidPgLsn,
+    isValidSystemId,
+    pgLsnToBigInt,
+    compareTimelineLsn,
+    normalizeDbCharterFields,
+    isNodeEligibleForDbCharter,
+    computeExternalTargetHash: (opts) => computeExternalTargetHash(derivers.sha512Hex, opts),
     ...router,
   };
 }

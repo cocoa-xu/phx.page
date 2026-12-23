@@ -1,16 +1,11 @@
 // ============================================================================
 // phx.page Cluster Mesh Transport Orchestrator (createClusterMesh)
 // ============================================================================
-// Wires per-peer PQC links (MLKEM1024-P384 + ML-DSA-87 + AES-256-GCM), guest
-// BEAM distribution bootstrap, AF_VSOCK relay streams, shared PostgreSQL 17
-// tunneling, staged slot-env sync, and tag code-sync frame routing.
+// Wires per-peer PQC links (MLKEM1024-P384 + ML-DSA-87 + AES-256-GCM), bulk
+// replication channels, guest BEAM bootstrap, AF_VSOCK relay streams, shared
+// PostgreSQL 17 tunneling, DB HA frame dispatch, staged slot-env, and code sync.
 
-import {
-  CLUSTER_ID_RE,
-  NODE_ID_RE,
-  SHA512_HEX_RE,
-  base64UrlToBytes,
-} from "./core/jcs_and_ids.js";
+import { CLUSTER_ID_RE, NODE_ID_RE, SHA512_HEX_RE, base64UrlToBytes } from "./core/jcs_and_ids.js";
 import {
   CODE_SYNC_ROLES,
   MESH_MSG_TAG_CODE_ANNOUNCE,
@@ -33,11 +28,9 @@ import {
   erlNodeFullName,
 } from "./mesh_codec.js";
 import { createBeamBootstrapController, createLightTidewaveEval } from "./beam_bootstrap.js";
-import {
-  enqueueEncryptedMeshFrame,
-  enqueueTagCodeBulkFrame,
-  sendMeshControlFrame,
-} from "./mesh_dc_framer.js";
+import { enqueueEncryptedMeshFrame, enqueueTagCodeBulkFrame, sendMeshControlFrame } from "./mesh_dc_framer.js";
+import { createMeshBulkManager } from "./mesh_bulk_channel.js";
+import { createMeshDbDispatcher, isDbMeshMsgType } from "./mesh_db_dispatch.js";
 import { createMeshRelayBridge } from "./mesh_relay_bridge.js";
 import { createPeerLinkManager } from "./mesh_peer_link.js";
 import { createPgTunnelController } from "./pg_tunnel.js";
@@ -98,14 +91,14 @@ export function createClusterMesh({
   let tagCodeFrameHandler = null;
   let peerPqcReadyHandler = onPeerPqcReady;
   let peerDisconnectedHandler = onPeerDisconnected;
+  let haPortPolicyFn = null;
+  let inboundHaStreamFn = null;
+  let pgTunnelDisabled = false;
 
-  // Per-peer Elixir prepare_peer / disconnect_peer serialization
   const peerBeamOpQueues = new Map();
 
   function log(line) {
-    try {
-      onStatusLog?.(line);
-    } catch {}
+    try { onStatusLog?.(line); } catch {}
   }
 
   function enqueuePeerBeamOp(peerNodeId, fn) {
@@ -134,6 +127,7 @@ export function createClusterMesh({
   let slotEnvSync = null;
   let beamBootstrap = null;
   let peerOpsSync = null;
+  let meshDb = null;
 
   function getMeshStatus() {
     const peerStates = {};
@@ -142,7 +136,7 @@ export function createClusterMesh({
     for (const [pid, p] of peerLinks.peers.entries()) {
       peerStates[pid] = {
         nodeId: pid,
-        pqcState: p.pqcState, // "connecting" | "handshaking" | "pqc_ready" | "beam_linked" | "closed"
+        pqcState: p.pqcState,
         beamLinked: Boolean(p.beamLinked),
         erlNode: p.beamLinked ? erlNodeFullName(pid) : "",
         relayPort: p.relayPort || null,
@@ -169,102 +163,45 @@ export function createClusterMesh({
   }
 
   function emitMeshState() {
-    try {
-      onMeshStateChange?.(getMeshStatus());
-    } catch {}
+    try { onMeshStateChange?.(getMeshStatus()); } catch {}
   }
 
-  const relayBridge = createMeshRelayBridge({
-    getVm,
-    getMyRole: () => myRole,
-    isLocalPgShared: () => Boolean(pgTunnel.getLocalPgProvider()),
-    isPeerCertExpired: (peer) => peerLinks.isPeerCertExpired(peer),
-    getPeer: (pid) => peerLinks.peers.get(pid),
-    onPeerCertExpired: (peer) => {
-      log(`[cluster-mesh] Peer certificate expired for ${peer.nodeId}`);
-      peerLinks.teardownPeer(peer.nodeId, {
-        expectedPeer: peer,
-        scheduleReconnect: false,
-        disconnectBeam: true,
-      });
-    },
-    enqueueEncryptedMeshFrame,
-    sendMeshControlFrame,
-    log,
-  });
+  function handleMeshPlainFrame(peer, plain) {
+    if (peer.closed || !peer.channel || peerLinks.peers.get(peer.nodeId) !== peer) return;
+    const frame = decodeMeshFrame(plain);
+    const { msgType, streamId, port, payload } = frame;
 
-  beamBootstrap = createBeamBootstrapController({
-    tidewaveEval: resolvedTidewaveEval,
-    hasCustomEval,
-    getVm,
-    getState,
-    getPeer: (pid) => peerLinks.peers.get(pid),
-    getPeers: () => peerLinks.peers,
-    relayBridge,
-    enqueuePeerBeamOp,
-    sendMeshControlFrame,
-    emitMeshState,
-    log,
-    reconnectDelaysMs,
-    deferBeamBootstrap,
-  });
-
-  pgTunnel = createPgTunnelController({
-    getVm,
-    getState,
-    getPeers: () => peerLinks.peers,
-    getPeer: (pid) => peerLinks.peers.get(pid),
-    isPeerCertExpired: (peer) => peerLinks.isPeerCertExpired(peer),
-    getLocalEffectiveSlot: () => slotEnvSync.getLocalEffectiveSlot(),
-    getLocalAppliedSlotEnv: () => slotEnvSync.getLocalAppliedSlotEnv(),
-    hasPendingControlSlotEnv: () => slotEnvSync.hasPendingControlSlotEnv(),
-    relayBridge,
-    sendMeshControlFrame,
-    sendNodeEnvStateToPeers: () => slotEnvSync.sendNodeEnvStateToPeers(),
-    emitMeshState,
-    onClusterPgChange,
-    log,
-    slotEnvWaitMs,
-  });
-
-  slotEnvSync = createSlotEnvSyncController({
-    getState,
-    getPeers: () => peerLinks.peers,
-    getPeer: (pid) => peerLinks.peers.get(pid),
-    getActiveRemotePg: () => pgTunnel.getActiveRemotePg(),
-    isSlotEnvFallbackExpired: () => pgTunnel.isSlotEnvFallbackExpired(),
-    clearSlotEnvFallbackTimer: () => pgTunnel.clearSlotEnvFallbackTimer(),
-    reconcileRemotePgProvider: () => pgTunnel.reconcileRemotePgProvider(),
-    sendMeshControlFrame,
-    emitMeshState,
-    onSlotEnvChange,
-    signSlotEnvEpoch,
-    verifySlotEnvEpoch,
-    log,
-  });
-
-  peerOpsSync = createPeerOpsSyncController({
-    getState,
-    getPeers: () => peerLinks.peers,
-    getPeer: (pid) => peerLinks.peers.get(pid),
-    sendMeshControlFrame,
-    onRemoteApprovalMode,
-    onRemoteGuestDecision,
-    onRemoteEnrollDecision,
-    onRemoteAdminCmd,
-    emitMeshState,
-    log,
-  });
+    if (msgType === MESH_MSG_BEAM_READY) { beamBootstrap.handleBeamReadyMsg(peer); return; }
+    if (msgType === MESH_MSG_PG_ANNOUNCE) { if (!pgTunnelDisabled) pgTunnel.handlePgAnnounce(peer, payload); return; }
+    if (msgType === MESH_MSG_SLOT_ENV) { slotEnvSync.handleSlotEnvMsg(peer, payload); return; }
+    if (msgType === MESH_MSG_NODE_ENV_STATE) { slotEnvSync.handleNodeEnvState(peer, payload); return; }
+    if (msgType >= MESH_MSG_GUEST_ACCESS && msgType <= MESH_MSG_ADMIN_ACK) {
+      peerOpsSync.handleFrame(peer, msgType, payload);
+      return;
+    }
+    if (isDbMeshMsgType(msgType)) {
+      meshDb.handleFrame(peer, frame);
+      return;
+    }
+    if (msgType >= MESH_MSG_TAG_CODE_ANNOUNCE && msgType <= MESH_MSG_TAG_CODE_CRDT) {
+      const peerRole = peer.session?.peerCert?.role;
+      if (!CODE_SYNC_ROLES.has(myRole) || !CODE_SYNC_ROLES.has(peerRole)) return;
+      try {
+        tagCodeFrameHandler?.({
+          peerId: peer.nodeId, peerRole, peerVariant: peer.session?.peerCert?.variant || "primary",
+          msgType, streamId, port, payload,
+        });
+      } catch {}
+      return;
+    }
+    relayBridge.handleStreamFrame(peer, frame);
+  }
 
   function handleMeshAeadBytes(peer, aeadBytes) {
     if (peer.closed || !peer.channel || peerLinks.peers.get(peer.nodeId) !== peer) return;
     if (peerLinks.isPeerCertExpired(peer)) {
       log(`[cluster-mesh] Peer certificate expired for ${peer.nodeId}`);
-      peerLinks.teardownPeer(peer.nodeId, {
-        expectedPeer: peer,
-        scheduleReconnect: false,
-        disconnectBeam: true,
-      });
+      peerLinks.teardownPeer(peer.nodeId, { expectedPeer: peer, scheduleReconnect: false, disconnectBeam: true });
       return;
     }
     let plain;
@@ -275,70 +212,89 @@ export function createClusterMesh({
       peerLinks.teardownPeer(peer.nodeId, { expectedPeer: peer, scheduleReconnect: false });
       return;
     }
-    const frame = decodeMeshFrame(plain);
-    const { msgType, streamId, port, payload } = frame;
-
-    if (msgType === MESH_MSG_BEAM_READY) {
-      beamBootstrap.handleBeamReadyMsg(peer);
-      return;
-    }
-    if (msgType === MESH_MSG_PG_ANNOUNCE) {
-      pgTunnel.handlePgAnnounce(peer, payload);
-      return;
-    }
-    if (msgType === MESH_MSG_SLOT_ENV) {
-      slotEnvSync.handleSlotEnvMsg(peer, payload);
-      return;
-    }
-    if (msgType === MESH_MSG_NODE_ENV_STATE) {
-      slotEnvSync.handleNodeEnvState(peer, payload);
-      return;
-    }
-    if (msgType >= MESH_MSG_GUEST_ACCESS && msgType <= MESH_MSG_ADMIN_ACK) {
-      peerOpsSync.handleFrame(peer, msgType, payload);
-      return;
-    }
-    if (msgType >= MESH_MSG_TAG_CODE_ANNOUNCE && msgType <= MESH_MSG_TAG_CODE_CRDT) {
-      const peerRole = peer.session?.peerCert?.role;
-      // Strict db role exclusion before any payload parsing
-      if (!CODE_SYNC_ROLES.has(myRole) || !CODE_SYNC_ROLES.has(peerRole)) {
-        return;
-      }
-      try {
-        tagCodeFrameHandler?.({
-          peerId: peer.nodeId,
-          peerRole,
-          peerVariant: peer.session?.peerCert?.variant || "primary",
-          msgType,
-          streamId,
-          port,
-          payload,
-        });
-      } catch {}
-      return;
-    }
-    relayBridge.handleStreamFrame(peer, frame);
+    handleMeshPlainFrame(peer, plain);
   }
 
-  peerLinks = createPeerLinkManager({
-    RTCPeerConnectionImpl,
-    sendNodeSignal,
-    handshakeTimeoutMs,
-    connectTimeoutMs,
-    reconnectDelaysMs,
-    currentTimeMs,
-    getState,
-    setRevocationListEpoch: (epoch) => {
-      revocationListEpoch = epoch;
-    },
-    getVm,
-    relayBridge,
-    isPgTunnelPeer: (peer) => pgTunnel.isPgTunnelPeer(peer),
-    onPeerHandshakeComplete: (peer) => {
-      if (myRole === "control") {
-        slotEnvSync.sendSlotEnvToPeer(peer);
+  const meshBulk = createMeshBulkManager({
+    onPeerBulkPlainFrame: (peer, plain) => {
+      if (peerLinks.isPeerCertExpired(peer)) {
+        log(`[cluster-mesh] Peer certificate expired for ${peer.nodeId}`);
+        peerLinks.teardownPeer(peer.nodeId, { expectedPeer: peer, scheduleReconnect: false, disconnectBeam: true });
+        return;
       }
-      if (pgTunnel.getLocalPgProvider() && (myRole === "db" || myRole === "control")) {
+      handleMeshPlainFrame(peer, plain);
+    },
+    log,
+  });
+
+  const relayBridge = createMeshRelayBridge({
+    getVm,
+    getMyRole: () => myRole,
+    isLocalPgShared: () => !pgTunnelDisabled && Boolean(pgTunnel.getLocalPgProvider()),
+    getHaPortPolicy: (peer, targetPort) => (typeof haPortPolicyFn === "function" ? haPortPolicyFn(peer, targetPort) : null),
+    onInboundHaStream: (peer, streamId, targetPort) =>
+      typeof inboundHaStreamFn === "function" ? inboundHaStreamFn(peer, streamId, targetPort) : null,
+    isPeerCertExpired: (peer) => peerLinks.isPeerCertExpired(peer),
+    getPeer: (pid) => peerLinks.peers.get(pid),
+    onPeerCertExpired: (peer) => {
+      log(`[cluster-mesh] Peer certificate expired for ${peer.nodeId}`);
+      peerLinks.teardownPeer(peer.nodeId, { expectedPeer: peer, scheduleReconnect: false, disconnectBeam: true });
+    },
+    enqueueEncryptedMeshFrame,
+    sendMeshControlFrame,
+    meshBulk,
+    log,
+  });
+
+  beamBootstrap = createBeamBootstrapController({
+    tidewaveEval: resolvedTidewaveEval, hasCustomEval, getVm, getState,
+    getPeer: (pid) => peerLinks.peers.get(pid), getPeers: () => peerLinks.peers,
+    relayBridge, enqueuePeerBeamOp, sendMeshControlFrame, emitMeshState, log,
+    reconnectDelaysMs, deferBeamBootstrap,
+  });
+
+  pgTunnel = createPgTunnelController({
+    getVm, getState, getPeers: () => peerLinks.peers, getPeer: (pid) => peerLinks.peers.get(pid),
+    isPeerCertExpired: (peer) => peerLinks.isPeerCertExpired(peer),
+    getLocalEffectiveSlot: () => slotEnvSync.getLocalEffectiveSlot(),
+    getLocalAppliedSlotEnv: () => slotEnvSync.getLocalAppliedSlotEnv(),
+    hasPendingControlSlotEnv: () => slotEnvSync.hasPendingControlSlotEnv(),
+    relayBridge, sendMeshControlFrame,
+    sendNodeEnvStateToPeers: () => slotEnvSync.sendNodeEnvStateToPeers(),
+    emitMeshState, onClusterPgChange, log, slotEnvWaitMs,
+  });
+
+  slotEnvSync = createSlotEnvSyncController({
+    getState, getPeers: () => peerLinks.peers, getPeer: (pid) => peerLinks.peers.get(pid),
+    getActiveRemotePg: () => pgTunnel.getActiveRemotePg(),
+    isSlotEnvFallbackExpired: () => pgTunnel.isSlotEnvFallbackExpired(),
+    clearSlotEnvFallbackTimer: () => pgTunnel.clearSlotEnvFallbackTimer(),
+    reconcileRemotePgProvider: () => (pgTunnelDisabled ? undefined : pgTunnel.reconcileRemotePgProvider()),
+    sendMeshControlFrame, emitMeshState, onSlotEnvChange, signSlotEnvEpoch, verifySlotEnvEpoch, log,
+  });
+
+  peerOpsSync = createPeerOpsSyncController({
+    getState, getPeers: () => peerLinks.peers, getPeer: (pid) => peerLinks.peers.get(pid),
+    sendMeshControlFrame, onRemoteApprovalMode, onRemoteGuestDecision,
+    onRemoteEnrollDecision, onRemoteAdminCmd, emitMeshState, log,
+  });
+
+  meshDb = createMeshDbDispatcher({
+    sendMeshControlFrame,
+    sendBulkPlainFrame: meshBulk.sendBulkPlainFrame,
+    isBulkReady: meshBulk.isBulkReady,
+    getPeers: () => peerLinks.peers,
+  });
+
+  peerLinks = createPeerLinkManager({
+    RTCPeerConnectionImpl, sendNodeSignal, handshakeTimeoutMs, connectTimeoutMs, reconnectDelaysMs,
+    currentTimeMs, getState,
+    setRevocationListEpoch: (epoch) => { revocationListEpoch = epoch; },
+    getVm, relayBridge, meshBulk,
+    isPgTunnelPeer: (peer) => !pgTunnelDisabled && pgTunnel.isPgTunnelPeer(peer),
+    onPeerHandshakeComplete: (peer) => {
+      if (myRole === "control") slotEnvSync.sendSlotEnvToPeer(peer);
+      if (!pgTunnelDisabled && pgTunnel.getLocalPgProvider() && (myRole === "db" || myRole === "control")) {
         pgTunnel.sendPgAnnounceToPeer(peer);
       }
       slotEnvSync.sendNodeEnvStateToPeer(peer);
@@ -347,8 +303,7 @@ export function createClusterMesh({
       if (CODE_SYNC_ROLES.has(myRole) && CODE_SYNC_ROLES.has(peer.session?.peerCert?.role)) {
         try {
           peerPqcReadyHandler?.({
-            nodeId: peer.nodeId,
-            role: peer.session.peerCert.role,
+            nodeId: peer.nodeId, role: peer.session.peerCert.role,
             variant: peer.session.peerCert.variant || "primary",
             label: peer.session.peerCert.label || peer.nodeId,
           });
@@ -360,15 +315,10 @@ export function createClusterMesh({
     onDisconnectBeamPeer: (peerNodeId) => beamBootstrap.disconnectPeer(peerNodeId),
     onPeerDisconnected: (peerNodeId) => {
       peerOpsSync.onPeerDisconnected(peerNodeId);
-      try {
-        peerDisconnectedHandler?.(peerNodeId);
-      } catch {}
+      try { peerDisconnectedHandler?.(peerNodeId); } catch {}
     },
-    onPeerPgLost: () => {
-      void pgTunnel.reconcileRemotePgProvider();
-    },
-    emitMeshState,
-    log,
+    onPeerPgLost: () => { if (!pgTunnelDisabled) void pgTunnel.reconcileRemotePgProvider(); },
+    emitMeshState, log,
   });
 
   function isEligibleCodeSyncPeer(peer) {
@@ -380,37 +330,26 @@ export function createClusterMesh({
 
   function sendTagCodeFrame(peerId, msgType, streamId, payload, { bulk } = {}) {
     if (!active || !CODE_SYNC_ROLES.has(myRole)) return Promise.resolve(false);
-    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_CRDT) {
-      return Promise.resolve(false);
-    }
+    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_CRDT) return Promise.resolve(false);
     const peer = peerLinks.peers.get(peerId);
-    if (!isEligibleCodeSyncPeer(peer)) {
-      return Promise.resolve(false);
-    }
+    if (!isEligibleCodeSyncPeer(peer)) return Promise.resolve(false);
     const useBulkLane = bulk !== undefined ? Boolean(bulk) : TAG_CODE_BULK_TYPES.has(msgType);
-    if (useBulkLane) {
-      return enqueueTagCodeBulkFrame(peer, msgType, streamId >>> 0, payload);
-    }
+    if (useBulkLane) return enqueueTagCodeBulkFrame(peer, msgType, streamId >>> 0, payload);
     return enqueueEncryptedMeshFrame(peer, msgType, streamId >>> 0, TAG_CODE_PORT, payload, null).then(
-      (sent) => sent !== false,
-      () => false
+      (sent) => sent !== false, () => false
     );
   }
 
   function broadcastTagCodeFrame(msgType, payload, { filter = null, bulk } = {}) {
     if (!active || !CODE_SYNC_ROLES.has(myRole)) return Promise.resolve([]);
-    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_CRDT) {
-      return Promise.resolve([]);
-    }
+    if (msgType < MESH_MSG_TAG_CODE_ANNOUNCE || msgType > MESH_MSG_TAG_CODE_CRDT) return Promise.resolve([]);
     const sends = [];
     for (const peer of peerLinks.peers.values()) {
       if (!isEligibleCodeSyncPeer(peer)) continue;
       const peerInfo = {
-        nodeId: peer.nodeId,
-        role: peer.session.peerCert.role,
+        nodeId: peer.nodeId, role: peer.session.peerCert.role,
         variant: peer.session.peerCert.variant || "primary",
-        label: peer.session.peerCert.label || peer.nodeId,
-        pqcState: peer.pqcState,
+        label: peer.session.peerCert.label || peer.nodeId, pqcState: peer.pqcState,
       };
       if (typeof filter === "function" && !filter(peer.nodeId, peerInfo)) continue;
       sends.push(sendTagCodeFrame(peer.nodeId, msgType, 0, payload, { bulk }));
@@ -418,9 +357,7 @@ export function createClusterMesh({
     return Promise.all(sends);
   }
 
-  function setTagCodeFrameHandler(fn) {
-    tagCodeFrameHandler = typeof fn === "function" ? fn : null;
-  }
+  function setTagCodeFrameHandler(fn) { tagCodeFrameHandler = typeof fn === "function" ? fn : null; }
 
   function setCodeSyncPeerHandlers({ onPeerPqcReady: onReady, onPeerDisconnected: onDisc } = {}) {
     if (onReady !== undefined) peerPqcReadyHandler = typeof onReady === "function" ? onReady : null;
@@ -433,11 +370,9 @@ export function createClusterMesh({
     for (const peer of peerLinks.peers.values()) {
       if (!isEligibleCodeSyncPeer(peer)) continue;
       out.push({
-        nodeId: peer.nodeId,
-        role: peer.session.peerCert.role,
+        nodeId: peer.nodeId, role: peer.session.peerCert.role,
         variant: peer.session.peerCert.variant || "primary",
-        label: peer.session.peerCert.label || peer.nodeId,
-        pqcState: peer.pqcState,
+        label: peer.session.peerCert.label || peer.nodeId, pqcState: peer.pqcState,
       });
     }
     return out;
@@ -463,18 +398,64 @@ export function createClusterMesh({
     };
   }
 
+  function setDbHaHooks({ getHaPortPolicy, onInboundHaStream, onDbFrame, disableLegacyPgTunnel } = {}) {
+    if (getHaPortPolicy !== undefined) haPortPolicyFn = typeof getHaPortPolicy === "function" ? getHaPortPolicy : null;
+    if (onInboundHaStream !== undefined) inboundHaStreamFn = typeof onInboundHaStream === "function" ? onInboundHaStream : null;
+    if (onDbFrame !== undefined) meshDb.setHandler(onDbFrame);
+    if (disableLegacyPgTunnel !== undefined) {
+      const next = Boolean(disableLegacyPgTunnel);
+      if (next && !pgTunnelDisabled) pgTunnel.resetOnStop();
+      pgTunnelDisabled = next;
+    }
+  }
+
+  function openOutboundHaStream(peerNodeId, targetPort, duplexConn) {
+    const peer = peerLinks.peers.get(peerNodeId);
+    if (!peer || peer.closed || (peer.pqcState !== "pqc_ready" && peer.pqcState !== "beam_linked")) {
+      try { duplexConn?.close?.(); } catch {}
+      return null;
+    }
+    return relayBridge.handleOutboundVsockStream(peer, targetPort, duplexConn);
+  }
+
+  function closeStreamsForPort(targetPort, { direction = null } = {}) {
+    for (const peer of peerLinks.peers.values()) {
+      relayBridge.closeStreamsMatching(
+        peer,
+        (entry) => entry.targetPort === targetPort && (!direction || entry.direction === direction),
+        { notifyRemote: true, gracefulDrain: false }
+      );
+    }
+  }
+
+  function sendDbJson(peerNodeId, msgType, obj) {
+    const peer = peerLinks.peers.get(peerNodeId);
+    return peer ? meshDb.sendDbJson(peer, msgType, obj) : false;
+  }
+
+  function sendDbBulkChunk(peerNodeId, streamId, payloadBytes) {
+    const peer = peerLinks.peers.get(peerNodeId);
+    return peer ? meshDb.sendDbBulkChunk(peer, streamId, payloadBytes) : Promise.resolve(false);
+  }
+
+  function getOnlinePqcPeers() {
+    const out = [];
+    for (const peer of peerLinks.peers.values()) {
+      if (peer.closed || (peer.pqcState !== "pqc_ready" && peer.pqcState !== "beam_linked")) continue;
+      if (peerLinks.isPeerCertExpired(peer)) continue;
+      out.push({
+        nodeId: peer.nodeId, role: peer.session?.peerCert?.role || "web",
+        label: peer.session?.peerCert?.label || peer.nodeId, bulkReady: meshBulk.isBulkReady(peer),
+      });
+    }
+    return out;
+  }
+
   function start({
-    clusterId: cid,
-    nodeId,
-    role = "web",
-    nodeCert,
-    nodeSecretKeyB64,
-    rootPubHash,
-    revocationList = null,
-    iceServers: servers = [],
+    clusterId: cid, nodeId, role = "web", nodeCert, nodeSecretKeyB64, rootPubHash,
+    revocationList = null, iceServers: servers = [],
     deferBeamBootstrap: startDeferBeamBootstrap = undefined,
-    initialApprovalMode = "open",
-    initialApprovalEpoch = 0,
+    initialApprovalMode = "open", initialApprovalEpoch = 0,
   }) {
     if (!cid || !CLUSTER_ID_RE.test(cid) || !nodeId || !NODE_ID_RE.test(nodeId)) {
       throw new Error("Invalid cluster mesh start parameters");
@@ -495,24 +476,16 @@ export function createClusterMesh({
     expectedRootPubHash = normalizedRootHash;
     revocationListEpoch = 0;
     revokedNodeIds = new Set();
-    if (revocationList) {
-      peerLinks.applyVerifiedRevocationList(revocationList);
-    }
+    if (revocationList) peerLinks.applyVerifiedRevocationList(revocationList);
     iceServers = Array.isArray(servers) ? servers.slice() : [];
     knownTopologyPeerIds = new Set();
     knownTopologyPeerRoles = new Map();
     pgTunnel.resetForStart();
     const deferBoot = beamBootstrap.resetForStart({ startDeferBeamBootstrap });
     slotEnvSync.resetForStart(myRole);
-    peerOpsSync.resetForStart({
-      initialApprovalMode,
-      initialApprovalEpoch,
-      localNodeId: nodeId,
-    });
+    peerOpsSync.resetForStart({ initialApprovalMode, initialApprovalEpoch, localNodeId: nodeId });
     emitMeshState();
-    if (!deferBoot) {
-      void beamBootstrap.ensureGuestBeamBootstrapped();
-    }
+    if (!deferBoot) void beamBootstrap.ensureGuestBeamBootstrapped();
   }
 
   function updateRevocations(revocationList) {
@@ -522,22 +495,11 @@ export function createClusterMesh({
 
   function updateLocalCert(newCert) {
     if (!active || !clusterId || !myNodeId) return false;
-    if (
-      !newCert ||
-      typeof newCert !== "object" ||
-      !newCert.payload ||
-      typeof newCert.sigB64 !== "string"
-    ) {
-      return false;
-    }
-    if (newCert.payload.clusterId !== clusterId || newCert.payload.nodeId !== myNodeId) {
-      return false;
-    }
+    if (!newCert || typeof newCert !== "object" || !newCert.payload || typeof newCert.sigB64 !== "string") return false;
+    if (newCert.payload.clusterId !== clusterId || newCert.payload.nodeId !== myNodeId) return false;
     const curIssued = Number.isSafeInteger(myCert?.payload?.issuedAt) ? myCert.payload.issuedAt : 0;
     const nextIssued = Number.isSafeInteger(newCert.payload.issuedAt) ? newCert.payload.issuedAt : 0;
-    if (nextIssued < curIssued) {
-      return false;
-    }
+    if (nextIssued < curIssued) return false;
     myCert = newCert;
     log(`[cluster-mesh] Refreshed local node certificate (expires ${newCert.payload.expiresAt})`);
     return true;
@@ -545,30 +507,25 @@ export function createClusterMesh({
 
   function syncTopology(nodesList = [], nextIceServers = null) {
     if (!active || !myNodeId) return;
-    if (Array.isArray(nextIceServers) && nextIceServers.length > 0) {
-      iceServers = nextIceServers.slice();
-    }
+    if (Array.isArray(nextIceServers) && nextIceServers.length > 0) iceServers = nextIceServers.slice();
     const nextPeerIds = new Set();
     const nextPeerRoles = new Map();
     for (const n of nodesList || []) {
       if (!n || typeof n.nodeId !== "string" || !NODE_ID_RE.test(n.nodeId)) continue;
-      if (n.nodeId === myNodeId) continue;
-      if (revokedNodeIds.has(n.nodeId)) continue;
+      if (n.nodeId === myNodeId || revokedNodeIds.has(n.nodeId)) continue;
       nextPeerIds.add(n.nodeId);
-      if (typeof n.role === "string" && VALID_MESH_ROLES.has(n.role)) {
-        nextPeerRoles.set(n.nodeId, n.role);
-      }
+      if (typeof n.role === "string" && VALID_MESH_ROLES.has(n.role)) nextPeerRoles.set(n.nodeId, n.role);
     }
     knownTopologyPeerIds = nextPeerIds;
     knownTopologyPeerRoles = nextPeerRoles;
-    pgTunnel.checkFallbackTimerAfterTopologyChange();
+    if (!pgTunnelDisabled) pgTunnel.checkFallbackTimerAfterTopologyChange();
     peerLinks.syncTopologyPeers(nextPeerIds);
   }
 
   async function rebootstrapGuestBeam() {
     await beamBootstrap.rebootstrapGuestBeam({
       onBeforeRebootstrap: () => {
-        void pgTunnel.reconcileRemotePgProvider();
+        if (!pgTunnelDisabled) void pgTunnel.reconcileRemotePgProvider();
         if (Object.keys(slotEnvSync.getLocalAppliedSlotEnv().env || {}).length > 0) {
           slotEnvSync.emitSlotEnvChange({ apply: true });
         }
@@ -600,18 +557,10 @@ export function createClusterMesh({
     revocationListEpoch = 0;
     revokedNodeIds.clear();
     beamBootstrap.finishStop({
-      clearPrimary,
-      stopStartGen,
-      getStartGen: () => startGen,
-      prevPeerQueues,
-      snapshot: beamStopSnapshot,
+      clearPrimary, stopStartGen, getStartGen: () => startGen, prevPeerQueues, snapshot: beamStopSnapshot,
     });
-    if (hadRemotePg) {
-      pgTunnel.emitClusterPgChange(null);
-    }
-    if (hadAppliedEnv) {
-      slotEnvSync.emitSlotEnvChange({ apply: true, env: {}, slot: "" });
-    }
+    if (hadRemotePg) pgTunnel.emitClusterPgChange(null);
+    if (hadAppliedEnv) slotEnvSync.emitSlotEnvChange({ apply: true, env: {}, slot: "" });
     emitMeshState();
   }
 
@@ -627,6 +576,8 @@ export function createClusterMesh({
     rebootstrapGuestBeam,
     sendTagCodeFrame, broadcastTagCodeFrame, setTagCodeFrameHandler, setCodeSyncPeerHandlers,
     getCodeSyncPeers, getKnownTopologyCodeSyncPeerCount, getTagCodeLaneStats,
+    setDbHaHooks, openOutboundHaStream, closeStreamsForPort,
+    sendDbJson, broadcastDbJson: meshDb.broadcastDbJson, sendDbBulkChunk, getOnlinePqcPeers,
     publishApprovalMode: peerOpsSync.publishApprovalMode,
     publishLocalGuestRoster: peerOpsSync.publishLocalGuestRoster,
     sendGuestDecision: peerOpsSync.sendGuestDecision,

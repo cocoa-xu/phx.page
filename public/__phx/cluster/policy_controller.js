@@ -17,7 +17,13 @@ const WEIGHT_VARIANTS = ["blue", "green", "canary", "primary"];
 
 export const canRoleServeWeb = (role) => role === "web" || role === "control";
 export const defaultAllowedPortsForRole = (role) =>
-  canRoleServeWeb(role) ? [4000, 5432] : role === "worker" ? [5432] : [];
+  canRoleServeWeb(role)
+    ? [4000, 5432, 5433, 5434]
+    : role === "db"
+      ? [5432, 5433, 5434]
+      : role === "worker"
+        ? [5432, 5433]
+        : [];
 
 export function validateLabelOrFallback(label, fallback) {
   const s = typeof label === "string" ? label.trim() : "";
