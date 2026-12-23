@@ -62,18 +62,21 @@ export function createClusterPgBridge(ctx) {
         slot: ctx.state.clusterEffectiveSlot,
       };
     }
+    const envChanged = prevFp !== nextFp;
     ctx.state.clusterCustomEnv = nextEnv;
     ctx.state.clusterEffectiveSlot = nextSlot;
     await ctx.writePhxEnvFile(ctx.state.activeProject, {
       includePostgres: ctx.state.manualPostgresMode,
     });
     let restart = null;
-    if (restartIfChanged) {
+    if (restartIfChanged && envChanged) {
       restart = await ctx.restartPhoenixInternal({
         fetchDeps: false,
         needCompile: false,
         onOutput,
       });
+    } else if (!envChanged && typeof ctx.setClusterSlotInBeam === "function") {
+      await ctx.setClusterSlotInBeam(nextSlot).catch(() => {});
     }
     return {
       ok: true,

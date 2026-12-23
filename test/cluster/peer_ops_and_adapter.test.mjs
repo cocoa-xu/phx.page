@@ -897,4 +897,24 @@ test("22.13 attachRemoteClusterPostgres fast path hot-rebinds Demo.Repo to :1543
   assert.equal(r2.ok, true);
   assert.equal(r2.hotRebound, false);
   assert.equal(restartCalls, 1, "Fallback path must restart Phoenix cleanly");
+
+  // Slot-only change with empty custom env MUST NOT restart Phoenix!
+  let slotBeamCalls = 0;
+  const ctxSlot = makeCtx(true);
+  ctxSlot.state.clusterEffectiveSlot = "";
+  ctxSlot.setClusterSlotInBeam = async () => {
+    slotBeamCalls += 1;
+    return { ok: true };
+  };
+  const b3 = createClusterPgBridge(ctxSlot);
+  const slotOnlyRes = await b3._setClusterCustomEnvInternal({}, { slot: "blue", restartIfChanged: true });
+  assert.equal(slotOnlyRes.changed, true);
+  assert.equal(slotOnlyRes.restart, null, "Slot-only update with unchanged custom env must NOT restart Phoenix");
+  assert.equal(slotBeamCalls, 1, "Slot-only update should sync PHX_CLUSTER_SLOT in BEAM");
+  const realEnvRes = await b3._setClusterCustomEnvInternal(
+    { FEATURE_FLAG: "on" },
+    { slot: "blue", restartIfChanged: true }
+  );
+  assert.equal(realEnvRes.changed, true);
+  assert.equal(restartCalls, 2, "Real custom env change must still restart Phoenix");
 });

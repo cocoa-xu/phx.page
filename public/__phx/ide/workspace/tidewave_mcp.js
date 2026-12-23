@@ -282,10 +282,16 @@ payload =
       after_start = fn ->
         ${
           port === 15432
-            ? `case (try do Ecto.Adapters.SQL.query(Demo.Repo, "SELECT 1", []) rescue e -> {:error, e} end) do
-          {:ok, _} -> %{ok: true, status: "restarted", url: pg_url}
-          {:error, err} -> %{ok: false, reason: inspect(err)}
-        end`
+            ? `ping = fn self, left ->
+          case (try do Ecto.Adapters.SQL.query(Demo.Repo, "SELECT 1", []) rescue e -> {:error, e} end) do
+            {:ok, _} -> %{ok: true, status: "restarted", url: pg_url}
+            {:error, _} when left > 1 ->
+              Process.sleep(150)
+              self.(self, left - 1)
+            {:error, err} -> %{ok: false, reason: inspect(err)}
+          end
+        end
+        ping.(ping, 4)`
             : `${
                 runMigrations
                   ? `migrations_dir = Path.join(to_string(:code.priv_dir(:demo)), "repo/migrations")
@@ -435,6 +441,16 @@ rotated =
     };
   }
 
+  async function setClusterSlotInBeam(slot = "") {
+    const clean = typeof slot === "string" ? slot : "";
+    const expr = clean
+      ? `System.put_env("PHX_CLUSTER_SLOT", ${escapeElixirString(clean)})`
+      : `System.delete_env("PHX_CLUSTER_SLOT")`;
+    const code = `${expr}\n"{\\"ok\\":true}"`;
+    const res = await evalViaTidewave(code);
+    return { ok: Boolean(res?.ok) };
+  }
+
   return {
     resetMcpSession,
     postMcpRpc,
@@ -442,6 +458,7 @@ rotated =
     pauseDemoRepo,
     resumeDemoRepo,
     resumeDemoRepoPg,
+    setClusterSlotInBeam,
     checkpointSqliteViaRepo,
     rotateBeamEntropyAndSecret,
     _reseedSessionEntropyInternal,
