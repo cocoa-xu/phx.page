@@ -1,5 +1,5 @@
 // Unified Live Preview state, tab cluster persistence, projection helpers,
-// pending-guest arming guard, and shared UI feedback utilities.
+// pending-guest arming guard, and shared DOM/action utilities.
 
 import { copyTextWithFallback, triggerBlobDownload } from "../../shared/clipboard_download.js";
 
@@ -13,159 +13,123 @@ const CLUSTER_ID_RE = /^[a-z2-7]{26}$/;
 
 export function createDefaultVaultStatus() {
   return {
-    mode: "ram",
-    locked: false,
-    needsUnlock: false,
-    vaultChangedInAnotherTab: false,
-    hasEncryptedVault: false,
-    vaultProbeState: "unknown",
+    mode: "ram", locked: false, needsUnlock: false,
+    vaultChangedInAnotherTab: false, hasEncryptedVault: false, vaultProbeState: "unknown",
   };
 }
 
 export function createEmptyClusterShareState(approvalMode = "approval") {
   return {
-    shareState: "off",
-    activeCluster: null,
-    activeClusterId: null,
-    connectionState: "offline",
-    signalingOffline: false,
-    nodes: [],
-    isEphemeral: false,
-    isPinnedPermanent: false,
-    clusterViewerCount: 0,
-    localViewerCount: 0,
-    activePeers: [],
-    pendingPeers: [],
+    shareState: "off", activeCluster: null, activeClusterId: null, connectionState: "offline",
+    signalingOffline: false, nodes: [], isEphemeral: false, isPinnedPermanent: false,
+    clusterViewerCount: 0, localViewerCount: 0, activePeers: [], pendingPeers: [],
     approvalMode: approvalMode === "open" ? "open" : "approval",
-    lastError: null,
-    vaultStatus: createDefaultVaultStatus(),
+    lastError: null, vaultStatus: createDefaultVaultStatus(),
   };
 }
 
 export function yieldBeforeHeavyCrypto() {
   return new Promise((resolve) => {
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => setTimeout(resolve, 0));
-    } else {
-      setTimeout(resolve, 0);
-    }
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => setTimeout(resolve, 0));
+    else setTimeout(resolve, 0);
   });
 }
 
 export function sanitizeVaultFilenameSlug(name, fallbackId = "") {
   const raw = String(name || "")
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 40);
+    .toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
   return raw || (fallbackId ? `cluster-${fallbackId.slice(0, 8)}` : "project");
+}
+
+export const nodeRoleLabel = (role) => (role === "db" ? "Database node" : "Worker node");
+export const plural = (count, one, many = `${one}s`) => `${count} ${count === 1 ? one : many}`;
+
+export function createEl(doc, tag, className, text) {
+  const el = doc.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+export function createBtn(doc, className, text, onClick, attrs = null) {
+  const btn = createEl(doc, "button", className, text);
+  btn.type = "button";
+  if (attrs) for (const [k, v] of Object.entries(attrs)) btn.setAttribute(k, v);
+  if (onClick) btn.addEventListener("click", onClick);
+  return btn;
 }
 
 export function deriveShareProjection(rawSt, fallbackApprovalMode = "approval") {
   const st = rawSt && typeof rawSt === "object" ? rawSt : {};
   const activeCluster = st.activeCluster || null;
-  const shareState = typeof st.shareState === "string" ? st.shareState : "off";
-  const signalingOffline = Boolean(st.signalingOffline);
   const liveNodes = Array.isArray(st.nodes) ? st.nodes : [];
-  const isMultiNode = liveNodes.length >= 2;
-  const isController = activeCluster ? Boolean(activeCluster.isController) : true;
-  const isMember = Boolean(activeCluster && !activeCluster.isController);
   const role = activeCluster?.role || "control";
-  const isNonWebMember = Boolean(
-    activeCluster &&
-      (role === "db" || role === "worker") &&
-      (st.connectionState === "connected" || st.connectionState === "connecting")
-  );
-  const isEphemeral = Boolean(st.isEphemeral ?? activeCluster?.isEphemeral);
-  const isPinnedPermanent = Boolean(st.isPinnedPermanent);
-  const shareUrl = typeof activeCluster?.shareUrl === "string" ? activeCluster.shareUrl : "";
+  const connectionState = st.connectionState || "offline";
   const viewerCount = Number.isFinite(st.clusterViewerCount)
     ? st.clusterViewerCount
-    : Number.isFinite(st.localViewerCount)
-      ? st.localViewerCount
-      : 0;
-  const activePeers = Array.isArray(st.activePeers) ? st.activePeers : [];
-  const pendingPeers = Array.isArray(st.pendingPeers) ? st.pendingPeers : [];
+    : Number.isFinite(st.localViewerCount) ? st.localViewerCount : 0;
   const approvalMode =
     st.approvalMode === "open" || st.approvalMode === "approval"
       ? st.approvalMode
-      : fallbackApprovalMode === "open"
-        ? "open"
-        : "approval";
-  const error = st.lastError || null;
-  const vaultStatus = st.vaultStatus || createDefaultVaultStatus();
+      : fallbackApprovalMode === "open" ? "open" : "approval";
 
   return {
-    state: shareState,
-    signalingOffline,
+    state: typeof st.shareState === "string" ? st.shareState : "off",
+    signalingOffline: Boolean(st.signalingOffline),
     activeCluster,
     activeClusterId: st.activeClusterId || activeCluster?.clusterId || null,
-    connectionState: st.connectionState || "offline",
-    liveNodes,
-    isMultiNode,
-    isController,
-    isMember,
+    connectionState, liveNodes,
+    isMultiNode: liveNodes.length >= 2,
+    isController: activeCluster ? Boolean(activeCluster.isController) : true,
+    isMember: Boolean(activeCluster && !activeCluster.isController),
     role,
-    isNonWebMember,
-    isEphemeral,
-    isPinnedPermanent,
-    shareUrl,
+    isNonWebMember: Boolean(
+      activeCluster && (role === "db" || role === "worker") &&
+      (connectionState === "connected" || connectionState === "connecting")
+    ),
+    isEphemeral: Boolean(st.isEphemeral ?? activeCluster?.isEphemeral),
+    isPinnedPermanent: Boolean(st.isPinnedPermanent),
+    shareUrl: typeof activeCluster?.shareUrl === "string" ? activeCluster.shareUrl : "",
     viewerCount,
-    activePeers,
-    pendingPeers,
+    activePeers: Array.isArray(st.activePeers) ? st.activePeers : [],
+    pendingPeers: Array.isArray(st.pendingPeers) ? st.pendingPeers : [],
     approvalMode,
-    error,
-    vaultStatus,
+    error: st.lastError || null,
+    vaultStatus: st.vaultStatus || createDefaultVaultStatus(),
   };
 }
 
 export function createLiveShareState(ctx) {
   function loadSavedP2pAccessMode() {
     try {
-      return ctx.win?.localStorage?.getItem?.(P2P_ACCESS_MODE_STORAGE_KEY) === "open"
-        ? "open"
-        : "approval";
-    } catch {
-      return "approval";
-    }
+      return ctx.win?.localStorage?.getItem?.(P2P_ACCESS_MODE_STORAGE_KEY) === "open" ? "open" : "approval";
+    } catch { return "approval"; }
   }
 
-  function getActiveProjectSlug() {
+  function getActiveProjectField(field, fallback) {
     try {
-      const slug = ctx.state.workspaceDbInstance?.getActiveProject?.()?.slug;
-      return typeof slug === "string" && slug.trim() ? slug.trim() : "default";
-    } catch {
-      return "default";
-    }
+      const val = ctx.state.workspaceDbInstance?.getActiveProject?.()?.[field];
+      return typeof val === "string" && val.trim() ? val.trim() : fallback;
+    } catch { return fallback; }
   }
 
-  function getActiveProjectName() {
-    try {
-      const name = ctx.state.workspaceDbInstance?.getActiveProject?.()?.name;
-      return typeof name === "string" && name.trim() ? name.trim() : "Live Preview";
-    } catch {
-      return "Live Preview";
-    }
-  }
+  const getActiveProjectSlug = () => getActiveProjectField("slug", "default");
+  const getActiveProjectName = () => getActiveProjectField("name", "Live Preview");
 
   function readTabShareClusterId(slug = getActiveProjectSlug()) {
     try {
       const raw = ctx.win?.sessionStorage?.getItem?.(`${PHX_SHARE_CLUSTER_ID_PREFIX}${slug}`);
       return typeof raw === "string" && CLUSTER_ID_RE.test(raw) ? raw : null;
-    } catch {
-      return null;
-    }
+    } catch { return null; }
   }
 
   function writeTabShareClusterId(clusterId, slug = getActiveProjectSlug()) {
     try {
       const ss = ctx.win?.sessionStorage;
       if (!ss) return;
-      if (typeof clusterId === "string" && CLUSTER_ID_RE.test(clusterId)) {
-        ss.setItem(`${PHX_SHARE_CLUSTER_ID_PREFIX}${slug}`, clusterId);
-      } else {
-        ss.removeItem(`${PHX_SHARE_CLUSTER_ID_PREFIX}${slug}`);
-      }
+      const key = `${PHX_SHARE_CLUSTER_ID_PREFIX}${slug}`;
+      if (typeof clusterId === "string" && CLUSTER_ID_RE.test(clusterId)) ss.setItem(key, clusterId);
+      else ss.removeItem(key);
     } catch {}
   }
 
@@ -174,139 +138,129 @@ export function createLiveShareState(ctx) {
     try {
       const ss = ctx.win?.sessionStorage;
       if (ss) {
-        const curKey = `${PHX_SHARE_CLUSTER_ID_PREFIX}${getActiveProjectSlug()}`;
-        const curVal = ss.getItem(curKey);
-        if (typeof curVal === "string" && CLUSTER_ID_RE.test(curVal)) oldIds.add(curVal);
-        ss.removeItem(curKey);
-        if (typeof extraSlug === "string" && extraSlug.trim()) {
-          const exKey = `${PHX_SHARE_CLUSTER_ID_PREFIX}${extraSlug.trim()}`;
-          const exVal = ss.getItem(exKey);
-          if (typeof exVal === "string" && CLUSTER_ID_RE.test(exVal)) oldIds.add(exVal);
-          ss.removeItem(exKey);
-        }
+        const take = (k) => {
+          const v = ss.getItem(k);
+          if (typeof v === "string" && CLUSTER_ID_RE.test(v)) oldIds.add(v);
+          ss.removeItem(k);
+        };
+        take(`${PHX_SHARE_CLUSTER_ID_PREFIX}${getActiveProjectSlug()}`);
+        if (typeof extraSlug === "string" && extraSlug.trim()) take(`${PHX_SHARE_CLUSTER_ID_PREFIX}${extraSlug.trim()}`);
         for (let i = ss.length - 1; i >= 0; i--) {
           const k = ss.key(i);
-          if (typeof k === "string" && k.startsWith(PHX_SHARE_CLUSTER_ID_PREFIX)) {
-            const v = ss.getItem(k);
-            if (typeof v === "string" && CLUSTER_ID_RE.test(v)) oldIds.add(v);
-            ss.removeItem(k);
-          }
+          if (typeof k === "string" && k.startsWith(PHX_SHARE_CLUSTER_ID_PREFIX)) take(k);
         }
       }
     } catch {}
     const mgr = ctx.state.clusterManagerInstance;
     if (mgr) {
-      const curSt = mgr.getState?.();
-      if (curSt?.activeClusterId && mgr.isEphemeralCluster?.(curSt.activeClusterId)) {
-        oldIds.add(curSt.activeClusterId);
-      }
+      const activeCid = mgr.getState?.()?.activeClusterId;
+      if (activeCid && mgr.isEphemeralCluster?.(activeCid)) oldIds.add(activeCid);
       for (const oldCid of oldIds) {
-        if (mgr.isEphemeralCluster?.(oldCid)) {
-          void mgr.deleteCluster(oldCid).catch(() => {});
-        }
+        if (mgr.isEphemeralCluster?.(oldCid)) void mgr.deleteCluster(oldCid).catch(() => {});
       }
     }
   }
 
   const initialApprovalMode = loadSavedP2pAccessMode();
-
   const state = {
-    approvalMode: initialApprovalMode,
-    actionInFlight: false,
-    actionGen: 0,
-    copyTimer: null,
-    previewCopyTimer: null,
-    lastQrUrl: null,
-    lastPendingRenderKey: "",
-    lastPendingIdsKey: "",
-    displayedPendingIds: [],
-    lastViewersRenderKey: "",
-    pendingArmUntil: 0,
-    pendingArmTimer: null,
-    modalView: "main",
-    backupTab: "export",
-    unlockPromptPending: false,
-    unlockUserBack: false,
-    lastVaultChanged: false,
-    showReplaceVaultBox: false,
-    importFileText: "",
-    promoteBindingNote: "",
-    rotateConfirmPending: false,
-    modalTransientError: "",
+    approvalMode: initialApprovalMode, actionInFlight: false, actionGen: 0,
+    copyTimer: null, previewCopyTimer: null, lastQrUrl: null,
+    lastPendingRenderKey: "", lastPendingIdsKey: "", displayedPendingIds: [], lastViewersRenderKey: "",
+    pendingArmUntil: 0, pendingArmTimer: null, modalView: "main", backupTab: "export",
+    unlockPromptPending: false, unlockUserBack: false, lastVaultChanged: false,
+    showReplaceVaultBox: false, importFileText: "", promoteBindingNote: "",
+    rotateConfirmPending: false, modalTransientError: "",
     lastState: createEmptyClusterShareState(initialApprovalMode),
   };
 
-  function isSessionTainted() {
-    return Boolean(ctx.stores.trustStore?.getState?.().sessionTaintedByUntrustedImport);
+  const clearTimer = (key) => { if (state[key]) { clearTimeout(state[key]); state[key] = null; } };
+  const setPendingArming = (on) => {
+    ctx.$("p2p-knock-toast")?.classList.toggle("is-arming", on);
+    ctx.$("p2p-pending-section")?.classList.toggle("is-arming", on);
+  };
+  const setHidden = (id, hidden) => ctx.$(id)?.classList.toggle("hidden", Boolean(hidden));
+  const setHiddenMany = (map) => { for (const [id, hidden] of Object.entries(map)) setHidden(id, hidden); };
+  const setText = (id, text) => { const el = ctx.$(id); if (el) el.textContent = text; };
+  const setErrorBox = (id, msg) => {
+    const el = ctx.$(id);
+    if (!el) return;
+    el.textContent = msg || "";
+    el.classList.toggle("hidden", !msg);
+  };
+  const clearInputs = (ids) => { for (const id of ids) { const el = ctx.$(id); if (el) el.value = ""; } };
+  const scrollModalTop = () => { const c = ctx.$("p2p-modal-card"); if (c) c.scrollTop = 0; };
+  const onClick = (id, fn) => ctx.$(id)?.addEventListener("click", fn);
+
+  function setSegmented(containerId, attr, activeValue, { ariaAttr = "aria-checked", disabled } = {}) {
+    ctx.$(containerId)?.querySelectorAll(`[${attr}]`).forEach((btn) => {
+      const active = btn.getAttribute(attr) === activeValue;
+      btn.classList.toggle("active", active);
+      btn.setAttribute(ariaAttr, active ? "true" : "false");
+      if (disabled !== undefined) btn.disabled = Boolean(disabled);
+    });
   }
 
-  function createEmptyState(overrides = null) {
+  function bindSegmented(containerId, attr, allowed, onSelect) {
+    onClick(containerId, (ev) => {
+      const btn = ev.target?.closest?.(`[${attr}]`);
+      if (!btn || btn.disabled) return;
+      const val = btn.getAttribute(attr);
+      if (allowed.includes(val)) onSelect(val);
+    });
+  }
+
+  const isSessionTainted = () => Boolean(ctx.stores.trustStore?.getState?.().sessionTaintedByUntrustedImport);
+  const createEmptyState = (overrides = null) => {
     const base = createEmptyClusterShareState(state.approvalMode);
     return overrides ? { ...base, ...overrides } : base;
+  };
+  const projectShareState = (rawSt) => deriveShareProjection(rawSt || state.lastState, state.approvalMode);
+  const getCurrentShareStateSnapshot = () =>
+    ctx.state.clusterManagerInstance ? ctx.state.clusterManagerInstance.getState() : state.lastState;
+  const renderUi = (st) => ctx.actions.renderP2pShareUi?.(st ?? getCurrentShareStateSnapshot());
+
+  function syncLastState(proj) {
+    state.lastState = {
+      shareState: proj.state, activeCluster: proj.activeCluster, activeClusterId: proj.activeClusterId,
+      connectionState: proj.connectionState, signalingOffline: proj.signalingOffline, nodes: proj.liveNodes,
+      isEphemeral: proj.isEphemeral, isPinnedPermanent: proj.isPinnedPermanent,
+      clusterViewerCount: proj.viewerCount, localViewerCount: proj.viewerCount,
+      activePeers: proj.activePeers, pendingPeers: proj.pendingPeers,
+      approvalMode: proj.approvalMode, lastError: proj.error, vaultStatus: proj.vaultStatus,
+    };
   }
 
-  function projectShareState(rawSt) {
-    return deriveShareProjection(rawSt || state.lastState, state.approvalMode);
-  }
-
-  function getCurrentShareStateSnapshot() {
-    return ctx.state.clusterManagerInstance
-      ? ctx.state.clusterManagerInstance.getState()
-      : state.lastState;
-  }
-
-  function isP2pPendingActionArmed() {
-    return Date.now() >= state.pendingArmUntil;
-  }
-
+  const isP2pPendingActionArmed = () => Date.now() >= state.pendingArmUntil;
   function armP2pPendingActions() {
-    const knockToast = ctx.$("p2p-knock-toast");
-    const pendingSection = ctx.$("p2p-pending-section");
     state.pendingArmUntil = Date.now() + P2P_PENDING_ARM_DELAY_MS;
-    knockToast?.classList.add("is-arming");
-    pendingSection?.classList.add("is-arming");
-    if (state.pendingArmTimer) clearTimeout(state.pendingArmTimer);
-    state.pendingArmTimer = setTimeout(() => {
-      state.pendingArmTimer = null;
-      ctx.$("p2p-knock-toast")?.classList.remove("is-arming");
-      ctx.$("p2p-pending-section")?.classList.remove("is-arming");
-    }, P2P_PENDING_ARM_DELAY_MS);
+    setPendingArming(true);
+    clearTimer("pendingArmTimer");
+    state.pendingArmTimer = setTimeout(() => { state.pendingArmTimer = null; setPendingArming(false); }, P2P_PENDING_ARM_DELAY_MS);
   }
-
   function disarmP2pPendingActions() {
     state.pendingArmUntil = 0;
-    if (state.pendingArmTimer) {
-      clearTimeout(state.pendingArmTimer);
-      state.pendingArmTimer = null;
-    }
-    ctx.$("p2p-knock-toast")?.classList.remove("is-arming");
-    ctx.$("p2p-pending-section")?.classList.remove("is-arming");
+    clearTimer("pendingArmTimer");
+    setPendingArming(false);
   }
 
-  function resetP2pCopyButton() {
-    if (state.copyTimer) {
-      clearTimeout(state.copyTimer);
-      state.copyTimer = null;
-    }
-    const btn = ctx.$("btn-p2p-copy");
-    if (btn) btn.textContent = "Copy link";
-  }
-
-  function resetPreviewShareCopyFeedback() {
-    if (state.previewCopyTimer) {
-      clearTimeout(state.previewCopyTimer);
-      state.previewCopyTimer = null;
-    }
-  }
+  const resetP2pCopyButton = () => { clearTimer("copyTimer"); setText("btn-p2p-copy", "Copy link"); };
+  const resetPreviewShareCopyFeedback = () => clearTimer("previewCopyTimer");
 
   function flashPreviewShareCopied() {
     resetPreviewShareCopyFeedback();
-    const label = ctx.$("preview-share-copy-label");
-    if (label) label.textContent = "Copied";
-    state.previewCopyTimer = setTimeout(() => {
-      state.previewCopyTimer = null;
-      ctx.actions.renderP2pShareUi?.(getCurrentShareStateSnapshot());
-    }, 1800);
+    setText("preview-share-copy-label", "Copied");
+    state.previewCopyTimer = setTimeout(() => { state.previewCopyTimer = null; renderUi(); }, 1800);
+  }
+
+  function flashButtonCopied(btn, idleText, ms = 1600, timerKey = null) {
+    if (!btn) return;
+    if (timerKey) clearTimer(timerKey);
+    btn.textContent = "Copied";
+    const id = setTimeout(() => {
+      if (timerKey) state[timerKey] = null;
+      btn.textContent = idleText;
+    }, ms);
+    if (timerKey) state[timerKey] = id;
   }
 
   function setP2pQrPlaceholder(label) {
@@ -314,102 +268,67 @@ export function createLiveShareState(ctx) {
     if (!qrBox || !ctx.doc) return;
     state.lastQrUrl = null;
     qrBox.classList.add("is-empty");
-    const span = ctx.doc.createElement("span");
-    span.className = "p2p-qr-placeholder";
-    span.textContent = label;
-    qrBox.replaceChildren(span);
+    qrBox.replaceChildren(createEl(ctx.doc, "span", "p2p-qr-placeholder", label));
   }
 
   function setP2pBackupMessage(msg, isError = false) {
     const msgEl = ctx.$("p2p-backup-msg");
     if (!msgEl) return;
-    if (!msg) {
-      msgEl.textContent = "";
-      msgEl.classList.add("hidden");
-      msgEl.classList.remove("is-ok", "is-error");
-      return;
-    }
-    msgEl.textContent = msg;
-    msgEl.classList.remove("hidden", "is-ok", "is-error");
-    msgEl.classList.add(isError ? "is-error" : "is-ok");
+    msgEl.textContent = msg || "";
+    msgEl.classList.remove("is-ok", "is-error");
+    msgEl.classList.toggle("hidden", !msg);
+    if (msg) msgEl.classList.add(isError ? "is-error" : "is-ok");
   }
+  const setP2pPromoteError = (msg) => setErrorBox("p2p-promote-error", msg);
 
-  function setP2pPromoteError(msg) {
-    const errEl = ctx.$("p2p-promote-error");
-    if (!errEl) return;
-    if (msg) {
-      errEl.textContent = msg;
-      errEl.classList.remove("hidden");
-    } else {
-      errEl.textContent = "";
-      errEl.classList.add("hidden");
-    }
-  }
-
-  async function copyText(text, fallbackInput = null) {
-    if (!text) return false;
-    return copyTextWithFallback(text, {
-      fallbackInput,
-      nav: ctx.nav,
-      doc: ctx.doc,
+  const copyText = (text, fallbackInput = null) =>
+    text ? copyTextWithFallback(text, { fallbackInput, nav: ctx.nav, doc: ctx.doc }) : Promise.resolve(false);
+  const downloadVaultJson = (filename, jsonText) =>
+    triggerBlobDownload(jsonText, filename, {
+      mimeType: "application/json", doc: ctx.doc, urlApi: ctx.win?.URL || (typeof URL !== "undefined" ? URL : null),
     });
+
+  async function withDisabled(btn, fn, { renderAfter = false } = {}) {
+    if (!btn) return;
+    btn.disabled = true;
+    try { return await fn(); }
+    finally { btn.disabled = false; if (renderAfter) renderUi(); }
   }
 
-  function downloadVaultJson(filename, jsonText) {
-    const urlApi = ctx.win?.URL || (typeof URL !== "undefined" ? URL : null);
-    return triggerBlobDownload(jsonText, filename, {
-      mimeType: "application/json",
-      doc: ctx.doc,
-      urlApi,
-    });
+  async function runAction({ btnId = null, busyText = null, idleText = null, preRender = false, respectCancel = false, onError = null, run }) {
+    if (state.actionInFlight) return;
+    const myActionGen = ++state.actionGen;
+    const myCancelGen = ctx.state.p2pCancelGen;
+    state.actionInFlight = true;
+    const btn = btnId ? ctx.$(btnId) : null;
+    if (btn) { btn.disabled = true; if (busyText) btn.textContent = busyText; }
+    if (preRender) renderUi();
+    try {
+      return await run({ myActionGen, myCancelGen, isCancelled: () => myCancelGen !== ctx.state.p2pCancelGen });
+    } catch (err) {
+      if (!respectCancel || myCancelGen === ctx.state.p2pCancelGen) onError?.(err);
+    } finally {
+      if (btn) { btn.disabled = false; if (idleText) btn.textContent = idleText; }
+      if (myActionGen === state.actionGen) state.actionInFlight = false;
+      renderUi();
+    }
   }
 
-  const api = {
-    state,
-    loadSavedP2pAccessMode,
-    getActiveProjectSlug,
-    getActiveProjectName,
-    readTabShareClusterId,
-    writeTabShareClusterId,
-    clearTabShareClusterIds,
-    yieldBeforeHeavyCrypto,
-    sanitizeVaultFilenameSlug,
-    createEmptyState,
-    deriveShareProjection: projectShareState,
-    getCurrentShareStateSnapshot,
-    isSessionTainted,
-    isP2pPendingActionArmed,
-    armP2pPendingActions,
-    disarmP2pPendingActions,
-    resetP2pCopyButton,
-    resetPreviewShareCopyFeedback,
-    flashPreviewShareCopied,
-    setP2pQrPlaceholder,
-    setP2pBackupMessage,
-    setP2pPromoteError,
-    copyText,
-    downloadVaultJson,
+  const shared = {
+    loadSavedP2pAccessMode, getActiveProjectSlug, getActiveProjectName,
+    readTabShareClusterId, writeTabShareClusterId, clearTabShareClusterIds,
+    deriveShareProjection: projectShareState, getCurrentShareStateSnapshot,
+    isP2pPendingActionArmed, armP2pPendingActions, resetP2pCopyButton,
+    resetPreviewShareCopyFeedback, flashPreviewShareCopied,
+    setP2pQrPlaceholder, setP2pBackupMessage, setP2pPromoteError,
   };
+  ctx.register({ ...shared, getP2pApprovalMode: () => state.approvalMode });
 
-  ctx.register({
-    loadSavedP2pAccessMode,
-    getP2pApprovalMode: () => state.approvalMode,
-    getActiveProjectSlug,
-    getActiveProjectName,
-    readTabShareClusterId,
-    writeTabShareClusterId,
-    clearTabShareClusterIds,
-    deriveShareProjection: projectShareState,
-    getCurrentShareStateSnapshot,
-    isP2pPendingActionArmed,
-    armP2pPendingActions,
-    resetP2pCopyButton,
-    resetPreviewShareCopyFeedback,
-    flashPreviewShareCopied,
-    setP2pQrPlaceholder,
-    setP2pBackupMessage,
-    setP2pPromoteError,
-  });
-
-  return api;
+  return {
+    ...shared, state, yieldBeforeHeavyCrypto, sanitizeVaultFilenameSlug,
+    createEmptyState, syncLastState, isSessionTainted, disarmP2pPendingActions,
+    copyText, downloadVaultJson, setHidden, setHiddenMany, setText, setErrorBox,
+    clearInputs, scrollModalTop, onClick, setSegmented, bindSegmented,
+    flashButtonCopied, withDisabled, renderUi, runAction,
+  };
 }
