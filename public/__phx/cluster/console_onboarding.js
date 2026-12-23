@@ -150,7 +150,7 @@ export function createRetrySyncBtn(d, { cls, slot, inFlightActions, manager, act
   );
 }
 
-export function createRecoveryKeyField(d, { placeholder, autocomplete, generateKey, copyNotice, setNotice, trailingEl = null }) {
+export function createRecoveryKeyField(d, { placeholder, autocomplete, generateKey, copyNotice, setNotice, trailingEl = null, genLabel = "Generate recovery key" }) {
   const input = d.input("ai-field-input", "password", placeholder, { autocomplete });
   const code = d.h("code", "cc-recovery-code", "");
   const box = d.h(
@@ -159,7 +159,7 @@ export function createRecoveryKeyField(d, { placeholder, autocomplete, generateK
     code,
     d.copyBtn("mp-link-btn", "Copy", () => code.textContent, { setNotice, noticeOk: copyNotice })
   );
-  const genBtn = d.btn("btn", "Generate recovery key", () => {
+  const genBtn = d.btn("btn", genLabel, () => {
     const key = generateKey();
     input.value = key;
     code.textContent = key;

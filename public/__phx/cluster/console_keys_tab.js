@@ -18,6 +18,7 @@ export function createKeysTab({
   let showDeleteConfirm = false;
   let showReplaceVaultForm = false;
   let backupMode = null; // null (auto) | "export" | "import"
+  let userToggledBackup = false;
   const isTainted = () => Boolean(typeof isSessionTainted === "function" && isSessionTainted());
 
   const onboardingBackRow = d.h("div", "cc-onboarding-back hidden", d.btn("btn sm", "Back to Create Cluster", () => onOnboardingBack?.()));
@@ -117,8 +118,9 @@ export function createKeysTab({
     options: [{ value: "selected", label: "Active Permanent Link" }, { value: "all", label: "All Permanent Links" }],
   });
   const exportKeyField = createRecoveryKeyField(d, {
-    placeholder: "Backup passphrase (min 10 chars)", autocomplete: "new-password",
-    generateKey: generateRecoveryKey, copyNotice: "Copied backup recovery key", setNotice,
+    placeholder: "File password for this backup (min 10 chars)", autocomplete: "new-password",
+    generateKey: generateRecoveryKey, copyNotice: "Copied backup file password", setNotice,
+    genLabel: "Random file password",
   });
 
   const runExport = (mode) => {
@@ -200,15 +202,26 @@ export function createKeysTab({
     d.h("div", "cc-form-row", importPassInput, btnBackupRestore)
   );
 
-  const backupSection = d.panel("Transfer Backup File", {
-    right: d.h("span", "cc-muted", ".phx-vault.json"),
-    children: [
-      d.h("p", "cc-note", "Move permanent links to another computer or keep an offline backup. Uses its own file passphrase."),
+  const backupDetails = d.h(
+    "details",
+    "ai-advanced-protocol cc-panel cc-backup-details",
+    d.h(
+      "summary",
+      "ai-advanced-summary cc-backup-summary",
+      { on: { click: () => { userToggledBackup = true; } } },
+      d.h("span", "ai-advanced-chevron", "▸"),
+      d.h("span", "cc-panel-title", "Transfer Backup File"),
+      d.h("span", "cc-muted cc-backup-ext", ".phx-vault.json")
+    ),
+    d.h(
+      "div",
+      "ai-advanced-body cc-backup-body",
+      d.h("p", "cc-note", "Move permanent links to another computer or keep an offline backup. Uses its own file password."),
       backupModeSeg.el,
       exportPane,
-      importPane,
-    ],
-  });
+      importPane
+    )
+  );
 
   // 3. Share Link & Danger Zone
   const btnRotateKey = d.btn("btn", "Rotate Share Link", () =>
@@ -228,12 +241,16 @@ export function createKeysTab({
     ],
   });
 
-  const keysTabPane = d.h("div", "cc-tab-pane hidden", onboardingBackRow, vaultSection, backupSection, dangerSection);
+  const keysTabPane = d.h("div", "cc-tab-pane hidden", onboardingBackRow, vaultSection, backupDetails, dangerSection);
 
   return {
     pane: keysTabPane,
     setBackupMode(mode) {
-      if (mode === "export" || mode === "import") backupMode = mode;
+      if (mode === "export" || mode === "import") {
+        backupMode = mode;
+        backupDetails.open = true;
+        userToggledBackup = true;
+      }
     },
     renderVaultControls(state, { tainted }) {
       const vs = state.vaultStatus || { mode: "ram", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: false };
@@ -278,6 +295,9 @@ export function createKeysTab({
       const noPerm = permanentClusters.length === 0;
       const activeMode = backupMode || (noPerm ? "import" : "export");
       backupModeSeg.setActive(activeMode);
+      if (!userToggledBackup) {
+        backupDetails.open = Boolean(isVaultSaved || (!hasCluster && showOnboardingKeys));
+      }
 
       const exportBusy = noPerm || inFlightActions.has("backup-export");
       show(onboardingBackRow, !hasCluster && showOnboardingKeys);
@@ -299,7 +319,7 @@ export function createKeysTab({
       btnDeleteCluster.textContent = showDeleteConfirm ? "Confirm Delete" : "Delete Cluster";
     },
     focusVaultPassInput: () => vaultKeyField.input.focus(),
-    focusBackupBlobTextarea: () => { backupMode = "import"; requestRender(); backupBlobTextarea.focus(); },
+    focusBackupBlobTextarea: () => { backupMode = "import"; backupDetails.open = true; userToggledBackup = true; requestRender(); backupBlobTextarea.focus(); },
     resetDeleteConfirm: () => { showDeleteConfirm = false; },
     destroy: () => backupScopeDropdown.destroy(),
   };

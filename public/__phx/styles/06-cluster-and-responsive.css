@@ -540,6 +540,26 @@
   flex-direction: column;
   gap: 8px;
 }
+.cc-backup-details {
+  padding: 0;
+  gap: 0;
+}
+.cc-backup-summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 11px 13px;
+}
+.cc-backup-ext {
+  margin-left: auto;
+  font-size: 11px;
+}
+.cc-backup-body {
+  padding: 0 13px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
 .cc-inline-actions {
   display: flex;
   align-items: center;

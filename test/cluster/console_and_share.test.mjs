@@ -1320,9 +1320,11 @@ test("21.9 Stage 3 Console quiet 1-node topbar rule (live + error), honest fallb
   assert.equal(unlockCalls.length, 0, "New vault creation must reject < 10 char passphrase");
 
   const genKeyBtns = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Generate recovery key");
-  assert.ok(genKeyBtns.length >= 2, "Keys tab must expose Generate recovery key buttons");
-  for (const gb of genKeyBtns) {
-    assert.equal(gb.classList.contains("sm"), false, "Generate recovery key buttons must match standard 32px control height");
+  assert.equal(genKeyBtns.length, 2, "Browser Vault and Replace Vault expose Generate recovery key (never duplicated in Export)");
+  const randomFilePassBtns = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Random file password");
+  assert.equal(randomFilePassBtns.length, 1, "Backup Export must use distinct Random file password button");
+  for (const gb of [...genKeyBtns, ...randomFilePassBtns]) {
+    assert.equal(gb.classList.contains("sm"), false, "Password generator buttons must match standard 32px control height");
   }
   genKeyBtns[0].click();
   assert.ok(vaultPassEl.value.length >= 26, "Generate recovery key must fill high-entropy key");
