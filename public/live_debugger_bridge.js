@@ -61,6 +61,7 @@ if lv_views != [] do
   lv_views
 else
   Phoenix.LiveView.Debug.list_liveviews()
+  |> Enum.reject(fn lv -> String.starts_with?(inspect(Map.get(lv, :view)), "LiveDebugger.") end)
   |> Enum.map(fn lv ->
     pid_str = lv.pid |> :erlang.pid_to_list() |> List.to_string() |> String.trim_leading("<") |> String.trim_trailing(">")
     trace_count =
@@ -68,7 +69,8 @@ else
         [{_, ref}] -> :ets.info(ref, :size) || 0
         _ -> 0
       end
-    %{pid: pid_str, module: inspect(lv.view), socket_id: lv.id, alive: Process.alive?(lv.pid), trace_count: trace_count}
+    sid = Map.get(lv, :id) || Map.get(lv, :topic)
+    %{pid: pid_str, module: inspect(Map.get(lv, :view)), socket_id: sid, alive: Process.alive?(lv.pid), trace_count: trace_count}
   end)
 end
 `;
