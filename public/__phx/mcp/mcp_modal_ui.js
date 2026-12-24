@@ -19,6 +19,7 @@ import {
   createMcpTopbarIndicator,
   formatMcpClock as formatClock,
 } from "./mcp_presence_ui.js";
+import { createMcpScopeSection, createSwitchControl } from "./mcp_scope_cards.js";
 
 export function createBrowserMcpHost({
   ctx,
@@ -263,132 +264,119 @@ export function createBrowserMcpHost({
   // ---- Sandbox / Tainted Degrade Banner with Explicit User Override ----
   const trustTitle = d.h("strong", "mcp-trust-title", "");
   const trustDetail = d.h("p", "cc-note", "");
-  const chkOverrideDev = d.input("", "checkbox");
-  chkOverrideDev.addEventListener("change", (ev) => {
-    if (!requireTrustedClick(ev)) { chkOverrideDev.checked = !chkOverrideDev.checked; return; }
-    const snap = dispatcher.getSnapshot();
-    dispatcher.setPolicy({ nextOverrides: { ...snap.overrides, overrideDev: chkOverrideDev.checked } });
-    relay.notifyPolicyUpdate();
+  const swOverrideDev = createSwitchControl(d, {
+    scopeKey: "override_dev",
+    mini: true,
+    ariaLabel: "Unlock Dev for this MCP session",
+    onChange: (ev) => {
+      if (!requireTrustedClick(ev)) { swOverrideDev.input.checked = !swOverrideDev.input.checked; return; }
+      const snap = dispatcher.getSnapshot();
+      dispatcher.setPolicy({ nextOverrides: { ...snap.overrides, overrideDev: swOverrideDev.input.checked } });
+      relay.notifyPolicyUpdate();
+    },
   });
-  const lblOverrideDev = d.h("label", "cc-checkbox-label", chkOverrideDev, d.h("span", "", "I accept the risk and want to unlock Dev (code & VM execution) for this MCP session"));
+  const lblOverrideDev = d.h(
+    "label",
+    "mcp-trust-override-row",
+    d.h("span", "mcp-trust-override-copy", "Unlock Dev (code & VM execution) for this session"),
+    swOverrideDev.track
+  );
 
-  const chkOverrideOps = d.input("", "checkbox");
-  chkOverrideOps.addEventListener("change", (ev) => {
-    if (!requireTrustedClick(ev)) { chkOverrideOps.checked = !chkOverrideOps.checked; return; }
-    const snap = dispatcher.getSnapshot();
-    dispatcher.setPolicy({ nextOverrides: { ...snap.overrides, overrideOps: chkOverrideOps.checked } });
-    relay.notifyPolicyUpdate();
+  const swOverrideOps = createSwitchControl(d, {
+    scopeKey: "override_ops",
+    mini: true,
+    ariaLabel: "Unlock Cluster and DB Ops for this MCP session",
+    onChange: (ev) => {
+      if (!requireTrustedClick(ev)) { swOverrideOps.input.checked = !swOverrideOps.input.checked; return; }
+      const snap = dispatcher.getSnapshot();
+      dispatcher.setPolicy({ nextOverrides: { ...snap.overrides, overrideOps: swOverrideOps.input.checked } });
+      relay.notifyPolicyUpdate();
+    },
   });
-  const lblOverrideOps = d.h("label", "cc-checkbox-label hidden", chkOverrideOps, d.h("span", "", "I reviewed the imported code and want to unlock Cluster & DB Ops (still requires confirmation)"));
+  const lblOverrideOps = d.h(
+    "label",
+    "mcp-trust-override-row hidden",
+    d.h("span", "mcp-trust-override-copy", "Unlock Cluster & DB Ops (still requires confirmation)"),
+    swOverrideOps.track
+  );
 
   const trustBanner = d.h("div", "cc-taint-note mcp-trust-banner hidden", trustTitle, trustDetail, lblOverrideDev, lblOverrideOps);
 
-  // ---- Panel 1: Permissions & Session Controls ----
-  const chkInspect = d.input("", "checkbox", "", { checked: true, disabled: true });
-  const chkReadUnsaved = d.input("", "checkbox");
-  chkReadUnsaved.addEventListener("change", (ev) => {
-    if (!requireTrustedClick(ev)) { chkReadUnsaved.checked = !chkReadUnsaved.checked; return; }
-    const snap = dispatcher.getSnapshot();
-    dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, readUnsavedBuffers: chkReadUnsaved.checked } });
-  });
-  const chkDev = d.input("", "checkbox");
-  chkDev.addEventListener("change", async (ev) => {
-    if (!requireTrustedClick(ev)) { chkDev.checked = !chkDev.checked; return; }
-    const wantDev = chkDev.checked;
-    if (wantDev) {
-      try {
-        await enforceDevIsolation();
-      } catch (err) {
-        chkDev.checked = false;
-        setNotice(err?.message || "Could not unmount /mnt/local before enabling Dev scope", true);
-        return;
+  // ---- Panel 1: Access Scopes & Session Controls ----
+  const scopeSection = createMcpScopeSection({
+    doc,
+    d,
+    ttlOptions: TTL_OPTIONS,
+    trustBanner,
+    onReadUnsavedChange: (ev) => {
+      const el = scopeSection.inputs.readUnsaved;
+      if (!requireTrustedClick(ev)) { el.checked = !el.checked; return; }
+      const snap = dispatcher.getSnapshot();
+      dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, readUnsavedBuffers: el.checked } });
+    },
+    onDevChange: async (ev) => {
+      const el = scopeSection.inputs.dev;
+      if (!requireTrustedClick(ev)) { el.checked = !el.checked; return; }
+      const wantDev = el.checked;
+      if (wantDev) {
+        try {
+          await enforceDevIsolation();
+        } catch (err) {
+          el.checked = false;
+          setNotice(err?.message || "Could not unmount /mnt/local before enabling Dev scope", true);
+          return;
+        }
       }
-    }
-    const snap = dispatcher.getSnapshot();
-    dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, dev: wantDev } });
-    relay.notifyPolicyUpdate();
-  });
-  const chkOps = d.input("", "checkbox");
-  chkOps.addEventListener("change", (ev) => {
-    if (!requireTrustedClick(ev)) { chkOps.checked = !chkOps.checked; return; }
-    const snap = dispatcher.getSnapshot();
-    dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, ops: chkOps.checked } });
-    relay.notifyPolicyUpdate();
-  });
-  const chkOpsConfirm = d.input("", "checkbox", "", { checked: true });
-  chkOpsConfirm.addEventListener("change", (ev) => {
-    if (!requireTrustedClick(ev)) { chkOpsConfirm.checked = !chkOpsConfirm.checked; return; }
-    dispatcher.setPolicy({ nextRequireOpsConfirm: chkOpsConfirm.checked });
-  });
-  const chkShareReading = d.input("", "checkbox");
-  chkShareReading.addEventListener("change", (ev) => {
-    if (!requireTrustedClick(ev)) { chkShareReading.checked = !chkShareReading.checked; return; }
-    shareReadingWithCluster = chkShareReading.checked;
-    broadcastLocalAgentPresenceToCluster();
-  });
-
-  const devNote = d.h(
-    "p", "cc-note",
-    "Dev grants guest VM code, Tidewave eval, and SQL execution (same-origin preview on main site and live cluster peer sync when connected) and detaches the BYOK LLM proxy while enabled. Use the isolated sandbox for untrusted projects."
-  );
-  const blocklistNote = d.h(
-    "p", "cc-note cc-custody-note",
-    "No MCP APIs exist for Browser Vault, cluster root/viewer keys, BYOK API keys, External DB passwords, FORCE PROMOTE, or Delete Cluster."
-  );
-
-  const ttlSeg = d.segGroup("mp-seg mcp-ttl-seg", {
-    ariaLabel: "MCP session duration",
-    items: TTL_OPTIONS.map((o) => ({
-      key: o.key,
-      label: o.label,
-      onClick: (ev) => {
-        if (!requireTrustedClick(ev)) return;
-        selectedTtlKey = o.key;
-        render();
-      },
-    })),
-  });
-
-  const btnStart = d.btn("btn primary", "Start MCP Session", async (ev) => {
-    if (!requireTrustedClick(ev)) return;
-    revealToken = false;
-    if (dispatcher.getSnapshot().effectiveScopes.dev) {
-      try {
-        await enforceDevIsolation();
-      } catch (err) {
-        setNotice(err?.message || "Could not unmount /mnt/local before starting Dev session", true);
-        return;
+      const snap = dispatcher.getSnapshot();
+      dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, dev: wantDev } });
+      relay.notifyPolicyUpdate();
+    },
+    onOpsChange: (ev) => {
+      const el = scopeSection.inputs.ops;
+      if (!requireTrustedClick(ev)) { el.checked = !el.checked; return; }
+      const snap = dispatcher.getSnapshot();
+      dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, ops: el.checked } });
+      relay.notifyPolicyUpdate();
+    },
+    onOpsConfirmChange: (ev) => {
+      const el = scopeSection.inputs.opsConfirm;
+      if (!requireTrustedClick(ev)) { el.checked = !el.checked; return; }
+      dispatcher.setPolicy({ nextRequireOpsConfirm: el.checked });
+    },
+    onShareReadingChange: (ev) => {
+      const el = scopeSection.inputs.shareReading;
+      if (!requireTrustedClick(ev)) { el.checked = !el.checked; return; }
+      shareReadingWithCluster = el.checked;
+      broadcastLocalAgentPresenceToCluster();
+      render();
+    },
+    onSelectTtl: (key, ev) => {
+      if (!requireTrustedClick(ev)) return;
+      selectedTtlKey = key;
+      render();
+    },
+    onStartSession: async (ev) => {
+      if (!requireTrustedClick(ev)) return;
+      revealToken = false;
+      if (dispatcher.getSnapshot().effectiveScopes.dev) {
+        try {
+          await enforceDevIsolation();
+        } catch (err) {
+          setNotice(err?.message || "Could not unmount /mnt/local before starting Dev session", true);
+          return;
+        }
       }
-    }
-    const ttlObj = TTL_OPTIONS.find((o) => o.key === selectedTtlKey) || TTL_OPTIONS[1];
-    setNotice("Connecting to MCP relay...");
-    void relay.start({ ttlMs: ttlObj.ms }).catch(
-      (err) => setNotice(err?.message || "Failed to start MCP session", true)
-    );
+      const ttlObj = TTL_OPTIONS.find((o) => o.key === selectedTtlKey) || TTL_OPTIONS[1];
+      setNotice("Connecting to MCP relay...");
+      void relay.start({ ttlMs: ttlObj.ms }).catch(
+        (err) => setNotice(err?.message || "Failed to start MCP session", true)
+      );
+    },
   });
-  const startActionsRow = d.h("div", "cc-inline-actions", btnStart);
-
-  const scopePanel = d.panel("Permissions & Session", {
-    right: d.h("span", "cc-mono-pill", "Single-tab RAM only"),
-    children: [
-      trustBanner,
-      d.h("div", "mcp-scope-list",
-        d.h("label", "cc-checkbox-label", chkInspect, d.h("span", "", "Inspect (saved workspace files, editor context, preview picks, logs, LiveDebugger, VM health)")),
-        d.h("label", "cc-checkbox-label mcp-sub-check", chkReadUnsaved, d.h("span", "", "Read Unsaved Buffers (allow editor_get_context to read unsaved selected text, session-only)")),
-        d.h("label", "cc-checkbox-label", chkDev, d.h("span", "", "Dev (patch & write /workspace/app, Tidewave eval, SQL, Phoenix restart, CDP eval)")),
-        d.h("label", "cc-checkbox-label", chkOps, d.h("span", "", "Ops (Blue/Green & A/B traffic switch, drain, zero-loss Move Primary, SAS node invite)")),
-        d.h("label", "cc-checkbox-label mcp-sub-check", chkOpsConfirm, d.h("span", "", "Require 1-click confirmation in this tab before every Ops call")),
-        d.h("label", "cc-checkbox-label", chkShareReading, d.h("span", "", "Share agent reading highlights with same-pool cluster peers (writes always share when connected)"))
-      ),
-      devNote,
-      blocklistNote,
-      ttlSeg.el,
-      startActionsRow,
-    ],
-  });
+  const scopePanel = scopeSection.panel;
 
   // ---- Panel 2: Connect Local Agent (visible when active) ----
-  const snippetSeg = d.segGroup("mp-seg mcp-ttl-seg", {
+  const snippetSeg = d.segGroup("mp-seg mcp-client-seg", {
     ariaLabel: "MCP client config format",
     items: [
       { key: "claude", label: "Claude Code", onClick: () => { selectedSnippetKind = "claude"; render(); } },
@@ -428,10 +416,10 @@ export function createBrowserMcpHost({
     cls: "cc-panel hidden",
     right: expiryPill,
     children: [
-      d.h("p", "cc-note", "Session SHA-256 hashes live transiently in Cloudflare until expiry or revoke. Tool payloads relay in memory over TLS and are never stored or logged."),
       snippetSeg.el,
       snippetPre,
       d.h("div", "cc-inline-actions", btnCopySnippet, btnCopyToken, btnToggleReveal),
+      d.h("p", "cc-note", "Session hashes live in Cloudflare memory until expiry or revoke. Tool payloads relay over TLS and are never stored."),
     ],
   });
 
@@ -527,28 +515,22 @@ export function createBrowserMcpHost({
     if (posture.restricted) {
       trustTitle.textContent = posture.title;
       trustDetail.textContent = posture.detail;
-      chkOverrideDev.checked = ds.overrides.overrideDev;
+      swOverrideDev.input.checked = ds.overrides.overrideDev;
       show(lblOverrideDev, posture.allowDevOverride);
-      chkOverrideOps.checked = ds.overrides.overrideOps;
+      swOverrideOps.input.checked = ds.overrides.overrideOps;
       show(lblOverrideOps, posture.allowOpsOverride);
     }
 
-    // Capability checkboxes
-    chkReadUnsaved.checked = ds.effectiveScopes.readUnsavedBuffers;
-    chkReadUnsaved.disabled = !posture.canEnableInspect;
-    chkDev.checked = ds.effectiveScopes.dev;
-    chkDev.disabled = !posture.canEnableDev;
-    chkOps.checked = ds.effectiveScopes.ops;
-    chkOps.disabled = !posture.canEnableOps;
-    chkOpsConfirm.checked = ds.requireOpsConfirm;
-    chkOpsConfirm.disabled = !ds.effectiveScopes.ops;
-    chkShareReading.checked = shareReadingWithCluster;
-
-    ttlSeg.setActive(selectedTtlKey);
-    show(ttlSeg.el, !rs.active);
-    show(startActionsRow, !rs.registered);
-    btnStart.disabled = !relayOrigin || rs.state === "connecting";
-    btnStart.textContent = rs.state === "connecting" ? "Connecting..." : "Start MCP Session";
+    // Scope cards, toggles, and session footer
+    scopeSection.update({
+      posture,
+      effectiveScopes: ds.effectiveScopes,
+      requireOpsConfirm: ds.requireOpsConfirm,
+      shareReading: shareReadingWithCluster,
+      selectedTtlKey,
+      relayState: rs,
+      relayOrigin,
+    });
 
     // Connect panel appears ONLY after DO confirms host_registered (prevents early 404 init race)
     show(connectPanel, Boolean(rs.registered));

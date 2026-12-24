@@ -10,10 +10,10 @@ import { createDom, show } from "../cluster/console_onboarding.js";
 import { stripBidiAndControl } from "./mcp_policy.js";
 
 export const MCP_TTL_OPTIONS = Object.freeze([
-  { key: "15m", label: "15 min", ms: 15 * 60_000 },
-  { key: "1h", label: "1 hour", ms: 60 * 60_000 },
-  { key: "4h", label: "4 hours", ms: 4 * 60 * 60_000 },
-  { key: "tab", label: "Until tab closes", ms: 0 },
+  { key: "15m", label: "15 min", shortLabel: "15m", ms: 15 * 60_000 },
+  { key: "1h", label: "1 hour", shortLabel: "1h", ms: 60 * 60_000 },
+  { key: "4h", label: "4 hours", shortLabel: "4h", ms: 4 * 60 * 60_000 },
+  { key: "tab", label: "Until tab closes", shortLabel: "Tab close", ms: 0 },
 ]);
 
 export const formatMcpClock = (ts) => {

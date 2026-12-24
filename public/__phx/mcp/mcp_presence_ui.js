@@ -221,10 +221,28 @@ export function createAgentPresenceViewBridge({ ctx, bus }) {
       pillLabel.className = "mcp-follow-label";
       pillLabel.textContent = "Follow Agent";
 
-      pillCaret = doc.createElement("span");
-      pillCaret.className = "mcp-follow-caret hidden";
-      pillCaret.setAttribute("aria-hidden", "true");
-      pillCaret.textContent = "▾";
+      if (typeof doc.createElementNS === "function") {
+        const ns = "http://www.w3.org/2000/svg";
+        pillCaret = doc.createElementNS(ns, "svg");
+        pillCaret.setAttribute("class", "mcp-follow-caret hidden");
+        pillCaret.setAttribute("viewBox", "0 0 16 16");
+        pillCaret.setAttribute("width", "12");
+        pillCaret.setAttribute("height", "12");
+        pillCaret.setAttribute("fill", "none");
+        pillCaret.setAttribute("stroke", "currentColor");
+        pillCaret.setAttribute("stroke-width", "1.65");
+        pillCaret.setAttribute("stroke-linecap", "round");
+        pillCaret.setAttribute("stroke-linejoin", "round");
+        pillCaret.setAttribute("aria-hidden", "true");
+        const path = doc.createElementNS(ns, "path");
+        path.setAttribute("d", "M4.5 6.25L8 9.75l3.5-3.5");
+        pillCaret.appendChild(path);
+      } else {
+        pillCaret = doc.createElement("span");
+        pillCaret.className = "mcp-follow-caret hidden";
+        pillCaret.setAttribute("aria-hidden", "true");
+        pillCaret.textContent = "v";
+      }
 
       pillBtn.append(pillDot, pillLabel, pillCaret);
       pillBtn.addEventListener("click", (ev) => {
@@ -320,6 +338,7 @@ export function createAgentPresenceViewBridge({ ctx, bus }) {
     if (!multi && menuOpen) closeMenu();
     pillBtn.setAttribute("aria-haspopup", multi ? "menu" : "false");
     pillBtn.setAttribute("aria-expanded", multi && menuOpen ? "true" : "false");
+    pillBtn.classList.toggle("has-caret", multi);
     pillCaret?.classList.toggle("hidden", !multi);
     pillDot.style.backgroundColor = followMode === "latest" ? "#38bdf8" : getPaletteColor(target.colorIndex);
     pillBtn.classList.toggle("is-following", followMode !== "off" && !followPaused);
