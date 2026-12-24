@@ -302,7 +302,7 @@ test("M2.3 Dispatcher enforces scopes, live taint downgrade, FIFO ops approval c
   dispatcher.setPolicy({ nextRequireOpsConfirm: false });
   trust = { isSandboxOrigin: false, isSessionTainted: true };
   dispatcher.handleTrustChanged();
-  assert.deepEqual(dispatcher.getSnapshot().effectiveScopes, { inspect: true, dev: false, ops: false });
+  assert.deepEqual(dispatcher.getSnapshot().effectiveScopes, { inspect: true, readUnsavedBuffers: false, dev: false, ops: false });
   assert.equal(dispatcher.getSnapshot().requireOpsConfirm, true, "Taint downgrade must re-arm requireOpsConfirm");
 
   // H4 canonical Ops validator rejects spoofing, silent coercion, and empty durability patches

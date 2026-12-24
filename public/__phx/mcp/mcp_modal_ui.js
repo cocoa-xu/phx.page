@@ -10,6 +10,7 @@ import { createDom, show, renderQrInto } from "../cluster/console_onboarding.js"
 import { createMcpToolExecutor } from "./mcp_tools.js";
 import { createMcpDispatcher } from "./mcp_dispatcher.js";
 import { createMcpRelayClient } from "./mcp_relay_client.js";
+import { createAgentPresenceBus, createAgentPresenceViewBridge } from "./mcp_presence.js";
 
 const TTL_OPTIONS = Object.freeze([
   { key: "15m", label: "15 min", ms: 15 * 60_000 },
@@ -18,40 +19,14 @@ const TTL_OPTIONS = Object.freeze([
   { key: "tab", label: "Until tab closes", ms: 0 },
 ]);
 
-function formatClock(ts) {
-  try {
-    const d = new Date(ts);
-    return d.toTimeString().slice(0, 8);
-  } catch {
-    return "";
-  }
-}
+const formatClock = (ts) => { try { return new Date(ts).toTimeString().slice(0, 8); } catch { return ""; } };
 
-function buildSnippet(kind, endpointUrl, token) {
-  if (!endpointUrl || !token) return "";
-  if (kind === "claude") {
-    return `claude mcp remove phx-page 2>/dev/null; claude mcp add --transport http phx-page ${endpointUrl} --header "Authorization: Bearer ${token}"`;
-  }
-  if (kind === "codex") {
-    return [
-      `[mcp_servers.phx-page]`,
-      `url = ${JSON.stringify(endpointUrl)}`,
-      `http_headers = { Authorization = ${JSON.stringify(`Bearer ${token}`)} }`,
-    ].join("\n");
-  }
-  if (kind === "json") {
-    return JSON.stringify(
-      { mcpServers: { "phx-page": { type: "http", url: endpointUrl, headers: { Authorization: `Bearer ${token}` } } } },
-      null,
-      2
-    );
-  }
-  return [
-    `POST ${endpointUrl}`,
-    `Authorization: Bearer ${token}`,
-    `Content-Type: application/json`,
-    `Accept: application/json, text/event-stream`,
-  ].join("\n");
+function buildSnippet(kind, url, tok) {
+  if (!url || !tok) return "";
+  if (kind === "claude") return `claude mcp remove phx-page 2>/dev/null; claude mcp add --transport http phx-page ${url} --header "Authorization: Bearer ${tok}"`;
+  if (kind === "codex") return `[mcp_servers.phx-page]\nurl = ${JSON.stringify(url)}\nhttp_headers = { Authorization = ${JSON.stringify(`Bearer ${tok}`)} }`;
+  if (kind === "json") return JSON.stringify({ mcpServers: { "phx-page": { type: "http", url, headers: { Authorization: `Bearer ${tok}` } } } }, null, 2);
+  return `POST ${url}\nAuthorization: Bearer ${tok}\nContent-Type: application/json\nAccept: application/json, text/event-stream`;
 }
 
 export function createBrowserMcpHost({
@@ -124,18 +99,18 @@ export function createBrowserMcpHost({
   }
 
   let dispatcher = null;
+  const presenceBus = createAgentPresenceBus();
+  const presenceView = createAgentPresenceViewBridge({ ctx, bus: presenceBus });
   const executor = createMcpToolExecutor({
     ctx,
     getInflightCount: () => dispatcher?.getInflightCount?.() || 0,
     getEventLoopLagMs: () => lastEventLoopLagMs,
-    onShowInviteInBrowser: (inv) => {
-      browserOnlyInvite = inv || null;
-      render();
-    },
+    onShowInviteInBrowser: (inv) => { browserOnlyInvite = inv || null; render(); },
   });
 
   dispatcher = createMcpDispatcher({
     executor,
+    presence: presenceBus,
     getTrustState,
     getClusterSnapshot,
     onStateChange: () => {
@@ -144,13 +119,12 @@ export function createBrowserMcpHost({
       if (curAppr && curAppr.id !== lastNotifiedApprovalId) {
         lastNotifiedApprovalId = curAppr.id;
         modalEl.classList.remove("hidden");
-      } else if (!curAppr) {
-        lastNotifiedApprovalId = "";
-      }
+      } else if (!curAppr) lastNotifiedApprovalId = "";
       render();
     },
   });
 
+  let wasRelayActive = false;
   const relay = createMcpRelayClient({
     relayOrigin,
     dispatcher,
@@ -161,11 +135,17 @@ export function createBrowserMcpHost({
         stopLagSampler();
         browserOnlyInvite = null;
         revealToken = false;
+        if (wasRelayActive) {
+          presenceBus.clearAll();
+          executor.clearChangesetHistory?.();
+          const snap = dispatcher.getSnapshot();
+          if (snap.requestedScopes.readUnsavedBuffers) {
+            dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, readUnsavedBuffers: false } });
+          }
+        }
       }
-      if (rs.state === "active" && prevRelayState !== "active") {
-        noticeText = "MCP session active";
-        noticeIsErr = false;
-      }
+      wasRelayActive = Boolean(rs.active);
+      if (rs.state === "active" && prevRelayState !== "active") { noticeText = "MCP session active"; noticeIsErr = false; }
       prevRelayState = rs.state;
       render();
     },
@@ -305,6 +285,12 @@ export function createBrowserMcpHost({
 
   // ---- Panel 1: Permissions & Session Controls ----
   const chkInspect = d.input("", "checkbox", "", { checked: true, disabled: true });
+  const chkReadUnsaved = d.input("", "checkbox");
+  chkReadUnsaved.addEventListener("change", (ev) => {
+    if (!requireTrustedClick(ev)) { chkReadUnsaved.checked = !chkReadUnsaved.checked; return; }
+    const snap = dispatcher.getSnapshot();
+    dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, readUnsavedBuffers: chkReadUnsaved.checked } });
+  });
   const chkDev = d.input("", "checkbox");
   chkDev.addEventListener("change", async (ev) => {
     if (!requireTrustedClick(ev)) { chkDev.checked = !chkDev.checked; return; }
@@ -381,8 +367,9 @@ export function createBrowserMcpHost({
     children: [
       trustBanner,
       d.h("div", "mcp-scope-list",
-        d.h("label", "cc-checkbox-label", chkInspect, d.h("span", "", "Inspect (read-only files, logs, LiveDebugger, sanitized cluster status, VM health)")),
-        d.h("label", "cc-checkbox-label", chkDev, d.h("span", "", "Dev (write /workspace/app, Tidewave project_eval, SQL, Phoenix restart, CDP eval)")),
+        d.h("label", "cc-checkbox-label", chkInspect, d.h("span", "", "Inspect (saved workspace files, editor context, preview picks, logs, LiveDebugger, VM health)")),
+        d.h("label", "cc-checkbox-label mcp-sub-check", chkReadUnsaved, d.h("span", "", "Read Unsaved Buffers (allow editor_get_context to read unsaved selected text, session-only)")),
+        d.h("label", "cc-checkbox-label", chkDev, d.h("span", "", "Dev (patch & write /workspace/app, Tidewave eval, SQL, Phoenix restart, CDP eval)")),
         d.h("label", "cc-checkbox-label", chkOps, d.h("span", "", "Ops (Blue/Green & A/B traffic switch, drain, zero-loss Move Primary, SAS node invite)")),
         d.h("label", "cc-checkbox-label mcp-sub-check", chkOpsConfirm, d.h("span", "", "Require 1-click confirmation in this tab before every Ops call"))
       ),
@@ -394,7 +381,7 @@ export function createBrowserMcpHost({
   });
 
   // ---- Panel 2: Connect Local Agent (visible when active) ----
-  const snippetSeg = d.segGroup("mp-seg cc-mode-seg", {
+  const snippetSeg = d.segGroup("mp-seg mcp-ttl-seg", {
     ariaLabel: "MCP client config format",
     items: [
       { key: "claude", label: "Claude Code", onClick: () => { selectedSnippetKind = "claude"; render(); } },
@@ -539,6 +526,8 @@ export function createBrowserMcpHost({
     }
 
     // Capability checkboxes
+    chkReadUnsaved.checked = ds.effectiveScopes.readUnsavedBuffers;
+    chkReadUnsaved.disabled = !posture.canEnableInspect;
     chkDev.checked = ds.effectiveScopes.dev;
     chkDev.disabled = !posture.canEnableDev;
     chkOps.checked = ds.effectiveScopes.ops;
@@ -601,6 +590,7 @@ export function createBrowserMcpHost({
           d.h(
             "div", "mcp-audit-row",
             d.h("span", "cc-mono-pill", formatClock(item.ts)),
+            item.agent && d.h("span", "mcp-audit-agent", item.agent),
             d.h("span", "mcp-audit-tool", item.tool),
             item.summary && d.h("span", "mcp-audit-summary", item.summary),
             d.h("span", `cc-db-badge ${badgeCls}`, item.status),
@@ -625,12 +615,15 @@ export function createBrowserMcpHost({
     revoke() {
       relay.revoke();
     },
-    getState: () => ({ relay: relay.getState(), dispatcher: dispatcher.getSnapshot() }),
+    getState: () => ({ relay: relay.getState(), dispatcher: dispatcher.getSnapshot(), follow: presenceView.getFollowState() }),
     destroy() {
       if (armTickTimer) clearTimeout(armTickTimer);
       if (apprTickTimer) clearInterval(apprTickTimer);
       stopLagSampler();
       unsubscribeTrust?.();
+      presenceBus.clearAll();
+      presenceView.destroy();
+      executor.clearChangesetHistory?.();
       relay.destroy();
     },
   };

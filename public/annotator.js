@@ -1296,6 +1296,7 @@ export function createPreviewAnnotator({
 
   return {
     setMode,
+    getMode: () => mode,
     clear,
     clearStrokes,
     removePickedById,

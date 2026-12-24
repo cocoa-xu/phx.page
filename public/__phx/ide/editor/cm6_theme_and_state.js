@@ -15,6 +15,7 @@ import {
   isRemoteYjsTransaction,
 } from "./cm6_yjs_binding.js";
 import { REMOTE_CURSOR_PALETTE } from "./cm6_cursor_overlay.js";
+import { createAgentPresenceSupport } from "./cm6_agent_presence.js";
 
 const cmPrimitivesCache = new WeakMap();
 
@@ -27,6 +28,7 @@ export function getCmPrimitives(cm) {
   const { EditorView, StateField, StateEffect, Annotation, Decoration } = cm;
   const syncAnnotation = Annotation.define();
   const flashLineEffect = StateEffect.define();
+  const agentPresence = cm.WidgetType ? createAgentPresenceSupport(cm) : null;
 
   const flashLineField = StateField.define({
     create() {
@@ -187,12 +189,67 @@ export function getCmPrimitives(cm) {
         backgroundColor: "var(--phx-peer-bg, rgba(56, 189, 248, 0.22))",
         borderRadius: "2px",
       },
+      ".cm-phx-agent-caret": {
+        position: "relative",
+        display: "inline-block",
+        width: "0px",
+        height: "1.18em",
+        marginLeft: "-1px",
+        marginRight: "-1px",
+        borderLeft: "2px solid var(--phx-peer-color, #38bdf8)",
+        verticalAlign: "text-bottom",
+        pointerEvents: "none",
+        userSelect: "none",
+        zIndex: "16",
+      },
+      ".cm-phx-agent-pill": {
+        position: "absolute",
+        left: "-2px",
+        bottom: "calc(100% + 2px)",
+        backgroundColor: "var(--phx-peer-color, #38bdf8)",
+        color: "#090c12",
+        fontFamily: "var(--sans, ui-sans-serif, system-ui, sans-serif)",
+        fontSize: "10px",
+        fontWeight: "600",
+        lineHeight: "1.2",
+        letterSpacing: "0.01em",
+        padding: "1px 6px",
+        borderRadius: "4px 4px 4px 0",
+        whiteSpace: "nowrap",
+        pointerEvents: "none",
+        userSelect: "none",
+        zIndex: "22",
+        boxShadow: "0 2px 8px rgba(0, 0, 0, 0.5)",
+      },
+      ".cm-phx-agent-caret.is-first-line .cm-phx-agent-pill": {
+        bottom: "auto",
+        top: "calc(100% + 2px)",
+        borderRadius: "0 4px 4px 4px",
+      },
+      ".cm-phx-agent-line": {
+        transition: "background-color 0.25s ease",
+      },
+      ".cm-phx-agent-reading": {
+        backgroundColor: "color-mix(in srgb, var(--phx-peer-color, #38bdf8) 13%, transparent)",
+        boxShadow: "inset 2px 0 0 var(--phx-peer-color, #38bdf8)",
+      },
+      ".cm-phx-agent-added": {
+        backgroundColor: "rgba(52, 211, 153, 0.14)",
+        boxShadow: "inset 2px 0 0 rgba(52, 211, 153, 0.85)",
+      },
+      ".cm-phx-agent-modified": {
+        backgroundColor: "rgba(245, 158, 11, 0.13)",
+        boxShadow: "inset 2px 0 0 rgba(245, 158, 11, 0.85)",
+      },
+      ".cm-phx-agent-deleted-mark": {
+        boxShadow: "inset 3px 0 0 rgba(248, 113, 113, 0.85)",
+      },
       ...peerColorRules,
     },
     { dark: true }
   );
 
-  cached = { syncAnnotation, flashLineEffect, flashLineField, ideDarkTheme };
+  cached = { syncAnnotation, flashLineEffect, flashLineField, agentPresence, ideDarkTheme };
   cmPrimitivesCache.set(cacheKey, cached);
   return cached;
 }
@@ -232,6 +289,15 @@ export function scrollViewToLocation(view, lineNumber, colNumber, cm, primitives
     ],
   });
   view.focus();
+}
+
+export function scrollViewToLineNonIntrusive(view, lineNumber, cm) {
+  if (!view || !cm?.EditorView) return;
+  const clampedLine = Math.max(1, Math.min(view.state.doc.lines, Math.floor(lineNumber || 1)));
+  const line = view.state.doc.line(clampedLine);
+  view.dispatch({
+    effects: [cm.EditorView.scrollIntoView(line.from, { y: "center" })],
+  });
 }
 
 export function createCodeFontController({ docObj, winObj, getFontCtrls, onMeasure }) {
@@ -391,7 +457,7 @@ export function createCmState({
     completionKeymap,
     lintGutter,
   } = cm;
-  const { syncAnnotation, flashLineField, ideDarkTheme } = primitives;
+  const { syncAnnotation, flashLineField, agentPresence, ideDarkTheme } = primitives;
   const initialPath = paneRef.path;
   const lspFactory = getLspFactory();
   const resolvedHistoryComp =
@@ -423,6 +489,7 @@ export function createCmState({
     highlightSelectionMatches(),
     lintGutter(),
     flashLineField,
+    ...(agentPresence ? [agentPresence.extension] : []),
     langComp.of(makeLanguageExtensions(initialPath, cm, tm)),
     lspComp.of(lspFactory ? lspFactory(initialPath) : []),
     keymap.of([

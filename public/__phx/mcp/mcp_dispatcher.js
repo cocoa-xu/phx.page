@@ -19,6 +19,7 @@ import {
   wrapUntrustedData,
 } from "./mcp_policy.js";
 import { ALL_MCP_TOOLS } from "./mcp_tools.js";
+import { buildStartedPresenceList } from "./mcp_presence.js";
 
 const MAX_AUDIT_ENTRIES = 50;
 const MAX_INFLIGHT_CALLS = 32;
@@ -28,7 +29,19 @@ const OPS_APPROVAL_ARM_DELAY_MS = 500;
 
 function summarizeNonOpsArgs(name, args) {
   const a = args && typeof args === "object" ? args : {};
-  if (name === "vm_read_file" || name === "vm_write_file") return stripBidiAndControl(a.path || "", 80);
+  const dirtyFlag = a.overwrite_dirty ? " [overwrite_dirty]" : "";
+  if (name === "vm_read_file" || name === "vm_write_file" || name === "vm_apply_patch") {
+    const p = typeof a.path === "string" ? stripBidiAndControl(a.path, 80) : "";
+    return `${p}${dirtyFlag}`.trim();
+  }
+  if (name === "vm_apply_changeset" && Array.isArray(a.files)) {
+    const paths = a.files
+      .map((f) => (typeof f?.path === "string" ? stripBidiAndControl(f.path, 48) : ""))
+      .filter(Boolean);
+    const anyDirty = a.files.some((f) => Boolean(f?.overwrite_dirty));
+    const joined = stripBidiAndControl(paths.join(", "), 110);
+    return `${a.files.length} files (${joined})${anyDirty ? " [overwrite_dirty]" : ""}`;
+  }
   return "";
 }
 
@@ -63,13 +76,14 @@ function snapshotsEqual(a, b) {
 
 export function createMcpDispatcher({
   executor,
+  presence = null,
   getTrustState,
   getClusterSnapshot,
   onStateChange = () => {},
   now = () => Date.now(),
 }) {
   let boundaryNonce = generateBoundaryNonce();
-  let requestedScopes = { inspect: true, dev: false, ops: false };
+  let requestedScopes = { inspect: true, readUnsavedBuffers: false, dev: false, ops: false };
   let overrides = { overrideDev: false, overrideOps: false };
   let requireOpsConfirm = true;
   let auditLog = [];
@@ -180,6 +194,7 @@ export function createMcpDispatcher({
         rejectApprovalItem(item, "Cancelled by MCP client");
       }
     }
+    // Cancel a single in-flight call or batch without wiping the agent's session identity
     armCurrentApproval();
     onStateChange();
   }
@@ -200,6 +215,7 @@ export function createMcpDispatcher({
       }
     }
     armCurrentApproval();
+    presence?.removeSession?.(sid);
     onStateChange();
   }
 
@@ -235,6 +251,9 @@ export function createMcpDispatcher({
     if (scopes) {
       requestedScopes = {
         inspect: scopes.inspect !== false,
+        readUnsavedBuffers: scopes.readUnsavedBuffers !== undefined
+          ? Boolean(scopes.readUnsavedBuffers)
+          : Boolean(requestedScopes.readUnsavedBuffers),
         dev: Boolean(scopes.dev),
         ops: Boolean(scopes.ops),
       };
@@ -263,7 +282,7 @@ export function createMcpDispatcher({
     const posture = getPosture();
     if (posture.restricted) {
       // Immediately downgrade AND abort in-flight non-inspect calls + re-arm Ops human confirmation
-      requestedScopes = { inspect: true, dev: false, ops: false };
+      requestedScopes = { inspect: true, readUnsavedBuffers: false, dev: false, ops: false };
       overrides = { overrideDev: false, overrideOps: false };
       requireOpsConfirm = true;
       cancelAllCalls(`Downgraded to Inspect (${posture.reason})`, { filterTier: "dev" });
@@ -273,9 +292,12 @@ export function createMcpDispatcher({
     onStateChange();
   }
 
-  function resetSession() {
+  function resetSession({ preservePrestartScopes = false } = {}) {
     sessionEpoch += 1;
     cancelAllCalls("Session reset");
+    presence?.clearAll?.();
+    executor.clearChangesetHistory?.();
+    if (!preservePrestartScopes) requestedScopes.readUnsavedBuffers = false;
     boundaryNonce = generateBoundaryNonce();
     auditLog = [];
     onStateChange();
@@ -322,6 +344,7 @@ export function createMcpDispatcher({
     }
 
     if (msg.method === "initialize") {
+      presence?.registerSession?.(mcpSessionId, msg.params?.clientInfo || null);
       return {
         jsonrpc: "2.0",
         id,
@@ -387,9 +410,15 @@ export function createMcpDispatcher({
       activeCalls.set(key, { ctrl, tier, callId: baseCallId, mcpSessionId: String(mcpSessionId || ""), rpcId: String(id) });
 
       let execArgs = rawArgs;
-      let summary = summarizeNonOpsArgs(toolName, rawArgs);
+      let summary = "";
+      const sid = String(mcpSessionId || "");
+      let agentMeta = null;
+      let startedPresence = [];
 
       try {
+        summary = summarizeNonOpsArgs(toolName, rawArgs);
+        agentMeta = presence?.getAgentMeta?.(sid) || null;
+        startedPresence = presence ? buildStartedPresenceList(toolName, rawArgs) : [];
         if (ctrl.signal.aborted) throw new Error("Cancelled by MCP client");
         if (tier === "ops") {
           const validated = normalizeAndValidateOpsArgs(toolName, rawArgs);
@@ -400,7 +429,7 @@ export function createMcpDispatcher({
             const decision = await requestOpsApproval({
               key,
               callId: baseCallId,
-              mcpSessionId: String(mcpSessionId || ""),
+              mcpSessionId: sid,
               rpcId: String(id),
               toolName,
               canonicalArgs: execArgs,
@@ -412,7 +441,7 @@ export function createMcpDispatcher({
               throw new Error("Cancelled by MCP client");
             }
             if (!decision.approved) {
-              pushAudit({ tool: toolName, tier, summary, status: "denied", durationMs: now() - startedAt }, myEpoch);
+              pushAudit({ tool: toolName, tier, agent: agentMeta?.agentName || "", summary, status: "denied", durationMs: now() - startedAt }, myEpoch);
               return {
                 jsonrpc: "2.0",
                 id,
@@ -435,10 +464,33 @@ export function createMcpDispatcher({
         }
 
         if (ctrl.signal.aborted) throw new Error("Cancelled by MCP client");
-        const out = await raceWithAbort(executor.execute(toolName, execArgs, { signal: ctrl.signal }), ctrl.signal);
+        for (const ev of startedPresence) {
+          presence?.emitEvent?.({ agentId: sid, requestId: key, phase: "started", ...ev });
+        }
+        const liveEff = getEffectiveScopes();
+        const out = await raceWithAbort(
+          executor.execute(toolName, execArgs, {
+            signal: ctrl.signal,
+            mcpSessionId: sid,
+            allowUnsavedBuffers: Boolean(liveEff.readUnsavedBuffers),
+            isUnsavedBuffersAllowed: () => Boolean(getEffectiveScopes().readUnsavedBuffers),
+            agentMeta,
+          }),
+          ctrl.signal
+        );
+        if (Array.isArray(out.presenceBatch) && out.presenceBatch.length > 0) {
+          presence?.emitBatchCompleted?.({ agentId: sid, requestId: key, action: "writing" }, out.presenceBatch);
+        } else if (out.presence) {
+          presence?.emitEvent?.({ agentId: sid, requestId: key, phase: "completed", ...out.presence });
+        } else {
+          for (const ev of startedPresence) {
+            presence?.emitEvent?.({ agentId: sid, requestId: key, phase: "failed", path: ev.path, action: ev.action });
+          }
+        }
         pushAudit({
           tool: toolName,
           tier,
+          agent: agentMeta?.agentName || "",
           summary,
           status: "ok",
           durationMs: now() - startedAt,
@@ -465,18 +517,27 @@ export function createMcpDispatcher({
         }
 
         const rawText = out.kind === "json" ? JSON.stringify(out.data, null, 2) : String(out.text ?? "");
+        const contentBlocks = [{ type: "text", text: wrapUntrustedData(rawText, out.source, boundaryNonce) }];
+        if (out.metaJson && typeof out.metaJson === "object") {
+          contentBlocks.push({
+            type: "text",
+            text: wrapUntrustedData(JSON.stringify(out.metaJson), `meta:${out.source}`, boundaryNonce),
+          });
+        }
         return {
           jsonrpc: "2.0",
           id,
-          result: {
-            content: [{ type: "text", text: wrapUntrustedData(rawText, out.source, boundaryNonce) }],
-          },
+          result: { content: contentBlocks },
         };
       } catch (err) {
+        for (const ev of startedPresence) {
+          presence?.emitEvent?.({ agentId: sid, requestId: key, phase: "failed", path: ev.path, action: ev.action });
+        }
         const msgText = err?.message || String(err);
         pushAudit({
           tool: toolName,
           tier,
+          agent: agentMeta?.agentName || "",
           summary,
           status: "error",
           durationMs: now() - startedAt,

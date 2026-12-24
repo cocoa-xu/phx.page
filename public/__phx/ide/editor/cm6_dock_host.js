@@ -4,7 +4,8 @@
 
 import { normalizeRelPath, filePanelId, panelIdToRelPath, basenameOf } from "./editor_helpers.js";
 import { createEditorCodeSyncConflictHelper } from "./cm6_yjs_binding.js";
-import { getCmPrimitives, scrollViewToLocation, createCodeFontController } from "./cm6_theme_and_state.js";
+import { getCmPrimitives, scrollViewToLocation, scrollViewToLineNonIntrusive, createCodeFontController } from "./cm6_theme_and_state.js";
+import { createDockHostAgentBridge } from "./cm6_agent_presence.js";
 import {
   populateExtraStatusSlot, buildDockFilePane, makeDockPanelSpec, syncDockDirtyVisuals,
   syncDockConflictUi, syncViewToContent, applyRenamedPathToHost, applyDeletedPathToHost,
@@ -32,6 +33,10 @@ export function createCm6DockHost({
   let pendingExternalDocKey = null;
   let hadAnyConflictVisuals = false;
   let destroyed = false;
+  const agentBridge = createDockHostAgentBridge({
+    docs, dockPanes, primitives, cm, getActiveFile, getDocText, forEachPane,
+    normalizeRelPath, filePanelId, scrollViewToLineNonIntrusive,
+  });
 
   const fontCtrlApi = createCodeFontController({
     docObj,
@@ -285,6 +290,7 @@ export function createCm6DockHost({
       },
       populateSlot,
     });
+    agentBridge.applyInitialPresence(path, paneRef);
     const spec = makeDockPanelSpec(paneRef, doc, {
       onActivate: (ref) => {
         const curPath = ref.path;
@@ -299,7 +305,7 @@ export function createCm6DockHost({
     return { paneRef, spec };
   }
 
-  async function openFile(rawPath, { splitRight = false, splitDir = null, targetLeafId = null, focus = true, line = null, col = null } = {}) {
+  async function openFile(rawPath, { splitRight = false, splitDir = null, targetLeafId = null, focus = true, activate = focus, line = null, col = null } = {}) {
     const path = normalizeRelPath(rawPath);
     if (!path) return null;
     const myGen = cacheGen;
@@ -317,7 +323,7 @@ export function createCm6DockHost({
         targetLeafId,
         preferredGroupKind: "file",
         splitDir: resolvedSplitDir,
-        focus,
+        focus: activate,
       });
       if (crdtCtrl.hasBridge()) paneRef.crdtBindPromise = crdtCtrl.bindPane(paneRef);
     } else {
@@ -328,14 +334,14 @@ export function createCm6DockHost({
         targetLeafId,
         preferredGroupKind: "file",
         splitDir: resolvedSplitDir,
-        focus,
+        focus: activate,
       });
       if (crdtCtrl.hasBridge() && !paneRef.yjsBinding && !paneRef.crdtBindPromise) {
         paneRef.crdtBindPromise = crdtCtrl.bindPane(paneRef);
       }
     }
 
-    if (focus) {
+    if (focus || activate) {
       activeFilePath = path;
     }
     treeSync.updateActiveTreeHighlight();
@@ -513,13 +519,15 @@ export function createCm6DockHost({
     const res = applyRenamedPathToHost({
       oldPath, newPath, isDir, docs, localEditedPaths, customStatusSlots, dockPanes, dock, cm, tm,
       getLspFactory: () => lspExtensionFactory, getDocText, populateSlot, callbacks,
-      onPaneRenamed: (prevP, nextP) => crdtCtrl.renamePath(prevP, nextP), activeFilePath,
+      onPaneRenamed: (prevP, nextP) => { crdtCtrl.renamePath(prevP, nextP); agentBridge.renamePath(prevP, nextP); },
+      activeFilePath,
     });
     activeFilePath = res.nextActiveFilePath;
     return res.activeChanged;
   }
 
   function applyDeletedPath(relPath, isDir) {
+    agentBridge.clearPath(relPath);
     const res = applyDeletedPathToHost({
       relPath, isDir, loadPromises, docs, localEditedPaths, customStatusSlots, codeSyncConflicts,
       dockPanes, forceCloseDockPanel, activeFilePath,
@@ -573,6 +581,7 @@ export function createCm6DockHost({
     activeFilePath = null;
     docs.clear();
     localEditedPaths.clear();
+    agentBridge.clear();
     codeSyncConflicts.clearAllConflicts();
   }
 
@@ -586,6 +595,7 @@ export function createCm6DockHost({
     dockPanes.clear();
     docs.clear();
     localEditedPaths.clear();
+    agentBridge.clear();
     codeSyncConflicts.clearAllConflicts();
   }
 
@@ -600,6 +610,10 @@ export function createCm6DockHost({
     unbindCrdtBuffer: (rawPath) => crdtCtrl.unbindPath(normalizeRelPath(rawPath)),
     rebindCrdtBuffer: (rawPath, handle) => crdtCtrl.rebindPath(normalizeRelPath(rawPath), handle),
     updateRemoteCursors: (rawPath, cursors) => crdtCtrl.updateRemoteCursors?.(normalizeRelPath(rawPath), cursors) ?? false,
+    updateAgentPresence: agentBridge.updateAgentPresence,
+    getOpenTabDocs: agentBridge.getOpenTabDocs,
+    getActiveEditorContext: agentBridge.getActiveEditorContext,
+    scrollPathToLine: agentBridge.scrollPathToLine,
     getActiveCrdtDocKey: (rawPath) => dockPanes.get(filePanelId(normalizeRelPath(rawPath)))?.yjsBinding?.docKey || null,
     getActiveFile,
     isPathDirty: (path) => Boolean(docs.get(path)?.dirty),

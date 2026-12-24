@@ -4,7 +4,7 @@
 
 import {
   EditorView, EditorState, StateField, StateEffect, Compartment, Annotation,
-  Decoration, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter,
+  Decoration, WidgetType, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter,
   highlightSpecialChars, drawSelection, dropCursor, rectangularSelection,
   crosshairCursor, indentUnit, indentOnInput, bracketMatching, foldGutter,
   foldKeymap, defaultKeymap, history, historyKeymap, indentWithTab, searchKeymap,
@@ -27,7 +27,7 @@ export {
 
 const CM6_API = {
   EditorView, EditorState, StateField, StateEffect, Compartment, Annotation,
-  Decoration, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter,
+  Decoration, WidgetType, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter,
   highlightSpecialChars, drawSelection, dropCursor, rectangularSelection,
   crosshairCursor, indentUnit, indentOnInput, bracketMatching, foldGutter,
   foldKeymap, defaultKeymap, history, historyKeymap, indentWithTab, searchKeymap,

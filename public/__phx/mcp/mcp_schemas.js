@@ -12,6 +12,101 @@ const EXTRA_TOOL_SCHEMAS = Object.freeze([
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: "editor_get_context",
+    description:
+      "Read the user's currently active editor file, cursor position, visible line range, selection, dirty status, and disk/buffer revisions. Restricted files are redacted. Unsaved selection text is returned as null with redacted=true unless the user explicitly enables Read Unsaved Buffers for this session.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "editor_list_open_files",
+    description:
+      "List open workspace editor tabs (restricted files omitted) with active flag, dirty status, and buffer revision.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "preview_get_selection",
+    description:
+      "Read elements currently picked by the user in Live Preview along with resolved Phoenix HEEx component name and source file/line.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
+    name: "vm_apply_patch",
+    description:
+      "Apply one or more exact-match incremental edits atomically to a single workspace file inside /workspace/app. Rejects missing or ambiguous matches, verifies optional expected_revision, triggers one Phoenix reload, and returns changed line ranges, new revision, and compile diagnostics.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative path inside /workspace/app" },
+        edits: {
+          type: "array",
+          description: "Non-overlapping exact-match replacements matched simultaneously against the original file content",
+          items: {
+            type: "object",
+            properties: {
+              old_text: { type: "string", description: "Exact unique text to replace" },
+              new_text: { type: "string", description: "Replacement text" },
+            },
+            required: ["old_text", "new_text"],
+          },
+        },
+        expected_revision: {
+          type: "string",
+          description: "Optional disk revision token from vm_read_file or editor_get_context for conflict protection",
+        },
+        overwrite_dirty: {
+          type: "boolean",
+          description: "Set true only to overwrite a file with unsaved editor edits in this tab",
+        },
+      },
+      required: ["path", "edits"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
+    name: "vm_apply_changeset",
+    description:
+      "Validate and apply edits across multiple workspace files inside /workspace/app together, followed by a single Phoenix compile and hot-reload. Atomicity applies strictly to workspace files (never database migrations or SQL). Keeps files on compile error by default and returns structured diagnostics unless rollback_on_compile_error is true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        files: {
+          type: "array",
+          description: "List of workspace file entries (each with path and either edits or full content)",
+          items: {
+            type: "object",
+            properties: {
+              path: { type: "string", description: "Relative path inside /workspace/app" },
+              edits: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    old_text: { type: "string" },
+                    new_text: { type: "string" },
+                  },
+                  required: ["old_text", "new_text"],
+                },
+              },
+              content: { type: "string", description: "Full file replacement or new file content (mutually exclusive with edits)" },
+              expected_revision: { type: "string", description: "Optional expected disk revision token" },
+              overwrite_dirty: { type: "boolean" },
+            },
+            required: ["path"],
+          },
+        },
+        rollback_on_compile_error: {
+          type: "boolean",
+          description: "When true, safely roll back written files if compilation fails and no later edits occurred (default false)",
+        },
+      },
+      required: ["files"],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+  },
+  {
     name: "tidewave__get_logs",
     description: "Read recent Phoenix application logs from Tidewave MCP.",
     inputSchema: {
@@ -170,6 +265,8 @@ function annotateLocalTool(t) {
   if (t.name === "vm_read_file") {
     return {
       ...t,
+      description:
+        "Read a workspace file inside /workspace/app (full or line slice) and return its disk_revision token for safe incremental patching.",
       inputSchema: {
         type: "object",
         properties: {

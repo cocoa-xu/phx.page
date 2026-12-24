@@ -6,23 +6,24 @@
 // allowLocalMount=false, secret/DB path exclusion, dirty-editor protection,
 // and CRDT/code-sync flushing.
 
-import { safeWorkspacePath } from "../ide/shared/workspace_paths.js";
-import { buildGuestPathGuardSh, shellQuote } from "../ide/vm/vm_upload_ops.js";
 import { ALL_MCP_TOOLS } from "./mcp_schemas.js";
 export { ALL_MCP_TOOLS };
 import {
   TIDEWAVE_DEV_ALLOWLIST,
   TIDEWAVE_INSPECT_ALLOWLIST,
-  assertJailedMcpWorkspacePath,
   filterMcpListedFiles,
   normalizeAndValidateOpsArgs,
   stripBidiAndControl,
 } from "./mcp_policy.js";
+import { createMcpWorkspaceFileOps } from "./mcp_patch_ops.js";
+import {
+  getEditorContext,
+  getPreviewSelection,
+  listOpenEditorFiles,
+} from "./mcp_context_tools.js";
 
-const MAX_READ_BYTES = 2 * 1024 * 1024; // 2 MiB regular-file read cap
 const LIVEVIEW_PID_RE = /^(?:\d{1,8}\.\d{1,8}\.\d{1,8}|<\d{1,8}\.\d{1,8}\.\d{1,8}>)$/;
 const MCP_CDP_ALLOWED_PORTS = Object.freeze(new Set(["4000"]));
-const utf8Enc = new TextEncoder();
 
 function decodeCdpUrlPathFully(rawUrl) {
   let cur = String(rawUrl || "");
@@ -66,23 +67,6 @@ function normalizeMcpCdpUrl(rawInput) {
     throw new Error("MCP cdp_screenshot path is blocked");
   }
   return parsed.href;
-}
-
-function sliceLines(text, startLine, endLine) {
-  const hasStart = startLine !== undefined && startLine !== null;
-  const hasEnd = endLine !== undefined && endLine !== null;
-  if (!hasStart && !hasEnd) return text;
-  if (hasStart && (typeof startLine !== "number" || !Number.isInteger(startLine) || startLine < 1)) {
-    throw new Error("start_line must be a positive integer");
-  }
-  if (hasEnd && (typeof endLine !== "number" || !Number.isInteger(endLine) || endLine < 1)) {
-    throw new Error("end_line must be a positive integer");
-  }
-  const s = hasStart ? startLine : 1;
-  const e = hasEnd ? endLine : Number.MAX_SAFE_INTEGER;
-  if (e < s) throw new Error("end_line must be greater than or equal to start_line");
-  const lines = text.split("\n");
-  return lines.slice(s - 1, e).join("\n");
 }
 
 function assertNotAborted(signal) {
@@ -200,86 +184,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     return { code: r.exitCode ?? r.code ?? 0, stdout: r.stdout || "", stderr: r.stderr || "" };
   }
 
-  async function readJailedFile(rawPath, { startLine, endLine, signal } = {}) {
-    assertNotAborted(signal);
-    const cleanRel = assertJailedMcpWorkspacePath(rawPath);
-    const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
-    const guard = buildGuestPathGuardSh("$1", abs);
-    // Resolve canonical workspace root so bind/symlinked /workspace/app still works while
-    // blocking any intermediate symlinked component, hardlinks (nlink > 1), and >2 MiB reads in O(1).
-    const cmd = [
-      `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
-      guard,
-      `[ -f "$1" ] || { echo "Not a regular file" >&2; exit 2; }`,
-      `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || { echo "Workspace root error" >&2; exit 2; }`,
-      `_mcp_real=$(realpath -e -- "$1" 2>/dev/null) || { echo "Path resolution failed" >&2; exit 2; }`,
-      `[ "$_mcp_real" = "$_mcp_root/$2" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
-      `_mcp_nlink=$(stat -c '%h' "$1" 2>/dev/null || echo 2)`,
-      `[ "$_mcp_nlink" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }`,
-      `_mcp_sz=$(stat -c '%s' "$1" 2>/dev/null) || _mcp_sz=$(wc -c < "$1") || { echo "File size check failed" >&2; exit 3; }`,
-      `[ "$_mcp_sz" -le ${MAX_READ_BYTES} ] || { echo "File exceeds 2 MiB MCP read cap" >&2; exit 3; }`,
-      `head -c ${MAX_READ_BYTES} -- "$1"`,
-    ].join("\n");
-    const r = await execInVm(cmd);
-    assertNotAborted(signal);
-    if (r.code !== 0) throw new Error((r.stderr || `Failed to read ${cleanRel}`).trim());
-    return { path: cleanRel, content: sliceLines(r.stdout, startLine, endLine) };
-  }
-
-  async function writeJailedFile(rawPath, content, { overwriteDirty = false, signal } = {}) {
-    assertNotAborted(signal);
-    const cleanRel = assertJailedMcpWorkspacePath(rawPath);
-    if (typeof content !== "string") throw new Error("content must be a string");
-    const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
-    const runExclusive = ctx.stores?.fileBus?.runWorkspaceExclusive;
-    const doWrite = async () => {
-      assertNotAborted(signal);
-      // Unconditionally reject symlinked ancestor directories (even for non-existent new subdirs),
-      // existing directories, symlinks, and hardlinks before writing.
-      const guardCheck = await execInVm([
-        `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
-        `[ ! -L "$1" ] && [ ! -d "$1" ] || { echo "Target is a symlink or directory" >&2; exit 2; }`,
-        `if [ -e "$1" ]; then _nl=$(stat -c '%h' "$1" 2>/dev/null || echo 2); [ "$_nl" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }; fi`,
-        `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || exit 2`,
-        `_mcp_norm=$(realpath -m -- "$1" 2>/dev/null) || exit 2`,
-        `[ "$_mcp_norm" = "$_mcp_root/$2" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
-      ].join("\n"));
-      assertNotAborted(signal);
-      if (guardCheck.code !== 0) throw new Error((guardCheck.stderr || "Target path blocked in MCP").trim());
-
-      const wb = ctx.state.workbenchInstance;
-      const rawDirty = wb?.getDirtyOpenPaths?.() ?? wb?.getLocalEditedPaths?.();
-      const dirtyPaths = new Set(
-        Array.isArray(rawDirty)
-          ? rawDirty
-          : rawDirty && typeof rawDirty[Symbol.iterator] === "function"
-            ? Array.from(rawDirty)
-            : []
-      );
-      if (dirtyPaths.has(cleanRel) && !overwriteDirty) {
-        throw new Error(
-          `File "${cleanRel}" has unsaved editor changes in the browser tab. Save it or pass overwrite_dirty: true.`
-        );
-      }
-      const existingFiles = await ctx.state.vmFileOps.listFiles({ includeLocalMount: false });
-      const existed = filterMcpListedFiles(existingFiles).includes(cleanRel);
-      const triggerReload = cleanRel !== "mix.exs" && cleanRel !== "mix.lock";
-      const res = await ctx.state.vmFileOps.writeFile(cleanRel, content, {
-        allowLocalMount: false,
-        syncWorkbench: true,
-        triggerReload,
-        notifyCodeSync: true,
-      });
-      if (wb && overwriteDirty) {
-        wb.syncExternalFile?.(cleanRel, content, { force: true });
-      }
-      ctx.state.expertLspInstance?.syncExternalWrites?.([{ path: cleanRel, content }]);
-      if (!existed) void ctx.actions.refreshFileTree?.()?.catch?.(() => {});
-      void ctx.state.clusterManagerInstance?.flushLocalCodeSync?.({ rescan: true })?.catch?.(() => {});
-      return { ok: true, path: cleanRel, reloaded: triggerReload, bytes: utf8Enc.encode(content).byteLength, detail: res || null };
-    };
-    return typeof runExclusive === "function" ? runExclusive("mcp-write", doWrite) : doWrite();
-  }
+  const fileOps = createMcpWorkspaceFileOps({ ctx, execInVm });
 
   async function collectHealth() {
     const vm = ctx.state.vm;
@@ -333,7 +238,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     return { mgr, st };
   }
 
-  async function execute(name, args, { signal } = {}) {
+  async function execute(name, args, { signal, mcpSessionId = "", allowUnsavedBuffers = false, isUnsavedBuffersAllowed = null } = {}) {
     assertNotAborted(signal);
     const a = args && typeof args === "object" ? args : {};
 
@@ -345,16 +250,92 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       return { kind: "json", source: "workspace_files", data: { files: filterMcpListedFiles(files) } };
     }
     if (name === "vm_read_file") {
-      const { path, content } = await readJailedFile(a.path, {
+      const res = await fileOps.readJailedFile(a.path, {
         startLine: a.start_line,
         endLine: a.end_line,
         signal,
       });
-      return { kind: "text", source: `file:${path}`, text: content };
+      return {
+        kind: "text",
+        source: `file:${res.path}`,
+        text: res.content,
+        metaJson: {
+          path: res.path,
+          revision: res.diskRevision,
+          disk_revision: res.diskRevision,
+          total_lines: res.totalLines,
+          start_line: res.startLine,
+          end_line: res.endLine,
+          dirty: res.dirty,
+        },
+        presence: {
+          action: "reading",
+          path: res.path,
+          ranges: res.isRanged ? [{ fromLine: res.startLine, toLine: res.endLine, kind: "reading" }] : [],
+          caretLine: res.isRanged ? res.startLine : null,
+          fileLevelOnly: !res.isRanged,
+          revision: res.diskRevision,
+        },
+      };
+    }
+    if (name === "editor_get_context") {
+      const data = await getEditorContext({
+        ctx,
+        allowUnsavedBuffers: Boolean(allowUnsavedBuffers),
+        isUnsavedBuffersAllowed,
+        readJailedFileRaw: fileOps.readJailedFileRaw,
+        signal,
+      });
+      return { kind: "json", source: "editor_context", data };
+    }
+    if (name === "editor_list_open_files") {
+      const data = await listOpenEditorFiles({
+        ctx,
+        allowUnsavedBuffers: Boolean(allowUnsavedBuffers),
+        isUnsavedBuffersAllowed,
+      });
+      return { kind: "json", source: "editor_open_files", data };
+    }
+    if (name === "preview_get_selection") {
+      return { kind: "json", source: "preview_selection", data: getPreviewSelection({ ctx }) };
     }
     if (name === "vm_write_file") {
-      const res = await writeJailedFile(a.path, a.content, { overwriteDirty: Boolean(a.overwrite_dirty), signal });
-      return { kind: "json", source: `write:${res.path}`, data: res };
+      const res = await fileOps.writeJailedFile(a.path, a.content, { overwriteDirty: Boolean(a.overwrite_dirty), signal });
+      return {
+        kind: "json",
+        source: `write:${res.path}`,
+        data: res,
+        presence: {
+          action: "writing",
+          path: res.path,
+          ranges: res.changed_ranges,
+          caretLine: res.changed_ranges?.[0]?.fromLine || 1,
+          fileLevelOnly: false,
+          revision: res.revision,
+        },
+      };
+    }
+    if (name === "vm_apply_patch") {
+      const res = await fileOps.applyPatch({
+        path: a.path,
+        edits: a.edits,
+        expectedRevision: a.expected_revision,
+        overwriteDirty: Boolean(a.overwrite_dirty),
+        agentId: mcpSessionId,
+        signal,
+      });
+      const { presenceFiles, ...publicData } = res;
+      return { kind: "json", source: `patch:${res.path}`, data: publicData, presenceBatch: presenceFiles };
+    }
+    if (name === "vm_apply_changeset") {
+      const res = await fileOps.applyChangeset({
+        files: a.files,
+        rollbackOnCompileError: Boolean(a.rollback_on_compile_error),
+        agentId: mcpSessionId,
+        signal,
+      });
+      const { presenceFiles, ...publicData } = res;
+      return { kind: "json", source: "changeset", data: publicData, presenceBatch: presenceFiles };
     }
     if (name === "phoenix_restart") {
       const needCompile = a.need_compile !== false;
@@ -543,5 +524,9 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     throw new Error(`Unknown MCP tool "${name}"`);
   }
 
-  return { execute, collectHealth };
+  return {
+    execute,
+    collectHealth,
+    clearChangesetHistory: fileOps.clearHistory,
+  };
 }

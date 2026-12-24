@@ -363,7 +363,7 @@ export function createMcpRelayClient({
     sessionId = randomBase64Url(16); // 22 base64url chars
     clientSecret = randomBase64Url(32); // 43 base64url chars (256-bit)
     hostProof = randomBase64Url(32); // 43 base64url chars (browser-only)
-    dispatcher.resetSession();
+    dispatcher.resetSession({ preservePrestartScopes: true });
     state = "connecting";
     emit();
     openSocket({ isReconnect: false, ttlMs });
