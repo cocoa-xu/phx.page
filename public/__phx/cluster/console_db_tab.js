@@ -312,7 +312,7 @@ export function createDatabaseTab({
   const extUrlInput = d.input("ai-field-input", "text", "wss://ep-example.us-east-2.aws.neon.tech/v2", { attrs: { "aria-label": "PostgreSQL WebSocket URL" } });
   const extUserInput = d.input("ai-field-input", "text", "neondb_owner", { attrs: { "aria-label": "Database username" } });
   const extDbInput = d.input("ai-field-input", "text", "neondb", { attrs: { "aria-label": "Database name" } });
-  const extPassInput = d.input("ai-field-input", "password", "Password (stored in browser RAM only)", { attrs: { "aria-label": "Database password" } });
+  const extPassInput = d.input("ai-field-input", "password", "Password (cleared on close)", { attrs: { "aria-label": "Database password" } });
   const extStatusNote = d.h("p", "cc-note hidden", "");
   const btnConnectExternal = d.btn("btn primary", "Connect External DB", () => {
     void act(

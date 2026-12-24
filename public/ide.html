@@ -1041,7 +1041,7 @@
       <div class="ai-modal-header">
         <div>
           <h3 id="ai-settings-title">AI Provider Settings</h3>
-          <p class="ai-modal-sub">Keys stay strictly in browser RAM, direct fetch, zero proxy</p>
+          <p class="ai-modal-sub">Keys stay in this tab only, direct fetch, zero proxy</p>
         </div>
         <button id="btn-ai-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close AI Settings">×</button>
       </div>
@@ -1080,8 +1080,8 @@
 
         <div class="ai-field">
           <div class="ai-field-head">
-            <label class="ai-field-label" for="llm-key">API Key <span class="ai-ram-tag">RAM only</span></label>
-            <button id="btn-key-clear" class="ai-link-btn danger hidden" type="button" title="Wipe saved API key from browser RAM">Clear Key</button>
+            <label class="ai-field-label" for="llm-key">API Key <span class="ai-ram-tag phx-ephemeral-pill phx-tip phx-tip-left" tabindex="0" data-phx-tip="Cleared when this tab closes. Never saved to disk or phx.page servers."><svg class="phx-ephemeral-icon" width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke-dasharray="2.4 2.4"></circle><circle cx="8" cy="8" r="1.75" fill="currentColor" stroke="none"></circle></svg><span>Session only</span></span></label>
+            <button id="btn-key-clear" class="ai-link-btn danger hidden" type="button" title="Clear API key from this tab">Clear Key</button>
           </div>
           <div id="ai-key-input-wrap" class="ai-key-input-wrap">
             <span id="ai-key-saved-badge" class="ai-key-saved-badge hidden" aria-hidden="true">
@@ -1090,7 +1090,7 @@
                 <path d="M4.7 8.2L7 10.5L11.5 5.7" stroke="#0a0a0d" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"></path>
               </svg>
             </span>
-            <input id="llm-key" type="text" class="ai-field-input ai-key-input" placeholder="Paste API key (RAM only, zero backend)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" />
+            <input id="llm-key" type="text" class="ai-field-input ai-key-input" placeholder="Paste API key (cleared on close)" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true" data-form-type="other" />
           </div>
         </div>
 

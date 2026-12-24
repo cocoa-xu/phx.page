@@ -257,6 +257,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 5px;
   box-sizing: border-box;
   height: 28px;
   padding: 0 10px;
@@ -5354,6 +5355,64 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 }
 .cc-db-adv-field > .cc-dd-wrap {
   width: 100%;
+}
+
+/* Shared Ephemeral Badge Icons & Frosted Hover Tooltip */
+.phx-ephemeral-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: default;
+}
+.phx-ephemeral-icon {
+  display: block;
+  flex-shrink: 0;
+  opacity: 0.78;
+}
+.phx-tip {
+  position: relative;
+}
+.phx-tip[data-phx-tip]::after {
+  content: attr(data-phx-tip);
+  position: absolute;
+  top: calc(100% + 7px);
+  right: 0;
+  width: max-content;
+  max-width: 248px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--popover-border);
+  background: var(--popover-bg);
+  -webkit-backdrop-filter: var(--popover-blur);
+  backdrop-filter: var(--popover-blur);
+  box-shadow: var(--popover-shadow);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.42;
+  letter-spacing: normal;
+  text-transform: none;
+  text-align: left;
+  white-space: normal;
+  z-index: 260;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity 0.13s ease, transform 0.13s ease;
+}
+.phx-tip.phx-tip-left[data-phx-tip]::after {
+  right: auto;
+  left: 0;
+}
+.phx-tip[data-phx-tip]:hover::after,
+.phx-tip[data-phx-tip]:focus-visible::after {
+  opacity: 1;
+  transform: translateY(0);
+}
+.phx-tip:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px rgba(82, 168, 255, 0.45);
 }
 
 /* Browser-Tab MCP Modal (Vercel/Cloudflare-grade scope cards & custom switches) */

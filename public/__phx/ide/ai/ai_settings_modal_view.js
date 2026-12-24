@@ -17,7 +17,7 @@ import {
 import { MAX_CUSTOM_PROFILES, isCustomProfileId } from "./ai_profile_store.js";
 import { NEW_PROFILE_ID } from "./ai_dropdowns.js";
 
-export const KEY_PLACEHOLDER_DEFAULT = "Paste API key (RAM only, zero backend)";
+export const KEY_PLACEHOLDER_DEFAULT = "Paste API key (cleared on close)";
 export const KEY_PLACEHOLDER_SAVED = "Saved in RAM (paste to replace)";
 export const KEY_PLACEHOLDER_STAGED = "Staged in RAM (click Save)";
 export const KEY_PLACEHOLDER_LOOPBACK = "Optional for localhost";

@@ -106,9 +106,49 @@ export function createClusterConsole({
   const statusDot = d.h("span", "p2p-status-dot", { attrs: { "aria-hidden": "true" } });
   const statusText = d.h("span", "", "Offline");
   const statusPill = d.h("span", "p2p-status-badge state-off", statusDot, statusText);
-  const keyStateBtn = d.btn("cc-key-pill", "Session only", () => { showCreateForm = false; switchTab("keys"); }, {
-    title: "Manage browser vault encryption and cluster backups",
-  });
+  const createEphemeralIcon = () => {
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = doc.createElementNS(ns, "svg");
+    svg.setAttribute("class", "phx-ephemeral-icon");
+    svg.setAttribute("width", "12");
+    svg.setAttribute("height", "12");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.45");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const ring = doc.createElementNS(ns, "circle");
+    ring.setAttribute("cx", "8");
+    ring.setAttribute("cy", "8");
+    ring.setAttribute("r", "5.5");
+    ring.setAttribute("stroke-dasharray", "2.4 2.4");
+    const dot = doc.createElementNS(ns, "circle");
+    dot.setAttribute("cx", "8");
+    dot.setAttribute("cy", "8");
+    dot.setAttribute("r", "1.75");
+    dot.setAttribute("fill", "currentColor");
+    dot.setAttribute("stroke", "none");
+    svg.appendChild(ring);
+    svg.appendChild(dot);
+    return svg;
+  };
+  const keyStateIcon = createEphemeralIcon();
+  const keyStateLabel = d.h("span", "", "Session only");
+  const keyStateBtn = d.h(
+    "button",
+    "cc-key-pill phx-tip",
+    {
+      type: "button",
+      attrs: {
+        "data-phx-tip": "Cluster keys live in this tab only and clear on close. Click to save in Browser Vault.",
+      },
+      on: { click: () => { showCreateForm = false; switchTab("keys"); } },
+    },
+    keyStateIcon,
+    keyStateLabel
+  );
   const btnConnectToggle = d.btn("btn sm primary", "Connect", () => {
     setNotice("");
     const st = currentState;
@@ -244,8 +284,18 @@ export function createClusterConsole({
     else { showCreateForm = false; if (!showOnboardingKeys && activeTab !== "nodes") activeTab = "nodes"; }
 
     syncTopbarButton();
-    keyStateBtn.textContent = isVaultLocked ? "Locked" : isVaultSaved ? "Saved" : "Session only";
-    keyStateBtn.className = isVaultLocked ? "cc-key-pill is-locked" : isVaultSaved ? "cc-key-pill is-saved" : "cc-key-pill";
+    const isSessionOnly = !isVaultLocked && !isVaultSaved;
+    keyStateLabel.textContent = isVaultLocked ? "Locked" : isVaultSaved ? "Saved" : "Session only";
+    if (keyStateIcon) show(keyStateIcon, isSessionOnly);
+    keyStateBtn.className = isVaultLocked ? "cc-key-pill is-locked phx-tip" : isVaultSaved ? "cc-key-pill is-saved phx-tip" : "cc-key-pill phx-tip";
+    keyStateBtn.setAttribute(
+      "data-phx-tip",
+      isVaultLocked
+        ? "Encrypted Browser Vault is locked. Click to unlock saved clusters."
+        : isVaultSaved
+          ? "Saved encrypted in this browser's local vault. Click to manage backups."
+          : "Cluster keys live in this tab only and clear on close. Click to save in Browser Vault."
+    );
     keysTab.renderVaultControls(st, { tainted });
 
     headerBar.classList.toggle("is-empty", !hasCluster);

@@ -448,12 +448,12 @@
   color: var(--text-dim);
 }
 .ai-ram-tag {
-  font-family: var(--mono);
-  font-size: 9.5px;
+  font-family: var(--sans);
+  font-size: 10.5px;
   font-weight: 500;
-  color: var(--text-muted);
-  padding: 1px 5px;
-  border-radius: 4px;
+  color: var(--text-dim);
+  padding: 2px 7px;
+  border-radius: 999px;
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid var(--border);
 }

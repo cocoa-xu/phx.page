@@ -15,6 +15,36 @@ const BLOCKED_SURFACES = Object.freeze([
   "Delete Cluster",
 ]);
 
+function createTabScopeSvg(doc) {
+  if (!doc || typeof doc.createElementNS !== "function") return null;
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = doc.createElementNS(ns, "svg");
+  svg.setAttribute("class", "phx-ephemeral-icon");
+  svg.setAttribute("width", "12");
+  svg.setAttribute("height", "12");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "1.45");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  const rect = doc.createElementNS(ns, "rect");
+  rect.setAttribute("x", "2");
+  rect.setAttribute("y", "3");
+  rect.setAttribute("width", "12");
+  rect.setAttribute("height", "10");
+  rect.setAttribute("rx", "2");
+  const bar = doc.createElementNS(ns, "path");
+  bar.setAttribute("d", "M2 6.5H14");
+  const tab = doc.createElementNS(ns, "path");
+  tab.setAttribute("d", "M6.5 3V6.5");
+  svg.appendChild(rect);
+  svg.appendChild(bar);
+  svg.appendChild(tab);
+  return svg;
+}
+
 function createShieldSvg(doc) {
   if (doc && typeof doc.createElementNS === "function") {
     const ns = "http://www.w3.org/2000/svg";
@@ -263,8 +293,21 @@ export function createMcpScopeSection({
   const sessionFooter = d.h("div", "mcp-session-footer", ttlGroup, btnStart);
 
   const scopeList = d.h("div", "mcp-scope-list", inspectCard, devCard, opsCard, shareReadingCard);
+  const scopeBadge = d.h(
+    "span",
+    "cc-mono-pill phx-ephemeral-pill phx-tip",
+    {
+      tabIndex: 0,
+      attrs: {
+        "data-phx-tip": "Session only. Cleared when this tab reloads or closes. Never stored.",
+        "aria-label": "This tab only. Session only, cleared on reload or close, never stored.",
+      },
+    },
+    createTabScopeSvg(doc),
+    d.h("span", "", "This tab only")
+  );
   const panel = d.panel("Access Scopes", {
-    right: d.h("span", "cc-mono-pill", "RAM only"),
+    right: scopeBadge,
     children: [trustBanner, scopeList, guardDetails, sessionFooter],
   });
 
