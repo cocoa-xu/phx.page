@@ -5,6 +5,7 @@
 import {
   BEAM_ERL_OPTS,
   DEFAULT_PATH,
+  DEV_ERL_COMPILER_OPTIONS,
   OTP_APP_RE,
   PHX_ENV_FILE,
   PHX_NEED_COMPILE_FLAG,
@@ -75,6 +76,7 @@ export function createPhoenixRuntime(ctx) {
         export PATH=${shQuote(DEFAULT_PATH)}
         export LD_LIBRARY_PATH="/opt/phx/lib"
         export ELIXIR_ERL_OPTIONS=${shQuote(BEAM_ERL_OPTS)}
+        export ERL_COMPILER_OPTIONS="\${ERL_COMPILER_OPTIONS:-${DEV_ERL_COMPILER_OPTIONS}}"
         export MIX_ENV="dev"
         export ELIXIR_EDITOR="true"
         export HEX_MIRROR="http://127.0.0.1:4098/hex"

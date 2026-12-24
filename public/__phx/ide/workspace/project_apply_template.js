@@ -321,6 +321,7 @@ export function createProjectTemplateApplier(ctx) {
               lib/demo/fast_live_debugger_module_api.ex \
               lib/demo_web.ex \
               lib/demo_web/endpoint.ex \
+              lib/demo_web/fast_dev_checks.ex \
               lib/demo_web/router.ex \
               lib/demo_web/controllers/error_html.ex \
               lib/demo_web/controllers/error_json.ex \

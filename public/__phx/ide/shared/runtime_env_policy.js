@@ -68,6 +68,7 @@ export const RESERVED_ENV_KEYS = Object.freeze(
     "ERL_AFLAGS",
     "ERL_ZFLAGS",
     "ERL_LIBS",
+    "ERL_COMPILER_OPTIONS",
     "ELIXIR_ERL_OPTIONS",
     "ELIXIR_EDITOR",
     "MIX_ENV",

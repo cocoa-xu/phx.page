@@ -53,6 +53,9 @@ export const DEFAULT_PATH =
 export const BEAM_ERL_OPTS =
   "+fnu +MBas aobf +MHas aobf +MBlmbcs 512 +MHlmbcs 512 +MBsmbcs 128 +MHsmbcs 128";
 
+export const DEV_ERL_COMPILER_OPTIONS =
+  "[no_ssa_opt,no_bool_opt,no_bsm_opt,no_share_opt,no_recv_opt,no_postopt,no_throw_opt]";
+
 export const IGNORED_UPLOAD_DIRS = new Set([
   ".git",
   "_build",

@@ -46,6 +46,8 @@ export const DEFAULT_TERMINAL_ENV = Object.freeze({
   HEX_HOME: "/data/hex",
   MIX_HOME: "/data/mix",
   ELIXIR_ERL_OPTIONS: "+fnu",
+  ERL_COMPILER_OPTIONS:
+    "[no_ssa_opt,no_bool_opt,no_bsm_opt,no_share_opt,no_recv_opt,no_postopt,no_throw_opt]",
   HOME: "/root",
   LANG: "C.UTF-8",
   PS1: "\\[\\e[38;5;244m\\]phx.page\\[\\e[0m\\]:\\[\\e[38;5;75m\\]\\w\\[\\e[0m\\]\\$ ",

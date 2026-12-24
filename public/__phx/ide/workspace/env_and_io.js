@@ -4,6 +4,7 @@
 import { SAFE_SESSION_SECRET_RE } from "./tidewave_mcp.js";
 import {
   DEFAULT_PATH,
+  DEV_ERL_COMPILER_OPTIONS,
   OPFS_DATA_DIR,
   PHX_ENV_FILE,
   VALID_CLUSTER_SLOTS,
@@ -129,6 +130,7 @@ export function createWorkspaceEnvAndIo(ctx) {
       `export HEX_MIRROR="http://127.0.0.1:4098/hex"`,
       buildHexMixHomeExports(),
       `export ELIXIR_ERL_OPTIONS="+fnu"`,
+      `export ERL_COMPILER_OPTIONS="\${ERL_COMPILER_OPTIONS:-${DEV_ERL_COMPILER_OPTIONS}}"`,
       buildDbEnvExports(project, opts),
     ].join("\n");
   }

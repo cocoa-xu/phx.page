@@ -35,6 +35,10 @@ test("createTerminalSession manages PTY streaming, resize, exit/restart, rebindV
   assert.equal(DEFAULT_TERMINAL_ENV.HEX_HOME, "/data/hex");
   assert.equal(DEFAULT_TERMINAL_ENV.MIX_HOME, "/data/mix");
   assert.equal(DEFAULT_TERMINAL_ENV.ELIXIR_ERL_OPTIONS, "+fnu");
+  assert.equal(
+    DEFAULT_TERMINAL_ENV.ERL_COMPILER_OPTIONS,
+    "[no_ssa_opt,no_bool_opt,no_bsm_opt,no_share_opt,no_recv_opt,no_postopt,no_throw_opt]"
+  );
 
   const termOutput = [];
   let dataHandler = null;
