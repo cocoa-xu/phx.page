@@ -109,7 +109,9 @@ test("renderSiteHeaders, renderShareHeaders, and runtime_config preserve staging
   const prodShareCfg = renderShareRuntimeConfig(ENVIRONMENTS.prod);
   assert.ok(prodSiteCfg.includes('clusterShareBaseHost: "phx.direct"'));
   assert.ok(prodShareCfg.includes('clusterShareBaseHost: "phx.direct"'));
-  assert.equal(prodSiteCfg.includes("mcpRelayUrl"), false, "Prod runtime_config must NOT enable mcpRelayUrl yet");
+  assert.ok(prodSiteCfg.includes('mcpRelayUrl: "https://mcp.phx.page"'));
+  assert.equal(prodSiteCfg.includes("mcp-staging.phx.page"), false);
+  assert.equal(prodShareCfg.includes("mcpRelayUrl"), false);
 
   const stSiteCfg = renderSiteRuntimeConfig(ENVIRONMENTS.staging);
   const stShareCfg = renderShareRuntimeConfig(ENVIRONMENTS.staging);

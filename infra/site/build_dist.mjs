@@ -41,7 +41,7 @@ export const ENVIRONMENTS = Object.freeze({
     shareOutName: ".dist-live-prod",
     manifestUrl: "https://images.phx.page/v1/manifest.json",
     signalUrl: "wss://signal.phx.page/__signal",
-    mcpRelayUrl: null,
+    mcpRelayUrl: "https://mcp.phx.page",
     shareOrigin: "https://live.phx.page",
     sandboxOrigin: "https://sandbox.phx.page",
     primaryOrigin: "https://phx.page",

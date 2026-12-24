@@ -1,7 +1,7 @@
 // ============================================================================
 // Browser-Tab MCP Host Controller and Unified Cluster-Console-Style Modal UI
 // ============================================================================
-// Lazy-loaded only when the user opens the Staging MCP modal. Reuses the exact
+// Lazy-loaded only when the user opens the MCP modal. Reuses the exact
 // Cluster Console .cc-panel / .cc-mode-seg / .cc-node-card design system.
 // Enforces ev.isTrusted on every approval, scope upgrade, and override click.
 
@@ -243,12 +243,15 @@ export function createBrowserMcpHost({
     title: "Close (Esc)",
     attrs: { "aria-label": "Close MCP modal" },
   });
+  const relayHostLabel = (() => {
+    try { return relayOrigin ? new URL(relayOrigin).hostname : "MCP"; } catch { return "MCP"; }
+  })();
   const headerEl = d.h(
     "div", "cc-header-bar",
     d.h(
       "div", "cc-header-left",
       d.h("span", "cc-header-title", { id: "mcp-host-title", text: "Browser-Tab MCP" }),
-      d.h("span", "cc-mono-pill", "Staging")
+      d.h("span", "cc-mono-pill", relayHostLabel)
     ),
     d.h("div", "cc-header-right", statusPill, btnRevokeTop, btnClose)
   );
@@ -334,7 +337,7 @@ export function createBrowserMcpHost({
 
   const devNote = d.h(
     "p", "cc-note",
-    "Dev grants guest VM code, Tidewave eval, and SQL execution (same-origin preview on main site and live cluster peer sync when connected) and detaches the BYOK LLM proxy while enabled. Use sandbox-staging.phx.page for untrusted projects."
+    "Dev grants guest VM code, Tidewave eval, and SQL execution (same-origin preview on main site and live cluster peer sync when connected) and detaches the BYOK LLM proxy while enabled. Use the isolated sandbox for untrusted projects."
   );
   const blocklistNote = d.h(
     "p", "cc-note cc-custody-note",

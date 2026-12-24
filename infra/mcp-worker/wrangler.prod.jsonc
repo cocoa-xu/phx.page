@@ -1,0 +1,33 @@
+{
+  // phx.page Production Browser-Tab MCP Streamable HTTP Relay Worker
+  // Isolated Durable Object (mcp.phx.page) for https://phx.page and https://sandbox.phx.page.
+  "name": "phx-page-mcp",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["enable_request_signal"],
+  "workers_dev": false,
+  "observability": {
+    "enabled": false
+  },
+  "routes": [
+    { "pattern": "mcp.phx.page", "custom_domain": true }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "MCP_ROOMS",
+        "class_name": "McpRelayRoom"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["McpRelayRoom"]
+    }
+  ],
+  "vars": {
+    "ALLOWED_HOSTS": "mcp.phx.page",
+    "HOST_ALLOWED_ORIGINS": "https://phx.page,https://sandbox.phx.page"
+  }
+}
