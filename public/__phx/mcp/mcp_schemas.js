@@ -287,6 +287,10 @@ function annotateLocalTool(t) {
         properties: {
           path: { type: "string" },
           content: { type: "string" },
+          expected_revision: {
+            type: "string",
+            description: "Optional disk revision token; full-file writes always reject stale revisions without merging",
+          },
           overwrite_dirty: {
             type: "boolean",
             description: "Set true only to overwrite a file that has unsaved editor edits in this tab",

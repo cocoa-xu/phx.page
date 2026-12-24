@@ -70,6 +70,7 @@ export const MESH_MSG_ENROLL_DECISION = 0x24;
 export const MESH_MSG_ADMIN_CMD = 0x25;
 export const MESH_MSG_ADMIN_ACK = 0x26;
 export const MESH_MSG_STREAM_CREDIT = 0x27;
+export const MESH_MSG_AGENT_PRESENCE = 0x28;
 
 export const MESH_MSG_DB_STATUS = 0x30;
 export const MESH_MSG_DB_REPL_SECRET = 0x31;

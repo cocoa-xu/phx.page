@@ -21,6 +21,7 @@ import {
   MESH_MSG_SLOT_ENV,
   MESH_MSG_GUEST_ACCESS,
   MESH_MSG_ADMIN_ACK,
+  MESH_MSG_AGENT_PRESENCE,
   MESH_RECONNECT_DELAYS_MS,
   TAG_CODE_BULK_TYPES,
   VALID_MESH_ROLES,
@@ -176,7 +177,7 @@ export function createClusterMesh({
     if (msgType === MESH_MSG_PG_ANNOUNCE) { if (!pgTunnelDisabled) pgTunnel.handlePgAnnounce(peer, payload); return; }
     if (msgType === MESH_MSG_SLOT_ENV) { slotEnvSync.handleSlotEnvMsg(peer, payload); return; }
     if (msgType === MESH_MSG_NODE_ENV_STATE) { slotEnvSync.handleNodeEnvState(peer, payload); return; }
-    if (msgType >= MESH_MSG_GUEST_ACCESS && msgType <= MESH_MSG_ADMIN_ACK) {
+    if ((msgType >= MESH_MSG_GUEST_ACCESS && msgType <= MESH_MSG_ADMIN_ACK) || msgType === MESH_MSG_AGENT_PRESENCE) {
       peerOpsSync.handleFrame(peer, msgType, payload);
       return;
     }
@@ -585,6 +586,7 @@ export function createClusterMesh({
     sendDbJson, broadcastDbJson: meshDb.broadcastDbJson, sendDbBulkChunk, getOnlinePqcPeers,
     publishApprovalMode: peerOpsSync.publishApprovalMode,
     publishLocalGuestRoster: peerOpsSync.publishLocalGuestRoster,
+    publishLocalAgentPresence: peerOpsSync.publishLocalAgentPresence,
     sendGuestDecision: peerOpsSync.sendGuestDecision,
     publishLocalEnrollApprovals: peerOpsSync.publishLocalEnrollApprovals,
     sendEnrollDecision: peerOpsSync.sendEnrollDecision,

@@ -77,6 +77,7 @@ export async function getEditorContext({
   allowUnsavedBuffers = false,
   isUnsavedBuffersAllowed = null,
   readJailedFileRaw = null,
+  getActiveEditors = null,
   signal = null,
 } = {}) {
   const checkAllowed = () => (typeof isUnsavedBuffersAllowed === "function" ? Boolean(isUnsavedBuffersAllowed()) : Boolean(allowUnsavedBuffers));
@@ -178,6 +179,7 @@ export async function getEditorContext({
     }
   }
 
+  const activeEditors = typeof getActiveEditors === "function" ? getActiveEditors(cleanRel) : [];
   return {
     active_file: cleanRel,
     redacted: false,
@@ -190,6 +192,7 @@ export async function getEditorContext({
     ...(mustRedactUnsaved ? { buffer_revision_redacted: true } : {}),
     revision: diskRevision,
     read_unsaved_buffers_enabled: allowedNow,
+    ...(activeEditors.length > 0 ? { active_editors: activeEditors } : {}),
   };
 }
 

@@ -479,6 +479,11 @@ body.resizing-row { cursor: row-resize !important; }
     animation: none;
     border-color: rgba(255, 255, 255, 0.45);
   }
+  .cc-topbar-dot.is-working,
+  .cc-topbar-dot.is-connecting,
+  .cc-topbar-dot.is-pending {
+    animation: none;
+  }
 }
 .mp-db-progress-text {
   font-size: 11px;

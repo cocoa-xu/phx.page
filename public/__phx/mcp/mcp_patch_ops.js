@@ -14,6 +14,8 @@ import {
   classifyPhoenixReloadFailure,
   computeContentRevision,
   computeLineDiffRanges,
+  evaluateSafePatchRebase,
+  extractCommitRebaseMeta,
   parsePhoenixCompileDiagnostics,
   splitLinesPreserve,
 } from "./mcp_diff.js";
@@ -30,6 +32,8 @@ const MAX_READ_BYTES = 2 * 1024 * 1024;
 const MAX_WRITE_BYTES = MAX_READ_BYTES;
 const MAX_BATCH_WRITE_BYTES = 8 * 1024 * 1024;
 const MAX_CHANGESET_FILES = 32;
+const MAX_COMMIT_PATHS = 64;
+const MAX_COMMITS_PER_PATH = 16;
 const COMPILE_RELOAD_TIMEOUT_MS = 20_000;
 const utf8Enc = new TextEncoder();
 
@@ -55,6 +59,28 @@ function sliceLines(text, startLine, endLine) {
 
 export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
   let changesetSeq = 1;
+  // Bounded metadata-only commit log (zero file contents in RAM) for safe non-overlapping patch rebase
+  const recentCommitsByPath = new Map();
+
+  function recordCommitTransition(path, { fromRevision, toRevision, beforeText, afterText, changedRanges, agentName }) {
+    if (!fromRevision || !toRevision || fromRevision === toRevision) return;
+    const list = recentCommitsByPath.get(path) || [];
+    if (recentCommitsByPath.has(path)) recentCommitsByPath.delete(path);
+    else if (recentCommitsByPath.size >= MAX_COMMIT_PATHS) {
+      const oldest = recentCommitsByPath.keys().next().value;
+      if (oldest) recentCommitsByPath.delete(oldest);
+    }
+    const meta = extractCommitRebaseMeta(beforeText, afterText);
+    list.push({
+      fromRevision, toRevision,
+      lineDelta: meta.lineDelta, addedLines: meta.addedLines, deletedLines: meta.deletedLines,
+      removedBlocks: meta.removedBlocks, nonRebasable: meta.nonRebasable,
+      changedRanges: Array.isArray(changedRanges) ? changedRanges.map((r) => ({ ...r })) : meta.changedRanges,
+      agentName: String(agentName || "MCP Agent"), ts: Date.now(),
+    });
+    while (list.length > MAX_COMMITS_PER_PATH) list.shift();
+    recentCommitsByPath.set(path, list);
+  }
 
   function fetchWithEnv(url, init) {
     return ctx.win && typeof ctx.win.fetch === "function" ? ctx.win.fetch(url, init) : fetch(url, init);
@@ -72,20 +98,23 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
     );
   }
 
+  function buildStrictPathCmd(abs, cleanRel, modeLines) {
+    return [
+      `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
+      ...modeLines,
+      `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || { echo "Workspace root error" >&2; exit 2; }`,
+    ];
+  }
+
   async function readJailedFileRaw(rawPath, { signal } = {}) {
     assertNotAborted(signal);
     const cleanRel = assertJailedMcpWorkspacePath(rawPath);
     const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
-    const guard = buildGuestPathGuardSh("$1", abs);
     const cmd = [
-      `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
-      guard,
-      `[ -f "$1" ] || { echo "Not a regular file" >&2; exit 2; }`,
-      `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || { echo "Workspace root error" >&2; exit 2; }`,
+      ...buildStrictPathCmd(abs, cleanRel, [buildGuestPathGuardSh("$1", abs), `[ -f "$1" ] || { echo "Not a regular file" >&2; exit 2; }`]),
       `_mcp_real=$(realpath -e -- "$1" 2>/dev/null) || { echo "Path resolution failed" >&2; exit 2; }`,
       `[ "$_mcp_real" = "$_mcp_root/$2" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
-      `_mcp_nlink=$(stat -c '%h' "$1" 2>/dev/null || echo 2)`,
-      `[ "$_mcp_nlink" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }`,
+      `_mcp_nlink=$(stat -c '%h' "$1" 2>/dev/null || echo 2); [ "$_mcp_nlink" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }`,
       `_mcp_sz=$(stat -c '%s' "$1" 2>/dev/null) || _mcp_sz=$(wc -c < "$1") || { echo "File size check failed" >&2; exit 3; }`,
       `[ "$_mcp_sz" -le ${MAX_READ_BYTES} ] || { echo "File exceeds 2 MiB MCP read cap" >&2; exit 3; }`,
       `head -c ${MAX_READ_BYTES} -- "$1"`,
@@ -100,22 +129,14 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
     const raw = await readJailedFileRaw(rawPath, { signal });
     const totalLines = raw.content ? raw.content.split("\n").length : 0;
     const sliced = sliceLines(raw.content, startLine, endLine);
-    const hasStart = startLine !== undefined && startLine !== null;
-    const hasEnd = endLine !== undefined && endLine !== null;
+    const hasStart = startLine !== undefined && startLine !== null, hasEnd = endLine !== undefined && endLine !== null;
     const isRanged = hasStart || hasEnd;
     const effStart = isRanged ? (hasStart ? startLine : 1) : (totalLines > 0 ? 1 : 0);
     const rawEnd = isRanged ? Math.min(totalLines, hasEnd ? endLine : totalLines) : totalLines;
     const effEnd = totalLines === 0 || (isRanged && effStart > totalLines) ? null : rawEnd;
-    const diskRevision = await computeContentRevision(raw.content);
     return {
-      path: raw.path,
-      content: sliced,
-      diskRevision,
-      totalLines,
-      startLine: effStart,
-      endLine: effEnd,
-      isRanged,
-      dirty: getDirtyPaths().has(raw.path),
+      path: raw.path, content: sliced, diskRevision: await computeContentRevision(raw.content),
+      totalLines, startLine: effStart, endLine: effEnd, isRanged, dirty: getDirtyPaths().has(raw.path),
     };
   }
 
@@ -123,11 +144,11 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
     assertNotAborted(signal);
     const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
     const guardCheck = await execInVm([
-      `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
-      `[ ! -L "$1" ] && [ ! -d "$1" ] || { echo "Target is a symlink or directory" >&2; exit 2; }`,
-      `[ ! -e "$1" ] || [ -f "$1" ] || { echo "Target must be a regular file" >&2; exit 2; }`,
-      `if [ -e "$1" ]; then _nl=$(stat -c '%h' "$1" 2>/dev/null || echo 2); [ "$_nl" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }; fi`,
-      `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || exit 2`,
+      ...buildStrictPathCmd(abs, cleanRel, [
+        `[ ! -L "$1" ] && [ ! -d "$1" ] || { echo "Target is a symlink or directory" >&2; exit 2; }`,
+        `[ ! -e "$1" ] || [ -f "$1" ] || { echo "Target must be a regular file" >&2; exit 2; }`,
+        `if [ -e "$1" ]; then _nl=$(stat -c '%h' "$1" 2>/dev/null || echo 2); [ "$_nl" -eq 1 ] || { echo "Hardlinked file blocked in MCP" >&2; exit 2; }; fi`,
+      ]),
       `_mcp_norm=$(realpath -m -- "$1" 2>/dev/null) || exit 2`,
       `[ "$_mcp_norm" = "$_mcp_root/$2" ] || { echo "Symlinked directory component blocked in MCP" >&2; exit 2; }`,
     ].join("\n"));
@@ -148,10 +169,10 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
   async function removeCreatedFile(cleanRel) {
     const abs = safeWorkspacePath(cleanRel, { allowLocalMount: false });
     const r = await execInVm([
-      `set -- ${shellQuote(abs)} ${shellQuote(cleanRel)}`,
-      `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi`,
-      `[ ! -L "$1" ] && [ -f "$1" ] || { echo "Refusing to remove non-regular path" >&2; exit 2; }`,
-      `_mcp_root=$(realpath -m -- /workspace/app 2>/dev/null) || exit 2`,
+      ...buildStrictPathCmd(abs, cleanRel, [
+        `if [ ! -e "$1" ] && [ ! -L "$1" ]; then exit 0; fi`,
+        `[ ! -L "$1" ] && [ -f "$1" ] || { echo "Refusing to remove non-regular path" >&2; exit 2; }`,
+      ]),
       `_mcp_real=$(realpath -e -- "$1" 2>/dev/null) || exit 2`,
       `[ "$_mcp_real" = "$_mcp_root/$2" ] || { echo "Symlinked directory component blocked" >&2; exit 2; }`,
       `_nl=$(stat -c '%h' "$1" 2>/dev/null || echo 2); [ "$_nl" -eq 1 ] || { echo "Hardlinked file blocked" >&2; exit 2; }`,
@@ -220,12 +241,13 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
       }
     }
     if (conflicts.length > 0) {
-      return { ok: false, conflicts, rollbackFailed: [], postRollbackCompiled: null };
+      return { ok: false, conflicts, rollbackFailed: [], restoredPaths: new Set(), postRollbackCompiled: null };
     }
 
     const wb = ctx.state.workbenchInstance;
     const syncedWrites = [];
     const rollbackFailed = [];
+    const restoredPaths = new Set();
     let removedAny = false;
 
     for (let i = entries.length - 1; i >= 0; i -= 1) {
@@ -245,10 +267,12 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
           });
           wb?.syncExternalFile?.(entry.path, entry.beforeContent, { force: false });
           syncedWrites.push({ path: entry.path, content: entry.beforeContent });
+          restoredPaths.add(entry.path);
         } else {
           await removeCreatedFile(entry.path);
           wb?.handleDeletedPath?.(entry.path, false);
           removedAny = true;
+          restoredPaths.add(entry.path);
         }
       } catch (err) {
         rollbackFailed.push({ path: entry.path, error: err?.message || String(err) });
@@ -266,13 +290,11 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
     }
     return {
       ok: conflicts.length === 0 && rollbackFailed.length === 0,
-      conflicts,
-      rollbackFailed,
-      postRollbackCompiled,
+      conflicts, rollbackFailed, restoredPaths, postRollbackCompiled,
     };
   }
 
-  async function writeJailedFile(rawPath, content, { overwriteDirty = false, signal } = {}) {
+  async function writeJailedFile(rawPath, content, { expectedRevision = null, overwriteDirty = false, agentName = "", signal } = {}) {
     assertNotAborted(signal);
     const cleanRel = assertJailedMcpWorkspacePath(rawPath);
     if (typeof content !== "string") throw new Error("content must be a string");
@@ -286,6 +308,16 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
       const cur = await readExistingOrMissing(cleanRel, signal);
       const beforeContent = cur.content;
       const previousRevision = cur.existed ? await computeContentRevision(beforeContent) : null;
+      if (expectedRevision !== undefined && expectedRevision !== null) {
+        if (typeof expectedRevision !== "string" || !expectedRevision.trim()) {
+          throw new Error(`Invalid expected_revision for "${cleanRel}"`);
+        }
+        if (!cur.existed || expectedRevision.trim() !== previousRevision) {
+          throw new Error(
+            `Revision conflict on "${cleanRel}" (full-file write refuses stale revision; expected ${expectedRevision.trim()}, actual ${previousRevision || "missing"})`
+          );
+        }
+      }
       // Re-check dirty status synchronously right before committing to disk
       if (getDirtyPaths().has(cleanRel) && !overwriteDirty) {
         throw new Error(
@@ -309,6 +341,11 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
       const changedRanges = cur.existed
         ? computeLineDiffRanges(beforeContent, content)
         : [{ fromLine: 1, toLine: Math.max(1, content ? content.split("\n").length : 1), kind: "added" }];
+      if (cur.existed) {
+        recordCommitTransition(cleanRel, {
+          fromRevision: previousRevision, toRevision: revision, beforeText: beforeContent, afterText: content, changedRanges, agentName,
+        });
+      }
       return {
         ok: true,
         path: cleanRel,
@@ -323,7 +360,7 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
     return typeof runExclusive === "function" ? runExclusive("mcp-write", doWrite) : doWrite();
   }
 
-  async function applyChangeset({ files, rollbackOnCompileError = false, signal } = {}) {
+  async function applyChangeset({ files, rollbackOnCompileError = false, agentName = "", signal } = {}) {
     if (!Array.isArray(files) || files.length === 0) throw new Error("files must be a non-empty array");
     if (files.length > MAX_CHANGESET_FILES) {
       throw new Error(`Too many files in changeset (${files.length}, max ${MAX_CHANGESET_FILES})`);
@@ -365,14 +402,39 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
 
         const cur = await readExistingOrMissing(cleanRel, signal);
         const beforeRevision = cur.existed ? await computeContentRevision(cur.content) : null;
+        let rebasedFromRevision = null;
+        let concurrentEditors = [];
         if (raw.expected_revision !== undefined && raw.expected_revision !== null) {
           if (typeof raw.expected_revision !== "string" || !raw.expected_revision.trim()) {
             throw new Error(`Invalid expected_revision for "${cleanRel}"`);
           }
-          if (!cur.existed || raw.expected_revision.trim() !== beforeRevision) {
-            throw new Error(
-              `Revision conflict on "${cleanRel}" (expected ${raw.expected_revision.trim()}, actual ${beforeRevision || "missing"})`
-            );
+          const expRev = raw.expected_revision.trim();
+          if (!cur.existed) {
+            throw new Error(`Revision conflict on "${cleanRel}" (expected ${expRev}, actual missing)`);
+          }
+          if (expRev !== beforeRevision) {
+            // Full-file content overwrites NEVER auto-rebase; incremental edits may safely rebase if non-overlapping
+            if (!hasEdits) {
+              throw new Error(
+                `Revision conflict on "${cleanRel}" (full-file overwrite refuses stale revision; expected ${expRev}, actual ${beforeRevision})`
+              );
+            }
+            const rbEval = evaluateSafePatchRebase({
+              historyEntries: recentCommitsByPath.get(cleanRel) || [],
+              expectedRevision: expRev,
+              currentRevision: beforeRevision,
+              currentContent: cur.content,
+              edits: raw.edits,
+              pathLabel: cleanRel,
+            });
+            if (!rbEval.canRebase) {
+              const who = rbEval.concurrentEditors?.length ? ` by ${rbEval.concurrentEditors.join(", ")}` : "";
+              throw new Error(
+                `Revision conflict on "${cleanRel}" (${rbEval.reason}${who}; expected ${expRev}, actual ${beforeRevision}; re-read file before retrying)`
+              );
+            }
+            rebasedFromRevision = expRev;
+            concurrentEditors = rbEval.concurrentEditors || [];
           }
         }
 
@@ -412,6 +474,8 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
           afterRevision,
           changedRanges,
           overwriteDirty,
+          rebasedFromRevision,
+          concurrentEditors,
           bytes: byteLen,
         });
       }
@@ -498,10 +562,15 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
       let rollbackFailed = [];
       let postRollbackCompiled = null;
 
+      let restoredPaths = new Set();
+      let failedRollbackPaths = new Set();
+
       if (compileRes.isCompileError && rollbackOnCompileError) {
         const rb = await safeRollbackFiles(planned);
         rollbackConflicts = rb.conflicts;
         rollbackFailed = rb.rollbackFailed;
+        restoredPaths = rb.restoredPaths || new Set();
+        failedRollbackPaths = new Set(rollbackFailed.map((f) => f.path));
         postRollbackCompiled = rb.postRollbackCompiled;
         if (rb.ok) {
           applied = false;
@@ -509,72 +578,58 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
         }
       }
 
+      for (const item of planned) {
+        if (rolledBack || restoredPaths.has(item.path) || failedRollbackPaths.has(item.path)) {
+          recentCommitsByPath.delete(item.path);
+        } else if (applied && item.existed) {
+          recordCommitTransition(item.path, {
+            fromRevision: item.beforeRevision, toRevision: item.afterRevision,
+            beforeText: item.beforeContent, afterText: item.afterContent,
+            changedRanges: item.changedRanges, agentName,
+          });
+        }
+      }
+
       return {
-        changeset_id: changesetId,
-        scope: "workspace_files_only",
-        applied,
-        compiled: compileRes.compiled,
-        rolled_back: rolledBack,
-        reloaded: shouldReload,
-        reloader_ms: compileRes.reloaderMs,
-        files: planned.map((p) => ({
-          path: p.path,
-          revision: rolledBack ? p.beforeRevision : p.afterRevision,
-          previous_revision: p.beforeRevision,
-          bytes: p.bytes,
-          changed_ranges: p.changedRanges,
-        })),
+        changeset_id: changesetId, scope: "workspace_files_only", applied,
+        compiled: compileRes.compiled, rolled_back: rolledBack, reloaded: shouldReload, reloader_ms: compileRes.reloaderMs,
+        files: planned.map((p) => {
+          const wasRestored = rolledBack || restoredPaths.has(p.path);
+          return {
+            path: p.path, revision: wasRestored ? p.beforeRevision : p.afterRevision, previous_revision: p.beforeRevision,
+            ...(p.rebasedFromRevision ? { rebased: true, rebased_from_revision: p.rebasedFromRevision, concurrent_editors: p.concurrentEditors } : {}),
+            bytes: p.bytes, changed_ranges: p.changedRanges,
+          };
+        }),
         diagnostics: compileRes.diagnostics,
         ...(rollbackConflicts.length > 0 ? { rollback_conflicts: rollbackConflicts } : {}),
         ...(rollbackFailed.length > 0 ? { rollback_failed: rollbackFailed } : {}),
         ...(postRollbackCompiled !== null ? { post_rollback_compiled: postRollbackCompiled } : {}),
-        recovery: {
-          can_undo: false,
-          rollback_supported_via: "rollback_on_compile_error",
-        },
-        presenceFiles: rolledBack
-          ? []
-          : planned.map((p) => ({
-              path: p.path,
-              ranges: p.changedRanges,
-              caretLine: p.changedRanges[0]?.fromLine || 1,
-              revision: p.afterRevision,
-            })),
+        recovery: { can_undo: false, rollback_supported_via: "rollback_on_compile_error" },
+        presenceFiles: rolledBack ? [] : planned.filter((p) => !restoredPaths.has(p.path)).map((p) => ({
+          path: p.path, ranges: p.changedRanges, caretLine: p.changedRanges[0]?.fromLine || 1, revision: p.afterRevision,
+        })),
       };
     };
-
     return typeof runExclusive === "function" ? runExclusive("mcp-changeset", executeBatch) : executeBatch();
   }
 
-  async function applyPatch({ path, edits, expectedRevision, overwriteDirty = false, signal } = {}) {
+  async function applyPatch({ path, edits, expectedRevision, overwriteDirty = false, agentName = "", signal } = {}) {
     const res = await applyChangeset({
       files: [{ path, edits, expected_revision: expectedRevision, overwrite_dirty: overwriteDirty }],
-      rollbackOnCompileError: false,
-      signal,
+      rollbackOnCompileError: false, agentName, signal,
     });
-    const fileRes = res.files[0];
+    const f = res.files[0];
     return {
-      ok: res.applied,
-      changeset_id: res.changeset_id,
-      path: fileRes.path,
-      revision: fileRes.revision,
-      previous_revision: fileRes.previous_revision,
-      bytes: fileRes.bytes,
-      changed_ranges: fileRes.changed_ranges,
-      reloaded: res.reloaded,
-      compiled: res.compiled,
-      diagnostics: res.diagnostics,
-      recovery: res.recovery,
-      presenceFiles: res.presenceFiles,
+      ok: res.applied, changeset_id: res.changeset_id, path: f.path, revision: f.revision, previous_revision: f.previous_revision,
+      ...(f.rebased ? { rebased: true, rebased_from_revision: f.rebased_from_revision, concurrent_editors: f.concurrent_editors } : {}),
+      bytes: f.bytes, changed_ranges: f.changed_ranges, reloaded: res.reloaded, compiled: res.compiled,
+      diagnostics: res.diagnostics, recovery: res.recovery, presenceFiles: res.presenceFiles,
     };
   }
 
   return {
-    readJailedFileRaw,
-    readJailedFile,
-    writeJailedFile,
-    applyPatch,
-    applyChangeset,
-    clearHistory: () => {},
+    readJailedFileRaw, readJailedFile, writeJailedFile, applyPatch, applyChangeset,
+    clearHistory: () => { recentCommitsByPath.clear(); },
   };
 }

@@ -193,7 +193,7 @@ export function createEditorWorkbench({
     unbindCrdtBuffer: (rawPath) => host.unbindCrdtBuffer(rawPath),
     rebindCrdtBuffer: (rawPath, handle) => host.rebindCrdtBuffer(rawPath, handle),
     updateRemoteCursors: (rawPath, cursors) => host.updateRemoteCursors(rawPath, cursors),
-    updateAgentPresence: (rawPath, entries) => host.updateAgentPresence(rawPath, entries),
+    updateAgentPresence: (rawPath, entries, source) => host.updateAgentPresence(rawPath, entries, source),
     getOpenTabDocs: () => host.getOpenTabDocs(),
     getActiveEditorContext: () => host.getActiveEditorContext(),
     scrollPathToLine: (rawPath, lineNumber) => host.scrollPathToLine(rawPath, lineNumber),

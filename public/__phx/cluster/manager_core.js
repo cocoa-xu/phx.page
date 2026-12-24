@@ -10,6 +10,7 @@ import {
   base64UrlToBytes, parseClusterSubdomainBaseHost,
 } from "./core/jcs_and_ids.js";
 import { buildClusterShareUrl } from "./core/urls.js";
+import { getEffectiveNodeVariant } from "./core/route_selector.js";
 import { generateClusterRoot, generateNodeIdentity, computeClusterViewerKnockHash } from "./crypto_identity.js";
 import {
   signNodeCertificate, signRoutingPolicy, signRevocationList, signViewerKeyPolicy,
@@ -37,43 +38,24 @@ import { createManualCsrHandlers } from "./manual_csr.js";
 import { createManagerAdapters } from "./manager_adapters.js";
 import { createPgHaController } from "./pg_ha_controller.js";
 
-const DEFAULT_VAULT_STATUS = Object.freeze({
-  mode: "ram", locked: false, needsUnlock: false,
-  vaultChangedInAnotherTab: false, hasEncryptedVault: false, vaultProbeState: "unknown",
-});
+const DEFAULT_VAULT_STATUS = Object.freeze({ mode: "ram", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: false, vaultProbeState: "unknown" });
 
 function defaultSignalUrl() {
   const cfg = readRuntimeConfig();
   if (typeof cfg.signalUrl === "string" && cfg.signalUrl.trim()) return cfg.signalUrl.trim();
-  if (typeof window !== "undefined" && window.location) {
-    return `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/__signal`;
-  }
+  if (typeof window !== "undefined" && window.location) return `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.host}/__signal`;
   return "ws://localhost:8080/__signal";
 }
 
 function defaultShareOrigin() {
   const cfg = readRuntimeConfig();
-  if (typeof cfg.shareOrigin === "string" && cfg.shareOrigin.trim()) {
-    return cfg.shareOrigin.trim().replace(/\/+$/, "");
-  }
-  return typeof window !== "undefined" && window.location?.origin
-    ? window.location.origin.replace(/\/+$/, "")
-    : "https://live.phx.page";
+  if (typeof cfg.shareOrigin === "string" && cfg.shareOrigin.trim()) return cfg.shareOrigin.trim().replace(/\/+$/, "");
+  return typeof window !== "undefined" && window.location?.origin ? window.location.origin.replace(/\/+$/, "") : "https://live.phx.page";
 }
 
-function defaultIdeOrigin() {
-  return typeof window !== "undefined" && window.location?.origin
-    ? window.location.origin.replace(/\/+$/, "")
-    : "https://phx.page";
-}
-
-function makeKnownNodeEntry(nodeId, label, role, variant, expiresAt) {
-  return { nodeId, label, role, variant, expiresAt };
-}
-
-function pickNodeIdentity(id) {
-  return { nodeId: id.nodeId, nodePubKeyB64: id.nodePubKeyB64, nodeSecretKeyB64: id.nodeSecretKeyB64 };
-}
+const defaultIdeOrigin = () => (typeof window !== "undefined" && window.location?.origin ? window.location.origin.replace(/\/+$/, "") : "https://phx.page");
+const makeKnownNodeEntry = (nodeId, label, role, variant, expiresAt) => ({ nodeId, label, role, variant, expiresAt });
+const pickNodeIdentity = (id) => ({ nodeId: id.nodeId, nodePubKeyB64: id.nodePubKeyB64, nodeSecretKeyB64: id.nodeSecretKeyB64 });
 
 export function renderClusterQrSvg(
   text,
@@ -602,10 +584,19 @@ export function createClusterManagerCore({
 
   const runOrRelay = (cmd, args, localFn) =>
     getActiveRecordCached()?.isController ? localFn() : adapters.sendAdminCmd(cmd, args);
-  const destroy = () => {
-    signalTransport.disconnectCluster();
-    adapters.resetMeshAndCache();
-    enrollCtrl.cancelAllInvites();
+  const destroy = () => { signalTransport.disconnectCluster(); adapters.resetMeshAndCache(); enrollCtrl.cancelAllInvites(); };
+  const publishLocalAgentPresence = (items, opts = {}) => {
+    const st = getState(), ac = st.activeCluster;
+    if (!ac || st.connectionState !== "connected" || ac.role === "db") {
+      return adapters.publishLocalAgentPresence("", [], { targetPeerIds: [], force: Boolean(opts?.force) });
+    }
+    const localTag = String(getEffectiveNodeVariant({ nodeId: ac.nodeId, variant: ac.variant || "blue" }, st.routingPolicy) || "").toLowerCase();
+    if (!localTag) return adapters.publishLocalAgentPresence("", [], { targetPeerIds: [], force: Boolean(opts?.force) });
+    const targetPeerIds = (st.nodes || [])
+      .filter((n) => n && n.nodeId && n.nodeId !== ac.nodeId && n.role !== "db" && n.online !== false &&
+        String(getEffectiveNodeVariant({ nodeId: n.nodeId, variant: n.variant || "blue" }, st.routingPolicy) || "").toLowerCase() === localTag)
+      .map((n) => n.nodeId);
+    return adapters.publishLocalAgentPresence(localTag, items, { targetPeerIds, force: Boolean(opts?.force) });
   };
 
   return {
@@ -630,6 +621,7 @@ export function createClusterManagerCore({
     applySlotEnv: adapters.applySlotEnv, updateSlotEnv: adapters.updateSlotEnv,
     admitPeer: adapters.admitPeer, denyPeer: adapters.denyPeer, admitAllPending: adapters.admitAllPending,
     kickPeer: adapters.kickPeer, getActivePeers: adapters.getActivePeers, getPendingPeers: adapters.getPendingPeers,
+    publishLocalAgentPresence, getRemoteAgentPresence: adapters.getRemoteAgentPresence,
     connectCluster: signalTransport.connectCluster, disconnectCluster: signalTransport.disconnectCluster,
     stopSharing: signalTransport.stopSharing, resumeSignaling: signalTransport.resumeSignaling,
     acquireFirstAvailableNodeLock: nodeLock.acquireFirstAvailableNodeLock, releaseNodeLock: nodeLock.releaseActiveNodeLock,

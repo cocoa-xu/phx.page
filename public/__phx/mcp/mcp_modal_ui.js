@@ -10,24 +10,15 @@ import { createDom, show, renderQrInto } from "../cluster/console_onboarding.js"
 import { createMcpToolExecutor } from "./mcp_tools.js";
 import { createMcpDispatcher } from "./mcp_dispatcher.js";
 import { createMcpRelayClient } from "./mcp_relay_client.js";
-import { createAgentPresenceBus, createAgentPresenceViewBridge } from "./mcp_presence.js";
-
-const TTL_OPTIONS = Object.freeze([
-  { key: "15m", label: "15 min", ms: 15 * 60_000 },
-  { key: "1h", label: "1 hour", ms: 60 * 60_000 },
-  { key: "4h", label: "4 hours", ms: 4 * 60 * 60_000 },
-  { key: "tab", label: "Until tab closes", ms: 0 },
-]);
-
-const formatClock = (ts) => { try { return new Date(ts).toTimeString().slice(0, 8); } catch { return ""; } };
-
-function buildSnippet(kind, url, tok) {
-  if (!url || !tok) return "";
-  if (kind === "claude") return `claude mcp remove phx-page 2>/dev/null; claude mcp add --transport http phx-page ${url} --header "Authorization: Bearer ${tok}"`;
-  if (kind === "codex") return `[mcp_servers.phx-page]\nurl = ${JSON.stringify(url)}\nhttp_headers = { Authorization = ${JSON.stringify(`Bearer ${tok}`)} }`;
-  if (kind === "json") return JSON.stringify({ mcpServers: { "phx-page": { type: "http", url, headers: { Authorization: `Bearer ${tok}` } } } }, null, 2);
-  return `POST ${url}\nAuthorization: Bearer ${tok}\nContent-Type: application/json\nAccept: application/json, text/event-stream`;
-}
+import { createAgentPresenceBus } from "./mcp_presence.js";
+import {
+  MCP_TTL_OPTIONS as TTL_OPTIONS,
+  buildMcpConnectSnippet as buildSnippet,
+  createAgentPresenceViewBridge,
+  createClusterPresenceBroadcaster,
+  createMcpTopbarIndicator,
+  formatMcpClock as formatClock,
+} from "./mcp_presence_ui.js";
 
 export function createBrowserMcpHost({
   ctx,
@@ -41,7 +32,7 @@ export function createBrowserMcpHost({
   const d = createDom(doc);
   const relayOrigin = ctx.stores?.runtimeEnv?.MCP_RELAY_URL || "";
 
-  let selectedTtlKey = "1h", selectedSnippetKind = "claude", revealToken = false;
+  let selectedTtlKey = "1h", selectedSnippetKind = "claude", revealToken = false, shareReadingWithCluster = false;
   let noticeText = "", noticeIsErr = false, browserOnlyInvite = null;
   let lastRenderedInviteUrl = "", lastNotifiedApprovalId = "", prevRelayState = "stopped";
   let lastEventLoopLagMs = 0, lagTimer = null, armTickTimer = null, apprTickTimer = null;
@@ -69,38 +60,43 @@ export function createBrowserMcpHost({
   }
 
   function getTrustState() {
-    const trust = ctx.stores?.trustStore?.getState?.() || {};
+    const t = ctx.stores?.trustStore?.getState?.() || {};
     return {
       isSandboxOrigin: Boolean(ctx.stores?.runtimeEnv?.IS_DEDICATED_SANDBOX_ORIGIN),
-      isSessionTainted: Boolean(
-        trust.sessionTaintedByUntrustedImport ||
-          trust.sandboxStorageLocked ||
-          trust.apiKeysLockedByUntrusted
-      ),
+      isSessionTainted: Boolean(t.sessionTaintedByUntrustedImport || t.sandboxStorageLocked || t.apiKeysLockedByUntrusted),
     };
   }
 
   function getClusterSnapshot() {
-    const mgr = ctx.state.clusterManagerInstance;
-    const st = mgr?.getState?.();
-    const ha = st?.dbHa || {};
+    const st = ctx.state.clusterManagerInstance?.getState?.(), ha = st?.dbHa || {};
     const dbSnap = ctx.stores?.dbStore?.getSnapshot?.() || {};
     return {
-      clusterId: st?.activeCluster?.clusterId || "",
-      policyEpoch: Number(st?.routingPolicy?.payload?.policyEpoch || 0),
-      dbEpoch: Number(ha.dbEpoch || 0),
-      charterEpoch: Number(ha.charterEpoch || 0),
-      dbMode: String(ha.mode || "local_primary"),
-      dbEngine: String(dbSnap.activeDbEngine || ha.engine || "sqlite"),
-      dbName: String(ha.dbName || ""),
-      primaryNodeId: String(ha.primaryNodeId || ""),
-      bootGen: Number(ctx.state.bootGen || 0),
+      clusterId: st?.activeCluster?.clusterId || "", policyEpoch: Number(st?.routingPolicy?.payload?.policyEpoch || 0),
+      dbEpoch: Number(ha.dbEpoch || 0), charterEpoch: Number(ha.charterEpoch || 0),
+      dbMode: String(ha.mode || "local_primary"), dbEngine: String(dbSnap.activeDbEngine || ha.engine || "sqlite"),
+      dbName: String(ha.dbName || ""), primaryNodeId: String(ha.primaryNodeId || ""), bootGen: Number(ctx.state.bootGen || 0),
     };
   }
 
   let dispatcher = null;
+  let relay = null;
   const presenceBus = createAgentPresenceBus();
   const presenceView = createAgentPresenceViewBridge({ ctx, bus: presenceBus });
+  const topbarIndicator = createMcpTopbarIndicator({
+    doc, btnEl: topbarBtnEl, dotEl: topbarDotEl,
+    isModalOpen: () => Boolean(modalEl && !modalEl.classList.contains("hidden")),
+  });
+  const clusterBroadcaster = createClusterPresenceBroadcaster({
+    ctx, presenceBus, getIncludeReading: () => shareReadingWithCluster,
+  });
+  const broadcastLocalAgentPresenceToCluster = () => clusterBroadcaster.schedule();
+  const flushClusterPresenceNow = () => clusterBroadcaster.flushNow();
+  const unsubscribePresenceBroadcast = presenceBus.subscribe(() => {
+    clusterBroadcaster.schedule();
+    if (dispatcher && relay) {
+      topbarIndicator.update({ relayState: relay.getState(), dispatcherSnap: dispatcher.getSnapshot(), presenceSnap: presenceBus.getSnapshot() });
+    }
+  });
   const executor = createMcpToolExecutor({
     ctx,
     getInflightCount: () => dispatcher?.getInflightCount?.() || 0,
@@ -119,13 +115,14 @@ export function createBrowserMcpHost({
       if (curAppr && curAppr.id !== lastNotifiedApprovalId) {
         lastNotifiedApprovalId = curAppr.id;
         modalEl.classList.remove("hidden");
+        ctx.stores?.modalManager?.noteOpened?.("mcp");
       } else if (!curAppr) lastNotifiedApprovalId = "";
       render();
     },
   });
 
   let wasRelayActive = false;
-  const relay = createMcpRelayClient({
+  relay = createMcpRelayClient({
     relayOrigin,
     dispatcher,
     win: ctx.win || (typeof window !== "undefined" ? window : null),
@@ -136,6 +133,7 @@ export function createBrowserMcpHost({
         browserOnlyInvite = null;
         revealToken = false;
         if (wasRelayActive) {
+          shareReadingWithCluster = false;
           presenceBus.clearAll();
           executor.clearChangesetHistory?.();
           const snap = dispatcher.getSnapshot();
@@ -171,6 +169,8 @@ export function createBrowserMcpHost({
       (next.keys && !prevFlags.keys);
     prevFlags = next;
     if (newlyTainted) {
+      shareReadingWithCluster = false;
+      flushClusterPresenceNow();
       dispatcher.handleTrustChanged();
       relay.notifyPolicyUpdate();
       setNotice("External code imported. MCP automatically downgraded to Inspect (read-only).", true);
@@ -320,6 +320,12 @@ export function createBrowserMcpHost({
     if (!requireTrustedClick(ev)) { chkOpsConfirm.checked = !chkOpsConfirm.checked; return; }
     dispatcher.setPolicy({ nextRequireOpsConfirm: chkOpsConfirm.checked });
   });
+  const chkShareReading = d.input("", "checkbox");
+  chkShareReading.addEventListener("change", (ev) => {
+    if (!requireTrustedClick(ev)) { chkShareReading.checked = !chkShareReading.checked; return; }
+    shareReadingWithCluster = chkShareReading.checked;
+    broadcastLocalAgentPresenceToCluster();
+  });
 
   const devNote = d.h(
     "p", "cc-note",
@@ -371,7 +377,8 @@ export function createBrowserMcpHost({
         d.h("label", "cc-checkbox-label mcp-sub-check", chkReadUnsaved, d.h("span", "", "Read Unsaved Buffers (allow editor_get_context to read unsaved selected text, session-only)")),
         d.h("label", "cc-checkbox-label", chkDev, d.h("span", "", "Dev (patch & write /workspace/app, Tidewave eval, SQL, Phoenix restart, CDP eval)")),
         d.h("label", "cc-checkbox-label", chkOps, d.h("span", "", "Ops (Blue/Green & A/B traffic switch, drain, zero-loss Move Primary, SAS node invite)")),
-        d.h("label", "cc-checkbox-label mcp-sub-check", chkOpsConfirm, d.h("span", "", "Require 1-click confirmation in this tab before every Ops call"))
+        d.h("label", "cc-checkbox-label mcp-sub-check", chkOpsConfirm, d.h("span", "", "Require 1-click confirmation in this tab before every Ops call")),
+        d.h("label", "cc-checkbox-label", chkShareReading, d.h("span", "", "Share agent reading highlights with same-pool cluster peers (writes always share when connected)"))
       ),
       devNote,
       blocklistNote,
@@ -492,10 +499,11 @@ export function createBrowserMcpHost({
             : "state-off"
     }`;
     show(btnRevokeTop, rs.active);
-    if (topbarDotEl) {
-      show(topbarDotEl, rs.active || ds.pendingApprovalCount > 0);
-      topbarDotEl.classList.toggle("is-warn", ds.pendingApprovalCount > 0);
-    }
+    topbarIndicator.update({
+      relayState: rs,
+      dispatcherSnap: ds,
+      presenceSnap: presenceBus.getSnapshot(),
+    });
 
     // Notice banner
     const activeNotice = rs.lastError || noticeText;
@@ -534,6 +542,7 @@ export function createBrowserMcpHost({
     chkOps.disabled = !posture.canEnableOps;
     chkOpsConfirm.checked = ds.requireOpsConfirm;
     chkOpsConfirm.disabled = !ds.effectiveScopes.ops;
+    chkShareReading.checked = shareReadingWithCluster;
 
     ttlSeg.setActive(selectedTtlKey);
     show(ttlSeg.el, !rs.active);
@@ -605,6 +614,7 @@ export function createBrowserMcpHost({
 
   return {
     open() {
+      topbarIndicator.hide();
       modalEl.classList.remove("hidden");
       render();
     },
@@ -615,14 +625,19 @@ export function createBrowserMcpHost({
     revoke() {
       relay.revoke();
     },
-    getState: () => ({ relay: relay.getState(), dispatcher: dispatcher.getSnapshot(), follow: presenceView.getFollowState() }),
+    setAgentAlias: (agentId, alias) => presenceBus.setAgentAlias(agentId, alias),
+    syncClusterPresence: () => flushClusterPresenceNow(),
+    getState: () => ({ relay: relay.getState(), dispatcher: dispatcher.getSnapshot(), presence: presenceBus.getSnapshot(), follow: presenceView.getFollowState() }),
     destroy() {
       if (armTickTimer) clearTimeout(armTickTimer);
       if (apprTickTimer) clearInterval(apprTickTimer);
       stopLagSampler();
       unsubscribeTrust?.();
+      unsubscribePresenceBroadcast?.();
       presenceBus.clearAll();
+      clusterBroadcaster.destroy();
       presenceView.destroy();
+      topbarIndicator.destroy();
       executor.clearChangesetHistory?.();
       relay.destroy();
     },

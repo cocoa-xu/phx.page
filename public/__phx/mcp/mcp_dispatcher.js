@@ -464,10 +464,12 @@ export function createMcpDispatcher({
         }
 
         if (ctrl.signal.aborted) throw new Error("Cancelled by MCP client");
+        presence?.setSessionBusy?.(sid, key, true);
         for (const ev of startedPresence) {
           presence?.emitEvent?.({ agentId: sid, requestId: key, phase: "started", ...ev });
         }
         const liveEff = getEffectiveScopes();
+        const selfAgentId = agentMeta?.agentId || sid || "default";
         const out = await raceWithAbort(
           executor.execute(toolName, execArgs, {
             signal: ctrl.signal,
@@ -475,11 +477,18 @@ export function createMcpDispatcher({
             allowUnsavedBuffers: Boolean(liveEff.readUnsavedBuffers),
             isUnsavedBuffersAllowed: () => Boolean(getEffectiveScopes().readUnsavedBuffers),
             agentMeta,
+            getActiveEditorsForPath: (p) => presence?.getActiveEditorsForPath?.(p, { excludeAgentId: selfAgentId }) || [],
           }),
           ctrl.signal
         );
         if (Array.isArray(out.presenceBatch) && out.presenceBatch.length > 0) {
           presence?.emitBatchCompleted?.({ agentId: sid, requestId: key, action: "writing" }, out.presenceBatch);
+          const donePaths = new Set(out.presenceBatch.map((b) => b.path));
+          for (const ev of startedPresence) {
+            if (!donePaths.has(ev.path)) {
+              presence?.emitEvent?.({ agentId: sid, requestId: key, phase: "failed", path: ev.path, action: ev.action });
+            }
+          }
         } else if (out.presence) {
           presence?.emitEvent?.({ agentId: sid, requestId: key, phase: "completed", ...out.presence });
         } else {
@@ -551,6 +560,7 @@ export function createMcpDispatcher({
           },
         };
       } finally {
+        presence?.setSessionBusy?.(sid, key, false);
         batchSignal?.removeEventListener?.("abort", onBatchAbort);
         activeCalls.delete(key);
       }

@@ -1,15 +1,17 @@
 // ============================================================================
-// Orthogonal Agent Presence Event Bus, Session Identity Registry & View Bridge
+// Orthogonal Agent Presence Event Bus & Stable Multi-Agent Identity Registry
 // ============================================================================
-// Driven automatically by MCP tool execution with zero client adaptation and
-// zero latency added to tool calls. Feeds CM6 virtual cursors, reading/writing
-// highlights, file tab & explorer activity badges, and opt-in Follow Agent.
+// Pure zero-DOM module tracking connected MCP sessions with stable duplicate
+// numbering (Codex -> Codex #1 / Codex #2), optional user aliases, per-request
+// concurrent same-session tracking, opaque cross-node presenceIds, and
+// lightweight Editing Intent queries.
 
 import { REMOTE_CURSOR_PALETTE } from "../ide/editor/cm6_cursor_overlay.js";
-import { panelIdToRelPath } from "../ide/editor/editor_helpers.js";
+import { isSyncablePath } from "../cluster/code_sync_paths.js";
 import { assertJailedMcpWorkspacePath, stripBidiAndControl } from "./mcp_policy.js";
 
 const MAX_AGENT_SESSIONS = 32;
+const MAX_OPS_PER_SESSION = 12;
 const MAX_ACTIVE_ENTRIES = 128;
 const INFLIGHT_WATCHDOG_MS = 25_000;
 const LINGER_MS = Object.freeze({
@@ -17,6 +19,14 @@ const LINGER_MS = Object.freeze({
   writing: 3600,
   inspecting: 2200,
 });
+
+function randomPresenceId() {
+  const buf = new Uint8Array(8);
+  globalThis.crypto.getRandomValues(buf);
+  let out = "";
+  for (let i = 0; i < buf.length; i += 1) out += buf[i].toString(16).padStart(2, "0");
+  return out;
+}
 
 export function buildStartedPresenceList(toolName, rawArgs) {
   const a = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
@@ -77,11 +87,52 @@ function normalizeRanges(rawRanges) {
 }
 
 export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
-  const sessions = new Map();
-  const activeByKey = new Map();
+  const sessions = new Map(); // agentId -> { agentId, presenceId, baseName, instanceNumber, numbered, customAlias, colorIndex, lastSeenAt, busyReqs }
+  const baseNameCounters = new Map(); // lower(baseName) -> highest allocated instanceNumber
+  const activeByKey = new Map(); // `${agentId}\0${path}\0${opKey}` -> record
   const listeners = new Set();
   const dirtyPaths = new Set();
   let nextColorSlot = 0;
+
+  function maybeResetBaseCounter(baseKey) {
+    for (const s of sessions.values()) {
+      if (s.baseName.toLowerCase() === baseKey) return;
+    }
+    baseNameCounters.delete(baseKey);
+  }
+
+  function computeDisplayName(session) {
+    if (session.customAlias) return session.customAlias;
+    if (session.numbered) return `${session.baseName} #${session.instanceNumber}`;
+    return session.baseName;
+  }
+
+  function formatSessionPublic(session) {
+    let status = "idle";
+    let activeOpCount = 0;
+    let inFlightCount = session.busyReqs ? session.busyReqs.size : 0;
+    for (const rec of activeByKey.values()) {
+      if (rec.agentId !== session.agentId) continue;
+      activeOpCount += 1;
+      if (rec.phase === "started") inFlightCount += 1;
+      if (rec.action === "writing") status = "editing";
+      else if (rec.action === "reading" && status !== "editing") status = "reading";
+    }
+    if (status === "idle" && session.busyReqs && session.busyReqs.size > 0) status = "working";
+    return {
+      agentId: session.agentId,
+      presenceId: session.presenceId,
+      baseName: session.baseName,
+      instanceNumber: session.instanceNumber,
+      customAlias: session.customAlias || "",
+      agentName: computeDisplayName(session),
+      colorIndex: session.colorIndex,
+      lastSeenAt: session.lastSeenAt,
+      status,
+      activeOpCount,
+      inFlightCount,
+    };
+  }
 
   function pickColorIndex() {
     const used = new Set();
@@ -111,28 +162,87 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
     if (oldestId) removeSession(oldestId);
   }
 
+  function markExistingBaseNumbered(baseKey) {
+    for (const s of sessions.values()) {
+      if (s.baseName.toLowerCase() === baseKey && !s.numbered) {
+        s.numbered = true;
+        for (const rec of activeByKey.values()) {
+          if (rec.agentId === s.agentId) {
+            rec.agentName = computeDisplayName(s);
+            dirtyPaths.add(rec.path);
+          }
+        }
+      }
+    }
+  }
+
   function registerSession(rawSessionId, clientInfo = null) {
     const agentId = String(rawSessionId || "").trim() || "default";
     const existing = sessions.get(agentId);
-    const parsedName = clientInfo && typeof clientInfo === "object"
-      ? sanitizeAgentName(clientInfo.name, existing?.agentName || "MCP Agent")
-      : (existing?.agentName || "MCP Agent");
+    const hasExplicitName = Boolean(clientInfo && typeof clientInfo === "object" && typeof clientInfo.name === "string" && clientInfo.name.trim());
+    const parsedName = hasExplicitName
+      ? sanitizeAgentName(clientInfo.name, existing?.baseName || "MCP Agent")
+      : (existing?.baseName || "MCP Agent");
+
     if (existing) {
-      existing.agentName = parsedName;
+      if (hasExplicitName && existing.baseName.toLowerCase() !== parsedName.toLowerCase()) {
+        const oldBaseKey = existing.baseName.toLowerCase();
+        const baseKey = parsedName.toLowerCase();
+        const nextNum = (baseNameCounters.get(baseKey) || 0) + 1;
+        baseNameCounters.set(baseKey, nextNum);
+        existing.baseName = parsedName;
+        existing.instanceNumber = nextNum;
+        existing.numbered = nextNum > 1;
+        maybeResetBaseCounter(oldBaseKey);
+        if (nextNum > 1) markExistingBaseNumbered(baseKey);
+        for (const rec of activeByKey.values()) {
+          if (rec.agentId === agentId) {
+            rec.agentName = computeDisplayName(existing);
+            dirtyPaths.add(rec.path);
+          }
+        }
+      }
       existing.lastSeenAt = now();
       emitSnapshot(null);
-      return { ...existing };
+      return formatSessionPublic(existing);
     }
+
     evictOldestSessionIfFull();
-    const meta = {
+    const baseKey = parsedName.toLowerCase();
+    const nextNum = (baseNameCounters.get(baseKey) || 0) + 1;
+    baseNameCounters.set(baseKey, nextNum);
+    if (nextNum > 1) markExistingBaseNumbered(baseKey);
+
+    const session = {
       agentId,
-      agentName: parsedName,
+      presenceId: randomPresenceId(),
+      baseName: parsedName,
+      instanceNumber: nextNum,
+      numbered: nextNum > 1,
+      customAlias: "",
       colorIndex: pickColorIndex(),
       lastSeenAt: now(),
+      busyReqs: new Set(),
     };
-    sessions.set(agentId, meta);
+    sessions.set(agentId, session);
     emitSnapshot(null);
-    return { ...meta };
+    return formatSessionPublic(session);
+  }
+
+  function setAgentAlias(rawSessionId, rawAlias) {
+    const agentId = String(rawSessionId || "").trim();
+    const session = sessions.get(agentId);
+    if (!session) return false;
+    session.customAlias = typeof rawAlias === "string" ? stripBidiAndControl(rawAlias, 24).replace(/\s+/g, " ").trim() : "";
+    const nextName = computeDisplayName(session);
+    for (const rec of activeByKey.values()) {
+      if (rec.agentId === agentId) {
+        rec.agentName = nextName;
+        dirtyPaths.add(rec.path);
+      }
+    }
+    emitSnapshot(null);
+    return true;
   }
 
   function getAgentMeta(rawSessionId) {
@@ -140,7 +250,7 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
     const existing = sessions.get(agentId);
     if (existing) {
       existing.lastSeenAt = now();
-      return { ...existing };
+      return formatSessionPublic(existing);
     }
     return registerSession(agentId, null);
   }
@@ -161,12 +271,43 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
     return true;
   }
 
+  function setSessionBusy(rawSessionId, reqKey, busy) {
+    const agentId = String(rawSessionId || "").trim() || "default";
+    const session = sessions.get(agentId);
+    if (!session) return;
+    if (!session.busyReqs) session.busyReqs = new Set();
+    const rk = String(reqKey || "default");
+    const changed = busy ? !session.busyReqs.has(rk) : session.busyReqs.has(rk);
+    if (busy) session.busyReqs.add(rk);
+    else session.busyReqs.delete(rk);
+    if (changed) emitSnapshot(null);
+  }
+
+  function pruneSessionOpOverflow(agentId) {
+    const completedKeys = [];
+    const startedKeys = [];
+    for (const [k, rec] of activeByKey.entries()) {
+      if (rec.agentId !== agentId) continue;
+      if (rec.phase === "completed") completedKeys.push(k);
+      else startedKeys.push(k);
+    }
+    let total = completedKeys.length + startedKeys.length;
+    while (total >= MAX_OPS_PER_SESSION) {
+      const victim = completedKeys.length > 0 ? completedKeys.shift() : startedKeys.shift();
+      if (!victim) break;
+      removeEntryByKey(victim);
+      total -= 1;
+    }
+  }
+
   function buildSnapshot(lastEvent = null, { drainDirty = false } = {}) {
     const byPath = new Map();
     for (const rec of activeByKey.values()) {
       if (!byPath.has(rec.path)) byPath.set(rec.path, []);
       byPath.get(rec.path).push({
         agentId: rec.agentId,
+        renderKey: rec.renderKey,
+        presenceId: rec.presenceId,
         agentName: rec.agentName,
         colorIndex: rec.colorIndex,
         action: rec.action,
@@ -182,8 +323,11 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
     }
     const touchedPaths = Array.from(dirtyPaths);
     if (drainDirty) dirtyPaths.clear();
+    const agents = Array.from(sessions.values()).map(formatSessionPublic);
     return {
-      agents: Array.from(sessions.values()).map((s) => ({ ...s })),
+      agents,
+      workingCount: agents.filter((a) => a.status !== "idle").length,
+      inFlightCount: agents.reduce((sum, a) => sum + a.inFlightCount, 0),
       byPath,
       touchedPaths,
       lastEvent,
@@ -204,21 +348,33 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
     if (!path) return null;
     const action = event.action === "reading" || event.action === "writing" ? event.action : "inspecting";
     const phase = event.phase === "completed" || event.phase === "failed" ? event.phase : "started";
-    const key = `${meta.agentId}\0${path}`;
+    const opKey = event.requestId !== undefined && event.requestId !== null && String(event.requestId) ? String(event.requestId) : "default";
+    const key = `${meta.agentId}\0${path}\0${opKey}`;
     const prev = activeByKey.get(key);
 
     if (phase === "failed") {
-      if (prev && (!event.requestId || prev.requestId === event.requestId)) {
+      if (prev) {
         removeEntryByKey(key);
         return { ...event, agentId: meta.agentId, agentName: meta.agentName, colorIndex: meta.colorIndex, path, action, phase };
       }
       return null;
     }
 
+    // When a write completes on a path, supersede older completed records by this agent
+    // and any other agent's ranged records whose line numbers just shifted on disk
+    if (phase === "completed" && action === "writing") {
+      for (const [k, existingRec] of Array.from(activeByKey.entries())) {
+        if (k === key || existingRec.path !== path || existingRec.phase !== "completed") continue;
+        if (existingRec.agentId === meta.agentId || !existingRec.fileLevelOnly) {
+          removeEntryByKey(k);
+        }
+      }
+    }
+
     clearEntryTimer(prev);
-    let ranges = normalizeRanges(event.ranges);
-    let fileLevelOnly = Boolean(event.fileLevelOnly) && ranges.length === 0;
-    let caretLine = fileLevelOnly
+    const ranges = normalizeRanges(event.ranges);
+    const fileLevelOnly = Boolean(event.fileLevelOnly) && ranges.length === 0;
+    const caretLine = fileLevelOnly
       ? null
       : Number.isInteger(event.caretLine) && event.caretLine >= 1
         ? event.caretLine
@@ -226,19 +382,14 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
           ? ranges[0].fromLine
           : null;
 
-    // Keep prior lingering writing diff visible while a back-to-back write on the same file is in flight
-    if (phase === "started" && action === "writing" && ranges.length === 0 && prev?.action === "writing" && prev.ranges.length > 0) {
-      ranges = prev.ranges;
-      caretLine = prev.caretLine;
-      fileLevelOnly = false;
-    }
-
     const caretCol = Number.isInteger(event.caretCol) && event.caretCol >= 1 ? event.caretCol : null;
     const rec = {
       agentId: meta.agentId,
+      renderKey: `${meta.agentId}:${opKey}`,
+      presenceId: meta.presenceId,
       agentName: meta.agentName,
       colorIndex: meta.colorIndex,
-      requestId: event.requestId || "",
+      requestId: opKey,
       action,
       phase,
       path,
@@ -261,14 +412,18 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
     }, ttlMs);
     rec.timer.unref?.();
 
-    if (!activeByKey.has(key) && activeByKey.size >= MAX_ACTIVE_ENTRIES) {
-      const oldestKey = activeByKey.keys().next().value;
-      if (oldestKey) removeEntryByKey(oldestKey);
+    if (!activeByKey.has(key)) {
+      pruneSessionOpOverflow(meta.agentId);
+      if (activeByKey.size >= MAX_ACTIVE_ENTRIES) {
+        const oldestKey = activeByKey.keys().next().value;
+        if (oldestKey) removeEntryByKey(oldestKey);
+      }
     }
     activeByKey.set(key, rec);
     dirtyPaths.add(path);
     return {
       agentId: rec.agentId,
+      presenceId: rec.presenceId,
       agentName: rec.agentName,
       colorIndex: rec.colorIndex,
       requestId: rec.requestId,
@@ -306,10 +461,53 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
     if (primary) emitSnapshot(primary);
   }
 
+  function getActiveEditorsForPath(rawPath, { excludeAgentId = "" } = {}) {
+    const path = typeof rawPath === "string" ? rawPath.trim() : "";
+    if (!path) return [];
+    const byAgent = new Map();
+    for (const rec of activeByKey.values()) {
+      if (rec.path !== path || rec.action !== "writing") continue;
+      if (excludeAgentId && rec.agentId === excludeAgentId) continue;
+      const cur = byAgent.get(rec.agentId) || { name: rec.agentName, action: "writing", ranges: [] };
+      for (const r of rec.ranges) cur.ranges.push([r.fromLine, r.toLine]);
+      byAgent.set(rec.agentId, cur);
+    }
+    return Array.from(byAgent.values());
+  }
+
+  // Strictly filtered cross-node broadcast list using opaque presenceId (never mcpSessionId).
+  // Prioritizes newest writes over reads so lingering reads never starve active edits.
+  function getLocalBroadcastItems({ includeReading = false } = {}) {
+    const writes = [];
+    const reads = [];
+    for (const rec of activeByKey.values()) {
+      if (rec.action !== "writing" && !(includeReading && rec.action === "reading")) continue;
+      if (!isSyncablePath(rec.path)) continue;
+      try { assertJailedMcpWorkspacePath(rec.path); } catch { continue; }
+      const item = {
+        presenceId: rec.presenceId,
+        agentName: rec.agentName,
+        action: rec.action,
+        path: rec.path,
+        ranges: rec.ranges.slice(0, 12),
+        caretLine: rec.fileLevelOnly ? null : rec.caretLine,
+        fileLevelOnly: rec.fileLevelOnly,
+        _ts: rec.timestamp || 0,
+      };
+      if (rec.action === "writing") writes.push(item);
+      else reads.push(item);
+    }
+    writes.sort((a, b) => b._ts - a._ts);
+    reads.sort((a, b) => b._ts - a._ts);
+    return [...writes, ...reads].slice(0, 8).map(({ _ts, ...clean }) => clean);
+  }
+
   function removeSession(rawSessionId) {
     const agentId = String(rawSessionId || "").trim();
     if (!agentId) return;
+    const prev = sessions.get(agentId);
     sessions.delete(agentId);
+    if (prev) maybeResetBaseCounter(prev.baseName.toLowerCase());
     for (const [key, rec] of Array.from(activeByKey.entries())) {
       if (rec.agentId === agentId) removeEntryByKey(key);
     }
@@ -319,6 +517,7 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
   function clearAll() {
     for (const key of Array.from(activeByKey.keys())) removeEntryByKey(key);
     sessions.clear();
+    baseNameCounters.clear();
     emitSnapshot(null);
   }
 
@@ -330,250 +529,16 @@ export function createAgentPresenceBus({ now = () => Date.now() } = {}) {
 
   return {
     registerSession,
+    setAgentAlias,
+    setSessionBusy,
     getAgentMeta,
     emitEvent: applyActivity,
     emitBatchCompleted: applyBatchCompleted,
+    getActiveEditorsForPath,
+    getLocalBroadcastItems,
     removeSession,
     clearAll,
     subscribe,
     getSnapshot: () => buildSnapshot(null, { drainDirty: false }),
-  };
-}
-
-function getPaletteColor(colorIndex) {
-  const len = REMOTE_CURSOR_PALETTE.length;
-  const idx = ((Math.trunc(Number(colorIndex) || 0) % len) + len) % len;
-  return REMOTE_CURSOR_PALETTE[idx]?.color || "#38bdf8";
-}
-
-export function createAgentPresenceViewBridge({ ctx, bus }) {
-  const doc = ctx.doc || (typeof document !== "undefined" ? document : null);
-  let followEnabled = false;
-  let followPaused = false;
-  let followAgentId = null;
-  let followSeq = 0;
-  let destroyed = false;
-
-  let pillWrap = null;
-  let pillBtn = null;
-  let pillDot = null;
-  let pillLabel = null;
-  let boundDockRoot = null;
-
-  function findDockRoot() {
-    return ctx.$?.("dock-root") || doc?.getElementById?.("dock-root") || doc?.querySelector?.(".dock-root") || null;
-  }
-
-  function bindDockRootListeners(rootEl) {
-    if (!rootEl || boundDockRoot === rootEl) return;
-    if (boundDockRoot) {
-      boundDockRoot.removeEventListener("wheel", onUserEditorInteraction, true);
-      boundDockRoot.removeEventListener("pointerdown", onUserEditorInteraction, true);
-      boundDockRoot.removeEventListener("keydown", onUserEditorInteraction, true);
-    }
-    boundDockRoot = rootEl;
-    boundDockRoot.addEventListener("wheel", onUserEditorInteraction, { passive: true, capture: true });
-    boundDockRoot.addEventListener("pointerdown", onUserEditorInteraction, { passive: true, capture: true });
-    boundDockRoot.addEventListener("keydown", onUserEditorInteraction, { passive: true, capture: true });
-  }
-
-  function mountFollowPill() {
-    if (!doc) return;
-    const dockRoot = findDockRoot();
-    if (!dockRoot) return;
-    bindDockRootListeners(dockRoot);
-
-    if (!pillWrap) {
-      pillWrap = doc.createElement("div");
-      pillWrap.className = "mcp-follow-pill hidden";
-      pillWrap.setAttribute("role", "region");
-      pillWrap.setAttribute("aria-label", "MCP agent follow control");
-
-      pillBtn = doc.createElement("button");
-      pillBtn.type = "button";
-      pillBtn.className = "mcp-follow-btn";
-
-      pillDot = doc.createElement("span");
-      pillDot.className = "mcp-follow-dot";
-      pillDot.setAttribute("aria-hidden", "true");
-
-      pillLabel = doc.createElement("span");
-      pillLabel.className = "mcp-follow-label";
-      pillLabel.textContent = "Follow Agent";
-
-      pillBtn.append(pillDot, pillLabel);
-      pillBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        if (followEnabled && followPaused) followPaused = false;
-        else { followEnabled = !followEnabled; followPaused = false; }
-        renderFollowPill(bus.getSnapshot());
-      });
-      pillWrap.appendChild(pillBtn);
-    }
-
-    // Prefer top-right of the active code editor leaf header so no code or preview is ever covered
-    const fileActions = dockRoot.querySelector?.('.dock-leaf[data-active-kind="file"] > .dock-leaf-header > .dock-leaf-actions') || null;
-    if (fileActions) {
-      pillWrap.classList.remove("is-floating");
-      if (pillWrap.parentNode !== fileActions) {
-        const maxBtn = fileActions.querySelector(".dock-leaf-max-btn");
-        if (maxBtn && maxBtn.parentNode === fileActions) fileActions.insertBefore(pillWrap, maxBtn);
-        else fileActions.appendChild(pillWrap);
-      }
-    } else {
-      pillWrap.classList.add("is-floating");
-      if (!pillWrap.isConnected || pillWrap.parentNode !== dockRoot) {
-        dockRoot.appendChild(pillWrap);
-      }
-    }
-  }
-
-  function onUserEditorInteraction(ev) {
-    if (!followEnabled || followPaused) return;
-    const target = ev?.target;
-    if (pillWrap && target && pillWrap.contains(target)) return;
-    // Pause Follow only on real editor interaction (never when scrolling Preview, Logs, or DB)
-    if (target && typeof target.closest === "function" && !target.closest('.cm-dock-pane, .dock-tab[data-panel-id^="file:"]')) {
-      return;
-    }
-    followPaused = true;
-    renderFollowPill(bus.getSnapshot());
-  }
-
-  function renderFollowPill(snap) {
-    mountFollowPill();
-    if (!pillWrap || !pillBtn || !pillDot || !pillLabel) return;
-    const agents = Array.isArray(snap?.agents) ? snap.agents : [];
-    if (agents.length === 0) {
-      pillWrap.classList.add("hidden");
-      followEnabled = false;
-      followPaused = false;
-      followAgentId = null;
-      return;
-    }
-    let target = agents.find((a) => a.agentId === followAgentId) || null;
-    if (!target) {
-      target = agents[agents.length - 1];
-      followAgentId = target.agentId;
-    }
-    pillWrap.classList.remove("hidden");
-    pillDot.style.backgroundColor = getPaletteColor(target.colorIndex);
-    pillBtn.classList.toggle("is-following", followEnabled && !followPaused);
-    pillBtn.classList.toggle("is-paused", followEnabled && followPaused);
-    if (!followEnabled) {
-      pillLabel.textContent = `Follow ${target.agentName}`;
-      pillBtn.title = `Follow ${target.agentName} as it reads and edits files`;
-    } else if (followPaused) {
-      pillLabel.textContent = `Resume ${target.agentName}`;
-      pillBtn.title = "Follow paused after manual editor interaction; click to resume";
-    } else {
-      pillLabel.textContent = `Following ${target.agentName}`;
-      pillBtn.title = "Click to stop following";
-    }
-  }
-
-  function updateDotOnElement(el, dotClass, entries, insertBeforeSelector = null) {
-    const existing = el.querySelector(`.${dotClass}`);
-    if (entries && entries.length > 0) {
-      const latest = entries[entries.length - 1];
-      const dot = existing || doc.createElement("span");
-      dot.className = `${dotClass} is-${latest.action}`;
-      dot.style.backgroundColor = getPaletteColor(latest.colorIndex);
-      const verb = latest.action === "writing" ? "editing" : latest.action;
-      dot.title = `${latest.agentName} ${verb}`;
-      if (!existing) {
-        const beforeEl = insertBeforeSelector ? el.querySelector(insertBeforeSelector) : null;
-        if (beforeEl && beforeEl.parentNode === el) el.insertBefore(dot, beforeEl);
-        else el.appendChild(dot);
-      }
-    } else if (existing) {
-      existing.remove();
-    }
-  }
-
-  function syncTabAndTreeIndicators(byPath, touchedPaths = null) {
-    if (!doc || typeof doc.querySelectorAll !== "function") return;
-    const filterSet = touchedPaths && touchedPaths.length > 0 ? new Set(touchedPaths) : null;
-
-    for (const tabEl of doc.querySelectorAll('.dock-tab[data-panel-id^="file:"]')) {
-      const relPath = panelIdToRelPath(tabEl.getAttribute("data-panel-id") || "");
-      if (!relPath || (filterSet && !filterSet.has(relPath))) continue;
-      updateDotOnElement(tabEl, "dock-tab-agent-dot", byPath.get(relPath), ".dock-tab-title");
-    }
-
-    for (const rowEl of doc.querySelectorAll(".tree-file[data-path]")) {
-      const relPath = rowEl.getAttribute("data-path") || "";
-      if (!relPath || (filterSet && !filterSet.has(relPath))) continue;
-      updateDotOnElement(rowEl, "tree-file-agent-dot", byPath.get(relPath), ".dirty-dot, .tree-more-btn");
-    }
-  }
-
-  async function maybeFollowEvent(ev) {
-    if (!followEnabled || followPaused || !ev?.path || ev.phase !== "completed") return;
-    if (followAgentId && ev.agentId !== followAgentId) return;
-    const wb = ctx.state.workbenchInstance;
-    if (!wb) return;
-    const seq = ++followSeq;
-    try {
-      await wb.openFile?.(ev.path, { activate: true, focus: false });
-      if (destroyed || seq !== followSeq || !followEnabled || followPaused) return;
-      if (Number.isInteger(ev.caretLine) && ev.caretLine >= 1) {
-        wb.scrollPathToLine?.(ev.path, ev.caretLine);
-      }
-      const curSnap = bus.getSnapshot();
-      syncTabAndTreeIndicators(curSnap.byPath, [ev.path]);
-      renderFollowPill(curSnap);
-    } catch {}
-  }
-
-  const unsubscribe = bus.subscribe((snap) => {
-    if (destroyed) return;
-    const wb = ctx.state.workbenchInstance;
-    const touched = Array.isArray(snap.touchedPaths) ? snap.touchedPaths : [];
-    if (wb?.updateAgentPresence && touched.length > 0) {
-      for (const p of touched) {
-        const entries = (snap.byPath.get(p) || []).filter(
-          (e) => !e.fileLevelOnly && (e.ranges.length > 0 || Number.isInteger(e.caretLine))
-        );
-        wb.updateAgentPresence(p, entries);
-      }
-    }
-    if (touched.length > 0) syncTabAndTreeIndicators(snap.byPath, touched);
-    renderFollowPill(snap);
-    if (snap.lastEvent && snap.lastEvent.phase === "completed") {
-      void maybeFollowEvent(snap.lastEvent);
-    }
-  });
-
-  function destroy() {
-    if (destroyed) return;
-    destroyed = true;
-    const snap = bus.getSnapshot();
-    unsubscribe();
-    const wb = ctx.state.workbenchInstance;
-    if (wb?.updateAgentPresence) {
-      for (const p of snap.byPath.keys()) wb.updateAgentPresence(p, []);
-    }
-    if (boundDockRoot) {
-      boundDockRoot.removeEventListener("wheel", onUserEditorInteraction, true);
-      boundDockRoot.removeEventListener("pointerdown", onUserEditorInteraction, true);
-      boundDockRoot.removeEventListener("keydown", onUserEditorInteraction, true);
-      boundDockRoot = null;
-    }
-    pillWrap?.remove();
-    pillWrap = null;
-    syncTabAndTreeIndicators(new Map(), null);
-  }
-
-  return {
-    getFollowState: () => ({ enabled: followEnabled, paused: followPaused, agentId: followAgentId }),
-    setFollowEnabled: (on, agentId = null) => {
-      if (destroyed) return;
-      followEnabled = Boolean(on);
-      followPaused = false;
-      if (agentId) followAgentId = agentId;
-      renderFollowPill(bus.getSnapshot());
-    },
-    destroy,
   };
 }

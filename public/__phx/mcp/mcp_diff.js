@@ -7,6 +7,7 @@ import { stripBidiAndControl } from "./mcp_policy.js";
 
 const MAX_PATCH_EDITS = 64;
 const MAX_LCS_CELLS = 160_000;
+const MAX_REMOVED_BLOCK_CHARS = 4096;
 const utf8Enc = new TextEncoder();
 
 export async function computeContentRevision(text) {
@@ -41,18 +42,30 @@ function mergeLineRanges(items) {
   return out;
 }
 
-export function computeLineDiffRanges(beforeText, afterText) {
+function diffLinesDetailed(beforeText, afterText) {
   const beforeStr = String(beforeText ?? "");
   const afterStr = String(afterText ?? "");
-  if (beforeStr === afterStr) return [];
+  if (beforeStr === afterStr) {
+    return { changedRanges: [], lineDelta: 0, addedLines: 0, deletedLines: 0, removedBlocks: [], nonRebasable: false };
+  }
 
   const a = splitLinesPreserve(beforeStr);
   const b = splitLinesPreserve(afterStr);
+  const lineDelta = b.length - a.length;
   if (a.length === 0 && b.length > 0) {
-    return [{ fromLine: 1, toLine: b.length, kind: "added" }];
+    return {
+      changedRanges: [{ fromLine: 1, toLine: b.length, kind: "added" }],
+      lineDelta, addedLines: b.length, deletedLines: 0, removedBlocks: [], nonRebasable: false,
+    };
   }
   if (b.length === 0) {
-    return [{ fromLine: 1, toLine: 1, kind: "deleted" }];
+    const joined = a.join("\n");
+    return {
+      changedRanges: [{ fromLine: 1, toLine: 1, kind: "deleted" }],
+      lineDelta, addedLines: 0, deletedLines: a.length,
+      removedBlocks: joined.length <= MAX_REMOVED_BLOCK_CHARS ? [joined] : [],
+      nonRebasable: joined.length > MAX_REMOVED_BLOCK_CHARS,
+    };
   }
 
   let prefix = 0;
@@ -60,27 +73,36 @@ export function computeLineDiffRanges(beforeText, afterText) {
   while (prefix < minLen && a[prefix] === b[prefix]) prefix += 1;
 
   let suffix = 0;
-  while (
-    suffix < minLen - prefix &&
-    a[a.length - 1 - suffix] === b[b.length - 1 - suffix]
-  ) {
-    suffix += 1;
-  }
+  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix += 1;
 
   const aMid = a.slice(prefix, a.length - suffix);
   const bMid = b.slice(prefix, b.length - suffix);
 
-  if (aMid.length === 0 && bMid.length === 0) return [];
+  if (aMid.length === 0 && bMid.length === 0) {
+    return { changedRanges: [], lineDelta, addedLines: 0, deletedLines: 0, removedBlocks: [], nonRebasable: false };
+  }
   if (aMid.length === 0) {
-    return [{ fromLine: prefix + 1, toLine: prefix + bMid.length, kind: "added" }];
+    return {
+      changedRanges: [{ fromLine: prefix + 1, toLine: prefix + bMid.length, kind: "added" }],
+      lineDelta, addedLines: bMid.length, deletedLines: 0, removedBlocks: [], nonRebasable: false,
+    };
   }
   if (bMid.length === 0) {
     const markLine = Math.max(1, Math.min(b.length, prefix + 1));
-    return [{ fromLine: markLine, toLine: markLine, kind: "deleted" }];
+    const joined = aMid.join("\n");
+    return {
+      changedRanges: [{ fromLine: markLine, toLine: markLine, kind: "deleted" }],
+      lineDelta, addedLines: 0, deletedLines: aMid.length,
+      removedBlocks: joined.length <= MAX_REMOVED_BLOCK_CHARS ? [joined] : [],
+      nonRebasable: joined.length > MAX_REMOVED_BLOCK_CHARS,
+    };
   }
 
   if (aMid.length * bMid.length > MAX_LCS_CELLS) {
-    return [{ fromLine: prefix + 1, toLine: prefix + bMid.length, kind: "modified" }];
+    return {
+      changedRanges: [{ fromLine: prefix + 1, toLine: prefix + bMid.length, kind: "modified" }],
+      lineDelta, addedLines: bMid.length, deletedLines: aMid.length, removedBlocks: [], nonRebasable: true,
+    };
   }
 
   const m = aMid.length;
@@ -108,7 +130,7 @@ export function computeLineDiffRanges(beforeText, afterText) {
       i += 1;
       j += 1;
     } else if (dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)]) {
-      ops.push({ type: "del", bLine: Math.max(1, Math.min(b.length, prefix + j + 1)) });
+      ops.push({ type: "del", aText: aMid[i], bLine: Math.max(1, Math.min(b.length, prefix + j + 1)) });
       i += 1;
     } else {
       ops.push({ type: "ins", bLine: prefix + j + 1 });
@@ -116,7 +138,7 @@ export function computeLineDiffRanges(beforeText, afterText) {
     }
   }
   while (i < m) {
-    ops.push({ type: "del", bLine: Math.max(1, Math.min(b.length, prefix + j + 1)) });
+    ops.push({ type: "del", aText: aMid[i], bLine: Math.max(1, Math.min(b.length, prefix + j + 1)) });
     i += 1;
   }
   while (j < n) {
@@ -125,6 +147,11 @@ export function computeLineDiffRanges(beforeText, afterText) {
   }
 
   const rawRanges = [];
+  const removedBlocks = [];
+  let removedChars = 0;
+  let nonRebasable = false;
+  let addedLines = 0;
+  let deletedLines = 0;
   let k = 0;
   while (k < ops.length) {
     if (ops[k].type === "eq") {
@@ -132,16 +159,30 @@ export function computeLineDiffRanges(beforeText, afterText) {
       continue;
     }
     let delCount = 0;
+    const delLines = [];
     const insLines = [];
     let firstDelLine = null;
     while (k < ops.length && ops[k].type !== "eq") {
       if (ops[k].type === "del") {
         delCount += 1;
+        deletedLines += 1;
+        delLines.push(ops[k].aText);
         if (firstDelLine === null) firstDelLine = ops[k].bLine;
       } else {
+        addedLines += 1;
         insLines.push(ops[k].bLine);
       }
       k += 1;
+    }
+    if (delLines.length > 0 && !nonRebasable) {
+      const block = delLines.join("\n");
+      removedChars += block.length;
+      if (removedChars > MAX_REMOVED_BLOCK_CHARS) {
+        nonRebasable = true;
+        removedBlocks.length = 0;
+      } else {
+        removedBlocks.push(block);
+      }
     }
     if (delCount > 0 && insLines.length > 0) {
       const modCount = Math.min(delCount, insLines.length);
@@ -155,7 +196,18 @@ export function computeLineDiffRanges(beforeText, afterText) {
       rawRanges.push({ fromLine: firstDelLine, toLine: firstDelLine, kind: "deleted" });
     }
   }
-  return mergeLineRanges(rawRanges);
+  return {
+    changedRanges: mergeLineRanges(rawRanges),
+    lineDelta, addedLines, deletedLines, removedBlocks, nonRebasable,
+  };
+}
+
+export function computeLineDiffRanges(beforeText, afterText) {
+  return diffLinesDetailed(beforeText, afterText).changedRanges;
+}
+
+export function extractCommitRebaseMeta(beforeText, afterText) {
+  return diffLinesDetailed(beforeText, afterText);
 }
 
 export function applyPatchEdits(originalText, edits, pathLabel = "file") {
@@ -221,6 +273,149 @@ export function applyPatchEdits(originalText, edits, pathLabel = "file") {
   return {
     content: out,
     changedRanges: computeLineDiffRanges(src, out),
+  };
+}
+
+function countNewlines(str, endIdx) {
+  let n = 0;
+  for (let i = 0; i < endIdx; i += 1) {
+    if (str.charCodeAt(i) === 10) n += 1;
+  }
+  return n;
+}
+
+export function locatePatchLineRanges(text, edits, pathLabel = "file") {
+  if (!Array.isArray(edits) || edits.length === 0) {
+    throw new Error(`edits must be a non-empty array for "${pathLabel}"`);
+  }
+  if (edits.length > MAX_PATCH_EDITS) {
+    throw new Error(`Too many edits (${edits.length}, max ${MAX_PATCH_EDITS}) for "${pathLabel}"`);
+  }
+  const src = String(text ?? "");
+  const ranges = [];
+  for (let idx = 0; idx < edits.length; idx += 1) {
+    const edit = edits[idx];
+    if (!edit || typeof edit !== "object" || typeof edit.old_text !== "string" || !edit.old_text.length) {
+      throw new Error(`Edit #${idx + 1} for "${pathLabel}" requires a non-empty old_text string`);
+    }
+    const first = src.indexOf(edit.old_text);
+    if (first === -1) return null;
+    if (src.indexOf(edit.old_text, first + 1) !== -1) return null;
+    const fromLine = countNewlines(src, first) + 1;
+    const extraLines = countNewlines(edit.old_text, edit.old_text.length);
+    ranges.push({ fromLine, toLine: fromLine + extraLines });
+  }
+  return ranges;
+}
+
+export function rangesDisjointWithMargin(rangesA, rangesB, margin = 2) {
+  if (!Array.isArray(rangesA) || !Array.isArray(rangesB)) return false;
+  if (rangesA.length === 0 || rangesB.length === 0) return true;
+  const pad = Math.max(0, Math.trunc(Number(margin) || 0));
+  for (const a of rangesA) {
+    const aStart = Math.max(1, Math.trunc(a.fromLine || 1));
+    const aEnd = Math.max(aStart, Math.trunc(a.toLine || aStart));
+    for (const b of rangesB) {
+      const bStart = Math.max(1, Math.trunc(b.fromLine || 1));
+      const bEnd = Math.max(bStart, Math.trunc(b.toLine || bStart));
+      if (aStart <= bEnd + pad && bStart <= aEnd + pad) return false;
+    }
+  }
+  return true;
+}
+
+// Evaluate whether a stale expected_revision can be safely rebased onto current live disk text.
+// Enforces contiguous tail-matched commit history, rejects large/ambiguous intervening rewrites,
+// and projects earlier ranges using exact commit hulls (safe under mixed-sign +/- line shifts).
+export function evaluateSafePatchRebase({
+  historyEntries,
+  expectedRevision,
+  currentRevision,
+  currentContent,
+  edits,
+  pathLabel,
+  marginLines = 2,
+}) {
+  if (!Array.isArray(historyEntries) || historyEntries.length === 0) {
+    return { canRebase: false, reason: "no_tracked_history" };
+  }
+  // Require latest tracked commit to match current disk revision (prevents tail-skipping past external reverts)
+  if (historyEntries[historyEntries.length - 1]?.toRevision !== currentRevision) {
+    return { canRebase: false, reason: "untracked_or_external_edit" };
+  }
+  const chain = [];
+  let cursor = currentRevision;
+  for (let i = historyEntries.length - 1; i >= 0; i -= 1) {
+    const h = historyEntries[i];
+    if (!h || h.toRevision !== cursor) {
+      return { canRebase: false, reason: "untracked_or_external_edit" };
+    }
+    chain.push(h);
+    cursor = h.fromRevision;
+    if (cursor === expectedRevision) break;
+  }
+  if (cursor !== expectedRevision || chain.length === 0) {
+    return { canRebase: false, reason: "untracked_or_external_edit" };
+  }
+
+  const targetRanges = locatePatchLineRanges(currentContent, edits, pathLabel);
+  if (!targetRanges) {
+    return { canRebase: false, reason: "target_text_changed", concurrentEditors: [], interveningRanges: [] };
+  }
+
+  chain.reverse();
+  const interveningRanges = [];
+  const editors = new Set();
+  for (const h of chain) {
+    if (h.agentName) editors.add(h.agentName);
+    if (h.nonRebasable) {
+      return { canRebase: false, reason: "commit_too_large_to_rebase", concurrentEditors: Array.from(editors) };
+    }
+    // Reject if any intervening commit modified/deleted text matching edit.old_text (prevents ambiguity-to-unique misapplication)
+    if (Array.isArray(h.removedBlocks) && h.removedBlocks.length > 0) {
+      for (const edit of edits) {
+        if (h.removedBlocks.some((blk) => blk.includes(edit.old_text))) {
+          return { canRebase: false, reason: "ambiguous_text_touched", concurrentEditors: Array.from(editors) };
+        }
+      }
+    }
+    const delta = Number.isFinite(h.lineDelta) ? Math.trunc(h.lineDelta) : 0;
+    const addedLines = Number.isFinite(h.addedLines) ? Math.max(0, Math.trunc(h.addedLines)) : Math.max(0, delta);
+    const hr = (h.changedRanges || []).map((r) => {
+      const fromLine = Math.max(1, Math.trunc(r.fromLine || 1));
+      return { fromLine, toLine: Math.max(fromLine, Math.trunc(r.toLine || fromLine)) };
+    });
+    if (hr.length > 0) {
+      const hullFrom = Math.min(...hr.map((r) => r.fromLine));
+      const hullToAfter = Math.max(...hr.map((r) => r.toLine));
+      const hullToBefore = Math.max(hullFrom, hullToAfter - delta);
+      for (const r of interveningRanges) {
+        if (r.toLine < hullFrom) continue; // Strictly above hull: invariant
+        if (r.fromLine > hullToBefore) {
+          r.fromLine = Math.max(1, r.fromLine + delta);
+          r.toLine = Math.max(r.fromLine, r.toLine + delta);
+          continue; // Strictly below hull: exact net shift
+        }
+        // Inside or touching hull (including mixed-sign multi-hunk commits): conservatively absorb hull
+        r.fromLine = Math.min(r.fromLine, hullFrom);
+        r.toLine = Math.max(hullToAfter, r.toLine + Math.max(0, delta, addedLines));
+      }
+      interveningRanges.push(...hr);
+    }
+  }
+
+  if (!rangesDisjointWithMargin(targetRanges, interveningRanges, marginLines)) {
+    return {
+      canRebase: false,
+      reason: "overlapping_lines",
+      concurrentEditors: Array.from(editors),
+      interveningRanges,
+    };
+  }
+  return {
+    canRebase: true,
+    concurrentEditors: Array.from(editors),
+    interveningRanges,
   };
 }
 

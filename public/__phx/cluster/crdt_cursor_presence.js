@@ -5,21 +5,11 @@
 import * as Y from "../../vendor/yjs.min.mjs";
 import { isPlainObject, bytesToBase64Url, base64UrlToBytes } from "../shared/bytes.js";
 import { cmpAscii } from "./code_sync_paths.js";
+import { CURSOR_PALETTE_SIZE, stripCursorCtrl, derivePeerLabel, peerColorIndex } from "./peer_label.js";
 
 export const MAX_CURSOR_REL_POS_BYTES = 128;
 export const MAX_CURSOR_B64_LEN = 172;
-export const CURSOR_PALETTE_SIZE = 8;
-
-export const stripCursorCtrl = (s) =>
-  Array.from(String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "").trim()).slice(0, 32).join("");
-export const derivePeerLabel = (peer, peerId) => stripCursorCtrl(peer?.label) || stripCursorCtrl(peer?.nodeId) || stripCursorCtrl(peerId) || "peer";
-
-export function peerColorIndex(peerId) {
-  const s = String(peerId || "");
-  let h = 2166136261;
-  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
-  return ((h ^ (h >>> 16)) >>> 0) % CURSOR_PALETTE_SIZE;
-}
+export { CURSOR_PALETTE_SIZE, stripCursorCtrl, derivePeerLabel, peerColorIndex };
 
 export function encodeRelPair(aRel, hRel) {
   const aBytes = Y.encodeRelativePosition(aRel);

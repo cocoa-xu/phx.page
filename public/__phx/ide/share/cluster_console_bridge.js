@@ -2,13 +2,18 @@
 // startup enrollment URL handling, and topbar console button wiring.
 
 import { createClusterCodeSyncAdapter } from "./cluster_code_sync_adapter.js";
+import { createClusterAgentPresenceBridge } from "./cluster_agent_presence.js";
 import { createClusterPgEnvSync } from "./cluster_pg_env_sync.js";
 import { ensureClusterPgPhaseController } from "../workspace/cluster_pg_phase.js";
+import { getEffectiveNodeVariant } from "../../cluster/core/route_selector.js";
 
 export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}) {
   let clusterSuitePromise = null;
+  let lastMcpPresenceClusterKey = "";
   const pgPhase = ensureClusterPgPhaseController(ctx);
   const pgEnvSync = createClusterPgEnvSync(ctx);
+  const remoteAgentPresence = createClusterAgentPresenceBridge(ctx);
+  ctx.state.clusterAgentPresence = remoteAgentPresence;
   const {
     handleClusterPgChange,
     drainClusterPgChangeQueue,
@@ -99,6 +104,15 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
               }),
             onStateChange: (st) => {
               ctx.state.clusterConsoleInstance?.updateState(st);
+              remoteAgentPresence.syncFromClusterState(st, manager);
+              const effTag = st?.activeCluster
+                ? getEffectiveNodeVariant({ nodeId: st.activeCluster.nodeId, variant: st.activeCluster.variant || "blue" }, st.routingPolicy)
+                : "";
+              const presKey = `${st?.connectionState || ""}:${st?.activeCluster?.nodeId || ""}:${effTag}`;
+              if (presKey !== lastMcpPresenceClusterKey) {
+                lastMcpPresenceClusterKey = presKey;
+                if (st?.connectionState === "connected") ctx.state.mcpHostInstance?.syncClusterPresence?.();
+              }
               ctx.actions.renderP2pShareUi?.(st);
               ctx.state.envPanelInstance?.updateState();
               syncClusterPgWithCurrentState(st);

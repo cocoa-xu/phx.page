@@ -15,13 +15,14 @@ export const REMOTE_CURSOR_PALETTE = Object.freeze([
   Object.freeze({ index: 7, name: "fuchsia", color: "#e879f9", bg: "rgba(232, 121, 249, 0.22)" }),
 ]);
 
-export function sanitizeCursorLabel(raw) {
+export function sanitizeCursorLabel(raw, maxLen = MAX_CURSOR_LABEL_CHARS) {
   const clean = Array.from(
     String(raw ?? "")
-      .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "")
+      .replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\u2800\ufeff]/g, "")
+      .replace(/\s+/g, " ")
       .trim()
   )
-    .slice(0, MAX_CURSOR_LABEL_CHARS)
+    .slice(0, maxLen)
     .join("");
   return clean || "peer";
 }

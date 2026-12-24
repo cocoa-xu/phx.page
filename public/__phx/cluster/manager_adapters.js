@@ -620,6 +620,8 @@ export function createManagerAdapters(ctx) {
     },
     deleteClusterSlotEnv: (cid) => offlineSlotEnvByCluster.delete(cid),
     getMeshStatus: () => (clusterMesh ? clusterMesh.getStatus() : null),
+    publishLocalAgentPresence: (tag, items, opts = {}) => clusterMesh?.publishLocalAgentPresence?.({ tag, items, ...opts }) ?? false,
+    getRemoteAgentPresence: () => clusterMesh?.getPeerOpsSnapshot?.()?.remoteAgentPresence || {},
     getSlotEnvProjection: (activeClusterId, meshStatus) => {
       const activeMeshSlotEnv = meshStatus && meshStatus.clusterId === activeClusterId ? meshStatus.slotEnvConfig : null;
       const offlineEntry = activeClusterId ? offlineSlotEnvByCluster.get(activeClusterId) : null;

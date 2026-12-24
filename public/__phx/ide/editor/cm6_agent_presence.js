@@ -7,6 +7,8 @@
 import { normalizeColorIndex, sanitizeCursorLabel } from "./cm6_cursor_overlay.js";
 
 const MAX_AGENTS = 16;
+const MAX_LOCAL_ENTRIES = 10;
+const MAX_REMOTE_ENTRIES = 6;
 const MAX_RANGES_PER_AGENT = 64;
 const MAX_LINES_PER_RANGE = 240;
 
@@ -68,7 +70,7 @@ export function createAgentPresenceSupport(cm) {
   class AgentCaretWidget extends cm.WidgetType {
     constructor(agentName, action, colorIndex, isFirstLine = false) {
       super();
-      const cleaned = sanitizeCursorLabel(agentName || "Agent");
+      const cleaned = sanitizeCursorLabel(agentName || "Agent", 44);
       this.agentName = cleaned === "peer" && !String(agentName || "").trim() ? "Agent" : cleaned;
       this.action = Object.hasOwn(ACTION_VERBS, action) ? action : "inspecting";
       this.colorIndex = normalizeColorIndex(colorIndex);
@@ -117,7 +119,9 @@ export function createAgentPresenceSupport(cm) {
     const seen = new Map();
     for (const raw of entries) {
       if (!raw || typeof raw !== "object") continue;
-      const aid = typeof raw.agentId === "string" && raw.agentId ? raw.agentId : "";
+      const aid = typeof raw.renderKey === "string" && raw.renderKey
+        ? raw.renderKey
+        : typeof raw.agentId === "string" && raw.agentId ? raw.agentId : "";
       if (aid) {
         if (seen.has(aid)) {
           deduped[seen.get(aid)] = raw;
@@ -135,7 +139,7 @@ export function createAgentPresenceSupport(cm) {
     for (const entry of deduped) {
       const colorIndex = normalizeColorIndex(entry.colorIndex);
       const action = Object.hasOwn(ACTION_VERBS, entry.action) ? entry.action : "inspecting";
-      const agentName = sanitizeCursorLabel(entry.agentName || "Agent");
+      const agentName = sanitizeCursorLabel(entry.agentName || "Agent", 44);
       const ranges = Array.isArray(entry.ranges) ? entry.ranges.slice(0, MAX_RANGES_PER_AGENT) : [];
 
       for (const r of ranges) {
@@ -277,51 +281,74 @@ export function createDockHostAgentBridge({
   filePanelId,
   scrollViewToLineNonIntrusive,
 }) {
-  const presenceByPath = new Map();
+  // Two orthogonal presence sources ("local" MCP tab + "remote" PQC cluster peers)
+  // merged cleanly per path so neither ever overwrites the other.
+  const presenceBySource = new Map(); // source -> Map<path, entries[]>
+
+  function getMergedPresence(path) {
+    // Always prioritize "local" before "remote" with independent caps so remote peers can never evict local highlights
+    const localList = (presenceBySource.get("local")?.get(path) || []).slice(0, MAX_LOCAL_ENTRIES);
+    const remoteList = (presenceBySource.get("remote")?.get(path) || []).slice(0, MAX_REMOTE_ENTRIES);
+    const out = [...localList, ...remoteList];
+    for (const [src, map] of presenceBySource.entries()) {
+      if (src === "local" || src === "remote") continue;
+      const list = map.get(path);
+      if (Array.isArray(list) && list.length > 0) out.push(...list.slice(0, MAX_REMOTE_ENTRIES));
+    }
+    return out;
+  }
 
   function applyInitialPresence(path, paneRef) {
-    const initial = presenceByPath.get(path);
+    const initial = getMergedPresence(path);
     const eff = primitives?.agentPresence?.setAgentPresenceEffect;
-    if (initial?.length && paneRef?.view && !paneRef.view.destroyed && eff) {
+    if (initial.length > 0 && paneRef?.view && !paneRef.view.destroyed && eff) {
       paneRef.view.dispatch({ effects: eff.of(initial) });
     }
   }
 
-  function updateAgentPresence(rawPath, entries) {
-    const path = normalizeRelPath(rawPath);
-    if (!path) return false;
-    const list = Array.isArray(entries) ? entries : [];
-    if (list.length > 0) presenceByPath.set(path, list);
-    else presenceByPath.delete(path);
+  function dispatchMergedForPath(path) {
     const eff = primitives?.agentPresence?.setAgentPresenceEffect;
     if (!eff) return false;
+    const merged = getMergedPresence(path);
     let applied = false;
     forEachPane((ref) => {
       if (ref.path === path && ref.view && !ref.view.destroyed) {
-        ref.view.dispatch({ effects: eff.of(list) });
+        ref.view.dispatch({ effects: eff.of(merged) });
         applied = true;
       }
     });
     return applied;
   }
 
+  function updateAgentPresence(rawPath, entries, source = "local") {
+    const path = normalizeRelPath(rawPath);
+    if (!path) return false;
+    const srcKey = String(source || "local");
+    let srcMap = presenceBySource.get(srcKey);
+    if (!srcMap) {
+      srcMap = new Map();
+      presenceBySource.set(srcKey, srcMap);
+    }
+    const list = Array.isArray(entries) ? entries : [];
+    if (list.length > 0) srcMap.set(path, list);
+    else srcMap.delete(path);
+    return dispatchMergedForPath(path);
+  }
+
   function renamePath(rawOldPath, rawNewPath) {
     const oldPath = normalizeRelPath(rawOldPath);
     const newPath = normalizeRelPath(rawNewPath);
     if (!oldPath || !newPath || oldPath === newPath) return;
-    presenceByPath.delete(oldPath);
-    const eff = primitives?.agentPresence?.setAgentPresenceEffect;
-    if (!eff) return;
-    forEachPane((ref) => {
-      if ((ref.path === newPath || ref.path === oldPath) && ref.view && !ref.view.destroyed) {
-        ref.view.dispatch({ effects: eff.of(presenceByPath.get(ref.path) || []) });
-      }
-    });
+    presenceBySource.get("local")?.delete(oldPath);
+    dispatchMergedForPath(oldPath);
+    dispatchMergedForPath(newPath);
   }
 
   function clearPath(rawPath) {
     const path = normalizeRelPath(rawPath);
-    if (path) presenceByPath.delete(path);
+    if (!path) return;
+    presenceBySource.get("local")?.delete(path);
+    dispatchMergedForPath(path);
   }
 
   function getOpenTabDocs() {
@@ -402,6 +429,19 @@ export function createDockHostAgentBridge({
     getOpenTabDocs,
     getActiveEditorContext,
     scrollPathToLine,
-    clear: () => presenceByPath.clear(),
+    clear: (source = "local") => {
+      if (source && source !== "all") {
+        const srcMap = presenceBySource.get(String(source));
+        if (!srcMap) return;
+        const paths = Array.from(srcMap.keys());
+        srcMap.clear();
+        for (const p of paths) dispatchMergedForPath(p);
+      } else {
+        const allPaths = new Set();
+        for (const m of presenceBySource.values()) for (const p of m.keys()) allPaths.add(p);
+        presenceBySource.clear();
+        for (const p of allPaths) dispatchMergedForPath(p);
+      }
+    },
   };
 }

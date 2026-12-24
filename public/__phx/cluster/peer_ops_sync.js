@@ -3,10 +3,12 @@
 // pending SAS cards across mesh peers, and relays allowlisted admin commands.
 
 import { NODE_ID_RE, normalizeViewerAccessMode } from "./core/jcs_and_ids.js";
+import { isSyncablePath } from "./code_sync_paths.js";
+import { BIDI_CTRL_RE } from "./peer_label.js";
 import {
   MESH_MSG_GUEST_ACCESS, MESH_MSG_GUEST_ROSTER, MESH_MSG_GUEST_DECISION,
   MESH_MSG_ENROLL_PENDING, MESH_MSG_ENROLL_DECISION, MESH_MSG_ADMIN_CMD, MESH_MSG_ADMIN_ACK,
-  utf8Dec, utf8Enc,
+  MESH_MSG_AGENT_PRESENCE, utf8Dec, utf8Enc,
 } from "./mesh_codec.js";
 
 const WEB_ROLES = Object.freeze(new Set(["control", "web"]));
@@ -17,7 +19,12 @@ const ALLOWED_ADMIN_CMDS = Object.freeze(new Set([
 const GUEST_ACTIONS = Object.freeze(new Set(["admit", "deny", "kick"]));
 const ENROLL_ACTIONS = Object.freeze(new Set(["approve", "reject"]));
 const PEER_ID_RE = /^p_[a-zA-Z0-9_-]{3,64}$/, ENROLL_ID_RE = /^[a-z0-9_-]{8,64}$/i;
+const PRESENCE_ID_RE = /^[0-9a-f]{12,32}$/i;
+const PRESENCE_SECRET_PATH_RE = /(?:^|\/)(?:\.env(?:\..+)?|\.git(?:\/|$)|.*\.pem$|.*\.key$|.*\.p12$|.*\.pfx$|.*\.sqlite\d?$|.*\.db$|.*\.sql$|.*secret.*\.exs$|secrets?\.(?:json|ya?ml|toml|env)$)/i;
+const AGENT_PRESENCE_ACTIONS = Object.freeze(new Set(["writing", "reading"]));
+const AGENT_RANGE_KINDS = Object.freeze(new Set(["reading", "added", "modified", "deleted"]));
 const MAX_PEERS_PER_NODE = 32, MAX_PENDING_APPROVALS = 16, MAX_APPROVAL_EPOCH = 1_000_000_000;
+const MAX_AGENT_PRESENCE_ITEMS = 8, MAX_REMOTE_RANGE_SPAN = 64, REMOTE_PRESENCE_MIN_INTERVAL_MS = 120;
 
 const nonNegInt = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
 const matchStr = (v, re) => typeof v === "string" && re.test(v);
@@ -64,6 +71,35 @@ const sanitizeApprovalList = (list, inviterNodeId) =>
     };
   });
 
+const sanitizeAgentPresenceItems = (list) => {
+  const perPath = new Map();
+  return sanitizeUniqueList(list, MAX_AGENT_PRESENCE_ITEMS, (it) => `${it.presenceId}\0${it.path}\0${it.action}\0${it.caretLine || 0}`, (e) => {
+    if (!e || typeof e !== "object" || !matchStr(e.presenceId, PRESENCE_ID_RE)) return null;
+    const action = AGENT_PRESENCE_ACTIONS.has(e.action) ? e.action : "";
+    const agentName = typeof e.agentName === "string"
+      ? Array.from(e.agentName.replace(BIDI_CTRL_RE, "").replace(/[()]/g, "").replace(/\s+/g, " ").trim()).slice(0, 20).join("")
+      : "";
+    const path = typeof e.path === "string" ? e.path.trim() : "";
+    if (!action || !agentName || !path || path.length > 240 || /[\u0000-\u001f\u007f\\]/.test(path) || !isSyncablePath(path) || PRESENCE_SECRET_PATH_RE.test(path)) return null;
+    const seenForPath = perPath.get(path) || 0;
+    if (seenForPath >= 4) return null;
+    const ranges = [];
+    if (Array.isArray(e.ranges)) {
+      for (const r of e.ranges.slice(0, 12)) {
+        if (!r || typeof r !== "object") continue;
+        const fromLine = Number.isInteger(r.fromLine) && r.fromLine >= 1 && r.fromLine <= 1_000_000 ? r.fromLine : 0;
+        const rawTo = Number.isInteger(r.toLine) && r.toLine >= fromLine && r.toLine <= 1_000_000 ? r.toLine : fromLine;
+        const toLine = Math.min(rawTo, fromLine + MAX_REMOTE_RANGE_SPAN - 1);
+        const kind = AGENT_RANGE_KINDS.has(r.kind) ? r.kind : (action === "reading" ? "reading" : "modified");
+        if (fromLine > 0) ranges.push({ fromLine, toLine, kind });
+      }
+    }
+    perPath.set(path, seenForPath + 1);
+    const caretLine = Number.isInteger(e.caretLine) && e.caretLine >= 1 && e.caretLine <= 1_000_000 ? e.caretLine : null;
+    return { presenceId: e.presenceId.toLowerCase(), agentName, action, path, ranges, caretLine, fileLevelOnly: Boolean(e.fileLevelOnly) && ranges.length === 0 };
+  });
+};
+
 const isNewerLamport = (incEpoch, incBy, curEpoch, curBy) =>
   incEpoch !== curEpoch ? incEpoch > curEpoch : incEpoch > 0 && String(incBy || "") > String(curBy || "");
 
@@ -75,8 +111,11 @@ export function createPeerOpsSyncController({
   let approvalState = { mode: "open", epoch: 0, updatedByNodeId: "", updatedAtMs: 0 };
   let localRosterSeq = 0, localRosterFp = "", localRoster = { pendingPeers: [], activePeers: [] };
   let localEnrollSeq = 0, localEnrollFp = "", localApprovals = [];
+  let localAgentPresenceSeq = 0, localAgentPresenceFp = "", localAgentPresence = { tag: "", items: [] };
+  let localAgentPresenceTargets = null; // null = unrestricted, Set<peerId> = same-pool peers only
   let adminReqSeq = 0;
-  const remoteRosters = new Map(), remoteApprovals = new Map(), pendingAdminReqs = new Map();
+  const remoteRosters = new Map(), remoteApprovals = new Map(), remoteAgentPresence = new Map();
+  const remotePresenceLastMs = new Map(), pendingAdminReqs = new Map();
 
   const peerRoleOf = (peer) => peer?.session?.peerCert?.role || "";
   const isPeerReady = (peer) =>
@@ -112,10 +151,15 @@ export function createPeerOpsSyncController({
     rejectPendingAdminReqs(null, reason);
     remoteRosters.clear();
     remoteApprovals.clear();
+    remoteAgentPresence.clear();
+    remotePresenceLastMs.clear();
     localRoster = { pendingPeers: [], activePeers: [] };
     localRosterFp = "";
     localApprovals = [];
     localEnrollFp = "";
+    localAgentPresence = { tag: "", items: [] };
+    localAgentPresenceFp = "";
+    localAgentPresenceTargets = null;
   }
 
   function resetForStart({ initialApprovalMode = "open", initialApprovalEpoch = 0, localNodeId = "" } = {}) {
@@ -143,11 +187,23 @@ export function createPeerOpsSyncController({
     if (localApprovals.length > 0) {
       sendJsonToPeer(peer, MESH_MSG_ENROLL_PENDING, { inviterNodeId: st.myNodeId, seq: localEnrollSeq, approvals: localApprovals });
     }
+    if (
+      bothWeb && localAgentPresence.tag && localAgentPresence.items.length > 0 &&
+      (!localAgentPresenceTargets || localAgentPresenceTargets.has(peer.nodeId))
+    ) {
+      sendJsonToPeer(peer, MESH_MSG_AGENT_PRESENCE, {
+        hostNodeId: st.myNodeId, seq: localAgentPresenceSeq, tag: localAgentPresence.tag, items: localAgentPresence.items,
+      });
+    }
   }
 
   function onPeerDisconnected(peerNodeId) {
     rejectPendingAdminReqs(peerNodeId, "Cluster control peer went offline");
-    if (remoteRosters.delete(peerNodeId) || remoteApprovals.delete(peerNodeId)) emitMeshState();
+    const r1 = remoteRosters.delete(peerNodeId);
+    const r2 = remoteApprovals.delete(peerNodeId);
+    const r3 = remoteAgentPresence.delete(peerNodeId);
+    remotePresenceLastMs.delete(peerNodeId);
+    if (r1 || r2 || r3) emitMeshState();
   }
 
   function pickOnlineControlPeer() {
@@ -262,7 +318,7 @@ export function createPeerOpsSyncController({
 
   function updateRemoteSeqMap(map, peerId, seq, entry, isEmpty) {
     const prev = map.get(peerId);
-    if (prev && seq > 0 && seq < prev.seq) return false;
+    if (prev && prev.seq > 0 && (seq <= 0 || seq < prev.seq)) return false;
     if (isEmpty) return map.delete(peerId);
     map.set(peerId, { seq, ...entry });
     return true;
@@ -294,6 +350,18 @@ export function createPeerOpsSyncController({
       const pendingPeers = sanitizePeerList(data.pendingPeers, "requestedAt");
       const activePeers = sanitizePeerList(data.activePeers, "connectedAt");
       if (updateRemoteSeqMap(remoteRosters, peer.nodeId, nonNegInt(data.seq), { pendingPeers, activePeers }, !pendingPeers.length && !activePeers.length)) {
+        emitMeshState();
+      }
+    } else if (msgType === MESH_MSG_AGENT_PRESENCE) {
+      if (!bothWeb || (data.hostNodeId && data.hostNodeId !== peer.nodeId)) return;
+      const items = sanitizeAgentPresenceItems(data.items);
+      const nowMs = Date.now();
+      const lastMs = remotePresenceLastMs.get(peer.nodeId) || 0;
+      // Always allow empty clear frames immediately; rate-limit non-empty updates per peer
+      if (items.length > 0 && nowMs - lastMs < REMOTE_PRESENCE_MIN_INTERVAL_MS) return;
+      remotePresenceLastMs.set(peer.nodeId, nowMs);
+      const tag = cleanStr(data.tag, 32).toLowerCase();
+      if (updateRemoteSeqMap(remoteAgentPresence, peer.nodeId, nonNegInt(data.seq), { tag, items, updatedAtMs: nowMs }, !items.length)) {
         emitMeshState();
       }
     } else if (msgType === MESH_MSG_GUEST_DECISION) {
@@ -341,8 +409,47 @@ export function createPeerOpsSyncController({
     }
   }
 
+  function publishLocalAgentPresence({ tag = "", items = [], targetPeerIds = null, force = false } = {}) {
+    const st = getState();
+    if (!st.active || !isWebRole(st.myRole)) return false;
+    const cleanTag = cleanStr(tag, 32).toLowerCase();
+    // Never transmit non-empty agent presence without an effective pool tag
+    const cleanItems = cleanTag ? sanitizeAgentPresenceItems(items) : [];
+    const nextTargets = Array.isArray(targetPeerIds) ? new Set(targetPeerIds.filter((id) => NODE_ID_RE.test(String(id || "")))) : null;
+    const targetKey = nextTargets ? Array.from(nextTargets).sort().join(",") : "*";
+    const fp = JSON.stringify([cleanTag, targetKey, cleanItems]);
+    if (!force && fp === localAgentPresenceFp) return true;
+    const prevTargets = localAgentPresenceTargets;
+    localAgentPresenceFp = fp;
+    localAgentPresence = { tag: cleanTag, items: cleanItems };
+    localAgentPresenceTargets = nextTargets;
+    localAgentPresenceSeq += 1;
+    // Clear previously-targeted peers that moved out of our pool
+    if (prevTargets && nextTargets) {
+      for (const oldPeerId of prevTargets) {
+        if (!nextTargets.has(oldPeerId)) {
+          const oldPeer = getPeer(oldPeerId);
+          if (oldPeer && WEB_ROLES.has(peerRoleOf(oldPeer))) {
+            sendJsonToPeer(oldPeer, MESH_MSG_AGENT_PRESENCE, {
+              hostNodeId: st.myNodeId, seq: localAgentPresenceSeq, tag: cleanTag, items: [],
+            });
+          }
+        }
+      }
+    }
+    const payload = { hostNodeId: st.myNodeId, seq: localAgentPresenceSeq, tag: cleanTag, items: cleanItems };
+    if (nextTargets) {
+      for (const peer of readyPeers((p) => WEB_ROLES.has(peerRoleOf(p)) && nextTargets.has(p.nodeId))) {
+        sendJsonToPeer(peer, MESH_MSG_AGENT_PRESENCE, payload);
+      }
+    } else {
+      broadcastJson(MESH_MSG_AGENT_PRESENCE, payload, { webOnly: true });
+    }
+    return true;
+  }
+
   function getSnapshot() {
-    const rosters = {}, approvals = [];
+    const rosters = {}, approvals = [], agentPresence = {};
     for (const [hostId, entry] of remoteRosters.entries()) {
       rosters[hostId] = {
         pendingPeers: entry.pendingPeers.map((p) => ({ ...p, hostNodeId: hostId })),
@@ -350,15 +457,19 @@ export function createPeerOpsSyncController({
       };
     }
     for (const entry of remoteApprovals.values()) approvals.push(...entry.approvals.map((a) => ({ ...a })));
+    for (const [hostId, entry] of remoteAgentPresence.entries()) {
+      agentPresence[hostId] = { tag: entry.tag, updatedAtMs: entry.updatedAtMs, items: entry.items.map((it) => ({ ...it })) };
+    }
     return {
       approvalMode: approvalState.mode, approvalEpoch: approvalState.epoch,
-      hasOnlineControlPeer: hasOnlineControlPeer(), remoteRosters: rosters, remoteEnrollApprovals: approvals,
+      hasOnlineControlPeer: hasOnlineControlPeer(), remoteRosters: rosters,
+      remoteEnrollApprovals: approvals, remoteAgentPresence: agentPresence,
     };
   }
 
   return {
     resetForStart, resetOnStop, sendInitialSyncToPeer, onPeerDisconnected,
-    publishApprovalMode, publishLocalGuestRoster, sendGuestDecision,
+    publishApprovalMode, publishLocalGuestRoster, publishLocalAgentPresence, sendGuestDecision,
     publishLocalEnrollApprovals, sendEnrollDecision, hasOnlineControlPeer,
     sendAdminCmd, handleFrame, getSnapshot,
   };

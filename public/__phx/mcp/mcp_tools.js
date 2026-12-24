@@ -238,9 +238,14 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     return { mgr, st };
   }
 
-  async function execute(name, args, { signal, mcpSessionId = "", allowUnsavedBuffers = false, isUnsavedBuffersAllowed = null } = {}) {
+  async function execute(
+    name,
+    args,
+    { signal, mcpSessionId = "", allowUnsavedBuffers = false, isUnsavedBuffersAllowed = null, agentMeta = null, getActiveEditorsForPath = null } = {}
+  ) {
     assertNotAborted(signal);
     const a = args && typeof args === "object" ? args : {};
+    const agentName = agentMeta?.agentName || "";
 
     if (name === "vm_get_health") {
       return { kind: "json", source: "vm_health", data: await collectHealth() };
@@ -249,12 +254,18 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       const files = await ctx.state.vmFileOps.listFiles({ includeLocalMount: false });
       return { kind: "json", source: "workspace_files", data: { files: filterMcpListedFiles(files) } };
     }
+    const getMergedEditors = (p) => [
+      ...(typeof getActiveEditorsForPath === "function" ? getActiveEditorsForPath(p) : []),
+      ...(ctx.state.clusterAgentPresence?.getRemoteEditorsForPath?.(p) || []),
+    ];
+
     if (name === "vm_read_file") {
       const res = await fileOps.readJailedFile(a.path, {
         startLine: a.start_line,
         endLine: a.end_line,
         signal,
       });
+      const activeEditors = getMergedEditors(res.path);
       return {
         kind: "text",
         source: `file:${res.path}`,
@@ -267,6 +278,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
           start_line: res.startLine,
           end_line: res.endLine,
           dirty: res.dirty,
+          ...(activeEditors.length > 0 ? { active_editors: activeEditors } : {}),
         },
         presence: {
           action: "reading",
@@ -284,6 +296,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
         allowUnsavedBuffers: Boolean(allowUnsavedBuffers),
         isUnsavedBuffersAllowed,
         readJailedFileRaw: fileOps.readJailedFileRaw,
+        getActiveEditors: getMergedEditors,
         signal,
       });
       return { kind: "json", source: "editor_context", data };
@@ -300,7 +313,12 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       return { kind: "json", source: "preview_selection", data: getPreviewSelection({ ctx }) };
     }
     if (name === "vm_write_file") {
-      const res = await fileOps.writeJailedFile(a.path, a.content, { overwriteDirty: Boolean(a.overwrite_dirty), signal });
+      const res = await fileOps.writeJailedFile(a.path, a.content, {
+        expectedRevision: a.expected_revision,
+        overwriteDirty: Boolean(a.overwrite_dirty),
+        agentName,
+        signal,
+      });
       return {
         kind: "json",
         source: `write:${res.path}`,
@@ -321,7 +339,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
         edits: a.edits,
         expectedRevision: a.expected_revision,
         overwriteDirty: Boolean(a.overwrite_dirty),
-        agentId: mcpSessionId,
+        agentName,
         signal,
       });
       const { presenceFiles, ...publicData } = res;
@@ -331,7 +349,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       const res = await fileOps.applyChangeset({
         files: a.files,
         rollbackOnCompileError: Boolean(a.rollback_on_compile_error),
-        agentId: mcpSessionId,
+        agentName,
         signal,
       });
       const { presenceFiles, ...publicData } = res;
