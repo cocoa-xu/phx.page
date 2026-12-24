@@ -9,6 +9,7 @@ import { createDom, show } from "../../cluster/console_onboarding.js";
 import {
   DEFAULT_WISP_URL,
   PUBLIC_WISP_CATEGORIES,
+  summarizeNetworkRouting,
   validateIrohOptions,
   validateTailscaleOptions,
   validateWispUrl,
@@ -154,15 +155,34 @@ export function createNetworkModalUi({
     noticeEl.textContent = noticeText;
   }
 
-  // ---- Mode Segmented Selector ----
+  // ---- Peer-Level Card 1 (Wisp Relay) ----
+  let lastWispMode = "public";
+  const wispSwitch = createSwitchControl(d, {
+    ariaLabel: "Enable Wisp Relay",
+    onChange: () => {
+      if (!draft) loadDraftFromSnapshot();
+      if (wispSwitch.input.checked) {
+        draft.mode = lastWispMode === "custom" ? "custom" : "public";
+      } else {
+        if (draft.mode === "public" || draft.mode === "custom") {
+          lastWispMode = draft.mode;
+        }
+        draft.mode = "offline";
+      }
+      setNotice("");
+      render();
+    },
+  });
+
   const modeSeg = d.segGroup("mp-seg cc-mode-seg", {
-    ariaLabel: "Outbound network mode",
+    ariaLabel: "Wisp relay mode",
     items: [
       {
         key: "public",
         label: "Public Services",
         onClick: () => {
           if (!draft) loadDraftFromSnapshot();
+          lastWispMode = "public";
           draft.mode = "public";
           setNotice("");
           render();
@@ -173,26 +193,16 @@ export function createNetworkModalUi({
         label: "Custom Wisp",
         onClick: () => {
           if (!draft) loadDraftFromSnapshot();
+          lastWispMode = "custom";
           draft.mode = "custom";
           setNotice("");
           render();
           wispInput.focus?.();
         },
       },
-      {
-        key: "offline",
-        label: "Offline",
-        onClick: () => {
-          if (!draft) loadDraftFromSnapshot();
-          draft.mode = "offline";
-          setNotice("");
-          render();
-        },
-      },
     ],
   });
 
-  // ---- Mode Details (Public Services) ----
   const publicOriginNote = d.h("p", "cc-note net-warn-note hidden");
   const publicCats = d.h(
     "div",
@@ -213,11 +223,10 @@ export function createNetworkModalUi({
     d.h(
       "p",
       "cc-note",
-      "Proxies 62 curated public developer, AI, CDN, and managed database hosts. Private IPs and custom hosts require your own Wisp relay, Tailscale, or Iroh. P2P Cluster networking is independent."
+      "Proxies 62 curated public developer, AI, CDN, and managed database hosts. Use Custom Wisp, Tailscale, or Iroh for private IPs or other hosts."
     )
   );
 
-  // ---- Mode Details (Custom Wisp) ----
   const wispInput = d.input("ai-field-input net-input", "url", "wss://wisp.example.com/", {
     id: "net-custom-wisp-url",
     attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Custom Wisp relay URL" },
@@ -247,22 +256,34 @@ export function createNetworkModalUi({
     )
   );
 
-  // ---- Mode Details (Offline) ----
-  const offlinePanel = d.h(
+  const wispFieldsWrap = d.h("div", "net-ts-fields", modeSeg.el, publicPanel, customPanel);
+  const wispCard = d.h(
     "div",
-    "net-mode-pane hidden",
+    "mcp-scope-card is-option net-ts-card",
     d.h(
-      "p",
-      "cc-note",
-      "Guest outbound internet access is disabled. Local preview, Tidewave MCP, OPFS storage, and P2P Cluster remain fully available."
-    )
+      "label",
+      "mcp-scope-main",
+      d.h(
+        "span",
+        "mcp-scope-copy",
+        d.h(
+          "span",
+          "mcp-scope-head",
+          d.h("span", "mcp-scope-title", "Wisp Relay"),
+          d.h("span", "mcp-scope-pill", "Default")
+        ),
+        d.h(
+          "span",
+          "mcp-scope-desc",
+          "Outbound TCP/UDP over WebSocket via built-in public hosts or your own Wisp server."
+        )
+      ),
+      wispSwitch.track
+    ),
+    wispFieldsWrap
   );
 
-  const modePanel = d.panel("Outbound Relay", {
-    children: [modeSeg.el, publicPanel, customPanel, offlinePanel],
-  });
-
-  // ---- Optional Tailscale Section ----
+  // ---- Peer-Level Card 2 (Tailscale) ----
   const tsSwitch = createSwitchControl(d, {
     ariaLabel: "Enable Tailscale",
     onChange: () => {
@@ -368,13 +389,13 @@ export function createNetworkModalUi({
         d.h(
           "span",
           "mcp-scope-head",
-          d.h("span", "mcp-scope-title", "Tailscale Mesh"),
-          d.h("span", "mcp-scope-pill", "Optional")
+          d.h("span", "mcp-scope-title", "Tailscale"),
+          d.h("span", "mcp-scope-pill", "Mesh VPN")
         ),
         d.h(
           "span",
           "mcp-scope-desc",
-          "Reach private tailnet services, subnet routes, or an exit node directly over DERP."
+          "Reach private tailnet peers and subnet routes, or route outbound via an Exit Node."
         )
       ),
       tsSwitch.track
@@ -382,7 +403,7 @@ export function createNetworkModalUi({
     tsFieldsWrap
   );
 
-  // ---- Peer-Level Iroh Card ----
+  // ---- Peer-Level Card 3 (Iroh) ----
   const irohSection = createIrohCardSection({
     d,
     doc,
@@ -398,9 +419,12 @@ export function createNetworkModalUi({
     setNotice,
   });
 
-  const meshPanel = d.panel("Private Mesh & Tunnels", {
+  const routeSummaryEl = d.h("div", "net-route-summary", { attrs: { role: "status" } });
+
+  const transportsPanel = d.panel("Network Transports", {
     children: [
-      d.h("div", "net-mesh-stack", tsCard, irohSection.card),
+      d.h("div", "net-mesh-stack", wispCard, tsCard, irohSection.card),
+      routeSummaryEl,
     ],
   });
 
@@ -449,7 +473,7 @@ export function createNetworkModalUi({
     d.h("div", "ai-modal-footer-right", btnCancel, btnApply)
   );
 
-  const body = d.h("div", "cc-body", modePanel, meshPanel, blockedPanel, snapCompatNote);
+  const body = d.h("div", "cc-body", transportsPanel, blockedPanel, snapCompatNote);
 
   clearChildren(rootEl);
   rootEl.append(headerBar, noticeEl, body, footer);
@@ -502,6 +526,9 @@ export function createNetworkModalUi({
     }
 
     irohSection.updateDualExitNotice(draft);
+    const routeSummary = summarizeNetworkRouting(draft, snap.isOfficialOrigin);
+    routeSummaryEl.textContent = routeSummary.text;
+    routeSummaryEl.classList.toggle("is-offline", routeSummary.offline);
     btnApply.disabled = applying || !ok;
     return ok;
   }
@@ -562,10 +589,14 @@ export function createNetworkModalUi({
             : "state-off";
     statusPill.className = `p2p-status-badge ${badgeState}`;
 
-    modeSeg.setActive(draft.mode);
+    const wispEnabled = draft.mode !== "offline";
+    if (wispEnabled) lastWispMode = draft.mode === "custom" ? "custom" : "public";
+    wispSwitch.input.checked = wispEnabled;
+    wispCard.classList.toggle("is-on", wispEnabled);
+    show(wispFieldsWrap, wispEnabled);
+    modeSeg.setActive(draft.mode === "custom" ? "custom" : "public");
     show(publicPanel, draft.mode === "public");
     show(customPanel, draft.mode === "custom");
-    show(offlinePanel, draft.mode === "offline");
 
     if (draft.mode === "public" && !snap.isOfficialOrigin) {
       publicOriginNote.textContent =

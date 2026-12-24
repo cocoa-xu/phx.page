@@ -16,6 +16,7 @@ import {
   parseHostRules,
   sanitizePersistedNetworkPrefs,
   serializePersistedNetworkPrefs,
+  summarizeNetworkRouting,
   validateIrohOptions,
   validateTailscaleOptions,
   validateWispUrl,
@@ -825,12 +826,17 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   };
   const allText = collectText(rootEl);
   assert.ok(allText.includes("Network Settings"), "Header title must render inside DOM node");
+  assert.ok(allText.includes("Network Transports"), "Unified Network Transports section header must render");
+  assert.ok(allText.includes("Wisp Relay"), "Peer-level Wisp Relay card title must render");
   assert.ok(allText.includes("Wisp Relay URL"), "Custom Wisp label must render");
+  assert.ok(allText.includes("Tailscale"), "Peer-level Tailscale card title must render");
   assert.ok(allText.includes("Control URL (optional)"), "Tailscale Control URL label must render");
   assert.ok(allText.includes("Pre-auth Key (optional)"), "Tailscale Pre-auth Key label must render");
   assert.ok(allText.includes("Exit Node (optional)"), "Tailscale Exit Node label must render");
   assert.ok(allText.includes("Open Tailscale Login"), "Tailscale login link text must render");
-  assert.ok(allText.includes("Iroh P2P"), "Peer-level Iroh P2P card title must render");
+  assert.ok(allText.includes("Iroh"), "Peer-level Iroh card title must render");
+  assert.ok(allText.includes("P2P QUIC"), "Peer-level Iroh badge must render");
+  assert.ok(allText.includes("Internet -> Iroh Exit Proxy | *.iroh -> Iroh"), "Dynamic routing summary must render");
   assert.ok(allText.includes("Relay Server (optional)"), "Iroh Relay Server label must render");
   assert.ok(allText.includes("Auto (n0 global)"), "Iroh Auto n0 global preset chip must render");
   assert.ok(allText.includes("Asia Pacific"), "Iroh Asia Pacific preset chip must render");
@@ -858,6 +864,38 @@ test("validateIrohOptions, buildKernelNetSpec, and createNetworkController suppo
   assert.equal(matchIrohRelayPreset("https://aps1-1.relay.n0.iroh.link/"), "aps1");
   assert.equal(matchIrohRelayPreset("HTTPS://USE1-1.RELAY.N0.IROH.LINK"), "use1");
   assert.equal(matchIrohRelayPreset("https://relay.my-company.com/"), "custom");
+
+  // summarizeNetworkRouting accurately explains all 3-way combinations + offline
+  assert.deepEqual(
+    summarizeNetworkRouting({ mode: "offline", tailscale: { enabled: false }, iroh: { enabled: false } }, true),
+    { offline: true, text: "All transports off. VM runs offline (local preview, OPFS, and P2P Cluster stay active)." }
+  );
+  assert.deepEqual(
+    summarizeNetworkRouting({ mode: "public", tailscale: { enabled: false }, iroh: { enabled: false } }, true),
+    { offline: false, text: "Internet -> Built-in Wisp (62 hosts)" }
+  );
+  assert.deepEqual(
+    summarizeNetworkRouting(
+      {
+        mode: "public",
+        tailscale: { enabled: true, exitNode: "" },
+        iroh: { enabled: true, exitProxyTicket: "", services: [{ alias: "db", ticket: sampleTicketA }] },
+      },
+      true
+    ),
+    { offline: false, text: "Internet -> Built-in Wisp (62 hosts) | *.ts.net -> Tailscale | *.iroh -> Iroh" }
+  );
+  assert.deepEqual(
+    summarizeNetworkRouting(
+      {
+        mode: "public",
+        tailscale: { enabled: true, exitNode: "exit-1" },
+        iroh: { enabled: true, exitProxyTicket: sampleTicketA, services: [{ alias: "db", ticket: sampleTicketB }] },
+      },
+      true
+    ),
+    { offline: false, text: "Internet -> Tailscale Exit Node | *.ts.net -> Tailscale | *.iroh -> Iroh" }
+  );
 
   // Disabled returns null spec
   assert.deepEqual(validateIrohOptions({ enabled: false }), { ok: true, spec: null });

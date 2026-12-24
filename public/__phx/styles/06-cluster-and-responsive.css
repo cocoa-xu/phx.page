@@ -4397,6 +4397,11 @@ body.mobile-mode-split-h .dbv-divider {
 }
 
 @media (max-width: 520px) {
+  .net-iroh-info-tip.phx-tip.phx-tip-left[data-phx-tip]::after {
+    left: -108px;
+    max-width: 230px;
+  }
+
   body.mobile-mode-split-h #btn-preview-back {
     display: none;
   }
@@ -5749,14 +5754,15 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 .mcp-guard-chip {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 7px;
+  min-height: 20px;
+  padding: 2px 7px;
   border-radius: 5px;
   border: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.28);
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 10.5px;
+  line-height: 1.35;
 }
 
 /* Unified Session Duration & Primary CTA Footer */
@@ -6187,6 +6193,22 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   flex-direction: column;
   gap: 8px;
 }
+.net-route-summary {
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.net-route-summary.is-offline {
+  font-family: inherit;
+  color: var(--text-muted);
+}
 .net-iroh-status {
   display: flex;
   align-items: center;
@@ -6236,12 +6258,6 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   font-family: inherit;
   font-size: 11px;
   font-weight: 500;
-}
-@media (max-width: 520px) {
-  .net-iroh-info-tip.phx-tip.phx-tip-left[data-phx-tip]::after {
-    left: -108px;
-    max-width: 230px;
-  }
 }
 .net-iroh-services {
   display: flex;

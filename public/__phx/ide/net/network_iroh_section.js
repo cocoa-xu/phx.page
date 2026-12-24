@@ -288,13 +288,13 @@ export function createIrohCardSection({
         d.h(
           "span",
           "mcp-scope-head",
-          d.h("span", "mcp-scope-title", "Iroh P2P"),
-          d.h("span", "mcp-scope-pill", "Optional")
+          d.h("span", "mcp-scope-title", "Iroh"),
+          d.h("span", "mcp-scope-pill", "P2P QUIC")
         ),
         d.h(
           "span",
           "mcp-scope-desc",
-          "Zero-account E2E QUIC tunnels via dumbpipe services (*.iroh) or an iroh-http-proxy/1 exit proxy."
+          "Zero-account E2E QUIC tunnels (*.iroh) or route outbound via an Exit Proxy."
         )
       ),
       irohSwitch.track

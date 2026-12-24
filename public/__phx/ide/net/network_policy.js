@@ -536,3 +536,51 @@ export function createBlockedToastDeduper({
 
   return { record, getHistory, clear };
 }
+
+export function summarizeNetworkRouting(draft, isOfficialOrigin = true) {
+  if (!draft || typeof draft !== "object") {
+    return {
+      offline: true,
+      text: "All transports off. VM runs offline (local preview, OPFS, and P2P Cluster stay active).",
+    };
+  }
+  const tsOn = Boolean(draft.tailscale?.enabled);
+  const tsExit = tsOn && Boolean((draft.tailscale?.exitNode || "").trim());
+  const irohOn = Boolean(draft.iroh?.enabled);
+  const irohExit = irohOn && Boolean((draft.iroh?.exitProxyTicket || "").trim());
+  const irohServices =
+    irohOn && Array.isArray(draft.iroh?.services)
+      ? draft.iroh.services.filter((s) => (s?.alias || "").trim() || (s?.ticket || "").trim()).length
+      : 0;
+  const wispMode = draft.mode === "custom" ? "custom" : draft.mode === "offline" ? "offline" : "public";
+  const wispOn = wispMode !== "offline";
+
+  const parts = [];
+  if (tsExit) {
+    parts.push("Internet -> Tailscale Exit Node");
+  } else if (irohExit) {
+    parts.push("Internet -> Iroh Exit Proxy");
+  } else if (wispMode === "custom") {
+    parts.push("Internet -> Custom Wisp");
+  } else if (wispMode === "public") {
+    parts.push(isOfficialOrigin ? "Internet -> Built-in Wisp (62 hosts)" : "Internet -> Off (unofficial origin)");
+  }
+
+  if (tsOn) {
+    parts.push("*.ts.net -> Tailscale");
+  }
+  if (irohOn && (irohServices > 0 || !irohExit)) {
+    parts.push("*.iroh -> Iroh");
+  }
+
+  if (!wispOn && !tsOn && !irohOn) {
+    return {
+      offline: true,
+      text: "All transports off. VM runs offline (local preview, OPFS, and P2P Cluster stay active).",
+    };
+  }
+  return {
+    offline: false,
+    text: parts.join(" | "),
+  };
+}
