@@ -255,7 +255,9 @@ async function guestHttpRequestOnce(vm, port, req, cookieJar, state = null) {
       } else {
         await writer.write(headBytes);
       }
-      await writer.close().catch(() => {});
+      // Do NOT half-close writable (TCP FIN) before reading response headers;
+      // servers like Chromium net::HttpServer (:9222) treat early client FIN as
+      // disconnect and close before sending HTTP headers.
 
       const rawHead = await sb.readUntil(CRLF2);
       if (!rawHead) throw new Error("Guest closed connection before HTTP response headers");

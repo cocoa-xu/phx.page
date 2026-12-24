@@ -292,7 +292,7 @@ export function createHeadlessCdpManager({
 
       setState("starting", "Waiting for CDP :9222...");
       let pageTarget = null;
-      for (let i = 0; i < 40; i++) {
+      for (let i = 0; i < 90; i++) {
         if (myGen !== gen) return;
         try {
           const r = await fetch("/__vm/9222/json/list", { cache: "no-store", redirect: "error" });
@@ -305,7 +305,7 @@ export function createHeadlessCdpManager({
           }
         } catch {}
         if (myGen !== gen) return;
-        await new Promise((r) => setTimeout(r, 200));
+        await new Promise((r) => setTimeout(r, 250));
         if (myGen !== gen) return;
       }
       if (myGen !== gen) return;

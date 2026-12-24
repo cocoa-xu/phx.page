@@ -589,6 +589,40 @@ test("16.1 Neon BLOCKER-1 + Fable LOW: private debuggerToken isolates port 4007 
   assert.equal(okResults.length, 10);
   assert.ok(okResults.every((r) => r.status === 200), "All 10 requests must succeed with zero leaked slots");
 
+  // B2. Chromium net::HttpServer (:9222) regression: early TCP FIN half-close aborts response before headers
+  let earlyFin = false;
+  const chromiumHttpServerVm = {
+    async connect() {
+      let readCtrl;
+      const respBytes = new TextEncoder().encode(
+        'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n[]'
+      );
+      return {
+        writable: new WritableStream({
+          write() {
+            setTimeout(() => {
+              if (!earlyFin) {
+                readCtrl.enqueue(respBytes);
+                readCtrl.close();
+              }
+            }, 15);
+          },
+          close() {
+            // Simulate Chromium net::HttpServer closing immediately on premature client FIN
+            earlyFin = true;
+            try { readCtrl.close(); } catch {}
+          },
+        }),
+        readable: new ReadableStream({ start(c) { readCtrl = c; } }),
+        close() {},
+      };
+    },
+  };
+  const cdpHttpRes = await guestHttpRequest(chromiumHttpServerVm, 9222, { method: "GET", path: "/json/list", timeoutMs: 500 });
+  assert.equal(earlyFin, false, "guestHttpRequest must NOT half-close writable before receiving HTTP response");
+  assert.equal(cdpHttpRes.status, 200);
+  assert.equal(new TextDecoder().decode(cdpHttpRes.body), "[]");
+
   // C. Live SW harness: private debuggerToken enforcement on HTTP, WS, and phx-client-port
   const sw = createSwHarness();
   const forwardedHttp = [];
