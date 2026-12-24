@@ -128,6 +128,7 @@ export function createHeadlessCdpManager({
   let cancelPendingConnect = null;
   let cdpReqId = 1;
   const pending = new Map();
+  const cdpEventListeners = new Set();
 
   function setState(next, msg = "") {
     state = next;
@@ -138,6 +139,10 @@ export function createHeadlessCdpManager({
     wsReady = false;
     const cancelConnect = cancelPendingConnect;
     cancelPendingConnect = null;
+    for (const fn of Array.from(cdpEventListeners)) {
+      try { fn("__ws_closed__", {}); } catch {}
+    }
+    cdpEventListeners.clear();
     for (const p of pending.values()) {
       clearTimeout(p.timer);
       p.reject(new Error("CDP WebSocket closed"));
@@ -207,6 +212,10 @@ export function createHeadlessCdpManager({
               clearTimeout(p.timer);
               if (json.error) p.reject(new Error(json.error.message || JSON.stringify(json.error)));
               else p.resolve(json.result);
+            } else if (typeof json.method === "string") {
+              for (const fn of Array.from(cdpEventListeners)) {
+                try { fn(json.method, json.params || {}); } catch {}
+              }
             }
           } catch {}
         } else if (m.type === "error" || m.type === "close") {
@@ -379,6 +388,127 @@ export function createHeadlessCdpManager({
     if (!preserveError && myStopGen === gen) setState("off", "Off");
   }
 
+  async function assertLandedUrlAllowed(portSet) {
+    const hist = await sendCdp("Page.getNavigationHistory", {});
+    const idx = Number.isInteger(hist?.currentIndex) ? hist.currentIndex : -1;
+    const landedUrl = idx >= 0 && Array.isArray(hist?.entries) ? String(hist.entries[idx]?.url || "") : "";
+    try {
+      validateCdpScreenshotUrl(landedUrl, { allowedPorts: portSet });
+    } catch (err) {
+      await sendCdp("Page.navigate", { url: "about:blank" }).catch(() => {});
+      throw new Error(`Screenshot aborted after disallowed redirect (${err?.message || "invalid URL"})`);
+    }
+  }
+
+  async function waitForPagePaintReady({ budgetMs = 4500 } = {}) {
+    const cap = Math.max(500, Math.min(8000, Math.trunc(Number(budgetMs) || 4500)));
+    const expr = `(async () => {
+      const deadline = Date.now() + ${cap};
+      const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      const raf = () => new Promise((r) => requestAnimationFrame(() => r()));
+
+      while (document.readyState !== "complete" && Date.now() < deadline) {
+        await waitMs(25);
+      }
+
+      if (document.fonts && document.fonts.ready) {
+        await Promise.race([document.fonts.ready.catch(() => {}), waitMs(Math.min(1200, Math.max(50, deadline - Date.now())))]);
+      }
+
+      // If Phoenix LiveView root is present, wait briefly for WebSocket mount and first live render
+      const phxRoot = document.querySelector("[data-phx-main]");
+      if (phxRoot) {
+        const lvDeadline = Math.min(deadline, Date.now() + 2500);
+        while (Date.now() < lvDeadline) {
+          const connected = phxRoot.classList.contains("phx-connected");
+          const loading = phxRoot.classList.contains("phx-loading");
+          if (connected && !loading) break;
+          await waitMs(30);
+        }
+      }
+
+      // Wait for non-empty body layout when still painting, then commit 2 compositor frames
+      while (Date.now() < deadline) {
+        const b = document.body;
+        if (b && b.childElementCount > 0 && b.getBoundingClientRect().height > 0) break;
+        await waitMs(25);
+      }
+      await raf();
+      await raf();
+      return { readyState: document.readyState, bodyHeight: document.body ? Math.round(document.body.getBoundingClientRect().height) : 0 };
+    })()`;
+    try {
+      await sendCdp("Runtime.evaluate", { expression: expr, awaitPromise: true, returnByValue: true }, cap + 2000);
+    } catch {}
+  }
+
+  async function navigateAndWaitForLoad(validatedUrl, timeoutMs = 6000) {
+    let navFrameId = null;
+    let navLoaderId = null;
+    let navCommitted = false;
+    let settled = false;
+    const buffered = [];
+    let resolveLoad;
+    const loadPromise = new Promise((res) => { resolveLoad = res; });
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cdpEventListeners.delete(onEvent);
+      resolveLoad();
+    };
+
+    const inspectEvent = (method, params) => {
+      if (method === "__ws_closed__") { done(); return; }
+      if (method === "Page.frameNavigated") {
+        const f = params?.frame;
+        if (f && (!navFrameId || f.id === navFrameId) && (!navLoaderId || f.loaderId === navLoaderId)) {
+          navCommitted = true;
+        }
+        return;
+      }
+      if (!navCommitted) return;
+      if (method === "Page.frameStoppedLoading" && (!navFrameId || params?.frameId === navFrameId)) {
+        done();
+      } else if (method === "Page.loadEventFired") {
+        done();
+      }
+    };
+
+    const onEvent = (method, params) => {
+      if (navFrameId === null && method !== "__ws_closed__") {
+        buffered.push([method, params]);
+        return;
+      }
+      inspectEvent(method, params);
+    };
+
+    const timer = setTimeout(done, timeoutMs);
+    cdpEventListeners.add(onEvent);
+    try {
+      const navRes = await sendCdp("Page.navigate", { url: validatedUrl });
+      if (navRes?.errorText) {
+        done();
+        throw new Error(`CDP navigation failed (${navRes.errorText})`);
+      }
+      navFrameId = navRes?.frameId || "";
+      navLoaderId = navRes?.loaderId || "";
+      if (!navLoaderId) {
+        // Same-document or hash-only navigation has no new loaderId
+        done();
+        return;
+      }
+      for (const [m, p] of buffered) {
+        if (settled) break;
+        inspectEvent(m, p);
+      }
+      await loadPromise;
+    } finally {
+      done();
+    }
+  }
+
   async function captureScreenshot({
     url = "http://127.0.0.1:4000/",
     width = 1280,
@@ -399,18 +529,14 @@ export function createHeadlessCdpManager({
       mobile: clampedWidth < 500,
     });
     if (validatedUrl) {
-      await sendCdp("Page.navigate", { url: validatedUrl });
-      await new Promise((r) => setTimeout(r, 700));
-      // Browser-process post-redirect URL verification (cannot be spoofed by guest JS overrides)
-      const hist = await sendCdp("Page.getNavigationHistory", {});
-      const idx = Number.isInteger(hist?.currentIndex) ? hist.currentIndex : -1;
-      const landedUrl = idx >= 0 && Array.isArray(hist?.entries) ? String(hist.entries[idx]?.url || "") : "";
-      try {
-        validateCdpScreenshotUrl(landedUrl, { allowedPorts: portSet });
-      } catch (err) {
-        await sendCdp("Page.navigate", { url: "about:blank" }).catch(() => {});
-        throw new Error(`Screenshot aborted after disallowed redirect (${err?.message || "invalid URL"})`);
-      }
+      await navigateAndWaitForLoad(validatedUrl, 6000);
+      // Verify landed URL BEFORE executing any readiness check inside the guest document
+      await assertLandedUrlAllowed(portSet);
+      await waitForPagePaintReady({ budgetMs: 4500 });
+      // Re-verify immediately prior to capture in case guest JS redirected during paint
+      await assertLandedUrlAllowed(portSet);
+    } else {
+      await waitForPagePaintReady({ budgetMs: 1000 });
     }
     const res = await sendCdp("Page.captureScreenshot", {
       format: "png",

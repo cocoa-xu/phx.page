@@ -14,6 +14,10 @@ import {
 } from "../../public/__phx/mcp/mcp_policy.js";
 import { buildSanitizedClusterStatus, createMcpToolExecutor } from "../../public/__phx/mcp/mcp_tools.js";
 import { createMcpDispatcher } from "../../public/__phx/mcp/mcp_dispatcher.js";
+import { createMcpRelayClient } from "../../public/__phx/mcp/mcp_relay_client.js";
+import fs from "node:fs";
+import path from "node:path";
+import { ROOT } from "../helpers/cluster_fixtures.mjs";
 
 test("M2.1 Permanent hard blocklist, Tidewave callTool direct guard, and /workspace/app path jail", async () => {
   // Blocked Tidewave variants
@@ -435,4 +439,86 @@ test("M2.4 Closed-loop & Opus audit regressions: cancelSession, batch cancel abo
   await pBatch;
   assert.equal(dispatcher.getSnapshot().currentApproval, null, "Second batch item must NOT pop an approval after batch cancel");
   assert.equal(execCalls, 0);
+});
+
+test("M2.5 MCP relay ready/registered state gating (prevents pre-registration 404 race) and CDP paint-readiness contract", async () => {
+  const states = [];
+  let activeSock = null;
+  class FakeWs {
+    constructor() {
+      this.readyState = 0;
+      this.listeners = new Map();
+      this.sent = [];
+      activeSock = this;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+    send(raw) { this.sent.push(JSON.parse(raw)); }
+    close(code = 1000) {
+      this.readyState = 3;
+      this.emit("close", { code });
+    }
+  }
+
+  const fakeDispatcher = {
+    resetSession() {},
+    cancelAllCalls() {},
+    cancelCall() {},
+    cancelSession() {},
+    dispatchPayload: async () => null,
+  };
+  const relay = createMcpRelayClient({
+    relayOrigin: "https://mcp-staging.phx.page",
+    dispatcher: fakeDispatcher,
+    WebSocketImpl: FakeWs,
+    win: null,
+    onStateChange: (s) => states.push({ ...s }),
+  });
+
+  await relay.start({ ttlMs: 60_000 });
+  // While connecting (before host_registered), active=true (Revoke allowed) but registered=false & ready=false
+  const connectingSt = relay.getState();
+  assert.equal(connectingSt.state, "connecting");
+  assert.equal(connectingSt.active, true);
+  assert.equal(connectingSt.registered, false);
+  assert.equal(connectingSt.ready, false);
+
+  activeSock.readyState = 1;
+  activeSock.emit("open");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(activeSock.sent[0]?.type, "host_register");
+  assert.equal(relay.getState().ready, false, "Must NOT be ready until host_registered arrives");
+
+  activeSock.emit("message", { data: JSON.stringify({ type: "host_registered", expiresAt: Date.now() + 60_000 }) });
+  await new Promise((r) => setTimeout(r, 10));
+  const readySt = relay.getState();
+  assert.equal(readySt.state, "active");
+  assert.equal(readySt.registered, true);
+  assert.equal(readySt.ready, true);
+
+  // Transient disconnect enters reconnecting: registered stays true, ready becomes false (disables copy until reconnected)
+  activeSock.readyState = 3;
+  activeSock.emit("close", { code: 1006 });
+  const reconnSt = relay.getState();
+  assert.equal(reconnSt.state, "reconnecting");
+  assert.equal(reconnSt.active, true);
+  assert.equal(reconnSt.registered, true);
+  assert.equal(reconnSt.ready, false);
+
+  relay.revoke();
+  assert.equal(relay.getState().active, false);
+  assert.equal(relay.getState().registered, false);
+  assert.equal(relay.getState().ready, false);
+
+  // Verify cdp_client.js uses navigation-specific load + paint readiness + double post-redirect validation
+  const cdpSrc = fs.readFileSync(path.join(ROOT, "public/cdp_client.js"), "utf8");
+  assert.ok(cdpSrc.includes("navigateAndWaitForLoad"), "cdp_client must wait for navigation-specific load");
+  assert.ok(cdpSrc.includes("Page.frameNavigated"), "cdp_client must correlate frame/loaderId");
+  assert.ok(cdpSrc.includes("waitForPagePaintReady"), "cdp_client must wait for paint + LiveView + compositor frames");
+  assert.equal((cdpSrc.match(/await assertLandedUrlAllowed\(portSet\)/g) || []).length, 2, "Must verify destination before and after paint readiness");
 });

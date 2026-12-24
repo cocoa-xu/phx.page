@@ -41,17 +41,7 @@ function buildSnippet(kind, endpointUrl, token) {
   }
   if (kind === "json") {
     return JSON.stringify(
-      {
-        mcpServers: {
-          "phx-page": {
-            type: "http",
-            url: endpointUrl,
-            headers: {
-              Authorization: `Bearer ${token}`,
-            },
-          },
-        },
-      },
+      { mcpServers: { "phx-page": { type: "http", url: endpointUrl, headers: { Authorization: `Bearer ${token}` } } } },
       null,
       2
     );
@@ -76,19 +66,10 @@ export function createBrowserMcpHost({
   const d = createDom(doc);
   const relayOrigin = ctx.stores?.runtimeEnv?.MCP_RELAY_URL || "";
 
-  let selectedTtlKey = "1h";
-  let selectedSnippetKind = "claude";
-  let revealToken = false;
-  let noticeText = "";
-  let noticeIsErr = false;
-  let browserOnlyInvite = null;
-  let lastRenderedInviteUrl = "";
-  let lastNotifiedApprovalId = "";
-  let prevRelayState = "stopped";
-  let lastEventLoopLagMs = 0;
-  let lagTimer = null;
-  let armTickTimer = null;
-  let apprTickTimer = null;
+  let selectedTtlKey = "1h", selectedSnippetKind = "claude", revealToken = false;
+  let noticeText = "", noticeIsErr = false, browserOnlyInvite = null;
+  let lastRenderedInviteUrl = "", lastNotifiedApprovalId = "", prevRelayState = "stopped";
+  let lastEventLoopLagMs = 0, lagTimer = null, armTickTimer = null, apprTickTimer = null;
 
   function startLagSampler() {
     if (lagTimer) return;
@@ -423,24 +404,24 @@ export function createBrowserMcpHost({
   const btnCopySnippet = d.btn("btn primary sm", "Copy Command", async (ev) => {
     if (!requireTrustedClick(ev)) return;
     const rs = relay.getState();
+    if (!rs.ready) return;
     const text = buildSnippet(selectedSnippetKind, rs.endpointUrl, rs.bearerToken);
-    if (!text) return;
-    if (await copyText(text)) {
+    if (text && (await copyText(text))) {
       btnCopySnippet.textContent = "Copied";
       setTimeout(() => { btnCopySnippet.textContent = "Copy Command"; }, 1800);
     }
   });
   const btnCopyToken = d.btn("btn sm", "Copy Bearer Token", async (ev) => {
     if (!requireTrustedClick(ev)) return;
-    const tok = relay.getState().bearerToken;
-    if (!tok) return;
-    if (await copyText(tok)) {
+    const rs = relay.getState();
+    if (!rs.ready || !rs.bearerToken) return;
+    if (await copyText(rs.bearerToken)) {
       btnCopyToken.textContent = "Copied";
       setTimeout(() => { btnCopyToken.textContent = "Copy Bearer Token"; }, 1800);
     }
   });
   const btnToggleReveal = d.btn("btn sm", "Show Token", (ev) => {
-    if (!requireTrustedClick(ev)) return;
+    if (!requireTrustedClick(ev) || !relay.getState().ready) return;
     revealToken = !revealToken;
     render();
   });
@@ -564,17 +545,25 @@ export function createBrowserMcpHost({
 
     ttlSeg.setActive(selectedTtlKey);
     show(ttlSeg.el, !rs.active);
-    show(startActionsRow, !rs.active);
-    btnStart.disabled = !relayOrigin;
+    show(startActionsRow, !rs.registered);
+    btnStart.disabled = !relayOrigin || rs.state === "connecting";
+    btnStart.textContent = rs.state === "connecting" ? "Connecting..." : "Start MCP Session";
 
-    // Connect panel
-    show(connectPanel, rs.active);
-    if (rs.active) {
+    // Connect panel appears ONLY after DO confirms host_registered (prevents early 404 init race)
+    show(connectPanel, Boolean(rs.registered));
+    if (rs.registered) {
       snippetSeg.setActive(selectedSnippetKind);
       const maskedToken = rs.bearerToken ? `phx_mcp_${rs.sessionId}.************` : "";
-      snippetPre.textContent = buildSnippet(selectedSnippetKind, rs.endpointUrl, revealToken ? rs.bearerToken : maskedToken);
+      snippetPre.textContent = buildSnippet(selectedSnippetKind, rs.endpointUrl, revealToken && rs.ready ? rs.bearerToken : maskedToken);
       btnToggleReveal.textContent = revealToken ? "Hide Token" : "Show Token";
-      expiryPill.textContent = rs.expiresAt ? `Expires ${formatClock(rs.expiresAt)}` : "Active";
+      btnCopySnippet.disabled = !rs.ready;
+      btnCopyToken.disabled = !rs.ready;
+      btnToggleReveal.disabled = !rs.ready;
+      expiryPill.textContent = rs.state === "reconnecting"
+        ? "Reconnecting..."
+        : rs.expiresAt
+          ? `Expires ${formatClock(rs.expiresAt)}`
+          : "Until tab closes";
     }
 
     // Clear stale browser-only invite and scrub DOM secrets whenever hidden

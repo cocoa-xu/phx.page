@@ -389,10 +389,13 @@ export function createMcpRelayClient({
   win?.addEventListener?.("pagehide", onPageHide);
 
   function getState() {
-    const active = state === "active" || state === "connecting" || state === "reconnecting";
+    const hasSession = state === "active" || state === "connecting" || state === "reconnecting";
+    const ready = state === "active" && registered;
     return {
       state,
-      active,
+      active: hasSession,
+      registered,
+      ready,
       sessionId,
       endpointUrl: sessionId ? endpointUrlForSession(sessionId) : "",
       bearerToken: sessionId && clientSecret ? `phx_mcp_${sessionId}.${clientSecret}` : "",
