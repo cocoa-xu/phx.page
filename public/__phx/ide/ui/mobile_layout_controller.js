@@ -45,6 +45,7 @@ export function createMobileLayoutController(ctx) {
   const btnMobileMenuClose = ctx.$("btn-mobile-menu-close");
   const mobileLayoutSegmentedEl = ctx.$("mobile-layout-segmented");
   const btnMobileMenuCluster = ctx.$("btn-mobile-menu-cluster");
+  const btnMobileMenuNetwork = ctx.$("btn-mobile-menu-network");
   const btnMobileMenuMachine = ctx.$("btn-mobile-menu-machine");
   const btnMobileMenuImport = ctx.$("btn-mobile-menu-import");
   const btnMobileMenuShortcuts = ctx.$("btn-mobile-menu-shortcuts");
@@ -506,6 +507,11 @@ export function createMobileLayoutController(ctx) {
   btnMobileMenuCluster?.addEventListener("click", () => {
     setMobileMenuSheetOpen(false);
     btnClusterConsole?.click();
+  });
+
+  btnMobileMenuNetwork?.addEventListener("click", () => {
+    setMobileMenuSheetOpen(false);
+    void ctx.actions.openNetworkSettingsModal?.();
   });
 
   btnMobileMenuMachine?.addEventListener("click", (ev) => {

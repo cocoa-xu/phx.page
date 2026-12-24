@@ -145,6 +145,7 @@ try {
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
       shm: preset.shm,
+      net: { kind: "net", backend: { kind: "offline" } },
       ...(preset.cpus > 1 ? { cmdline: SMP_CMDLINE } : {}),
     });
 
@@ -306,6 +307,9 @@ try {
         [ "$(pgrep -xc llm-vsock-relay)" -eq 2 ]
         [ -s /tmp/phx_supervisor.pid ] && kill -0 "$(cat /tmp/phx_supervisor.pid)"
         [ -s /tmp/phx_server.pid ] && kill -0 "$(cat /tmp/phx_server.pid)"
+        ip -4 addr show dev eth0 | grep -q "inet "
+        ip route show default | grep -q "eth0"
+        grep -q "nameserver" /etc/resolv.conf
         ${preset.cpus > 1 ? 'grep -q "kw_fork_local=0" /proc/cmdline && grep -q "kw.smp=boot" /proc/cmdline && [ "$(cat /sys/module/kernel/parameters/kw_fork_local)" = "0" ]' : "true"}
         echo "PG_PRE_SNAP_INVARIANTS_OK"
         `,
@@ -366,6 +370,7 @@ try {
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
       shm: preset.shm,
+      net: { kind: "net", backend: { kind: "offline" } },
       restore: restoredView,
     });
     const vmRestoreMs = Math.round(performance.now() - tRes0);
@@ -476,6 +481,7 @@ titles = Enum.map(Demo.Tasks.list_tasks(), & &1.title)
       url: `/dist/phx-preboot-pg-${preset.key}.kwsnap.zst`,
       rawBytes,
       rawSha256,
+      net: true,
     };
   }
 

@@ -158,8 +158,10 @@ export function resolveBootPresetConfig({
         sha256: preset.postgres.sha256 || undefined,
         rawSha256: preset.postgres.rawSha256 || undefined,
         rawBytes: preset.postgres.rawBytes,
+        net: preset.postgres.net,
       }
     : preset;
+  const manifestHasNet = Boolean(activeSnapCfg?.net ?? preset?.net ?? manifest?.net);
   const snapPresetCacheId = usePgPreboot ? `${presetKey}-pg` : presetKey;
   const bootedDbEngine = usePgPreboot ? "postgres" : "sqlite";
 
@@ -198,6 +200,7 @@ export function resolveBootPresetConfig({
     activeSnapFileName,
     expectedRawBytes,
     versionedNativeUrl,
+    manifestHasNet,
   };
 }
 

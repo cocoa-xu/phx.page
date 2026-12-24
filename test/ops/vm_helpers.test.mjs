@@ -92,6 +92,11 @@ test("preboot_common writes atomic JSON, validates manifest budgets, and builds 
 
     const sqliteCmds = basePrebootShellCommands({ mountPostgres: false }).join("\n");
     assert.ok(!sqliteCmds.includes("mount -t erofs -o ro /dev/wdf /opt/postgres"));
+    assert.ok(
+      sqliteCmds.includes(
+        'export ERL_COMPILER_OPTIONS="${ERL_COMPILER_OPTIONS:-[no_ssa_opt,no_bool_opt,no_bsm_opt,no_share_opt,no_recv_opt,no_postopt,no_throw_opt]}"'
+      )
+    );
     const pgCmds = basePrebootShellCommands({ mountPostgres: true }).join("\n");
     assert.ok(pgCmds.includes("mount -t erofs -o ro /dev/wdf /opt/postgres"));
   } finally {

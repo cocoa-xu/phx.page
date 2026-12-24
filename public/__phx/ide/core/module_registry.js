@@ -19,6 +19,7 @@ export function createModuleRegistry(ctx) {
   let qrSvgModulePromise = null;
   let clusterModulesPromise = null;
   let mcpHostPromise = null;
+  let networkModalPromise = null;
 
   function getTerminalModule() {
     if (!terminalModulePromise) {
@@ -78,6 +79,16 @@ export function createModuleRegistry(ctx) {
       });
     }
     return mcpHostPromise;
+  }
+
+  function getNetworkModal() {
+    if (!networkModalPromise) {
+      networkModalPromise = import("../net/network_modal_ui.js").catch((err) => {
+        networkModalPromise = null;
+        throw err;
+      });
+    }
+    return networkModalPromise;
   }
 
   function getClusterModules() {
@@ -508,6 +519,7 @@ export function createModuleRegistry(ctx) {
     getQrSvgModule,
     getClusterModules,
     getMcpHost,
+    getNetworkModal,
     loadWorkspaceDbModule,
     disposeWorkspaceDbInstance,
     waitForOpfsWorkspaceReady,

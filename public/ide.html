@@ -81,6 +81,14 @@
         <span>MCP</span>
         <span id="mcp-btn-dot" class="cc-topbar-dot hidden" aria-hidden="true"></span>
       </button>
+      <button id="btn-network-settings" class="topbar-ghost-btn cc-topbar-btn" type="button" title="Network Settings" aria-haspopup="dialog" aria-label="Network Settings">
+        <svg class="mc-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.75"/>
+          <path d="M2.6 8h10.8M8 2.25c1.7 1.55 2.55 3.45 2.55 5.75S9.7 12.2 8 13.75C6.3 12.2 5.45 10.3 5.45 8S6.3 3.8 8 2.25Z"/>
+        </svg>
+        <span id="net-btn-label">Network</span>
+        <span id="net-btn-dot" class="cc-topbar-dot" aria-hidden="true"></span>
+      </button>
       <button id="btn-cluster-console" class="topbar-ghost-btn cc-topbar-btn" type="button" title="Open Cluster Console" aria-haspopup="dialog" aria-label="Cluster Console">
         <svg class="mc-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="8" cy="3.25" r="1.75"/>
@@ -880,6 +888,15 @@
         </span>
         <span class="mobile-menu-action-label">Cluster</span>
       </button>
+      <button id="btn-mobile-menu-network" class="mobile-menu-action" type="button">
+        <span class="mobile-menu-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="8" cy="8" r="5.75"/>
+            <path d="M2.6 8h10.8M8 2.25c1.7 1.55 2.55 3.45 2.55 5.75S9.7 12.2 8 13.75C6.3 12.2 5.45 10.3 5.45 8S6.3 3.8 8 2.25Z"/>
+          </svg>
+        </span>
+        <span class="mobile-menu-action-label">Network</span>
+      </button>
       <button id="btn-mobile-menu-machine" class="mobile-menu-action" type="button">
         <span class="mobile-menu-action-icon" aria-hidden="true">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
@@ -1656,6 +1673,14 @@
   <div id="mcp-host-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mcp-host-title">
     <div id="mcp-host-root" class="modal-card ai-modal-card cc-modal-card"></div>
   </div>
+
+  <!-- Outbound Network Settings Modal -->
+  <div id="network-settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="network-settings-title">
+    <div id="network-settings-root" class="modal-card ai-modal-card cc-modal-card"></div>
+  </div>
+
+  <!-- Blocked Outbound Connection Guidance Toast -->
+  <div id="net-blocked-toast" class="p2p-knock-toast net-blocked-toast hidden" role="status" aria-live="polite" aria-label="Outbound network connection blocked"></div>
 
   <!-- Cluster Node Enrollment Joiner Dialog -->
   <div id="cluster-join-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cluster-join-title"></div>

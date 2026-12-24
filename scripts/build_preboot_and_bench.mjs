@@ -116,6 +116,7 @@ try {
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
       shm: preset.shm,
+      net: { kind: "net", backend: { kind: "offline" } },
       ...(preset.cpus > 1 ? { cmdline: SMP_CMDLINE } : {}),
     });
 
@@ -185,6 +186,9 @@ try {
         [ ! -e /etc/apt/sources.list.d/debian.sources ]
         grep -q "http://127.0.0.1:4098/debian" /etc/apt/sources.list
         [ -f /etc/profile.d/phx_page.sh ]
+        ip -4 addr show dev eth0 | grep -q "inet "
+        ip route show default | grep -q "eth0"
+        grep -q "nameserver" /etc/resolv.conf
         if ps -eo comm= | grep -q '^python'; then echo "ERROR: unexpected python process running!" >&2; exit 1; fi
         ${preset.cpus > 1 ? 'grep -q "kw_fork_local=0" /proc/cmdline && grep -q "kw.smp=boot" /proc/cmdline && [ "$(cat /sys/module/kernel/parameters/kw_fork_local)" = "0" ]' : "true"}
         echo "PRE_SNAP_INVARIANTS_OK"
@@ -253,6 +257,7 @@ try {
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
       shm: preset.shm,
+      net: { kind: "net", backend: { kind: "offline" } },
       restore: restoredView,
     });
     const vmRestoreMs = Math.round(performance.now() - tRes0);
@@ -361,6 +366,7 @@ try {
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
       shm: preset.shm,
+      net: true,
       url: `/dist/phx-preboot-${preset.key}.kwsnap.zst`,
       rawBytes,
       rawSha256,
@@ -396,6 +402,7 @@ try {
   const manifest = {
     version: "poc-0.4.0",
     defaultPreset: "4c-1g",
+    net: true,
     ...(Object.keys(kernels).length > 0 ? { kernels } : {}),
     images: {
       debian: {

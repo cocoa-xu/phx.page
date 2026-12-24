@@ -150,6 +150,7 @@ export async function restoreOrColdBootKernel(ctx, opts) {
     versionedNativeUrl,
     distroSpec,
     diskSpecs,
+    manifestHasNet = false,
     onVmCommitted = null,
   } = opts;
 
@@ -181,12 +182,17 @@ export async function restoreOrColdBootKernel(ctx, opts) {
 
     if (await waitForPriorVmStopBeforeKernel(ctx, myGen, bootSignal)) return { aborted: true };
 
+    const netSpec = ctx.actions.getKernelNetSpec?.({ manifestHasNet: Boolean(manifestHasNet) });
+    const onKernelLog = (line) => ctx.actions.handleKernelLog?.(line, myGen);
+    const onTailscale = (ev) => ctx.actions.handleTailscaleEvent?.(ev, myGen);
+
     const createKernelWithRestore = (
       restoreSource,
       { transferRestore = true, isUrlStream = false, isOpfsCache = false } = {}
     ) => {
       const pendingKernelBoot = ctx.createKernel({
         ...(wasmRes.mod ? { kernel: wasmRes.mod } : {}),
+        ...(netSpec ? { net: netSpec } : {}),
         distro: distroSpec,
         disks: diskSpecs,
         cpus: bootCpus,
@@ -196,6 +202,8 @@ export async function restoreOrColdBootKernel(ctx, opts) {
         shm: bootShm,
         restore: restoreSource,
         signal: bootSignal,
+        log: onKernelLog,
+        onTailscale,
         onProgress: (p) => {
           if (myGen !== ctx.state.bootGen || bootSignal.aborted) return;
           ctx.actions.handleKernelBootProgress?.(p, { isUrlStream, isOpfsCache });

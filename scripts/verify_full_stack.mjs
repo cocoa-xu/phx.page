@@ -1086,6 +1086,7 @@ async function restorePreset(
   }
 
   const tRes0 = performance.now();
+  const hasNet = Boolean(preset.net ?? manifest.net);
   const vm = await createKernel({
     kernel: kernelMod,
     distro: distroSpec,
@@ -1093,6 +1094,7 @@ async function restorePreset(
     cpus: preset.cpus,
     memoryMiB: preset.memoryMiB,
     shm: preset.shm,
+    ...(hasNet ? { net: { kind: "net", backend: { kind: "offline" } } } : {}),
     restore: restoreSpec,
   });
   const vmRestoreMs = Math.round(performance.now() - tRes0);

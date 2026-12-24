@@ -2752,6 +2752,7 @@ body.mobile-mode .topbar-right {
 
 body.mobile-mode #btn-shortcuts,
 body.mobile-mode #btn-toggle-sidebar,
+body.mobile-mode #btn-network-settings,
 body.mobile-mode #btn-cluster-console,
 body.mobile-mode #btn-machine-control {
   display: none !important;
@@ -5189,6 +5190,7 @@ body.mobile-mode .p2p-knock-toast {
   }
 
   .ai-field-input,
+  #network-settings-modal .ai-field-input,
   #cluster-console-modal .ai-field-input,
   #cluster-console-modal .p2p-url-input,
   #cluster-console-modal .cc-canary-input,
@@ -5226,6 +5228,7 @@ body.mobile-mode .xterm-helper-textarea {
 
 body.mobile-mode #agent-prompt,
 body.mobile-mode .ai-field-input,
+body.mobile-mode #network-settings-modal .ai-field-input,
 body.mobile-mode #cluster-console-modal .ai-field-input,
 body.mobile-mode #cluster-console-modal .p2p-url-input,
 body.mobile-mode #cluster-console-modal .cc-canary-input,
@@ -5250,6 +5253,7 @@ body.mobile-mode select {
 }
 
 body.mobile-mode .ai-field-input,
+body.mobile-mode #network-settings-modal .ai-field-input,
 body.mobile-mode #cluster-console-modal .ai-field-input,
 body.mobile-mode #cluster-console-modal .p2p-url-input,
 body.mobile-mode #cluster-console-modal .cc-canary-input,
@@ -6074,4 +6078,147 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 .mcp-follow-menu-st.is-working,
 .mcp-hover-agent-st.is-working {
   color: #34d399;
+}
+
+/* Outbound Network Settings Modal & Blocked-Host Toast */
+#network-settings-modal .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 12px;
+  line-height: 1;
+  font-size: 12px;
+  border: 1px solid var(--border-hi);
+}
+#network-settings-modal .btn.primary {
+  border: 1px solid transparent;
+}
+#network-settings-modal .btn.sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+.net-mode-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.net-mode-pane.hidden,
+.net-ts-fields.hidden,
+.net-ts-status.hidden,
+.net-ts-auth.hidden,
+.net-field-err.hidden,
+.net-warn-note.hidden {
+  display: none;
+}
+.net-endpoint-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.net-field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.net-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.net-field-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-dim);
+}
+.net-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.net-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.net-field-err {
+  margin: 0;
+  font-size: 11px;
+  color: #ff9c9e;
+  line-height: 1.35;
+}
+.net-warn-note {
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 165, 36, 0.3);
+  background: rgba(245, 165, 36, 0.08);
+  color: #f8c667;
+}
+.net-ts-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 13px 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+.net-ts-status {
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.net-ts-auth {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.net-blocked-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+.net-blocked-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.net-modal-footer {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+.net-blocked-toast {
+  top: auto;
+  bottom: 18px;
+  right: 16px;
+  width: 344px;
+}
+.net-toast-dot {
+  animation: none;
+}
+.net-toast-body {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+}
+body.mobile-mode .net-blocked-toast {
+  top: auto;
+  bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  right: 12px;
+  left: 12px;
+  width: auto;
 }
