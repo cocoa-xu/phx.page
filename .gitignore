@@ -22,9 +22,14 @@ app/.elixir_ls/
 app/*.db
 app/*.db-shm
 app/*.db-wal
+# Rust Wasm build outputs for lazy-loaded Iroh bridge
+crates/*/target/
+crates/*/pkg/
+
 *.erofs
 *.kwsnap
 *.kwsnap.zst
 *.wasm
+!public/vendor/iroh/*.wasm
 *.wasm.zst
 *.tar.gz

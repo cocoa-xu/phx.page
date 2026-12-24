@@ -4,7 +4,25 @@
 // Pure module (zero DOM or storage I/O). Keeps the browser-side allowlist in
 // exact parity with wss://wisp.phx.page/ (62 host+port rules), provides
 // Layer 2 direct fetch() routes for CORS-enabled public hosts, validates BYO
-// Wisp URLs and session-only Tailscale options, and parses blocked-host logs.
+// Wisp URLs, Tailscale options, and Iroh options, and parses blocked-host logs.
+
+import {
+  createDefaultIrohConfig,
+  sanitizePersistedIrohPrefs,
+  validateIrohOptions,
+  validateIrohRelayUrl,
+  validateIrohTarget,
+  MAX_IROH_SERVICES,
+} from "./iroh_policy.js";
+
+export {
+  createDefaultIrohConfig,
+  sanitizePersistedIrohPrefs,
+  validateIrohOptions,
+  validateIrohRelayUrl,
+  validateIrohTarget,
+  MAX_IROH_SERVICES,
+};
 
 export const NETWORK_PREFS_STORAGE_KEY = "phx_network_prefs_v1";
 export const DEFAULT_WISP_URL = "wss://wisp.phx.page/";
@@ -360,6 +378,7 @@ export function createDefaultNetworkConfig() {
       authKey: "",
       exitNode: "",
     },
+    iroh: createDefaultIrohConfig(),
   };
 }
 
@@ -384,6 +403,7 @@ export function sanitizePersistedNetworkPrefs(raw) {
       authKey: "",
       exitNode,
     },
+    iroh: sanitizePersistedIrohPrefs(raw.iroh),
   };
 }
 
@@ -397,6 +417,7 @@ export function serializePersistedNetworkPrefs(config) {
       controlURL: clean.tailscale.controlURL,
       exitNode: clean.tailscale.exitNode,
     },
+    iroh: clean.iroh,
   });
 }
 
@@ -406,12 +427,18 @@ export function buildKernelNetSpec(config, { pageOrigin = "", manifestHasNet = f
   const mode = NETWORK_MODES.includes(config?.mode) ? config.mode : "public";
   const tsRes = validateTailscaleOptions(config?.tailscale);
   const tailscale = tsRes.ok && tsRes.spec ? tsRes.spec : undefined;
+  const irohRes = validateIrohOptions(config?.iroh);
+  const iroh = irohRes.ok && irohRes.spec ? irohRes.spec : undefined;
+  const overlays = {
+    ...(tailscale ? { tailscale } : {}),
+    ...(iroh ? { iroh } : {}),
+  };
 
   if (mode === "offline") {
     return {
       kind: "net",
       backend: { kind: "offline" },
-      ...(tailscale ? { tailscale } : {}),
+      ...overlays,
     };
   }
 
@@ -421,7 +448,7 @@ export function buildKernelNetSpec(config, { pageOrigin = "", manifestHasNet = f
       return {
         kind: "net",
         backend: { kind: "offline" },
-        ...(tailscale ? { tailscale } : {}),
+        ...overlays,
       };
     }
     return {
@@ -431,7 +458,7 @@ export function buildKernelNetSpec(config, { pageOrigin = "", manifestHasNet = f
         servers: [wispRes.url],
         routes: { ...BROWSER_FETCH_ROUTES },
       },
-      ...(tailscale ? { tailscale } : {}),
+      ...overlays,
     };
   }
 
@@ -440,7 +467,7 @@ export function buildKernelNetSpec(config, { pageOrigin = "", manifestHasNet = f
     return {
       kind: "net",
       backend: { kind: "offline" },
-      ...(tailscale ? { tailscale } : {}),
+      ...overlays,
     };
   }
 
@@ -452,7 +479,7 @@ export function buildKernelNetSpec(config, { pageOrigin = "", manifestHasNet = f
       hostRules: [...PUBLIC_WISP_HOST_RULES],
       routes: { ...BROWSER_FETCH_ROUTES },
     },
-    ...(tailscale ? { tailscale } : {}),
+    ...overlays,
   };
 }
 

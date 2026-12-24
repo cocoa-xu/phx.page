@@ -12,6 +12,7 @@ import {
   parseBlockedNetLog,
   sanitizePersistedNetworkPrefs,
   serializePersistedNetworkPrefs,
+  validateIrohOptions,
   validateTailscaleOptions,
   validateWispUrl,
 } from "./network_policy.js";
@@ -61,8 +62,23 @@ export function createNetworkController(ctx) {
   let tailscaleAuthUrl = "";
   let tailscaleStatus = null;
   let tailscaleSessionState = null;
+  let irohStatus = null;
+  let activeIrohTransportId = 0;
+  let irohSessionSecretHex = "";
+  let irohLoaderPromise = null;
+  let applyInFlight = false;
   let lastEffectiveMode = "public";
   let lastManifestHasNet = false;
+
+  function ensureIrohSessionSecretHex() {
+    if (irohSessionSecretHex) return irohSessionSecretHex;
+    const cryptoApi = ctx.win?.crypto || globalThis.crypto;
+    if (!cryptoApi?.getRandomValues) return "";
+    const bytes = new Uint8Array(32);
+    cryptoApi.getRandomValues(bytes);
+    irohSessionSecretHex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    return irohSessionSecretHex;
+  }
 
   function loadInitialConfig() {
     const raw = runtimeEnv?.readPref?.(NETWORK_PREFS_STORAGE_KEY);
@@ -99,6 +115,15 @@ export function createNetworkController(ctx) {
       Boolean(tailscaleAuthUrl) || tsState === "needs-login" || tsState === "needs-machine-auth";
     const tsConnecting = tsState === "starting" || tsState === "connecting";
 
+    const irohEnabled = Boolean(config.iroh?.enabled);
+    const irohCheck = irohEnabled ? validateIrohOptions(config.iroh) : { ok: true };
+    const irohState = String(irohStatus?.state || "").toLowerCase();
+    const irohRunning = irohState === "running";
+    const irohConnecting = irohState === "starting" || irohState === "connecting";
+    const irohError = irohState === "error";
+    const baseEffectiveMode =
+      config.mode === "public" && !isOfficialPhxOrigin(pageOrigin) ? "offline" : config.mode;
+
     if (!manifestHasNet) {
       return {
         dotClass: "",
@@ -112,7 +137,31 @@ export function createNetworkController(ctx) {
         dotClass: "is-connecting",
         pillText: "Tailscale login",
         title: "Tailscale login required (click to open Network Settings)",
-        effectiveMode: config.mode,
+        effectiveMode: baseEffectiveMode,
+      };
+    }
+    if (irohEnabled && !irohCheck.ok) {
+      return {
+        dotClass: "is-error",
+        pillText: "Iroh error",
+        title: `Iroh configuration invalid (${irohCheck.error || "check settings"})`,
+        effectiveMode: baseEffectiveMode,
+      };
+    }
+    if (irohEnabled && irohError) {
+      return {
+        dotClass: "is-error",
+        pillText: "Iroh error",
+        title: `Iroh error (${irohStatus?.error || "relay connection failed"})`,
+        effectiveMode: baseEffectiveMode,
+      };
+    }
+    if (tsEnabled && tsRunning && irohEnabled && irohRunning) {
+      return {
+        dotClass: "is-live",
+        pillText: "Tailscale + Iroh",
+        title: "Tailscale and Iroh connected",
+        effectiveMode: baseEffectiveMode,
       };
     }
     if (tsEnabled && tsRunning) {
@@ -120,15 +169,26 @@ export function createNetworkController(ctx) {
         dotClass: "is-live",
         pillText: "Tailscale",
         title: "Tailscale connected",
-        effectiveMode: config.mode,
+        effectiveMode: baseEffectiveMode,
       };
     }
-    if (tsEnabled && tsConnecting) {
+    if (irohEnabled && irohRunning) {
+      const idPrefix = irohStatus?.endpointId ? ` (${irohStatus.endpointId.slice(0, 10)}...)` : "";
+      return {
+        dotClass: "is-live",
+        pillText: "Iroh",
+        title: `Iroh connected${idPrefix}`,
+        effectiveMode: baseEffectiveMode,
+      };
+    }
+    if ((tsEnabled && tsConnecting) || (irohEnabled && irohConnecting)) {
+      const both = tsEnabled && tsConnecting && irohEnabled && irohConnecting;
+      const pillText = both ? "Mesh connecting" : tsEnabled && tsConnecting ? "Tailscale" : "Iroh";
       return {
         dotClass: "is-connecting",
-        pillText: "Tailscale",
-        title: "Tailscale connecting",
-        effectiveMode: config.mode,
+        pillText,
+        title: `${pillText} connecting`,
+        effectiveMode: baseEffectiveMode,
       };
     }
     if (config.mode === "offline") {
@@ -239,7 +299,7 @@ export function createNetworkController(ctx) {
     const bodyEl = doc.createElement("p");
     bodyEl.className = "net-toast-body";
     bodyEl.textContent =
-      "The built-in relay only proxies public developer, AI, and managed database services. Configure your own Wisp relay or connect Tailscale to reach custom hosts.";
+      "The built-in relay only proxies public developer, AI, and managed database services. Configure your own Wisp relay, Tailscale, or Iroh to reach custom hosts.";
 
     const openBtn = doc.createElement("button");
     openBtn.type = "button";
@@ -283,6 +343,7 @@ export function createNetworkController(ctx) {
     lastManifestHasNet = Boolean(manifestHasNet);
     tailscaleAuthUrl = "";
     tailscaleStatus = null;
+    irohStatus = null;
     const spec = buildKernelNetSpec(config, {
       pageOrigin: getPageOrigin(),
       manifestHasNet: lastManifestHasNet,
@@ -290,8 +351,27 @@ export function createNetworkController(ctx) {
     if (spec?.tailscale && tailscaleSessionState && !spec.tailscale.authKey) {
       spec.tailscale = { ...spec.tailscale, state: tailscaleSessionState };
     }
+    if (spec?.iroh) {
+      const secretKeyHex = ensureIrohSessionSecretHex();
+      if (secretKeyHex) {
+        spec.iroh = { ...spec.iroh, secretKeyHex };
+      }
+    }
     syncNetworkUi();
     return spec;
+  }
+
+  function getIrohLoader() {
+    return async (spec, callbacks) => {
+      if (!irohLoaderPromise) {
+        irohLoaderPromise = import("./iroh_loader.js").catch((err) => {
+          irohLoaderPromise = null;
+          throw err;
+        });
+      }
+      const mod = await irohLoaderPromise;
+      return mod.loadIrohTransport(spec, callbacks);
+    };
   }
 
   function handleKernelLog(line, myGen = ctx.state.bootGen) {
@@ -307,12 +387,35 @@ export function createNetworkController(ctx) {
       }
       return;
     }
-    if (line.startsWith("[net]") || line.startsWith("[tailscale]")) {
+    if (line.startsWith("[net]") || line.startsWith("[tailscale]") || line.startsWith("[iroh]")) {
       ctx.actions.logVm?.(line);
       return;
     }
     // Preserve Unkernel host diagnostics (e.g. disk/virtio/vsock) without flagging benign info lines as console.error
     console.warn(line);
+  }
+
+  function handleIrohEvent(ev, myGen = ctx.state.bootGen) {
+    if (!ev || typeof ev !== "object" || myGen !== ctx.state.bootGen) return;
+    if (ev.type === "status" && ev.status) {
+      const tid = Number(ev.status.transportId || 0);
+      if (tid > 0) {
+        if (tid < activeIrohTransportId) return;
+        activeIrohTransportId = tid;
+      }
+      irohStatus = ev.status;
+      syncNetworkUi();
+      return;
+    }
+    if (ev.type === "error" && ev.error) {
+      irohStatus = {
+        ...(irohStatus || { endpointId: "", relayURL: "", serviceCount: 0, hasExitProxy: false }),
+        state: "error",
+        error: String(ev.error),
+      };
+      ctx.actions.logVm?.(`[iroh] ${ev.error}`);
+      syncNetworkUi();
+    }
   }
 
   function handleTailscaleEvent(ev, myGen = ctx.state.bootGen) {
@@ -353,6 +456,12 @@ export function createNetworkController(ctx) {
         mode: config.mode,
         customWispUrl: config.customWispUrl,
         tailscale: { ...config.tailscale },
+        iroh: {
+          ...config.iroh,
+          services: Array.isArray(config.iroh?.services)
+            ? config.iroh.services.map((s) => ({ ...s }))
+            : [],
+        },
       },
       pageOrigin: getPageOrigin(),
       isOfficialOrigin: isOfficialPhxOrigin(getPageOrigin()),
@@ -360,11 +469,13 @@ export function createNetworkController(ctx) {
       uiStatus,
       tailscaleAuthUrl,
       tailscaleStatus,
+      irohStatus,
       blockedHistory: deduper.getHistory(),
     };
   }
 
   async function applyAndRestart(nextConfig) {
+    if (applyInFlight) return { ok: false, error: "Network restart already in progress." };
     const pageOrigin = getPageOrigin();
     const mode = nextConfig?.mode || "public";
     if (mode === "custom") {
@@ -374,6 +485,8 @@ export function createNetworkController(ctx) {
     }
     const tsCheck = validateTailscaleOptions(nextConfig?.tailscale);
     if (!tsCheck.ok) return { ok: false, error: tsCheck.error };
+    const irohCheck = validateIrohOptions(nextConfig?.iroh);
+    if (!irohCheck.ok) return { ok: false, error: irohCheck.error };
 
     // Confirm unsaved editor edits BEFORE mutating config, persisting prefs, or clearing session state
     if (ctx.state.vm) {
@@ -389,43 +502,53 @@ export function createNetworkController(ctx) {
       }
     }
 
-    const prevControlUrl = config.tailscale?.controlURL || "";
-    const prevAuthKey = config.tailscale?.authKey || "";
-    const sanitized = sanitizePersistedNetworkPrefs(nextConfig);
-    const sessionAuthKey =
-      typeof nextConfig?.tailscale?.authKey === "string"
-        ? nextConfig.tailscale.authKey.trim().slice(0, 512)
-        : "";
-    config = {
-      ...sanitized,
-      tailscale: {
-        ...sanitized.tailscale,
-        authKey: sessionAuthKey,
-      },
-    };
-    const controlUrlChanged = prevControlUrl !== config.tailscale.controlURL;
-    const authKeyChanged = Boolean(sessionAuthKey) && sessionAuthKey !== prevAuthKey;
-    if (!config.tailscale.enabled || controlUrlChanged || authKeyChanged) {
-      tailscaleSessionState = null;
-      tailscaleAuthUrl = "";
-      tailscaleStatus = null;
-    }
-    // Persist non-secret preferences only (authKey & state are stripped by serializePersistedNetworkPrefs)
-    runtimeEnv?.writePref?.(NETWORK_PREFS_STORAGE_KEY, serializePersistedNetworkPrefs(config));
-    syncNetworkUi();
-    closeModal();
-    hideBlockedToast();
+    applyInFlight = true;
+    try {
+      const prevControlUrl = config.tailscale?.controlURL || "";
+      const prevAuthKey = config.tailscale?.authKey || "";
+      const prevIrohRelay = config.iroh?.relayURL || "";
+      const sanitized = sanitizePersistedNetworkPrefs(nextConfig);
+      const sessionAuthKey =
+        typeof nextConfig?.tailscale?.authKey === "string"
+          ? nextConfig.tailscale.authKey.trim().slice(0, 512)
+          : "";
+      config = {
+        ...sanitized,
+        tailscale: {
+          ...sanitized.tailscale,
+          authKey: sessionAuthKey,
+        },
+      };
+      const controlUrlChanged = prevControlUrl !== config.tailscale.controlURL;
+      const authKeyChanged = Boolean(sessionAuthKey) && sessionAuthKey !== prevAuthKey;
+      if (!config.tailscale.enabled || controlUrlChanged || authKeyChanged) {
+        tailscaleSessionState = null;
+        tailscaleAuthUrl = "";
+        tailscaleStatus = null;
+      }
+      if (!config.iroh.enabled || prevIrohRelay !== config.iroh.relayURL) {
+        irohStatus = null;
+        if (!config.iroh.enabled) irohSessionSecretHex = "";
+      }
+      // Persist non-secret preferences only (authKey, state, and Iroh secretKeyHex are never persisted)
+      runtimeEnv?.writePref?.(NETWORK_PREFS_STORAGE_KEY, serializePersistedNetworkPrefs(config));
+      syncNetworkUi();
+      closeModal();
+      hideBlockedToast();
 
-    const presetKey =
-      ctx.state.activeBootedPresetKey ||
-      ctx.state.currentPresetKey ||
-      ctx.state.manifest?.defaultPreset ||
-      "4c-1g";
-    ctx.actions.logVm?.(
-      `[net] Applying network settings (mode=${config.mode}, tailscale=${config.tailscale.enabled ? "on" : "off"}) and restarting VM...`
-    );
-    await ctx.actions.bootPreset?.(presetKey, { skipDirtyConfirm: true });
-    return { ok: true };
+      const presetKey =
+        ctx.state.activeBootedPresetKey ||
+        ctx.state.currentPresetKey ||
+        ctx.state.manifest?.defaultPreset ||
+        "4c-1g";
+      ctx.actions.logVm?.(
+        `[net] Applying network settings (mode=${config.mode}, tailscale=${config.tailscale.enabled ? "on" : "off"}, iroh=${config.iroh.enabled ? "on" : "off"}) and restarting VM...`
+      );
+      await ctx.actions.bootPreset?.(presetKey, { skipDirtyConfirm: true });
+      return { ok: true };
+    } finally {
+      applyInFlight = false;
+    }
   }
 
   function isOpen() {
@@ -487,8 +610,10 @@ export function createNetworkController(ctx) {
 
   const api = {
     getKernelNetSpec,
+    getIrohLoader,
     handleKernelLog,
     handleTailscaleEvent,
+    handleIrohEvent,
     syncNetworkUi,
     applyNetworkConfig: applyAndRestart,
     openNetworkSettingsModal: openModal,

@@ -185,6 +185,12 @@ export async function restoreOrColdBootKernel(ctx, opts) {
     const netSpec = ctx.actions.getKernelNetSpec?.({ manifestHasNet: Boolean(manifestHasNet) });
     const onKernelLog = (line) => ctx.actions.handleKernelLog?.(line, myGen);
     const onTailscale = (ev) => ctx.actions.handleTailscaleEvent?.(ev, myGen);
+    const irohOpts = netSpec?.iroh
+      ? {
+          irohLoader: ctx.actions.getIrohLoader?.(),
+          onIroh: (ev) => ctx.actions.handleIrohEvent?.(ev, myGen),
+        }
+      : {};
 
     const createKernelWithRestore = (
       restoreSource,
@@ -193,6 +199,7 @@ export async function restoreOrColdBootKernel(ctx, opts) {
       const pendingKernelBoot = ctx.createKernel({
         ...(wasmRes.mod ? { kernel: wasmRes.mod } : {}),
         ...(netSpec ? { net: netSpec } : {}),
+        ...irohOpts,
         distro: distroSpec,
         disks: diskSpecs,
         cpus: bootCpus,

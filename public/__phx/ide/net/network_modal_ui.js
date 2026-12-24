@@ -9,9 +9,11 @@ import { createDom, show } from "../../cluster/console_onboarding.js";
 import {
   DEFAULT_WISP_URL,
   PUBLIC_WISP_CATEGORIES,
+  validateIrohOptions,
   validateTailscaleOptions,
   validateWispUrl,
 } from "./network_policy.js";
+import { createIrohCardSection } from "./network_iroh_section.js";
 
 function createSwitchControl(d, { checked = false, ariaLabel = "", onChange }) {
   const input = d.input("mcp-switch-input", "checkbox", "", {
@@ -83,7 +85,36 @@ export function createNetworkModalUi({
         authKey: snap.config.tailscale?.authKey || "",
         exitNode: snap.config.tailscale?.exitNode || "",
       },
+      iroh: {
+        enabled: Boolean(snap.config.iroh?.enabled),
+        relayURL: snap.config.iroh?.relayURL || "",
+        exitProxyTicket: snap.config.iroh?.exitProxyTicket || "",
+        services: Array.isArray(snap.config.iroh?.services)
+          ? snap.config.iroh.services.map((s) => ({
+              alias: s.alias || "",
+              ticket: s.ticket || "",
+              protocol: s.protocol === "raw" ? "raw" : "dumbpipe",
+              alpn: s.alpn || "",
+            }))
+          : [],
+      },
     };
+  }
+
+  function createSessionPill(tipText, ariaText) {
+    return d.h(
+      "span",
+      "cc-mono-pill phx-ephemeral-pill phx-tip",
+      {
+        tabIndex: 0,
+        attrs: {
+          "data-phx-tip": tipText,
+          "aria-label": ariaText,
+        },
+      },
+      createTabScopeSvg(doc),
+      d.h("span", "", "Session only")
+    );
   }
 
   function setNotice(msg, isErr = false) {
@@ -182,7 +213,7 @@ export function createNetworkModalUi({
     d.h(
       "p",
       "cc-note",
-      "Proxies 62 curated public developer, AI, CDN, and managed database hosts. Private IPs and custom hosts require your own Wisp relay or Tailscale. P2P Cluster networking is independent."
+      "Proxies 62 curated public developer, AI, CDN, and managed database hosts. Private IPs and custom hosts require your own Wisp relay, Tailscale, or Iroh. P2P Cluster networking is independent."
     )
   );
 
@@ -271,18 +302,9 @@ export function createNetworkModalUi({
     renderValidation();
   });
 
-  const sessionOnlyPill = d.h(
-    "span",
-    "cc-mono-pill phx-ephemeral-pill phx-tip",
-    {
-      tabIndex: 0,
-      attrs: {
-        "data-phx-tip": "Pre-auth key is held in RAM for this tab only and never written to localStorage.",
-        "aria-label": "Session only. Held in RAM and never saved to localStorage.",
-      },
-    },
-    createTabScopeSvg(doc),
-    d.h("span", "", "Session only")
+  const sessionOnlyPill = createSessionPill(
+    "Pre-auth key is held in RAM for this tab only and never written to localStorage.",
+    "Session only. Held in RAM and never saved to localStorage."
   );
 
   const tsStatusRow = d.h("div", "net-ts-status hidden");
@@ -360,6 +382,27 @@ export function createNetworkModalUi({
     tsFieldsWrap
   );
 
+  // ---- Peer-Level Iroh Card ----
+  const irohSection = createIrohCardSection({
+    d,
+    createSwitchControl,
+    createSessionPill,
+    getDraft: () => {
+      if (!draft) loadDraftFromSnapshot();
+      return draft;
+    },
+    getSnapshot,
+    onDraftChanged: () => render(),
+    onValidationChanged: () => renderValidation(),
+    setNotice,
+  });
+
+  const meshPanel = d.panel("Private Mesh & Tunnels", {
+    children: [
+      d.h("div", "net-mesh-stack", tsCard, irohSection.card),
+    ],
+  });
+
   // ---- Recent Blocked Connections ----
   const blockedListEl = d.h("div", "net-blocked-list");
   const btnClearBlocked = d.btn("btn sm", "Clear", () => onClearBlocked?.());
@@ -389,6 +432,8 @@ export function createNetworkModalUi({
       if (res && !res.ok && res.error) {
         setNotice(res.error, true);
       }
+    } catch (err) {
+      setNotice(err?.message || "Failed to restart VM with updated network settings.", true);
     } finally {
       applying = false;
       btnApply.textContent = "Apply & Restart VM";
@@ -403,7 +448,7 @@ export function createNetworkModalUi({
     d.h("div", "ai-modal-footer-right", btnCancel, btnApply)
   );
 
-  const body = d.h("div", "cc-body", modePanel, tsCard, blockedPanel, snapCompatNote);
+  const body = d.h("div", "cc-body", modePanel, meshPanel, blockedPanel, snapCompatNote);
 
   clearChildren(rootEl);
   rootEl.append(headerBar, noticeEl, body, footer);
@@ -443,6 +488,19 @@ export function createNetworkModalUi({
       show(tsErrorEl, false);
     }
 
+    if (draft.iroh.enabled) {
+      const irohRes = validateIrohOptions(draft.iroh);
+      if (!irohRes.ok) {
+        irohSection.setError(irohRes.error);
+        ok = false;
+      } else {
+        irohSection.setError("");
+      }
+    } else {
+      irohSection.setError("");
+    }
+
+    irohSection.updateDualExitNotice(draft);
     btnApply.disabled = applying || !ok;
     return ok;
   }
@@ -532,6 +590,7 @@ export function createNetworkModalUi({
 
     show(snapCompatNote, !snap.manifestHasNet);
     renderTailscaleLive(snap);
+    irohSection.render(draft, snap);
     renderBlocked(snap.blockedHistory);
     renderNotice();
     renderValidation();

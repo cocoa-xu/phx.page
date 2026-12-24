@@ -1,0 +1,30 @@
+[package]
+name = "phx-iroh-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lazy-loaded browser WebAssembly bridge for Iroh QUIC streams in phx.page"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+console_error_panic_hook = "0.1"
+getrandom = { version = "0.3", features = ["wasm_js"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+iroh-tickets = "1.0"
+js-sys = "0.3"
+tokio = { version = "1", default-features = false, features = ["sync", "io-util", "macros"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[profile.release]
+codegen-units = 1
+strip = false
+debug = false
+lto = true
+opt-level = "z"
+panic = "abort"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]

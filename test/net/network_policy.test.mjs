@@ -16,6 +16,7 @@ import {
   parseHostRules,
   sanitizePersistedNetworkPrefs,
   serializePersistedNetworkPrefs,
+  validateIrohOptions,
   validateTailscaleOptions,
   validateWispUrl,
 } from "../../public/__phx/ide/net/network_policy.js";
@@ -677,6 +678,7 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
       this.dataset = {};
       this.style = {};
       this.children = [];
+      this.parentNode = null;
       this.attrs = new Map();
       this.listeners = new Map();
       this._classes = new Set();
@@ -704,13 +706,21 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
     }
     removeChild(child) {
       const idx = this.children.indexOf(child);
-      if (idx >= 0) this.children.splice(idx, 1);
+      if (idx >= 0) {
+        this.children.splice(idx, 1);
+        if (child && child.parentNode === this) child.parentNode = null;
+      }
       return child;
+    }
+    remove() {
+      if (this.parentNode) this.parentNode.removeChild(this);
     }
     appendChild(child) {
       if (!(child instanceof MockNode)) {
         throw new TypeError("Failed to execute 'appendChild' on 'Node': parameter 1 is not of type 'Node'.");
       }
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
       this.children.push(child);
       return child;
     }
@@ -750,13 +760,29 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
       mode: "public",
       customWispUrl: "",
       tailscale: { enabled: false, controlURL: "", authKey: "", exitNode: "" },
+      iroh: {
+        enabled: true,
+        relayURL: "https://relay.example.com",
+        exitProxyTicket: `endpoint${"a".repeat(60)}`,
+        services: [
+          { alias: "db", ticket: `endpoint${"b".repeat(60)}`, protocol: "dumbpipe", alpn: "" },
+          { alias: "raw", ticket: `endpoint${"c".repeat(60)}`, protocol: "raw", alpn: "custom/v1" },
+        ],
+      },
     },
     pageOrigin: "https://phx.page",
     isOfficialOrigin: true,
     manifestHasNet: true,
-    uiStatus: { dotClass: "is-live", pillText: "Public relay", title: "Public relay" },
+    uiStatus: { dotClass: "is-live", pillText: "Iroh", title: "Iroh connected" },
     tailscaleAuthUrl: "https://login.tailscale.com/a/test",
     tailscaleStatus: { state: "needs-login", addresses: ["100.64.0.2"] },
+    irohStatus: {
+      state: "running",
+      endpointId: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      relayURL: "https://use1-1.relay.n0.iroh.link/",
+      serviceCount: 2,
+      hasExitProxy: true,
+    },
     blockedHistory: [{ key: "example.com:443", host: "example.com", port: 443, count: 2 }],
   };
 
@@ -772,7 +798,20 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   // Opening and rendering with blocked history + Tailscale status MUST succeed with zero Node TypeErrors
   ui.open();
   ui.open({ focusCustomOrTailscale: true });
+
+  const findNodesByClass = (node, cls, out = []) => {
+    if (node.className && node.className.split(/\s+/).includes(cls)) out.push(node);
+    for (const c of node.children) findNodesByClass(c, cls, out);
+    return out;
+  };
+  const aliasInputsBefore = findNodesByClass(rootEl, "net-iroh-alias");
+  assert.equal(aliasInputsBefore.length, 2);
+  // Re-rendering on background status events MUST reconcile in place (same DOM input references!)
   ui.render();
+  const aliasInputsAfter = findNodesByClass(rootEl, "net-iroh-alias");
+  assert.equal(aliasInputsAfter.length, 2);
+  assert.equal(aliasInputsAfter[0], aliasInputsBefore[0], "Re-render must preserve Iroh alias input node identity");
+  assert.equal(aliasInputsAfter[1], aliasInputsBefore[1], "Re-render must preserve second Iroh alias input node identity");
 
   const collectText = (node) => {
     const parts = [];
@@ -787,5 +826,187 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   assert.ok(allText.includes("Pre-auth Key (optional)"), "Tailscale Pre-auth Key label must render");
   assert.ok(allText.includes("Exit Node (optional)"), "Tailscale Exit Node label must render");
   assert.ok(allText.includes("Open Tailscale Login"), "Tailscale login link text must render");
+  assert.ok(allText.includes("Iroh P2P"), "Peer-level Iroh P2P card title must render");
+  assert.ok(allText.includes("Relay URL (optional)"), "Iroh Relay URL label must render");
+  assert.ok(allText.includes("Exit Proxy Ticket (optional, iroh-http-proxy/1)"), "Iroh Exit Proxy label must render");
+  assert.ok(allText.includes("Service Tunnels (*.iroh)"), "Iroh Service Tunnels label must render");
+  assert.ok(allText.includes("Iroh running"), "Iroh live status must render");
   assert.ok(allText.includes("example.com:443"), "Blocked host history row must render");
+});
+
+test("validateIrohOptions, buildKernelNetSpec, and createNetworkController support peer-level Iroh alongside Tailscale with RAM-only keys", async () => {
+  const sampleTicketA = `endpoint${"a".repeat(60)}`;
+  const sampleTicketB = `endpoint${"b".repeat(60)}`;
+
+  // Disabled returns null spec
+  assert.deepEqual(validateIrohOptions({ enabled: false }), { ok: true, spec: null });
+
+  // Valid custom relay + exit proxy + dumbpipe & raw services
+  const valid = validateIrohOptions({
+    enabled: true,
+    relayURL: "https://relay.example.com/",
+    exitProxyTicket: sampleTicketA,
+    services: [
+      { alias: "DB.iroh", ticket: sampleTicketA, protocol: "dumbpipe" },
+      { alias: "api", ticket: sampleTicketB, protocol: "raw", alpn: "my-proto/1" },
+      { alias: "", ticket: "", protocol: "dumbpipe" }, // empty draft row ignored cleanly
+    ],
+  });
+  assert.equal(valid.ok, true);
+  assert.deepEqual(valid.spec, {
+    relayURL: "https://relay.example.com",
+    exitProxyTicket: sampleTicketA,
+    services: [
+      { alias: "db", ticket: sampleTicketA, protocol: "dumbpipe" },
+      { alias: "api", ticket: sampleTicketB, protocol: "raw", alpn: "my-proto/1" },
+    ],
+  });
+
+  // Security rejections: non-HTTPS relay, backslash, credentials, bad alias, duplicate alias, bad ticket, missing/bad ALPN
+  assert.equal(validateIrohOptions({ enabled: true, relayURL: "http://relay.example.com" }).ok, false);
+  assert.equal(validateIrohOptions({ enabled: true, relayURL: "https://u:p@relay.example.com" }).ok, false);
+  assert.equal(validateIrohOptions({ enabled: true, relayURL: "https://relay.example.com\\evil" }).ok, false);
+  assert.equal(validateIrohOptions({ enabled: true, exitProxyTicket: "short" }).ok, false);
+  assert.equal(validateIrohOptions({ enabled: true, exitProxyTicket: "endpoint bad space" }).ok, false);
+  assert.equal(
+    validateIrohOptions({
+      enabled: true,
+      services: [{ alias: "bad_alias!", ticket: sampleTicketA, protocol: "dumbpipe" }],
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateIrohOptions({
+      enabled: true,
+      services: [
+        { alias: "db", ticket: sampleTicketA, protocol: "dumbpipe" },
+        { alias: "db.iroh", ticket: sampleTicketB, protocol: "dumbpipe" },
+      ],
+    }).ok,
+    false
+  );
+  assert.equal(
+    validateIrohOptions({
+      enabled: true,
+      services: [{ alias: "raw", ticket: sampleTicketA, protocol: "raw", alpn: "" }],
+    }).ok,
+    false
+  );
+  // Stray ALPN on blank row must be rejected, and legacy short node... ticket rejected
+  assert.equal(
+    validateIrohOptions({
+      enabled: true,
+      services: [{ alias: "", ticket: "", protocol: "raw", alpn: "custom/v1" }],
+    }).ok,
+    false
+  );
+  assert.equal(validateIrohOptions({ enabled: true, exitProxyTicket: "node123456789012345678901234567890" }).ok, false);
+
+  // Coexistence: buildKernelNetSpec supports BOTH tailscale and iroh simultaneously
+  const bothSpec = buildKernelNetSpec(
+    {
+      mode: "offline",
+      tailscale: { enabled: true, exitNode: "exit-1" },
+      iroh: {
+        enabled: true,
+        relayURL: "https://relay.example.com",
+        exitProxyTicket: sampleTicketA,
+        services: [{ alias: "db", ticket: sampleTicketB, protocol: "dumbpipe" }],
+      },
+    },
+    { pageOrigin: "https://phx.page", manifestHasNet: true }
+  );
+  assert.equal(bothSpec.backend.kind, "offline");
+  assert.equal(bothSpec.tailscale.exitNode, "exit-1");
+  assert.equal(bothSpec.iroh.relayURL, "https://relay.example.com");
+  assert.equal(bothSpec.iroh.exitProxyTicket, sampleTicketA);
+  assert.equal(bothSpec.iroh.services.length, 1);
+
+  // Persisted prefs NEVER store secretKeyHex
+  const serialized = serializePersistedNetworkPrefs({
+    mode: "public",
+    iroh: {
+      enabled: true,
+      relayURL: "https://relay.example.com",
+      secretKeyHex: "f".repeat(64),
+      services: [{ alias: "db", ticket: sampleTicketA, protocol: "dumbpipe" }],
+    },
+  });
+  assert.equal(serialized.includes("secretKeyHex"), false);
+  assert.equal(serialized.includes("f".repeat(64)), false);
+
+  // Controller peer-level status: Iroh alone, Tailscale + Iroh together, and RAM-only secretKeyHex injection
+  const prefs = new Map();
+  const logs = [];
+  const makeEl = () => {
+    const classes = new Set();
+    return {
+      textContent: "",
+      title: "",
+      className: "",
+      classList: {
+        add: (...cs) => cs.forEach((c) => classes.add(c)),
+        remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+        contains: (c) => classes.has(c),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+      },
+      addEventListener: () => {},
+      setAttribute: () => {},
+      append: () => {},
+      replaceChildren: () => {},
+    };
+  };
+  const elements = {
+    "btn-network-settings": makeEl(),
+    "net-btn-dot": makeEl(),
+    "net-btn-label": makeEl(),
+    "network-settings-modal": makeEl(),
+    "network-settings-root": makeEl(),
+    "net-blocked-toast": makeEl(),
+  };
+  elements["network-settings-modal"].classList.add("hidden");
+  elements["net-blocked-toast"].classList.add("hidden");
+
+  const actions = { logVm: (l) => logs.push(l), bootPreset: async () => {} };
+  const ctx = {
+    doc: { createElement: () => makeEl() },
+    win: { location: { origin: "https://phx.page" }, crypto: globalThis.crypto },
+    $: (id) => elements[id] || null,
+    state: { bootGen: 1, currentPresetKey: "4c-1g", manifest: { net: true, defaultPreset: "4c-1g", presets: { "4c-1g": { net: true } } } },
+    stores: {
+      runtimeEnv: { readPref: (k) => prefs.get(k) ?? null, writePref: (k, v) => prefs.set(k, String(v)) },
+      modalManager: { registerModal: () => {}, noteOpened: () => {}, noteClosed: () => {} },
+    },
+    actions,
+    register: (m) => Object.assign(actions, m),
+  };
+
+  const ctrl = createNetworkController(ctx);
+  await ctrl.applyNetworkConfig({
+    mode: "public",
+    tailscale: { enabled: true },
+    iroh: { enabled: true, services: [{ alias: "db", ticket: sampleTicketA, protocol: "dumbpipe" }] },
+  });
+  const spec = ctrl.getKernelNetSpec({ manifestHasNet: true });
+  assert.match(spec.iroh.secretKeyHex, /^[0-9a-f]{64}$/);
+  assert.equal(prefs.get(NETWORK_PREFS_STORAGE_KEY).includes(spec.iroh.secretKeyHex), false);
+
+  ctrl.handleIrohEvent({ type: "status", status: { state: "connecting", endpointId: "abc1234567890", relayURL: "" } }, 1);
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.dotClass, "is-connecting");
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Iroh");
+
+  ctrl.handleIrohEvent({ type: "status", status: { transportId: 2, state: "running", endpointId: "abc1234567890", relayURL: "https://use1-1.relay.n0.iroh.link/" } }, 1);
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.dotClass, "is-live");
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Iroh");
+
+  // Superseded older transportId "stopped" event MUST NOT clobber newer live status
+  ctrl.handleIrohEvent({ type: "status", status: { transportId: 1, state: "stopped", endpointId: "old", relayURL: "" } }, 1);
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.dotClass, "is-live");
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Iroh");
+
+  ctrl.handleTailscaleEvent({ type: "status", status: { state: "running" } }, 1);
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Tailscale + Iroh");
+
+  ctrl.handleKernelLog("[iroh] Connected via relay", 1);
+  assert.ok(logs.includes("[iroh] Connected via relay"));
 });
