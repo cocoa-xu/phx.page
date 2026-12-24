@@ -9,6 +9,22 @@ export const MAX_IROH_SERVICES = 32;
 export const MAX_IROH_TICKET_LENGTH = 2048;
 export const MAX_IROH_URL_LENGTH = 512;
 export const IROH_PROTOCOLS = Object.freeze(["dumbpipe", "raw"]);
+// Production public relays operated independently by n0 computer (no staging test relays)
+export const IROH_PUBLIC_RELAY_PRESETS = Object.freeze([
+  Object.freeze({ key: "auto", label: "Auto (n0 global)", url: "" }),
+  Object.freeze({ key: "aps1", label: "Asia Pacific", url: "https://aps1-1.relay.n0.iroh.link" }),
+  Object.freeze({ key: "use1", label: "US East", url: "https://use1-1.relay.n0.iroh.link" }),
+  Object.freeze({ key: "usw1", label: "US West", url: "https://usw1-1.relay.n0.iroh.link" }),
+  Object.freeze({ key: "euc1", label: "Europe", url: "https://euc1-1.relay.n0.iroh.link" }),
+]);
+
+export function matchIrohRelayPreset(rawUrl) {
+  const norm = typeof rawUrl === "string" ? rawUrl.trim().replace(/\/+$/, "").toLowerCase() : "";
+  for (const preset of IROH_PUBLIC_RELAY_PRESETS) {
+    if (preset.url === norm) return preset.key;
+  }
+  return "custom";
+}
 
 const CONTROL_OR_SPACE_RE = /[\u0000-\u001f\u007f\s]/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;

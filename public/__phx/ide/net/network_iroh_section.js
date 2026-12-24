@@ -7,7 +7,11 @@
 
 import { copyText } from "../../cluster/ui_helpers.js";
 import { show } from "../../cluster/console_onboarding.js";
-import { MAX_IROH_SERVICES } from "./iroh_policy.js";
+import {
+  IROH_PUBLIC_RELAY_PRESETS,
+  MAX_IROH_SERVICES,
+  matchIrohRelayPreset,
+} from "./iroh_policy.js";
 
 function redactRelayDisplay(raw) {
   if (typeof raw !== "string" || !raw.trim()) return "";
@@ -49,12 +53,80 @@ export function createIrohCardSection({
   const relayInput = d.input(
     "ai-field-input net-input",
     "url",
-    "https://relay.example.com (blank = n0 public relays)",
+    "Auto (n0 global) or enter custom https://relay.example.com",
     {
       id: "net-iroh-relay-url",
       attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Iroh Relay URL" },
     }
   );
+  let customModePinned = false;
+  let lastDraftRef = null;
+  const presetButtons = new Map();
+  const relayPresetRow = d.h("div", "net-iroh-relay-presets", {
+    attrs: { role: "group", "aria-label": "Iroh Relay Presets" },
+  });
+
+  function syncRelayPresetButtons(urlValue) {
+    const matched = matchIrohRelayPreset(urlValue);
+    const activeKey = matched === "auto" && customModePinned ? "custom" : matched;
+    for (const [key, btn] of presetButtons.entries()) {
+      const isOn = key === activeKey;
+      btn.classList.toggle("active", isOn);
+      btn.setAttribute("aria-pressed", isOn ? "true" : "false");
+    }
+  }
+
+  for (const preset of IROH_PUBLIC_RELAY_PRESETS) {
+    const btn = d.btn(
+      "ai-model-chip net-iroh-relay-chip",
+      preset.label,
+      () => {
+        customModePinned = false;
+        getDraft().iroh.relayURL = preset.url;
+        relayInput.value = preset.url;
+        syncRelayPresetButtons(preset.url);
+        onValidationChanged();
+      },
+      {
+        attrs: {
+          title: preset.url || "Auto-select lowest-latency n0 computer global public relay",
+          "aria-pressed": "false",
+        },
+      }
+    );
+    presetButtons.set(preset.key, btn);
+    relayPresetRow.appendChild(btn);
+  }
+  const btnCustomRelay = d.btn(
+    "ai-model-chip net-iroh-relay-chip",
+    "Custom",
+    () => {
+      customModePinned = true;
+      const cur = getDraft().iroh.relayURL || "";
+      if (matchIrohRelayPreset(cur) !== "custom") {
+        getDraft().iroh.relayURL = "";
+        relayInput.value = "";
+      }
+      syncRelayPresetButtons(getDraft().iroh.relayURL);
+      onValidationChanged();
+      relayInput.focus?.();
+    },
+    {
+      attrs: {
+        title: "Use your own self-hosted iroh-relay HTTPS URL",
+        "aria-pressed": "false",
+      },
+    }
+  );
+  presetButtons.set("custom", btnCustomRelay);
+  relayPresetRow.appendChild(btnCustomRelay);
+
+  const relayDisclaimerEl = d.h(
+    "p",
+    "cc-note net-iroh-disclaimer",
+    "Public global relays are operated independently by n0 computer for open public use and are not affiliated with phx.page. Availability, performance, and rate limits are not guaranteed. Enter any self-hosted iroh-relay HTTPS URL anytime."
+  );
+
   const exitTicketInput = d.input("ai-field-input net-input", "text", "endpoint... (iroh-http-proxy/1)", {
     id: "net-iroh-exit-ticket",
     attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Iroh Exit Proxy Ticket" },
@@ -67,7 +139,10 @@ export function createIrohCardSection({
   const irohErrorEl = d.h("p", "net-field-err hidden", { attrs: { role: "alert" } });
 
   relayInput.addEventListener("input", () => {
-    getDraft().iroh.relayURL = relayInput.value;
+    const val = relayInput.value;
+    getDraft().iroh.relayURL = val;
+    customModePinned = val.trim().length > 0 && matchIrohRelayPreset(val) === "custom";
+    syncRelayPresetButtons(val);
     onValidationChanged();
   });
   exitTicketInput.addEventListener("input", () => {
@@ -118,10 +193,12 @@ export function createIrohCardSection({
       d.h(
         "div",
         "net-field-head",
-        d.h("label", "net-field-label", { attrs: { for: "net-iroh-relay-url" }, text: "Relay URL (optional)" }),
+        d.h("label", "net-field-label", { attrs: { for: "net-iroh-relay-url" }, text: "Relay Server (optional)" }),
         sessionPill
       ),
-      relayInput
+      relayPresetRow,
+      relayInput,
+      relayDisclaimerEl
     ),
     d.h(
       "div",
@@ -300,6 +377,10 @@ export function createIrohCardSection({
   }
 
   function render(draft, snap) {
+    if (draft !== lastDraftRef) {
+      lastDraftRef = draft;
+      customModePinned = false;
+    }
     const enabled = Boolean(draft.iroh.enabled);
     irohSwitch.input.checked = enabled;
     card.classList.toggle("is-on", enabled);
@@ -308,6 +389,10 @@ export function createIrohCardSection({
     if (relayInput.value !== draft.iroh.relayURL) {
       relayInput.value = draft.iroh.relayURL;
     }
+    if (draft.iroh.relayURL) {
+      customModePinned = matchIrohRelayPreset(draft.iroh.relayURL) === "custom";
+    }
+    syncRelayPresetButtons(draft.iroh.relayURL);
     if (exitTicketInput.value !== draft.iroh.exitProxyTicket) {
       exitTicketInput.value = draft.iroh.exitProxyTicket;
     }

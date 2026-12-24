@@ -20,6 +20,10 @@ import {
   validateTailscaleOptions,
   validateWispUrl,
 } from "../../public/__phx/ide/net/network_policy.js";
+import {
+  IROH_PUBLIC_RELAY_PRESETS,
+  matchIrohRelayPreset,
+} from "../../public/__phx/ide/net/iroh_policy.js";
 import { createNetworkController } from "../../public/__phx/ide/net/network_controller.js";
 import { createNetworkModalUi } from "../../public/__phx/ide/net/network_modal_ui.js";
 import { resolveBootPresetConfig } from "../../public/__phx/ide/vm/disk_specs.js";
@@ -827,7 +831,11 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   assert.ok(allText.includes("Exit Node (optional)"), "Tailscale Exit Node label must render");
   assert.ok(allText.includes("Open Tailscale Login"), "Tailscale login link text must render");
   assert.ok(allText.includes("Iroh P2P"), "Peer-level Iroh P2P card title must render");
-  assert.ok(allText.includes("Relay URL (optional)"), "Iroh Relay URL label must render");
+  assert.ok(allText.includes("Relay Server (optional)"), "Iroh Relay Server label must render");
+  assert.ok(allText.includes("Auto (n0 global)"), "Iroh Auto n0 global preset chip must render");
+  assert.ok(allText.includes("Asia Pacific"), "Iroh Asia Pacific preset chip must render");
+  assert.ok(allText.includes("not affiliated with phx.page"), "Iroh third-party n0 relay disclaimer must render");
+  assert.ok(!allText.includes("staging-relay"), "Iroh staging test relays must not appear in presets");
   assert.ok(allText.includes("Exit Proxy Ticket (optional, iroh-http-proxy/1)"), "Iroh Exit Proxy label must render");
   assert.ok(allText.includes("Service Tunnels (*.iroh)"), "Iroh Service Tunnels label must render");
   assert.ok(allText.includes("Iroh running"), "Iroh live status must render");
@@ -837,6 +845,14 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
 test("validateIrohOptions, buildKernelNetSpec, and createNetworkController support peer-level Iroh alongside Tailscale with RAM-only keys", async () => {
   const sampleTicketA = `endpoint${"a".repeat(60)}`;
   const sampleTicketB = `endpoint${"b".repeat(60)}`;
+
+  // Production n0 public relay presets (zero staging relays) + matcher
+  assert.equal(IROH_PUBLIC_RELAY_PRESETS.length, 5);
+  assert.ok(IROH_PUBLIC_RELAY_PRESETS.every((p) => !p.url.includes("staging-relay")));
+  assert.equal(matchIrohRelayPreset(""), "auto");
+  assert.equal(matchIrohRelayPreset("https://aps1-1.relay.n0.iroh.link/"), "aps1");
+  assert.equal(matchIrohRelayPreset("HTTPS://USE1-1.RELAY.N0.IROH.LINK"), "use1");
+  assert.equal(matchIrohRelayPreset("https://relay.my-company.com/"), "custom");
 
   // Disabled returns null spec
   assert.deepEqual(validateIrohOptions({ enabled: false }), { ok: true, spec: null });
