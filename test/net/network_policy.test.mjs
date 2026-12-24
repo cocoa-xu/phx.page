@@ -834,8 +834,13 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   assert.ok(allText.includes("Relay Server (optional)"), "Iroh Relay Server label must render");
   assert.ok(allText.includes("Auto (n0 global)"), "Iroh Auto n0 global preset chip must render");
   assert.ok(allText.includes("Asia Pacific"), "Iroh Asia Pacific preset chip must render");
-  assert.ok(allText.includes("not affiliated with phx.page"), "Iroh third-party n0 relay disclaimer must render");
   assert.ok(!allText.includes("staging-relay"), "Iroh staging test relays must not appear in presets");
+  const infoTips = findNodesByClass(rootEl, "net-iroh-info-tip");
+  assert.equal(infoTips.length, 1, "Iroh relay disclaimer hover tip icon must render");
+  assert.ok(
+    (infoTips[0].getAttribute("data-phx-tip") || "").includes("not affiliated with phx.page"),
+    "Iroh hover tip must carry the independent n0 computer disclaimer"
+  );
   assert.ok(allText.includes("Exit Proxy Ticket (optional, iroh-http-proxy/1)"), "Iroh Exit Proxy label must render");
   assert.ok(allText.includes("Service Tunnels (*.iroh)"), "Iroh Service Tunnels label must render");
   assert.ok(allText.includes("Iroh running"), "Iroh live status must render");

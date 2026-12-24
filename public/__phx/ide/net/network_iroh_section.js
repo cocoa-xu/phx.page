@@ -32,6 +32,7 @@ function sanitizeInlineText(raw, maxLen = 140) {
 
 export function createIrohCardSection({
   d,
+  doc = typeof document !== "undefined" ? document : null,
   createSwitchControl,
   createSessionPill,
   getDraft,
@@ -121,10 +122,52 @@ export function createIrohCardSection({
   presetButtons.set("custom", btnCustomRelay);
   relayPresetRow.appendChild(btnCustomRelay);
 
-  const relayDisclaimerEl = d.h(
-    "p",
-    "cc-note net-iroh-disclaimer",
-    "Public global relays are operated independently by n0 computer for open public use and are not affiliated with phx.page. Availability, performance, and rate limits are not guaranteed. Enter any self-hosted iroh-relay HTTPS URL anytime."
+  function createInfoSvg() {
+    const svgNs = "http://www.w3.org/2000/svg";
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const svg = doc.createElementNS(svgNs, "svg");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("width", "13");
+    svg.setAttribute("height", "13");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.4");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "net-iroh-info-svg");
+    const circle = doc.createElementNS(svgNs, "circle");
+    circle.setAttribute("cx", "8");
+    circle.setAttribute("cy", "8");
+    circle.setAttribute("r", "6.2");
+    const stem = doc.createElementNS(svgNs, "path");
+    stem.setAttribute("d", "M8 7.3v3.5");
+    const dot = doc.createElementNS(svgNs, "circle");
+    dot.setAttribute("cx", "8");
+    dot.setAttribute("cy", "5");
+    dot.setAttribute("r", "0.55");
+    dot.setAttribute("fill", "currentColor");
+    dot.setAttribute("stroke", "none");
+    svg.appendChild(circle);
+    svg.appendChild(stem);
+    svg.appendChild(dot);
+    return svg;
+  }
+
+  const relayDisclaimerTipText =
+    "Public presets use global relays operated independently by n0 computer (not affiliated with phx.page). Availability and rate limits are not guaranteed. Enter any self-hosted iroh-relay HTTPS URL anytime.";
+  const relayInfoTip = d.h(
+    "span",
+    "net-iroh-info-tip phx-tip phx-tip-left",
+    {
+      tabIndex: 0,
+      attrs: {
+        role: "note",
+        "data-phx-tip": relayDisclaimerTipText,
+        "aria-label": relayDisclaimerTipText,
+      },
+    },
+    createInfoSvg()
   );
 
   const exitTicketInput = d.input("ai-field-input net-input", "text", "endpoint... (iroh-http-proxy/1)", {
@@ -193,12 +236,16 @@ export function createIrohCardSection({
       d.h(
         "div",
         "net-field-head",
-        d.h("label", "net-field-label", { attrs: { for: "net-iroh-relay-url" }, text: "Relay Server (optional)" }),
+        d.h(
+          "span",
+          "net-field-label-wrap",
+          d.h("label", "net-field-label", { attrs: { for: "net-iroh-relay-url" }, text: "Relay Server (optional)" }),
+          relayInfoTip
+        ),
         sessionPill
       ),
       relayPresetRow,
-      relayInput,
-      relayDisclaimerEl
+      relayInput
     ),
     d.h(
       "div",

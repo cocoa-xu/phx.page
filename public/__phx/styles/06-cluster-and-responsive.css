@@ -6200,6 +6200,30 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.net-field-label-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.net-iroh-info-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  color: var(--text-muted);
+  cursor: help;
+  transition: color 0.12s ease;
+}
+.net-iroh-info-tip:hover,
+.net-iroh-info-tip:focus-visible {
+  color: var(--text);
+}
+.net-iroh-info-svg {
+  display: block;
+}
 .net-iroh-relay-presets {
   display: flex;
   flex-wrap: wrap;
@@ -6213,11 +6237,11 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   font-size: 11px;
   font-weight: 500;
 }
-.net-iroh-disclaimer {
-  margin: 2px 0 0;
-  font-size: 11px;
-  line-height: 1.45;
-  color: var(--text-muted);
+@media (max-width: 520px) {
+  .net-iroh-info-tip.phx-tip.phx-tip-left[data-phx-tip]::after {
+    left: -108px;
+    max-width: 230px;
+  }
 }
 .net-iroh-services {
   display: flex;

@@ -385,6 +385,7 @@ export function createNetworkModalUi({
   // ---- Peer-Level Iroh Card ----
   const irohSection = createIrohCardSection({
     d,
+    doc,
     createSwitchControl,
     createSessionPill,
     getDraft: () => {
