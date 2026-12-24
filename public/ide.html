@@ -600,7 +600,7 @@
                 <div id="reasoning-dropdown" title="Reasoning effort / thinking depth"></div>
               </div>
               <button id="btn-ai-mobile-model" class="ai-mobile-model-btn" type="button" aria-haspopup="dialog" aria-expanded="false" aria-label="Choose AI provider, model, and reasoning">
-                <span id="ai-mobile-model-label" class="ai-mobile-model-label">claude-sonnet-5-5</span>
+                <span id="ai-mobile-model-label" class="ai-mobile-model-label">claude-sonnet-5-6</span>
                 <svg class="ai-mobile-model-chevron" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M4.5 6.25L8 9.75l3.5-3.5"/>
                 </svg>
@@ -1059,6 +1059,10 @@
           <span class="ai-pt-dot" aria-hidden="true"></span>
           <span class="ai-pt-label">Gemini</span>
         </button>
+        <button class="ai-provider-tab" type="button" data-provider="deepseek" role="tab" aria-selected="false">
+          <span class="ai-pt-dot" aria-hidden="true"></span>
+          <span class="ai-pt-label">DeepSeek</span>
+        </button>
         <button class="ai-provider-tab" type="button" data-provider="openrouter" role="tab" aria-selected="false">
           <span class="ai-pt-dot" aria-hidden="true"></span>
           <span class="ai-pt-label">OpenRouter</span>
@@ -1097,10 +1101,10 @@
         <div class="ai-field">
           <div class="ai-field-head">
             <label class="ai-field-label" for="ai-model-input">Model ID</label>
-            <span class="ai-field-hint">Type any custom alias or pick a preset</span>
+            <span class="ai-field-hint">Filter presets or type any custom ID</span>
           </div>
-          <input id="ai-model-input" type="text" class="ai-field-input" placeholder="e.g. claude-opus-5-5, gpt-6.3-astra, gemini-4-neon, deepseek-v4-pro" autocomplete="off" spellcheck="false" />
-          <div id="ai-model-chips" class="ai-model-chips"></div>
+          <input id="ai-model-input" type="text" class="ai-field-input" placeholder="Search presets (e.g. opus 5.6, 5.5, helium, v4.1) or type any ID" autocomplete="off" spellcheck="false" />
+          <div id="ai-model-chips" class="ai-model-picker"></div>
         </div>
 
         <div class="ai-field">
@@ -1113,7 +1117,7 @@
 
         <details id="ai-advanced-protocol" class="ai-advanced-protocol">
           <summary id="ai-advanced-summary" class="ai-advanced-summary">
-            <span class="ai-advanced-chevron" aria-hidden="true">▸</span>
+            <svg class="ai-advanced-chevron" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.25 4L10.25 8l-4 4"/></svg>
             <span>Custom endpoint and protocol</span>
           </summary>
           <div class="ai-advanced-body">

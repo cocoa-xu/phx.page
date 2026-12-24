@@ -8,6 +8,8 @@ import {
   CUSTOM_PROFILE_TEMPLATES,
   isBuiltinProviderId,
   getModelsForProfile,
+  filterModelsByQuery,
+  splitModelPresetsByTier,
   getReasoningEffortOptions,
   normalizeReasoningEffort,
   getReasoningWireHint,
@@ -223,37 +225,230 @@ export function createAiSettingsModalView(ctx) {
     });
   }
 
-  function renderModalModelChips({ provider, apiFormat, activeModel, onSelectModel }) {
+  const olderExpandedByProvider = new Set();
+  let lastSearchCtx = null; // { active, matches, highlightedIdx, onSelectModel, rerender }
+
+  function createMiniChevronSvg() {
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = doc.createElementNS(ns, "svg");
+    svg.setAttribute("class", "ai-older-chevron");
+    svg.setAttribute("width", "12");
+    svg.setAttribute("height", "12");
+    svg.setAttribute("viewBox", "0 0 16 16");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.65");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    const path = doc.createElementNS(ns, "path");
+    path.setAttribute("d", "M4.5 6.25L8 9.75l3.5-3.5");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function makeModelCardButton(preset, { active = false, highlighted = false, showTierTag = false, onSelect }) {
+    const btn = doc.createElement("button");
+    btn.type = "button";
+    btn.className = `ai-model-card${active ? " active" : ""}${highlighted ? " is-highlighted" : ""}`;
+    btn.dataset.model = preset.value;
+    btn.title = preset.sub
+      ? `${preset.displayName || preset.value} (${preset.sub})`
+      : preset.displayName || preset.value;
+
+    const top = doc.createElement("span");
+    top.className = "ai-model-card-top";
+    const idEl = doc.createElement("span");
+    idEl.className = "ai-model-card-id";
+    idEl.textContent = preset.value;
+    top.appendChild(idEl);
+    if (showTierTag && (preset.tier === "older" || preset.tier === "more")) {
+      const badge = doc.createElement("span");
+      badge.className = "ai-model-card-tag";
+      badge.textContent = preset.tier === "older" ? "Older" : "More";
+      top.appendChild(badge);
+    }
+    btn.appendChild(top);
+
+    if (preset.sub) {
+      const subEl = doc.createElement("span");
+      subEl.className = "ai-model-card-sub";
+      subEl.textContent = preset.sub;
+      btn.appendChild(subEl);
+    }
+    btn.addEventListener("click", () => onSelect(preset.value));
+    return btn;
+  }
+
+  function renderModalModelChips({
+    provider,
+    apiFormat,
+    activeModel,
+    isFiltering = false,
+    highlightedIdx = 0,
+    onSelectModel,
+  }) {
     if (!els.aiModelChipsEl || !doc) return;
     const configs = getConfigsMap();
     const savedModel = isCustomProfileId(provider) ? configs.get(provider)?.model || "" : "";
-    const presets = getModelsForProfile(provider, {
-      apiFormat,
-      model: savedModel,
-    });
+    const presets = getModelsForProfile(provider, { apiFormat, model: savedModel });
     const trimmedActive = String(activeModel || "").trim();
+    const exactMatch = presets.some((p) => p.value === trimmedActive);
+    const liveSearch = Boolean(isFiltering && trimmedActive && !exactMatch);
+
     const frag = doc.createDocumentFragment();
-    for (const preset of presets) {
-      const btn = doc.createElement("button");
-      btn.type = "button";
-      btn.className = `ai-model-chip${preset.value === trimmedActive ? " active" : ""}`;
-      btn.dataset.model = preset.value;
-      btn.title = preset.sub ? `${preset.value} (${preset.sub})` : preset.value;
-      btn.textContent = preset.value;
-      btn.addEventListener("click", () => {
-        onSelectModel(preset.value);
-      });
-      frag.appendChild(btn);
+    if (liveSearch) {
+      const matches = filterModelsByQuery(presets, trimmedActive);
+      const safeIdx = matches.length > 0 ? Math.max(0, Math.min(highlightedIdx, matches.length - 1)) : 0;
+      const head = doc.createElement("div");
+      head.className = "ai-model-search-head";
+      const label = doc.createElement("span");
+      label.textContent = matches.length > 0 ? `Matching presets (${matches.length})` : "Custom model ID";
+      const hint = doc.createElement("span");
+      hint.className = "ai-model-search-hint";
+      hint.textContent = matches.length > 0 ? "Enter to pick" : "Press Save to use as entered";
+      head.appendChild(label);
+      head.appendChild(hint);
+      frag.appendChild(head);
+
+      if (matches.length > 0) {
+        const grid = doc.createElement("div");
+        grid.className = "ai-model-grid";
+        for (let i = 0; i < matches.length; i += 1) {
+          grid.appendChild(
+            makeModelCardButton(matches[i], {
+              active: matches[i].value === trimmedActive,
+              highlighted: i === safeIdx,
+              showTierTag: true,
+              onSelect: onSelectModel,
+            })
+          );
+        }
+        frag.appendChild(grid);
+      } else {
+        const empty = doc.createElement("div");
+        empty.className = "ai-model-empty";
+        empty.textContent = `No built-in preset matches "${trimmedActive}".`;
+        frag.appendChild(empty);
+      }
+
+      lastSearchCtx = {
+        active: true,
+        matches,
+        highlightedIdx: safeIdx,
+        onSelectModel,
+        rerender: (nextIdx) =>
+          renderModalModelChips({
+            provider,
+            apiFormat,
+            activeModel: trimmedActive,
+            isFiltering: true,
+            highlightedIdx: nextIdx,
+            onSelectModel,
+          }),
+        exitSearch: () =>
+          renderModalModelChips({
+            provider,
+            apiFormat,
+            activeModel: trimmedActive,
+            isFiltering: false,
+            onSelectModel,
+          }),
+      };
+      els.aiModelChipsEl.replaceChildren(frag);
+      return;
     }
+
+    lastSearchCtx = null;
+    const { primary, secondary, secondaryKind } = splitModelPresetsByTier(presets);
+    if (primary.length > 0) {
+      const grid = doc.createElement("div");
+      grid.className = "ai-model-grid";
+      for (const preset of primary) {
+        grid.appendChild(
+          makeModelCardButton(preset, {
+            active: preset.value === trimmedActive,
+            onSelect: onSelectModel,
+          })
+        );
+      }
+      frag.appendChild(grid);
+    }
+
+    if (secondary.length > 0) {
+      const activeInSecondary = secondary.some((m) => m.value === trimmedActive);
+      const isOpen = activeInSecondary || olderExpandedByProvider.has(provider);
+      const toggleBtn = doc.createElement("button");
+      toggleBtn.type = "button";
+      toggleBtn.className = `ai-model-older-toggle${isOpen ? " is-open" : ""}`;
+      toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      const textSpan = doc.createElement("span");
+      const groupName = secondaryKind === "more" ? "More models" : "Older models";
+      textSpan.textContent = `${groupName} (${secondary.length})`;
+      toggleBtn.appendChild(textSpan);
+      const chev = createMiniChevronSvg();
+      if (chev) toggleBtn.appendChild(chev);
+      toggleBtn.addEventListener("click", () => {
+        if (olderExpandedByProvider.has(provider)) olderExpandedByProvider.delete(provider);
+        else olderExpandedByProvider.add(provider);
+        renderModalModelChips({ provider, apiFormat, activeModel: trimmedActive, isFiltering: false, onSelectModel });
+      });
+      frag.appendChild(toggleBtn);
+
+      if (isOpen) {
+        const secGrid = doc.createElement("div");
+        secGrid.className = "ai-model-grid is-secondary";
+        for (const preset of secondary) {
+          secGrid.appendChild(
+            makeModelCardButton(preset, {
+              active: preset.value === trimmedActive,
+              onSelect: onSelectModel,
+            })
+          );
+        }
+        frag.appendChild(secGrid);
+      }
+    }
+
     els.aiModelChipsEl.replaceChildren(frag);
   }
 
   function syncModalModelChipSelection() {
     if (!els.aiModelChipsEl || !els.aiModelInputEl) return;
     const cur = els.aiModelInputEl.value.trim();
-    els.aiModelChipsEl.querySelectorAll(".ai-model-chip").forEach((btn) => {
+    els.aiModelChipsEl.querySelectorAll(".ai-model-card, .ai-model-chip").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.model === cur);
     });
+  }
+
+  function moveModelSearchHighlight(delta) {
+    if (!lastSearchCtx?.active || !lastSearchCtx.matches.length) return false;
+    const len = lastSearchCtx.matches.length;
+    const nextIdx = (lastSearchCtx.highlightedIdx + delta + len) % len;
+    lastSearchCtx.rerender(nextIdx);
+    return true;
+  }
+
+  function acceptModelSearchHighlight() {
+    if (!lastSearchCtx?.active || !lastSearchCtx.matches.length) return false;
+    const picked = lastSearchCtx.matches[lastSearchCtx.highlightedIdx];
+    if (!picked?.value) return false;
+    lastSearchCtx.onSelectModel(picked.value);
+    return true;
+  }
+
+  function clearModelSearchIfActive() {
+    if (!lastSearchCtx?.active) return false;
+    const exit = lastSearchCtx.exitSearch;
+    lastSearchCtx = null;
+    exit?.();
+    return true;
+  }
+
+  function resetModelPickerState() {
+    olderExpandedByProvider.clear();
+    lastSearchCtx = null;
   }
 
   function renderModalReasoningChips({
@@ -404,6 +599,10 @@ export function createAiSettingsModalView(ctx) {
     syncModalFormatButtons,
     renderModalModelChips,
     syncModalModelChipSelection,
+    moveModelSearchHighlight,
+    acceptModelSearchHighlight,
+    clearModelSearchIfActive,
+    resetModelPickerState,
     renderModalReasoningChips,
     syncModalKeyField,
     refreshEndpointPreview,

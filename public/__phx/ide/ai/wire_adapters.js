@@ -5,7 +5,7 @@
 // Handles multimodal attachments, reasoning effort parameters, and tool-result
 // frames for all 4 supported API formats.
 
-import { isOpenRouterTarget } from "./provider_catalog.js";
+import { isOpenRouterTarget, isDeepSeekTarget } from "./provider_catalog.js";
 import {
   LLM_REQUEST_TIMEOUT_MS,
   createAbortError,
@@ -68,9 +68,10 @@ const anthropicMessagesAdapter = Object.freeze({
     if (apiKey) headers["x-api-key"] = apiKey;
 
     const hasEffort = Boolean(reasoningEffort && reasoningEffort !== "default");
+    const isDeepEffort = reasoningEffort === "xhigh" || reasoningEffort === "max";
     const payload = {
       model,
-      max_tokens: hasEffort ? 16384 : 8192,
+      max_tokens: isDeepEffort ? 32768 : hasEffort ? 16384 : 8192,
       system: systemPrompt,
       messages: session.messages,
     };
@@ -474,6 +475,13 @@ const openaiChatAdapter = Object.freeze({
     if (reasoningEffort && reasoningEffort !== "default") {
       if (isOpenRouterTarget(provider, url)) {
         payload.reasoning = { effort: reasoningEffort };
+      } else if (isDeepSeekTarget(provider, url)) {
+        if (reasoningEffort === "none") {
+          payload.thinking = { type: "disabled" };
+        } else {
+          payload.thinking = { type: "enabled" };
+          payload.reasoning_effort = reasoningEffort;
+        }
       } else {
         payload.reasoning_effort = reasoningEffort;
       }

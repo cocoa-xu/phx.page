@@ -29,6 +29,16 @@ import {
 } from "../../public/__phx/ide/shared/workspace_paths.js";
 import { createIdeContext } from "../../public/__phx/ide/core/ide_context.js";
 import { createDbStore } from "../../public/__phx/ide/core/db_store.js";
+import {
+  BUILTIN_AI_PROVIDERS,
+  PROVIDER_MODELS,
+  filterModelsByQuery,
+  splitModelPresetsByTier,
+  getReasoningEffortOptions,
+  getReasoningWireHint,
+} from "../../public/__phx/ide/ai/provider_catalog.js";
+import { getWireAdapter } from "../../public/__phx/ide/ai/wire_adapters.js";
+import { supportsGeminiMultimodalFunctionResponse } from "../../public/__phx/ide/ai/wire_http.js";
 import { createAiSettingsModalView } from "../../public/__phx/ide/ai/ai_settings_modal_view.js";
 import { createTerminalAndLogsController } from "../../public/__phx/ide/ui/terminal_and_logs.js";
 import { readIdeStylesCss } from "../helpers/ide_styles.mjs";
@@ -860,4 +870,121 @@ test("AI Agent default maxSteps is unlimited (>8 tool steps) while explicit fini
     server.closeAllConnections?.();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("First-class 5-provider catalog (Claude 5.6, GPT-6, Gemini Helium, DeepSeek, OpenRouter), tokenized search, and wire adapters", async () => {
+  // 1. Five first-class built-in providers including DeepSeek pinned to official endpoint
+  assert.deepEqual(
+    BUILTIN_AI_PROVIDERS.map((p) => p.id),
+    ["anthropic", "openai", "gemini", "deepseek", "openrouter"]
+  );
+  assert.equal(DEFAULT_ENDPOINTS.deepseek, "https://api.deepseek.com/v1");
+  assert.equal(PROVIDER_MODELS.anthropic[0].value, "claude-sonnet-5-6");
+  assert.equal(PROVIDER_MODELS.deepseek[0].value, "deepseek-v4-pro");
+
+  // 2. Primary 2x2 grid vs collapsed Older/More split
+  const anthSplit = splitModelPresetsByTier(PROVIDER_MODELS.anthropic);
+  assert.equal(anthSplit.primary.length, 4);
+  assert.deepEqual(anthSplit.secondary.map((m) => m.value), ["claude-sonnet-5-5", "claude-opus-5-5"]);
+  const openaiSplit = splitModelPresetsByTier(PROVIDER_MODELS.openai);
+  assert.equal(openaiSplit.primary.length, 4);
+  assert.deepEqual(openaiSplit.secondary.map((m) => m.value), ["gpt-6.2-astra"]);
+
+  // 3. Ergonomic tokenized search across IDs, display names, aliases, and tiers
+  assert.deepEqual(
+    filterModelsByQuery(PROVIDER_MODELS.anthropic, "5.6").map((m) => m.value),
+    ["claude-sonnet-5-6", "claude-opus-5-6"]
+  );
+  assert.deepEqual(
+    filterModelsByQuery(PROVIDER_MODELS.anthropic, "opus 5.6").map((m) => m.value),
+    ["claude-opus-5-6"]
+  );
+  assert.deepEqual(
+    filterModelsByQuery(PROVIDER_MODELS.anthropic, "5.5").map((m) => m.value),
+    ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+  );
+  assert.deepEqual(
+    filterModelsByQuery(PROVIDER_MODELS.openai, "6.2").map((m) => m.value),
+    ["gpt-6.2-sol", "gpt-6.2-astra"]
+  );
+  assert.deepEqual(
+    filterModelsByQuery(PROVIDER_MODELS.gemini, "helium").map((m) => m.value),
+    ["gemini-helium"]
+  );
+  assert.deepEqual(
+    filterModelsByQuery(PROVIDER_MODELS.gemini, "helion").map((m) => m.value),
+    ["gemini-helium"]
+  );
+  assert.deepEqual(
+    filterModelsByQuery(PROVIDER_MODELS.deepseek, "v4.1").map((m) => m.value),
+    ["deepseek-flash"]
+  );
+
+  // 4. Claude 5.6 reasoning rules (xhigh enabled, between_tools restricted strictly to Sonnet 5.5)
+  const s56Efforts = getReasoningEffortOptions({ provider: "anthropic", apiFormat: "anthropic_messages", model: "claude-sonnet-5-6" }).map((o) => o.value);
+  assert.ok(s56Efforts.includes("xhigh"), "Claude 5.6 must expose xhigh effort");
+  assert.equal(s56Efforts.includes("between_tools"), false, "Claude 5.6 must NOT expose between_tools (400 error upstream)");
+
+  const s55Efforts = getReasoningEffortOptions({ provider: "anthropic", apiFormat: "anthropic_messages", model: "claude-sonnet-5-5" }).map((o) => o.value);
+  assert.ok(s55Efforts.includes("between_tools"), "Sonnet 5.5 must retain between_tools");
+  assert.equal(s55Efforts.includes("xhigh"), false);
+
+  // 5. Gemini Helium supports multimodal function responses & minimal thinkingLevel
+  assert.equal(supportsGeminiMultimodalFunctionResponse("gemini-helium"), true);
+  const heliumEfforts = getReasoningEffortOptions({ provider: "gemini", apiFormat: "gemini", model: "gemini-helium" }).map((o) => o.value);
+  assert.ok(heliumEfforts.includes("minimal"));
+
+  // 6. DeepSeek wire hint and payload mapping (thinking disabled on none, enabled + reasoning_effort on max)
+  assert.equal(getReasoningWireHint({ provider: "deepseek", apiFormat: "openai_chat" }), "thinking + reasoning_effort");
+  const dsEfforts = getReasoningEffortOptions({ provider: "deepseek", apiFormat: "openai_chat", model: "deepseek-v4-pro" }).map((o) => o.value);
+  assert.deepEqual(dsEfforts, ["default", "none", "low", "high", "max"]);
+
+  const capturedPayloads = [];
+  const mockFetch = async (_url, init) => {
+    capturedPayloads.push(JSON.parse(init.body));
+    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { role: "assistant", content: "ok" } }], content: [{ type: "text", text: "ok" }] }) };
+  };
+  const chatAdapter = getWireAdapter("openai_chat");
+  await chatAdapter.callModel({
+    session: { messages: [{ role: "user", content: "hi" }] },
+    url: "https://api.deepseek.com/v1/chat/completions",
+    apiKey: "sk-ds-test",
+    model: "deepseek-v4-pro",
+    provider: "deepseek",
+    systemPrompt: "sys",
+    tools: [],
+    reasoningEffort: "none",
+    fetchImpl: mockFetch,
+  });
+  await chatAdapter.callModel({
+    session: { messages: [{ role: "user", content: "hi" }] },
+    url: "https://api.deepseek.com/v1/chat/completions",
+    apiKey: "sk-ds-test",
+    model: "deepseek-v4-pro",
+    provider: "deepseek",
+    systemPrompt: "sys",
+    tools: [],
+    reasoningEffort: "max",
+    fetchImpl: mockFetch,
+  });
+  assert.deepEqual(capturedPayloads[0].thinking, { type: "disabled" });
+  assert.equal(capturedPayloads[0].reasoning_effort, undefined);
+  assert.deepEqual(capturedPayloads[1].thinking, { type: "enabled" });
+  assert.equal(capturedPayloads[1].reasoning_effort, "max");
+
+  // Anthropic xhigh bumps max_tokens to 32768 and sets adaptive thinking + output_config.effort
+  const anthAdapter = getWireAdapter("anthropic_messages");
+  await anthAdapter.callModel({
+    session: { messages: [{ role: "user", content: "hi" }] },
+    url: "https://api.anthropic.com/v1/messages",
+    apiKey: "sk-ant-test",
+    model: "claude-opus-5-6",
+    systemPrompt: "sys",
+    tools: [],
+    reasoningEffort: "xhigh",
+    fetchImpl: mockFetch,
+  });
+  assert.equal(capturedPayloads[2].max_tokens, 32768);
+  assert.deepEqual(capturedPayloads[2].thinking, { type: "adaptive" });
+  assert.deepEqual(capturedPayloads[2].output_config, { effort: "xhigh" });
 });

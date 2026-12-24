@@ -9,6 +9,7 @@ import {
   isBuiltinProviderId,
   sanitizeModelId,
   getModelsForProfile,
+  splitModelPresetsByTier,
   formatProfileEndpointSub,
   getReasoningEffortOptions,
   normalizeReasoningEffort,
@@ -104,7 +105,7 @@ export function createAiDropdownsController(ctx, { createDropdown = null } = {})
         sub:
           ctx.state.customProfiles.length >= MAX_CUSTOM_PROFILES
             ? `Limit reached (${MAX_CUSTOM_PROFILES}/${MAX_CUSTOM_PROFILES})`
-            : "DeepSeek, relay, Ollama, vLLM",
+            : "Ollama, LM Studio, vLLM, relay",
       },
       {
         value: "__configure__",
@@ -136,7 +137,11 @@ export function createAiDropdownsController(ctx, { createDropdown = null } = {})
     const list = getModelsForProfile(provider, cfg);
     const nextModel = cfg?.model || list[0]?.value || "";
     if (cfg && !cfg.model && nextModel) cfg.model = nextModel;
-    ctx.state.modelDropdown?.setOptions(list, nextModel);
+    const { primary, secondary } = splitModelPresetsByTier(list);
+    const grouped = secondary.length > 0 && primary.length > 0
+      ? [...primary, { divider: true }, ...secondary]
+      : list;
+    ctx.state.modelDropdown?.setOptions(grouped, nextModel);
     syncMobileAiModelTrigger();
   }
 

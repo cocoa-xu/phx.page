@@ -207,5 +207,9 @@ export async function fetchJsonWithTimeout({
 
 export function supportsGeminiMultimodalFunctionResponse(modelOrUrl) {
   const s = String(modelOrUrl || "");
-  return /(?:^|[/:])gemini-(?:[3-9]|\d{2,})(?:[.-]|[:/?]|$)/i.test(s) || /computer-use/i.test(s);
+  return (
+    /(?:^|[/:])gemini-(?:[3-9]|\d{2,})(?:[.-]|[:/?]|$)/i.test(s) ||
+    /(?:^|[/:])gemini-helium(?:[.-]|[:/?]|$)/i.test(s) ||
+    /computer-use/i.test(s)
+  );
 }

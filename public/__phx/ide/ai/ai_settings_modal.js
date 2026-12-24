@@ -85,14 +85,15 @@ export function createAiSettingsModalController(ctx, { closeAllDropdowns = null 
     });
   }
 
-  function renderModelChips(provider, activeModel) {
+  function renderModelChips(provider, activeModel, { isFiltering = false } = {}) {
     view.renderModalModelChips({
       provider,
       apiFormat: modalEditingFormat,
       activeModel,
+      isFiltering,
       onSelectModel: (modelValue) => {
         if (els.aiModelInputEl) els.aiModelInputEl.value = modelValue;
-        view.syncModalModelChipSelection();
+        renderModelChips(provider, modelValue, { isFiltering: false });
         renderReasoningChips();
         setAiFormError("");
         refreshEndpointPreview();
@@ -249,6 +250,7 @@ export function createAiSettingsModalController(ctx, { closeAllDropdowns = null 
     if (els.aiModelInputEl) els.aiModelInputEl.value = cfg.model || "";
 
     setAiFormError("");
+    view.resetModelPickerState();
     renderProviderTabs();
     view.syncModalFormatButtons(modalEditingFormat);
     renderModelChips(modalEditingProvider, els.aiModelInputEl?.value || "");
@@ -305,6 +307,7 @@ export function createAiSettingsModalController(ctx, { closeAllDropdowns = null 
     els.aiKeySavedBadgeEl?.classList.add("hidden");
     setAiFormError("");
     els.aiBaseUrlEl?.classList.remove("invalid");
+    view.resetModelPickerState();
     els.aiSettingsModal?.classList.add("hidden");
     modalManager?.noteClosed?.("aiSettings", { restoreFocus });
   }
@@ -500,7 +503,7 @@ export function createAiSettingsModalController(ctx, { closeAllDropdowns = null 
 
   els.aiModelInputEl?.addEventListener("input", () => {
     setAiFormError("");
-    view.syncModalModelChipSelection();
+    renderModelChips(modalEditingProvider, els.aiModelInputEl.value, { isFiltering: true });
     renderReasoningChips();
     refreshEndpointPreview();
   });
@@ -524,7 +527,7 @@ export function createAiSettingsModalController(ctx, { closeAllDropdowns = null 
   });
   els.btnKeyDone?.addEventListener("click", saveAiSettingsModal);
 
-  [els.aiProfileNameEl, els.aiBaseUrlEl, els.llmKeyEl, els.aiModelInputEl].forEach((inp) => {
+  [els.aiProfileNameEl, els.aiBaseUrlEl, els.llmKeyEl].forEach((inp) => {
     inp?.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter") {
         ev.preventDefault();
@@ -534,6 +537,20 @@ export function createAiSettingsModalController(ctx, { closeAllDropdowns = null 
         closeAiSettingsModal();
       }
     });
+  });
+
+  els.aiModelInputEl?.addEventListener("keydown", (ev) => {
+    if (ev.key === "ArrowDown") {
+      if (view.moveModelSearchHighlight(1)) ev.preventDefault();
+    } else if (ev.key === "ArrowUp") {
+      if (view.moveModelSearchHighlight(-1)) ev.preventDefault();
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      if (!view.acceptModelSearchHighlight()) saveAiSettingsModal();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      if (!view.clearModelSearchIfActive()) closeAiSettingsModal();
+    }
   });
 
   const controller = {

@@ -16,12 +16,28 @@ import {
   normalizeHostname,
 } from "../shared/url_ssrf.js";
 
-export { isLoopbackHost };
+import {
+  PROVIDER_MODELS,
+  CUSTOM_MODELS_BY_FORMAT,
+  CUSTOM_PROFILE_TEMPLATES,
+  filterModelsByQuery,
+  splitModelPresetsByTier,
+} from "./model_presets.js";
+
+export {
+  isLoopbackHost,
+  PROVIDER_MODELS,
+  CUSTOM_MODELS_BY_FORMAT,
+  CUSTOM_PROFILE_TEMPLATES,
+  filterModelsByQuery,
+  splitModelPresetsByTier,
+};
 
 export const DEFAULT_ENDPOINTS = Object.freeze({
   anthropic: "https://api.anthropic.com/v1",
   openai: "https://api.openai.com/v1",
   gemini: "https://generativelanguage.googleapis.com/v1beta",
+  deepseek: "https://api.deepseek.com/v1",
   openrouter: "https://openrouter.ai/api/v1",
   custom: "",
 });
@@ -53,6 +69,7 @@ export const DEFAULT_FORMAT_BY_PROVIDER = Object.freeze({
   anthropic: "anthropic_messages",
   openai: "openai_chat",
   gemini: "gemini",
+  deepseek: "openai_chat",
   openrouter: "openai_chat",
   custom: "openai_chat",
 });
@@ -61,90 +78,13 @@ export const BUILTIN_AI_PROVIDERS = Object.freeze([
   Object.freeze({ id: "anthropic", label: "Anthropic", sub: "Anthropic Messages API" }),
   Object.freeze({ id: "openai", label: "OpenAI", sub: "OpenAI Chat / Responses" }),
   Object.freeze({ id: "gemini", label: "Gemini", sub: "Google Gemini API" }),
+  Object.freeze({ id: "deepseek", label: "DeepSeek", sub: "DeepSeek V4 & V4.1 API" }),
   Object.freeze({ id: "openrouter", label: "OpenRouter", sub: "Multi-model gateway" }),
 ]);
 
 export const BUILTIN_PROVIDER_IDS = Object.freeze(BUILTIN_AI_PROVIDERS.map((p) => p.id));
 
 export const MAX_MODEL_ID_LEN = 128;
-
-export const PROVIDER_MODELS = Object.freeze({
-  anthropic: Object.freeze([
-    Object.freeze({ value: "claude-sonnet-5-5", label: "claude-sonnet-5-5", sub: "Best speed & intelligence" }),
-    Object.freeze({ value: "claude-opus-5-5", label: "claude-opus-5-5", sub: "Agentic coding flagship" }),
-    Object.freeze({ value: "claude-fable-5-2", label: "claude-fable-5-2", sub: "Deep long-horizon reasoning" }),
-    Object.freeze({ value: "claude-haiku-5-5", label: "claude-haiku-5-5", sub: "Ultra-fast & lightweight" }),
-  ]),
-  openai: Object.freeze([
-    Object.freeze({ value: "gpt-6.3-astra", label: "gpt-6.3-astra", sub: "Flagship coding & agents" }),
-    Object.freeze({ value: "gpt-6.2-sol", label: "gpt-6.2-sol", sub: "Everyday engineering" }),
-    Object.freeze({ value: "gpt-6.1-terra", label: "gpt-6.1-terra", sub: "Fast visual & code" }),
-  ]),
-  gemini: Object.freeze([
-    Object.freeze({ value: "gemini-4-neon", label: "gemini-4-neon", sub: "Flagship coding & vision" }),
-    Object.freeze({ value: "gemini-4-carbon", label: "gemini-4-carbon", sub: "Fast & balanced" }),
-    Object.freeze({ value: "gemini-4-hydrogen", label: "gemini-4-hydrogen", sub: "Lightweight & low latency" }),
-    Object.freeze({ value: "gemini-3.8-flash", label: "gemini-3.8-flash", sub: "High-throughput flash" }),
-  ]),
-  openrouter: Object.freeze([
-    Object.freeze({ value: "anthropic/claude-opus-5.5", label: "anthropic/claude-opus-5.5", sub: "via OpenRouter" }),
-    Object.freeze({ value: "anthropic/claude-sonnet-5.5", label: "anthropic/claude-sonnet-5.5", sub: "via OpenRouter" }),
-    Object.freeze({ value: "openai/gpt-6.3-astra", label: "openai/gpt-6.3-astra", sub: "via OpenRouter" }),
-    Object.freeze({ value: "google/gemini-4-neon", label: "google/gemini-4-neon", sub: "via OpenRouter" }),
-    Object.freeze({ value: "deepseek/deepseek-v4-pro-0813", label: "deepseek/deepseek-v4-pro-0813", sub: "via OpenRouter" }),
-  ]),
-});
-
-const OPENAI_CUSTOM_MODELS = Object.freeze([
-  Object.freeze({ value: "gpt-6.3-astra", label: "gpt-6.3-astra", sub: "OpenAI GPT-6 flagship" }),
-  Object.freeze({ value: "gpt-6.2-sol", label: "gpt-6.2-sol", sub: "OpenAI GPT-6 everyday" }),
-  Object.freeze({ value: "deepseek-v4-pro", label: "deepseek-v4-pro", sub: "DeepSeek V4 API" }),
-  Object.freeze({ value: "deepseek-flash", label: "deepseek-flash", sub: "DeepSeek V4.1 Flash" }),
-  Object.freeze({ value: "qwen3-coder:30b", label: "qwen3-coder:30b", sub: "Local Ollama / vLLM" }),
-  Object.freeze({ value: "claude-opus-5-5", label: "claude-opus-5-5", sub: "Relay alias" }),
-]);
-
-export const CUSTOM_MODELS_BY_FORMAT = Object.freeze({
-  openai_chat: OPENAI_CUSTOM_MODELS,
-  openai_responses: OPENAI_CUSTOM_MODELS,
-  anthropic_messages: PROVIDER_MODELS.anthropic,
-  gemini: PROVIDER_MODELS.gemini,
-});
-
-export const CUSTOM_PROFILE_TEMPLATES = Object.freeze([
-  Object.freeze({
-    id: "deepseek",
-    name: "DeepSeek",
-    apiFormat: "openai_chat",
-    baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-v4-pro",
-    reasoningEffort: "default",
-  }),
-  Object.freeze({
-    id: "ollama",
-    name: "Local Ollama",
-    apiFormat: "openai_chat",
-    baseUrl: "http://127.0.0.1:11434/v1",
-    model: "qwen3-coder:30b",
-    reasoningEffort: "default",
-  }),
-  Object.freeze({
-    id: "lm_studio",
-    name: "LM Studio",
-    apiFormat: "openai_chat",
-    baseUrl: "http://127.0.0.1:1234/v1",
-    model: "qwen3-coder:30b",
-    reasoningEffort: "default",
-  }),
-  Object.freeze({
-    id: "custom_relay",
-    name: "Custom Relay",
-    apiFormat: "openai_chat",
-    baseUrl: "",
-    model: "claude-opus-5-5",
-    reasoningEffort: "default",
-  }),
-]);
 
 export function isBuiltinProviderId(id) {
   return typeof id === "string" && BUILTIN_PROVIDER_IDS.includes(id);
@@ -243,6 +183,17 @@ export function isOpenRouterTarget(provider, url = "") {
   return false;
 }
 
+export function isDeepSeekTarget(provider, url = "") {
+  if (String(provider || "").trim().toLowerCase() === "deepseek") return true;
+  if (typeof url === "string" && url.trim()) {
+    try {
+      const host = new URL(url.trim()).hostname.toLowerCase();
+      if (host === "api.deepseek.com" || host.endsWith(".deepseek.com")) return true;
+    } catch {}
+  }
+  return false;
+}
+
 export function getReasoningEffortOptions({
   provider = "openai",
   apiFormat = null,
@@ -270,12 +221,23 @@ export function getReasoningEffortOptions({
     ];
   }
 
+  if (isOpenAiFmt && isDeepSeekTarget(p, baseUrl)) {
+    return [
+      { value: "default", label: "Default", sub: "Model default thinking (high)" },
+      { value: "none", label: "None", sub: "Disable thinking mode" },
+      { value: "low", label: "Low", sub: "Fast lightweight reasoning" },
+      { value: "high", label: "High", sub: "Balanced deep coding & agents" },
+      { value: "max", label: "Max", sub: "Maximum reasoning depth" },
+    ];
+  }
+
   if (fmt === "anthropic_messages") {
-    const isSonnet5 = /claude-sonnet-5/.test(m);
+    const isSonnet55 = /(?:^|[/:])claude-sonnet-5[-.]5(?:$|[.-])/i.test(m);
+    const isClaude56 = /(?:^|[/:])claude-(?:opus|sonnet)-5[-.]6(?:$|[.-])/i.test(m);
     const opts = [
       { value: "default", label: "Default", sub: "Model default adaptive thinking" },
     ];
-    if (isSonnet5) {
+    if (isSonnet55) {
       opts.push({
         value: "between_tools",
         label: "Between Tools",
@@ -285,19 +247,22 @@ export function getReasoningEffortOptions({
     opts.push(
       { value: "low", label: "Low", sub: "Minimal overhead (output_config.effort)" },
       { value: "medium", label: "Medium", sub: "Balanced adaptive thinking" },
-      { value: "high", label: "High", sub: "Deep coding & multi-step reasoning" },
-      { value: "max", label: "Max", sub: "Maximum adaptive reasoning depth" }
+      { value: "high", label: "High", sub: "Deep coding & multi-step reasoning" }
     );
+    if (isClaude56) {
+      opts.push({ value: "xhigh", label: "XHigh", sub: "Extended long-horizon reasoning (5.6)" });
+    }
+    opts.push({ value: "max", label: "Max", sub: "Maximum adaptive reasoning depth" });
     return opts;
   }
 
   if (fmt === "gemini") {
-    const isGemini3 = /(?:^|[/:])gemini-3(?:\.|[-/:]|$)/i.test(m);
+    const supportsMinimal = /(?:^|[/:])gemini-(?:3(?:\.|[-/:]|$)|4(?:\.|[-/:]|$)|helium(?:[-/:]|$))/i.test(m);
     const opts = [
       { value: "default", label: "Default", sub: "Model default thinkingLevel" },
     ];
-    if (isGemini3) {
-      opts.push({ value: "minimal", label: "Minimal", sub: "Lowest latency (Gemini 3.x)" });
+    if (supportsMinimal) {
+      opts.push({ value: "minimal", label: "Minimal", sub: "Lowest latency (MINIMAL)" });
     }
     opts.push(
       { value: "low", label: "Low", sub: "Light reasoning (LOW)" },
@@ -313,7 +278,8 @@ export function getReasoningEffortOptions({
     { value: "default", label: "Default", sub: "Omit param (safe for all models)" },
   ];
   const isCustom = !BUILTIN_PROVIDER_IDS.includes(p);
-  if (isCustom) {
+  const supportsOpenAiNone = /gpt-6(?:\.1-terra|-luna)/i.test(m);
+  if (isCustom || supportsOpenAiNone) {
     opts.push({ value: "none", label: "None", sub: "Disable reasoning if supported" });
   }
   opts.push(
@@ -343,6 +309,9 @@ export function getReasoningWireHint({ provider = "openai", apiFormat = null, ba
   const fmt = (typeof apiFormat === "string" && apiFormat.trim()) || defaultFmt;
   if ((fmt === "openai_chat" || fmt === "openai_responses") && isOpenRouterTarget(p, baseUrl)) {
     return "reasoning.effort";
+  }
+  if ((fmt === "openai_chat" || fmt === "openai_responses") && isDeepSeekTarget(p, baseUrl)) {
+    return "thinking + reasoning_effort";
   }
   if (fmt === "anthropic_messages") return "thinking + output_config.effort";
   if (fmt === "gemini") return "thinkingConfig.thinkingLevel";
