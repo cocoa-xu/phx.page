@@ -37,6 +37,7 @@ import { createEnrollmentJoiner, DEFAULT_ENROLL_ACK_TIMEOUT_MS } from "./enrollm
 import { createManualCsrHandlers } from "./manual_csr.js";
 import { createManagerAdapters } from "./manager_adapters.js";
 import { createPgHaController } from "./pg_ha_controller.js";
+import { selectPoolWriteCoordinator } from "./write_lease_sync.js";
 
 const DEFAULT_VAULT_STATUS = Object.freeze({ mode: "ram", locked: false, needsUnlock: false, vaultChangedInAnotherTab: false, hasEncryptedVault: false, vaultProbeState: "unknown" });
 
@@ -587,17 +588,20 @@ export function createClusterManagerCore({
   const destroy = () => { signalTransport.disconnectCluster(); adapters.resetMeshAndCache(); enrollCtrl.cancelAllInvites(); };
   const publishLocalAgentPresence = (items, opts = {}) => {
     const st = getState(), ac = st.activeCluster;
-    if (!ac || st.connectionState !== "connected" || ac.role === "db") {
-      return adapters.publishLocalAgentPresence("", [], { targetPeerIds: [], force: Boolean(opts?.force) });
-    }
+    if (!ac || st.connectionState !== "connected" || ac.role === "db") return adapters.publishLocalAgentPresence("", [], { targetPeerIds: [], force: Boolean(opts?.force) });
     const localTag = String(getEffectiveNodeVariant({ nodeId: ac.nodeId, variant: ac.variant || "blue" }, st.routingPolicy) || "").toLowerCase();
     if (!localTag) return adapters.publishLocalAgentPresence("", [], { targetPeerIds: [], force: Boolean(opts?.force) });
-    const targetPeerIds = (st.nodes || [])
-      .filter((n) => n && n.nodeId && n.nodeId !== ac.nodeId && n.role !== "db" && n.online !== false &&
-        String(getEffectiveNodeVariant({ nodeId: n.nodeId, variant: n.variant || "blue" }, st.routingPolicy) || "").toLowerCase() === localTag)
-      .map((n) => n.nodeId);
+    const targetPeerIds = (st.nodes || []).filter((n) => n && n.nodeId && n.nodeId !== ac.nodeId && n.role !== "db" && n.online !== false && String(getEffectiveNodeVariant({ nodeId: n.nodeId, variant: n.variant || "blue" }, st.routingPolicy) || "").toLowerCase() === localTag).map((n) => n.nodeId);
     return adapters.publishLocalAgentPresence(localTag, items, { targetPeerIds, force: Boolean(opts?.force) });
   };
+  const acquirePoolWriteLease = async ({ paths, waitTimeoutMs = 15_000, signal = null } = {}) => {
+    const ms = adapters.getMeshStatus?.(), info = selectPoolWriteCoordinator(getState(), ms);
+    if (!info.needed && !(ms?.active && info.tag && info.coordinatorNodeId)) return { coordinated: false, localLeased: false, ...info };
+    const lease = await adapters.acquireWriteLease({ coordinatorNodeId: info.coordinatorNodeId, tag: info.tag, paths, waitTimeoutMs, signal });
+    return { coordinated: Boolean(info.needed), localLeased: true, ...info, ...lease };
+  };
+  const renewPoolWriteLease = (lease) => (lease?.leaseId ? adapters.renewWriteLease(lease) : Promise.resolve({ ok: true }));
+  const releasePoolWriteLease = (lease, commitInfo = {}) => (lease?.leaseId ? adapters.releaseWriteLease({ ...lease, ...commitInfo }) : false);
 
   return {
     init, getState, selectCluster, createCluster, promoteClusterToPermanent, isEphemeralCluster,
@@ -622,6 +626,8 @@ export function createClusterManagerCore({
     admitPeer: adapters.admitPeer, denyPeer: adapters.denyPeer, admitAllPending: adapters.admitAllPending,
     kickPeer: adapters.kickPeer, getActivePeers: adapters.getActivePeers, getPendingPeers: adapters.getPendingPeers,
     publishLocalAgentPresence, getRemoteAgentPresence: adapters.getRemoteAgentPresence,
+    acquirePoolWriteLease, renewPoolWriteLease, releasePoolWriteLease,
+    selectPoolWriteCoordinator: () => selectPoolWriteCoordinator(getState(), adapters.getMeshStatus?.()),
     connectCluster: signalTransport.connectCluster, disconnectCluster: signalTransport.disconnectCluster,
     stopSharing: signalTransport.stopSharing, resumeSignaling: signalTransport.resumeSignaling,
     acquireFirstAvailableNodeLock: nodeLock.acquireFirstAvailableNodeLock, releaseNodeLock: nodeLock.releaseActiveNodeLock,

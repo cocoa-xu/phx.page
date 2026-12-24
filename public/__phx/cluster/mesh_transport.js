@@ -22,6 +22,8 @@ import {
   MESH_MSG_GUEST_ACCESS,
   MESH_MSG_ADMIN_ACK,
   MESH_MSG_AGENT_PRESENCE,
+  MESH_MSG_WRITE_LEASE_REQ,
+  MESH_MSG_WRITE_LEASE_ACK,
   MESH_RECONNECT_DELAYS_MS,
   TAG_CODE_BULK_TYPES,
   VALID_MESH_ROLES,
@@ -37,6 +39,7 @@ import { createPeerLinkManager } from "./mesh_peer_link.js";
 import { createPgTunnelController } from "./pg_tunnel.js";
 import { createSlotEnvSyncController } from "./slot_env_sync.js";
 import { createPeerOpsSyncController } from "./peer_ops_sync.js";
+import { createWriteLeaseSyncController } from "./write_lease_sync.js";
 
 export function createClusterMesh({
   getVm = null,
@@ -53,6 +56,7 @@ export function createClusterMesh({
   onRemoteGuestDecision = null,
   onRemoteEnrollDecision = null,
   onRemoteAdminCmd = null,
+  getWriteLeaseContext = null,
   onStatusLog = null,
   onPeerPqcReady = null,
   onPeerDisconnected = null,
@@ -129,6 +133,7 @@ export function createClusterMesh({
   let slotEnvSync = null;
   let beamBootstrap = null;
   let peerOpsSync = null;
+  let writeLeaseSync = null;
   let meshDb = null;
 
   function getMeshStatus() {
@@ -179,6 +184,10 @@ export function createClusterMesh({
     if (msgType === MESH_MSG_NODE_ENV_STATE) { slotEnvSync.handleNodeEnvState(peer, payload); return; }
     if ((msgType >= MESH_MSG_GUEST_ACCESS && msgType <= MESH_MSG_ADMIN_ACK) || msgType === MESH_MSG_AGENT_PRESENCE) {
       peerOpsSync.handleFrame(peer, msgType, payload);
+      return;
+    }
+    if (msgType === MESH_MSG_WRITE_LEASE_REQ || msgType === MESH_MSG_WRITE_LEASE_ACK) {
+      writeLeaseSync.handleFrame(peer, msgType, payload);
       return;
     }
     if (isDbMeshMsgType(msgType)) {
@@ -281,6 +290,11 @@ export function createClusterMesh({
     onRemoteEnrollDecision, onRemoteAdminCmd, emitMeshState, log,
   });
 
+  writeLeaseSync = createWriteLeaseSyncController({
+    getState, getPeer: (pid) => peerLinks.peers.get(pid), sendMeshControlFrame,
+    getCoordinatorContext: getWriteLeaseContext, now: currentTimeMs,
+  });
+
   meshDb = createMeshDbDispatcher({
     sendMeshControlFrame,
     sendBulkPlainFrame: meshBulk.sendBulkPlainFrame,
@@ -320,6 +334,7 @@ export function createClusterMesh({
     onDisconnectBeamPeer: (peerNodeId) => beamBootstrap.disconnectPeer(peerNodeId),
     onPeerDisconnected: (peerNodeId) => {
       peerOpsSync.onPeerDisconnected(peerNodeId);
+      writeLeaseSync.onPeerDisconnected(peerNodeId);
       try { peerDisconnectedHandler?.(peerNodeId); } catch {}
     },
     onPeerPgLost: () => { if (!pgTunnelDisabled) void pgTunnel.reconcileRemotePgProvider(); },
@@ -549,6 +564,7 @@ export function createClusterMesh({
     const { hadAppliedEnv } = slotEnvSync.resetOnStop();
     const { hadRemotePg } = pgTunnel.resetOnStop();
     peerOpsSync.resetOnStop();
+    writeLeaseSync.resetOnStop();
     peerLinks.teardownAllPeers();
     const prevPeerQueues = Array.from(peerBeamOpQueues.values());
     relayBridge.clearRelayPorts();
@@ -577,7 +593,7 @@ export function createClusterMesh({
     restoreSlotEnvConfig: slotEnvSync.restoreSlotEnvConfig,
     stageSlotEnv: slotEnvSync.stageSlotEnv,
     applySlotEnv: slotEnvSync.applySlotEnv,
-    setLocalEffectiveSlot: slotEnvSync.setLocalEffectiveSlot,
+    setLocalEffectiveSlot: (slot) => { slotEnvSync.setLocalEffectiveSlot(slot); writeLeaseSync.onPolicyOrTagChanged(slot); },
     handleNodeSignal: peerLinks.handleNodeSignal,
     rebootstrapGuestBeam,
     sendTagCodeFrame, broadcastTagCodeFrame, setTagCodeFrameHandler, setCodeSyncPeerHandlers,
@@ -587,6 +603,9 @@ export function createClusterMesh({
     publishApprovalMode: peerOpsSync.publishApprovalMode,
     publishLocalGuestRoster: peerOpsSync.publishLocalGuestRoster,
     publishLocalAgentPresence: peerOpsSync.publishLocalAgentPresence,
+    acquireWriteLease: writeLeaseSync.acquireWriteLease,
+    renewWriteLease: writeLeaseSync.renewWriteLease,
+    releaseWriteLease: writeLeaseSync.releaseWriteLease,
     sendGuestDecision: peerOpsSync.sendGuestDecision,
     publishLocalEnrollApprovals: peerOpsSync.publishLocalEnrollApprovals,
     sendEnrollDecision: peerOpsSync.sendEnrollDecision,

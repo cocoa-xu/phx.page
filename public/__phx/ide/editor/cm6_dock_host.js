@@ -3,7 +3,7 @@
 // custom status slots, A-/A+ font controls, and conflict resolution.
 
 import { normalizeRelPath, filePanelId, panelIdToRelPath, basenameOf } from "./editor_helpers.js";
-import { createEditorCodeSyncConflictHelper } from "./cm6_yjs_binding.js";
+import { createEditorCodeSyncConflictHelper, applyTextToYText } from "./cm6_yjs_binding.js";
 import { getCmPrimitives, scrollViewToLocation, scrollViewToLineNonIntrusive, createCodeFontController } from "./cm6_theme_and_state.js";
 import { createDockHostAgentBridge } from "./cm6_agent_presence.js";
 import {
@@ -110,16 +110,31 @@ export function createCm6DockHost({
         contentStale: false,
       });
     }
+    const normContent = normalizeLineEndings(content);
+    const openBuf = crdtCtrl.getOpenBuffer?.(path);
+    const canReuse = Boolean(
+      openBuf && openBuf.phase === "live" &&
+      normalizeLineEndings(openBuf.getText?.() ?? openBuf.yText?.toString?.() ?? "") === normContent &&
+      (!nextDocKey || openBuf.docKey === nextDocKey)
+    );
     const crdtPanes = [];
     forEachPane((ref) => {
       if (ref.path !== path || !ref.view) return;
+      if (ref.yjsBinding?.isBound?.() && canReuse && ref.yjsBinding.docKey === openBuf.docKey) {
+        ref.yjsBinding.buffer = openBuf;
+        return;
+      }
       if (ref.yjsBinding || ref.crdtBindPromise) { crdtCtrl.rebuildPaneState(ref, content); crdtPanes.push(ref); }
       else syncViewToContent(ref.view, content, primitives);
     });
     if (crdtPanes.length > 0) {
-      crdtCtrl.closePath(path);
-      if (crdtCtrl.hasBridge()) {
-        for (const ref of crdtPanes) ref.crdtBindPromise = crdtCtrl.bindPane(ref, { existingDocKey: nextDocKey || null, skipProbe: !nextDocKey });
+      if (canReuse) {
+        for (const ref of crdtPanes) ref.crdtBindPromise = crdtCtrl.bindPane(ref, { bufferHandle: openBuf });
+      } else {
+        crdtCtrl.closePath(path);
+        if (crdtCtrl.hasBridge()) {
+          for (const ref of crdtPanes) ref.crdtBindPromise = crdtCtrl.bindPane(ref, { existingDocKey: nextDocKey || null, skipProbe: !nextDocKey });
+        }
       }
     }
     updateDirtyVisuals(path);
@@ -445,7 +460,7 @@ export function createCm6DockHost({
     return { ok: true, path, crdtCheckpointed };
   }
 
-  function syncExternalFile(rawPath, content, { force = false, docKey = null, isSameDocCheckpoint = false } = {}) {
+  function syncExternalFile(rawPath, content, { force = false, docKey = null, isSameDocCheckpoint = false, isMcpWrite = false } = {}) {
     const path = normalizeRelPath(rawPath);
     if (!path) return "not_open";
     const paneRef = dockPanes.get(filePanelId(path));
@@ -455,25 +470,33 @@ export function createCm6DockHost({
       const curText = getDocText(path, d);
       const sameText = normalizeLineEndings(curText) === normalizeLineEndings(content);
       if (sameText) {
-        d.savedContent = content;
-        d.dirty = false;
-        localEditedPaths.delete(path);
-        codeSyncConflicts.clearPathConflict(path);
-        updateDirtyVisuals(path);
+        d.savedContent = content; d.dirty = false; localEditedPaths.delete(path);
+        codeSyncConflicts.clearPathConflict(path); updateDirtyVisuals(path);
         return "checkpointed";
+      }
+      // For MCP writes on a live CRDT-bound buffer, update yText in-place via minimal diff
+      // so docKey stays stable across peers with zero rebind/buf_probe time-travel race.
+      const crdtBuf = paneRef.yjsBinding?.isBound?.() ? paneRef.yjsBinding.buffer : null;
+      if (isMcpWrite && crdtBuf && crdtBuf.phase === "live" && crdtBuf.yText) {
+        const bufNorm = normalizeLineEndings(crdtBuf.yText.toString());
+        const savedNorm = normalizeLineEndings(d.savedContent ?? "");
+        if (!force && (localEditedPaths.has(path) || crdtBuf.isDirty?.() || bufNorm !== savedNorm)) return "skipped_dirty";
+        if (applyTextToYText(crdtBuf.yText, normalizeLineEndings(content), "mcp-sync")) {
+          d.content = content; d.savedContent = content; d.dirty = false; d.contentStale = false;
+          localEditedPaths.delete(path); codeSyncConflicts.clearPathConflict(path);
+          updateDirtyVisuals(path);
+          return "crdt_updated";
+        }
       }
       if (isSameDocCheckpoint && paneRef.yjsBinding && (!docKey || paneRef.yjsBinding.docKey === docKey)) {
         d.savedContent = content;
         const differs = normalizeLineEndings(curText) !== normalizeLineEndings(content);
         if (!differs) localEditedPaths.delete(path);
-        d.dirty = localEditedPaths.has(path) && differs;
-        codeSyncConflicts.clearPathConflict(path);
-        updateDirtyVisuals(path);
+        d.dirty = differs;
+        codeSyncConflicts.clearPathConflict(path); updateDirtyVisuals(path);
         return "checkpointed";
       }
-      if (!force && localEditedPaths.has(path)) {
-        return "skipped_dirty";
-      }
+      if (!force && localEditedPaths.has(path)) return "skipped_dirty";
     }
     const effectiveForce = Boolean(force || !localEditedPaths.has(path));
     pendingExternalDocKey = docKey || null;
@@ -500,17 +523,10 @@ export function createCm6DockHost({
   }
 
   async function saveAllDirtyOpenFiles() {
-    const savedPaths = [];
-    const nonCrdtSavedPaths = [];
-    const failedPaths = [];
+    const savedPaths = [], nonCrdtSavedPaths = [], failedPaths = [];
     for (const p of getDirtyOpenPaths()) {
-      try {
-        const res = await savePath(p);
-        savedPaths.push(p);
-        if (!res?.crdtCheckpointed) nonCrdtSavedPaths.push(p);
-      } catch (err) {
-        failedPaths.push({ path: p, error: err?.message || String(err) });
-      }
+      try { const res = await savePath(p); savedPaths.push(p); if (!res?.crdtCheckpointed) nonCrdtSavedPaths.push(p); }
+      catch (err) { failedPaths.push({ path: p, error: err?.message || String(err) }); }
     }
     return { savedPaths, nonCrdtSavedPaths, failedPaths };
   }
@@ -551,25 +567,13 @@ export function createCm6DockHost({
   function setFileStatusSlot(rawPath, nodeOrFactory) {
     const path = normalizeRelPath(rawPath);
     if (!path) return;
-    if (nodeOrFactory == null) {
-      customStatusSlots.delete(path);
-    } else {
-      customStatusSlots.set(path, nodeOrFactory);
-    }
+    if (nodeOrFactory == null) customStatusSlots.delete(path);
+    else customStatusSlots.set(path, nodeOrFactory);
     const paneRef = dockPanes.get(filePanelId(path));
     if (paneRef) populateSlot(paneRef);
   }
-
-  function getStatusSlotEl(rawPath) {
-    const path = normalizeRelPath(rawPath);
-    return dockPanes.get(filePanelId(path))?.extraSlotEl || null;
-  }
-
-  function refreshStatusSlot(rawPath) {
-    const path = normalizeRelPath(rawPath);
-    const paneRef = dockPanes.get(filePanelId(path));
-    if (paneRef) populateSlot(paneRef);
-  }
+  const getStatusSlotEl = (rawPath) => dockPanes.get(filePanelId(normalizeRelPath(rawPath)))?.extraSlotEl || null;
+  const refreshStatusSlot = (rawPath) => { const p = dockPanes.get(filePanelId(normalizeRelPath(rawPath))); if (p) populateSlot(p); };
 
   function clearCache() {
     cacheGen += 1;

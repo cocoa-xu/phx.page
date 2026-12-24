@@ -272,6 +272,41 @@ export function bindEditorToYjsBuffer({
   };
 }
 
+export function applyTextToYText(yText, nextText, origin = "mcp-sync") {
+  if (!yText || !yText.doc || typeof yText.toString !== "function") return false;
+  const cur = yText.toString();
+  const next = String(nextText ?? "");
+  if (cur === next) return true;
+  let prefix = 0;
+  const minLen = Math.min(cur.length, next.length);
+  while (prefix < minLen && cur.charCodeAt(prefix) === next.charCodeAt(prefix)) prefix += 1;
+  // Never split a UTF-16 surrogate pair at the prefix boundary
+  if (prefix > 0) {
+    const prevCode = cur.charCodeAt(prefix - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) prefix -= 1;
+  }
+  let suffix = 0;
+  while (suffix < minLen - prefix && cur.charCodeAt(cur.length - 1 - suffix) === next.charCodeAt(next.length - 1 - suffix)) {
+    suffix += 1;
+  }
+  // Never split a UTF-16 surrogate pair at the suffix boundary
+  if (suffix > 0) {
+    const firstSufCode = cur.charCodeAt(cur.length - suffix);
+    if (firstSufCode >= 0xdc00 && firstSufCode <= 0xdfff) suffix -= 1;
+  }
+  const delLen = cur.length - prefix - suffix;
+  const insertStr = next.slice(prefix, next.length - suffix);
+  try {
+    yText.doc.transact(() => {
+      if (delLen > 0) yText.delete(prefix, delLen);
+      if (insertStr.length > 0) yText.insert(prefix, insertStr);
+    }, origin);
+    return yText.toString() === next;
+  } catch {
+    return false;
+  }
+}
+
 export function applyOpfsGuardAfterCodeSync({
   isPersistentOpfsActive,
   myGen,

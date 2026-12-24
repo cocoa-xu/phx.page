@@ -21,9 +21,7 @@ export const normalizeCrlf = (text) => String(text ?? "").replace(/\r\n?/g, "\n"
 function createLiveDoc() { const doc = new Y.Doc(); if (doc.clientID === 0) doc.clientID = 1; return doc; }
 
 export function buildDocKey({ tag, rebaseEpoch, genesisPath, genesisSha, seedVersion = SEED_VERSION } = {}) {
-  if (seedVersion !== SEED_VERSION || !isValidTag(tag) || !isValidEpoch(rebaseEpoch) || !isSyncablePath(genesisPath) || !isValidHex64(genesisSha)) {
-    throw new RangeError("Invalid CRDT docKey fields");
-  }
+  if (seedVersion !== SEED_VERSION || !isValidTag(tag) || !isValidEpoch(rebaseEpoch) || !isSyncablePath(genesisPath) || !isValidHex64(genesisSha)) throw new RangeError("Invalid CRDT docKey fields");
   return JSON.stringify([SEED_VERSION, tag, rebaseEpoch, genesisPath, genesisSha.toLowerCase()]);
 }
 
@@ -58,9 +56,7 @@ export function validateIncomingYjsUpdate(
   for (const s of decoded.structs) {
     if (s.id.client !== 0) {
       if (s instanceof Y.GC || s instanceof Y.Skip) continue;
-      if (!(s instanceof Y.Item) || s.parentSub !== null || (s.parent !== null && s.parent !== rootKey) || !(s.content instanceof Y.ContentString || s.content instanceof Y.ContentDeleted)) {
-        return { ok: false, reason: "peer-invalid-struct" };
-      }
+      if (!(s instanceof Y.Item) || s.parentSub !== null || (s.parent !== null && s.parent !== rootKey) || !(s.content instanceof Y.ContentString || s.content instanceof Y.ContentDeleted)) return { ok: false, reason: "peer-invalid-struct" };
       continue;
     }
     if (!allowSeedStructs) return { ok: false, reason: "forged-client0-in-incremental-update" };
@@ -73,9 +69,7 @@ export function validateIncomingYjsUpdate(
     if (s.origin !== null && s.origin.client !== 0) return { ok: false, reason: "client0-invalid-origin" };
     if ((s.origin === null && s.parent !== rootKey) || (s.parent !== null && s.parent !== rootKey)) return { ok: false, reason: "client0-wrong-root-key" };
     if (!(s.content instanceof Y.ContentString || s.content instanceof Y.ContentDeleted)) return { ok: false, reason: "client0-non-seed-content-type" };
-    if (expectedSeedText !== null && s.content instanceof Y.ContentString && s.content.str !== expectedSeedText.slice(s.id.clock, s.id.clock + s.length)) {
-      return { ok: false, reason: "client0-seed-text-mismatch" };
-    }
+    if (expectedSeedText !== null && s.content instanceof Y.ContentString && s.content.str !== expectedSeedText.slice(s.id.clock, s.id.clock + s.length)) return { ok: false, reason: "client0-seed-text-mismatch" };
   }
   return { ok: true, decoded };
 }
@@ -116,7 +110,7 @@ function decodeUtf8Text(rawBytes, maxBytes) {
 
 export function createCrdtBufferSync({
   selfNodeId = "", selfRole = "web", transport = null, sendFrame = null,
-  getPeers = null, getPeerInfo = null, verifiedRebaseEpochByTag = null, getVerifiedRebaseEpoch = null,
+  getPeers = null, getPeerInfo = null, verifiedRebaseEpochByTag = null, getVerifiedRebaseEpoch = null, getPathLamport = null,
   canAnswerPeers = () => true, now = () => Date.now(),
   setTimeoutFn = (fn, ms) => { const t = setTimeout(fn, ms); t?.unref?.(); return t; },
   clearTimeoutFn = (t) => clearTimeout(t),
@@ -136,6 +130,7 @@ export function createCrdtBufferSync({
 
   const isSelfEligible = () => CODE_SYNC_ROLES.has(selfRole);
   const canAnswer = () => (typeof canAnswerPeers === "function" ? Boolean(canAnswerPeers()) : true);
+  const pathLamportFor = (p, t) => { const v = typeof getPathLamport === "function" ? Number(getPathLamport(p, t)) : 0; return Number.isSafeInteger(v) && v >= 0 ? v : 0; };
   const nextReqId = () => `${selfNodeId || "n"}_${++reqSeq}`;
   const fail = (reason) => ({ ok: false, reason, buffer: null });
   const validSeedLen = (n) => Number.isSafeInteger(n) && n >= 0 && n <= maxBufferUpdateBytes;
@@ -191,24 +186,18 @@ export function createCrdtBufferSync({
     buf.hydrationTimer = setTimeoutFn(() => {
       buf.hydrationTimer = null;
       if (destroyed || buf.phase !== "hydrating" || buffersByPath.get(buf.path) !== buf) return;
-      if (!buf.hydrationRetried) {
-        buf.hydrationRetried = true;
-        requestHydrationFromPeers(buf);
-        if (!destroyed && buf.phase === "hydrating" && buffersByPath.get(buf.path) === buf) armHydrationTimer(buf);
-        return;
-      }
+      if (!buf.hydrationRetried) { buf.hydrationRetried = true; requestHydrationFromPeers(buf); if (!destroyed && buf.phase === "hydrating" && buffersByPath.get(buf.path) === buf) armHydrationTimer(buf); return; }
       const fallbackText = typeof buf.fallbackText === "string" ? buf.fallbackText : "";
       const nextGenesisSha = isValidHex64(buf.localGenesisSha) ? buf.localGenesisSha : sha256HexSync(fallbackText);
       const nextDocKey = buildDocKey({ tag: buf.tag, rebaseEpoch: buf.rebaseEpoch, genesisPath: buf.path, genesisSha: nextGenesisSha });
       rebindCleanBuffer(buf, { docKey: nextDocKey, seedUtf16Length: fallbackText.length, expectedSeedText: fallbackText, fallbackText, localGenesisSha: nextGenesisSha, lastCommittedNormalizedSha: buf.lastCommittedNormalizedSha, initialPhase: "live", syncPeerId: null });
     }, hydrationTimeoutMs);
   }
-
-  function syncNewBuffer(buf, peerId, needReverse) {
+  const syncNewBuffer = (buf, peerId, needReverse) => {
     if (peerId && (buf.phase === "hydrating" || !needReverse)) sendSvReq(peerId, buf, false);
     else for (const { id } of eligiblePeersForTag(buf.tag)) sendSvReq(id, buf, needReverse && buf.phase === "live");
     if (buf.phase === "hydrating") armHydrationTimer(buf);
-  }
+  };
 
   function buildBufferObj(cfg) {
     const doc = createLiveDoc(), phase = cfg.initialPhase === "live" ? "live" : "hydrating";
@@ -219,6 +208,7 @@ export function createCrdtBufferSync({
       path: cfg.path, tag: cfg.tag, rebaseEpoch: cfg.rebaseEpoch, docKey: cfg.docKey,
       seedUtf16Length: cfg.seedUtf16Length, expectedSeedText: cfg.expectedSeedText, fallbackText,
       localGenesisSha: cfg.localGenesisSha, lastCommittedNormalizedSha: cfg.lastCommittedNormalizedSha,
+      committedLamport: Number.isSafeInteger(cfg.committedLamport) ? cfg.committedLamport : pathLamportFor(cfg.path, cfg.tag),
       hydrationPeerId: cfg.syncPeerId || null, hydrationRetried: false, hydrationTimer: null,
       doc, yText, phase, dirty: false, getText: () => yText.toString(), isDirty: () => buf.dirty,
     });
@@ -302,14 +292,16 @@ export function createCrdtBufferSync({
       const replies = await probePeersForPath(path, tag, rebaseEpoch);
       if (destroyed || probeState?.phase === "closed") return fail(destroyed ? "destroyed" : "closed");
       const valid = [];
+      const myLamport = pathLamportFor(path, tag);
       for (const r of replies) {
         const parsed = parseDocKey(r.docKey);
         if (!parsed || parsed.tag !== tag || parsed.rebaseEpoch !== rebaseEpoch) continue;
+        if (myLamport > 0 && (!Number.isSafeInteger(r.pathLamport) || r.pathLamport < myLamport)) continue;
         const matches = parsed.genesisSha === localGenesisSha || parsed.genesisSha === normSha;
         if (matches && r.seedUtf16Length !== normText.length) { flagAbuse(r.peerId, "buf-probe-seed-length-mismatch"); continue; }
         valid.push({ ...r, matches });
       }
-      valid.sort((a, b) => (existingDocKey && a.docKey === existingDocKey ? -1 : existingDocKey && b.docKey === existingDocKey ? 1 : cmpAscii(a.docKey, b.docKey)));
+      valid.sort((a, b) => (existingDocKey && a.docKey === existingDocKey ? -1 : existingDocKey && b.docKey === existingDocKey ? 1 : a.matches !== b.matches ? (a.matches ? -1 : 1) : cmpAscii(a.docKey, b.docKey)));
       if (valid.length > 0) { ({ docKey, seedUtf16Length: seedLen, peerId: winnerPeerId } = valid[0]); initialPhase = valid[0].matches ? "live" : "hydrating"; expectedSeedText = valid[0].matches ? normText : null; }
     }
     if (!docKey) docKey = buildDocKey({ tag, rebaseEpoch, genesisPath: path, genesisSha: localGenesisSha });
@@ -357,7 +349,9 @@ export function createCrdtBufferSync({
       : isValidHex64(committedSha256) ? committedSha256.toLowerCase() : sha256HexSync(buf.yText.toString());
 
     if (docKey === buf.docKey) {
-      buf.lastCommittedNormalizedSha = normSha; recomputeDirty(buf, false);
+      buf.lastCommittedNormalizedSha = normSha; buf.committedLamport = Math.max(buf.committedLamport || 0, pathLamportFor(path, buf.tag));
+      recomputeDirty(buf, false);
+      if (buf.dirty && peerId) sendSvReq(peerId, buf, false);
       return { status: "checkpointed", docKey: buf.docKey, dirty: buf.dirty, lastCommittedNormalizedSha: normSha, buffer: buf };
     }
     if (buf.phase === "live" && sha256HexSync(buf.yText.toString()) !== buf.lastCommittedNormalizedSha) {
@@ -423,14 +417,14 @@ export function createCrdtBufferSync({
     if (hdr.kind === "buf_probe") {
       if (typeof hdr.reqId !== "string" || !hdr.reqId || hdr.reqId.length > 128 || !canAnswer()) return false;
       const buf = buffersByPath.get(hdr.path), found = Boolean(buf && buf.phase === "live" && buf.tag === hdr.tag && buf.rebaseEpoch === hdr.rebaseEpoch);
-      sendRaw(peerId, { kind: "buf_probe_res", tag: hdr.tag, rebaseEpoch: hdr.rebaseEpoch, path: hdr.path, reqId: hdr.reqId, found, ...(found ? { docKey: buf.docKey, seedUtf16Length: buf.seedUtf16Length } : {}) });
+      sendRaw(peerId, { kind: "buf_probe_res", tag: hdr.tag, rebaseEpoch: hdr.rebaseEpoch, path: hdr.path, reqId: hdr.reqId, found, ...(found ? { docKey: buf.docKey, seedUtf16Length: buf.seedUtf16Length, pathLamport: buf.committedLamport || 0 } : {}) });
       return true;
     }
     if (hdr.kind === "buf_probe_res") {
       const entry = pendingProbes.get(hdr.reqId);
       if (!entry || !entry.pendingPeers.has(peerId)) return false;
       entry.pendingPeers.delete(peerId);
-      if (hdr.found && typeof hdr.docKey === "string" && validSeedLen(hdr.seedUtf16Length)) entry.foundReplies.push({ peerId, docKey: hdr.docKey, seedUtf16Length: hdr.seedUtf16Length });
+      if (hdr.found && typeof hdr.docKey === "string" && validSeedLen(hdr.seedUtf16Length)) entry.foundReplies.push({ peerId, docKey: hdr.docKey, seedUtf16Length: hdr.seedUtf16Length, pathLamport: Number.isSafeInteger(hdr.pathLamport) && hdr.pathLamport >= 0 ? hdr.pathLamport : null });
       if (entry.pendingPeers.size === 0) entry.finish();
       return true;
     }
@@ -471,6 +465,8 @@ export function createCrdtBufferSync({
       const parsed = parseDocKey(hdr.docKey);
       if (!parsed || parsed.tag !== buf.tag || parsed.rebaseEpoch !== buf.rebaseEpoch || !validSeedLen(hdr.seedUtf16Length)) return false;
       if (buf.isDirty()) return true;
+      const myLamport = Math.max(buf.committedLamport || 0, pathLamportFor(buf.path, buf.tag));
+      if (myLamport > 0 && (!Number.isSafeInteger(hdr.pathLamport) || hdr.pathLamport < myLamport)) return true;
       if (hdr.dirty === true || cmpAscii(hdr.docKey, buf.docKey) < 0) {
         const match = parsed.genesisSha === buf.localGenesisSha && buf.expectedSeedText !== null;
         rebindCleanBuffer(buf, { docKey: hdr.docKey, seedUtf16Length: match ? buf.expectedSeedText.length : hdr.seedUtf16Length, expectedSeedText: match ? buf.expectedSeedText : null, fallbackText: buf.fallbackText, localGenesisSha: buf.localGenesisSha, lastCommittedNormalizedSha: buf.lastCommittedNormalizedSha, initialPhase: match ? "live" : "hydrating", syncPeerId: peerId });
@@ -488,7 +484,7 @@ export function createCrdtBufferSync({
       cursors.pruneBufferCursors(buf);
       if (buf.phase === "hydrating") { requestHydrationFromPeers(buf); continue; }
       if (!allowAnswer || buf.phase !== "live") continue;
-      broadcastTag(buf.tag, bufHdr(buf, "buf_reconcile", { seedUtf16Length: buf.seedUtf16Length, contentSha256: sha256HexSync(buf.yText.toString()), dirty: buf.isDirty() }));
+      broadcastTag(buf.tag, bufHdr(buf, "buf_reconcile", { seedUtf16Length: buf.seedUtf16Length, contentSha256: sha256HexSync(buf.yText.toString()), pathLamport: buf.committedLamport || 0, dirty: buf.isDirty() }));
     }
   }
 

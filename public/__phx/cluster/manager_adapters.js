@@ -10,6 +10,7 @@ import { createSlotEnvEpochAuth, getEffectiveNodeVariant, verifyTagRebaseCmd } f
 import { signTagRebaseCmd, signViewerHostAuth } from "./crypto_sign.js";
 import { CODE_SYNC_ROLES } from "./code_sync_constants.js";
 import { resolveRecordRootPubHash } from "./policy_controller.js";
+import { selectPoolWriteCoordinator } from "./write_lease_sync.js";
 
 function makeClusterHostSigner(record) {
   const secB64 = record?.nodeIdentity?.nodeSecretKeyB64;
@@ -17,39 +18,28 @@ function makeClusterHostSigner(record) {
   const secBytes = base64UrlToBytes(secB64);
   return { nodeCert: record.nodeCert, signHostAuth: (params) => signViewerHostAuth(secBytes, params) };
 }
-
-function cloneSlotEntry(s) {
-  return {
-    pgProviderNodeId: typeof s?.pgProviderNodeId === "string" ? s.pgProviderNodeId : "",
-    env: s?.env && typeof s.env === "object" ? { ...s.env } : {},
-    stagedEpoch: Number.isSafeInteger(s?.stagedEpoch) && s.stagedEpoch >= 0 ? s.stagedEpoch : 0,
-    applyEpoch: Number.isSafeInteger(s?.applyEpoch) && s.applyEpoch >= 0 ? s.applyEpoch : 0,
-  };
-}
-
-function buildOfflineSlotEnvBase(savedConfig) {
-  const base = savedConfig || { epoch: 0, slots: {} };
-  return {
-    epoch: Number.isSafeInteger(base.epoch) && base.epoch >= 0 ? base.epoch : 0,
-    slots: { blue: cloneSlotEntry(base.slots?.blue), green: cloneSlotEntry(base.slots?.green), canary: cloneSlotEntry(base.slots?.canary) },
-  };
-}
-
-function snapshotMeshLocalApplied(meshStatus, fallback = null) {
-  if (!meshStatus || typeof meshStatus !== "object") return fallback;
-  return {
-    slot: meshStatus.localSlot || "blue",
-    epoch: Number.isSafeInteger(meshStatus.appliedEnvEpoch) ? meshStatus.appliedEnvEpoch : 0,
-    pgProviderNodeId: typeof meshStatus.appliedPgProviderNodeId === "string" ? meshStatus.appliedPgProviderNodeId : "",
-    env: meshStatus.appliedEnv && typeof meshStatus.appliedEnv === "object" ? { ...meshStatus.appliedEnv } : {},
-  };
-}
+const cloneSlotEntry = (s) => ({
+  pgProviderNodeId: typeof s?.pgProviderNodeId === "string" ? s.pgProviderNodeId : "",
+  env: s?.env && typeof s.env === "object" ? { ...s.env } : {},
+  stagedEpoch: Number.isSafeInteger(s?.stagedEpoch) && s.stagedEpoch >= 0 ? s.stagedEpoch : 0,
+  applyEpoch: Number.isSafeInteger(s?.applyEpoch) && s.applyEpoch >= 0 ? s.applyEpoch : 0,
+});
+const buildOfflineSlotEnvBase = (saved) => ({
+  epoch: Number.isSafeInteger(saved?.epoch) && saved.epoch >= 0 ? saved.epoch : 0,
+  slots: { blue: cloneSlotEntry(saved?.slots?.blue), green: cloneSlotEntry(saved?.slots?.green), canary: cloneSlotEntry(saved?.slots?.canary) },
+});
+const snapshotMeshLocalApplied = (ms, fb = null) => (!ms || typeof ms !== "object" ? fb : {
+  slot: ms.localSlot || "blue", epoch: Number.isSafeInteger(ms.appliedEnvEpoch) ? ms.appliedEnvEpoch : 0,
+  pgProviderNodeId: typeof ms.appliedPgProviderNodeId === "string" ? ms.appliedPgProviderNodeId : "",
+  env: ms.appliedEnv && typeof ms.appliedEnv === "object" ? { ...ms.appliedEnv } : {},
+});
 
 export function createManagerAdapters(ctx) {
   const {
     vault, createP2pHost = null, createClusterMesh = null, createCodeSyncEngine = null,
     PcCtor, deferBeamBootstrap = false, getApprovalMode, getActiveClusterId, getActiveNodeId = null,
     getConnectionState, getCachedClusters, getActiveRecordCached, refreshClustersCache, sendClusterWs,
+    getState = null,
     onLastViewerLeft, onClusterPgChange = null, onSlotEnvChange = null, onProtocolMismatch = null,
     onRemoteApprovalMode = null, onRemoteEnrollDecision = null, onRemoteAdminCmd = null, emitState, log,
   } = ctx;
@@ -294,6 +284,13 @@ export function createManagerAdapters(ctx) {
       },
       onRemoteEnrollDecision: (ev) => { try { onRemoteEnrollDecision?.(ev); } catch {} },
       onRemoteAdminCmd: (ev) => (typeof onRemoteAdminCmd === "function" ? onRemoteAdminCmd(ev) : Promise.reject(new Error("Unavailable"))),
+      getWriteLeaseContext: (tag, peerId) => {
+        const st = typeof getState === "function" ? getState() : null, ms = clusterMesh?.getStatus?.() || null;
+        const coord = selectPoolWriteCoordinator(st, ms), pn = (st?.nodes || []).find((n) => n?.nodeId === peerId) || null;
+        const peerTag = pn ? String(getEffectiveNodeVariant({ nodeId: peerId, variant: pn.variant || "blue" }, st?.routingPolicy) || "").toLowerCase() : String(ms?.peerStates?.[peerId]?.slot || "").toLowerCase();
+        const tagEp = Number(codeSyncEngine?.getTagCodeState?.()?.[tag]?.codeEpoch || 0);
+        return { localTag: coord.tag, peerTag, isSelfCoordinator: Boolean(coord.isSelfCoordinator), maxLamportCap: tagEp > 0 ? tagEp + 64 : 1_000_000 };
+      },
       onStatusLog: (line) => log(line),
     });
     if (rec) ensureCodeSyncEngine(rec, clusterMesh);
@@ -621,6 +618,9 @@ export function createManagerAdapters(ctx) {
     deleteClusterSlotEnv: (cid) => offlineSlotEnvByCluster.delete(cid),
     getMeshStatus: () => (clusterMesh ? clusterMesh.getStatus() : null),
     publishLocalAgentPresence: (tag, items, opts = {}) => clusterMesh?.publishLocalAgentPresence?.({ tag, items, ...opts }) ?? false,
+    acquireWriteLease: (opts) => clusterMesh?.acquireWriteLease?.(opts) ?? Promise.reject(new Error("Cluster mesh is not active")),
+    renewWriteLease: (opts) => clusterMesh?.renewWriteLease?.(opts) ?? Promise.resolve({ ok: false, error: "Cluster mesh is not active" }),
+    releaseWriteLease: (opts) => clusterMesh?.releaseWriteLease?.(opts) ?? false,
     getRemoteAgentPresence: () => clusterMesh?.getPeerOpsSnapshot?.()?.remoteAgentPresence || {},
     getSlotEnvProjection: (activeClusterId, meshStatus) => {
       const activeMeshSlotEnv = meshStatus && meshStatus.clusterId === activeClusterId ? meshStatus.slotEnvConfig : null;

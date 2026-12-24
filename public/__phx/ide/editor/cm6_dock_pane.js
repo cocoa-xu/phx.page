@@ -622,28 +622,18 @@ export function createPaneCrdtLifecycle({
 
   return {
     hasBridge: () => Boolean(crdtBridge && typeof crdtBridge.openBuffer === "function"),
+    getOpenBuffer: (path) => crdtBridge?.getOpenBuffer?.(path) || null,
     setBridge, bindUnboundPanes, unbindPath, bindPane, unbindPane, rebuildPaneState, rebindPath,
     updateRemoteCursors: (path, cursors) => {
       const paneRef = path ? dockPanes.get(filePanelId(path)) : null;
       return Boolean(paneRef?.yjsBinding?.setRemoteCursors?.(Array.isArray(cursors) ? cursors : []));
     },
-    closePath: (path) => {
-      try { crdtBridge?.closeBuffer?.(path); } catch {}
-    },
-    renamePath: (oldPath, newPath) => {
-      try { crdtBridge?.renameBuffer?.(oldPath, newPath); } catch {}
-    },
+    closePath: (path) => { try { crdtBridge?.closeBuffer?.(path); } catch {} },
+    renamePath: (oldPath, newPath) => { try { crdtBridge?.renameBuffer?.(oldPath, newPath); } catch {} },
     checkpointSave: async (path, text, paneRef) => {
       if (typeof crdtBridge?.checkpointSave !== "function") return null;
-      try {
-        return await crdtBridge.checkpointSave({
-          path,
-          text,
-          docKey: paneRef?.yjsBinding?.docKey || null,
-        });
-      } catch {
-        return null;
-      }
+      try { return await crdtBridge.checkpointSave({ path, text, docKey: paneRef?.yjsBinding?.docKey || null }); }
+      catch { return null; }
     },
   };
 }
