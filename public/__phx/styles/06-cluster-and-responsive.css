@@ -6513,8 +6513,21 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.net-iroh-status .phx-ephemeral-pill,
 .net-iroh-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1;
   flex-shrink: 0;
+}
+.net-iroh-copy-btn {
+  padding: 0 9px;
 }
 .net-field-label-wrap {
   display: inline-flex;
