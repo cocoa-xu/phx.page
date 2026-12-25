@@ -35,7 +35,7 @@
 #define VSOCK_PORT          4099
 #define CONNECT_TIMEOUT_MS  30000
 #define IDLE_TIMEOUT_MS     90000
-#define HALFOPEN_TIMEOUT_MS 120000
+#define HALFOPEN_TIMEOUT_MS 30000
 #define EMFILE_PAUSE_MS     100
 #define POLL_ERR_BACKOFF_MS 50
 #define POLL_ERR_MAX_CONSEC 20
@@ -96,16 +96,23 @@ static int set_nonblocking(int fd) {
     return 0;
 }
 
+static void close_tcp_rst(int fd) {
+    if (fd < 0) return;
+    struct linger lg;
+    lg.l_onoff = 1;
+    lg.l_linger = 0;
+    (void)setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+    close(fd);
+}
+
 static void close_conn(Conn *c) {
     if (!c->in_use) return;
     if (c->tcp_fd >= 0) {
         if (c->vsock_reset) {
-            struct linger lg;
-            lg.l_onoff = 1;
-            lg.l_linger = 0;
-            (void)setsockopt(c->tcp_fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+            close_tcp_rst(c->tcp_fd);
+        } else {
+            close(c->tcp_fd);
         }
-        close(c->tcp_fd);
     }
     if (c->vsock_fd >= 0) close(c->vsock_fd);
     memset(c, 0, sizeof(*c));
@@ -245,7 +252,7 @@ static void accept_clients(int listen_fd, uint16_t vsock_port, int64_t now, int6
         int vsock_fd = socket(AF_VSOCK, SOCK_STREAM, 0);
         if (vsock_fd < 0) {
             int saved_errno = errno;
-            close(client_fd);
+            close_tcp_rst(client_fd);
             if (saved_errno == EMFILE || saved_errno == ENFILE) {
                 *accept_pause_until_ms = now + EMFILE_PAUSE_MS;
                 return;
@@ -254,7 +261,7 @@ static void accept_clients(int listen_fd, uint16_t vsock_port, int64_t now, int6
         }
         if (set_nonblocking(vsock_fd) < 0) {
             close(vsock_fd);
-            close(client_fd);
+            close_tcp_rst(client_fd);
             continue;
         }
 
@@ -271,7 +278,7 @@ static void accept_clients(int listen_fd, uint16_t vsock_port, int64_t now, int6
                 connecting = true;
             } else {
                 close(vsock_fd);
-                close(client_fd);
+                close_tcp_rst(client_fd);
                 continue;
             }
         }
@@ -393,6 +400,7 @@ int main(int argc, char **argv) {
             if (c->vsock_connecting) {
                 int64_t elapsed = now - c->connect_start_ms;
                 if (elapsed >= CONNECT_TIMEOUT_MS) {
+                    c->vsock_reset = true;
                     close_conn(c);
                     continue;
                 }
@@ -518,6 +526,7 @@ int main(int argc, char **argv) {
                         ((rev & POLLHUP) && !(rev & POLLOUT)) ||
                         getsockopt(c->vsock_fd, SOL_SOCKET, SO_ERROR, &so_err, &err_len) < 0 ||
                         so_err != 0) {
+                        c->vsock_reset = true;
                         close_conn(c);
                         continue;
                     }
