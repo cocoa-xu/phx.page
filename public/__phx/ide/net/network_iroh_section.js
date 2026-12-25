@@ -300,7 +300,11 @@ export function createIrohCardSection({
       "aria-label": "Copy full Iroh EndpointId",
     },
   });
-  const statusRow = d.h("div", "net-ts-status net-iroh-status hidden", statusTextEl, btnCopyEndpoint);
+  const sessionPill = createSessionPill(
+    "This tab's own Iroh EndpointId key is generated in RAM and resets on reload. Saved endpoint settings stay in this browser.",
+    "Session only. This tab's own Iroh EndpointId key resets on reload."
+  );
+  const statusRow = d.h("div", "net-ts-status net-iroh-status hidden", statusTextEl, sessionPill, btnCopyEndpoint);
 
   const emptyServicesEl = d.h(
     "p",
@@ -320,11 +324,6 @@ export function createIrohCardSection({
     rowCache.get(newSvc)?.aliasInput?.focus?.();
   });
 
-  const sessionPill = createSessionPill(
-    "Browser EndpointId key is generated in RAM for this tab only and never written to localStorage.",
-    "Session only. Browser EndpointId key is held in RAM and never saved to localStorage."
-  );
-
   const fieldsWrap = d.h(
     "div",
     "net-ts-fields hidden",
@@ -332,15 +331,10 @@ export function createIrohCardSection({
     d.h(
       "div",
       "net-field-group",
-      d.h(
-        "div",
-        "net-field-head",
-        d.h("label", "net-field-label", {
-          attrs: { for: "net-iroh-exit-ticket" },
-          text: "Upstream Proxy Endpoint (general internet, iroh-http-proxy/1)",
-        }),
-        sessionPill
-      ),
+      d.h("label", "net-field-label", {
+        attrs: { for: "net-iroh-exit-ticket" },
+        text: "Upstream Proxy Endpoint (general internet, iroh-http-proxy/1)",
+      }),
       exitTicketInput,
       upstreamGuide.el
     ),
