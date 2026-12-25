@@ -13,6 +13,10 @@ import {
   matchIrohRelayPreset,
 } from "./iroh_policy.js";
 
+const UPSTREAM_PROXY_CMD =
+  "git clone --depth 1 https://github.com/n0-computer/iroh-proxy-utils.git\ncd iroh-proxy-utils && cargo run --release --example cli -- upstream";
+const DUMBPIPE_CMD = "brew install dumbpipe\ndumbpipe listen-tcp --host 127.0.0.1:5432";
+
 function redactRelayDisplay(raw) {
   if (typeof raw !== "string" || !raw.trim()) return "";
   try {
@@ -170,14 +174,93 @@ export function createIrohCardSection({
     createInfoSvg()
   );
 
-  const exitTicketInput = d.input("ai-field-input net-input", "text", "endpoint... (iroh-http-proxy/1)", {
-    id: "net-iroh-exit-ticket",
-    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Iroh Exit Proxy Ticket" },
-  });
+  function createChevronSvg() {
+    const svgNs = "http://www.w3.org/2000/svg";
+    if (!doc || typeof doc.createElementNS !== "function") return null;
+    const svg = doc.createElementNS(svgNs, "svg");
+    svg.setAttribute("viewBox", "0 0 12 12");
+    svg.setAttribute("width", "11");
+    svg.setAttribute("height", "11");
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.6");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+    svg.setAttribute("aria-hidden", "true");
+    svg.setAttribute("class", "net-iroh-chevron");
+    const path = doc.createElementNS(svgNs, "path");
+    path.setAttribute("d", "M4.2 2.4L7.8 6 4.2 9.6");
+    svg.appendChild(path);
+    return svg;
+  }
+
+  function createCmdSnippet(title, cmd, hint, copyLabel) {
+    const btnCopy = d.btn("btn sm net-iroh-cmd-copy", "Copy", async () => {
+      const ok = await copyText(cmd);
+      setNotice(ok ? `Copied ${copyLabel}` : `Could not copy ${copyLabel}`, !ok);
+    });
+    return d.h(
+      "div",
+      "net-iroh-cmd-card",
+      d.h("div", "net-iroh-cmd-head", d.h("span", "net-iroh-cmd-title", title), btnCopy),
+      d.h("pre", "net-iroh-cmd-pre", cmd),
+      d.h("p", "cc-note net-iroh-cmd-hint", hint)
+    );
+  }
+
+  let guideOpen = false;
+  const guideBody = d.h(
+    "div",
+    "net-iroh-guide-body hidden",
+    createCmdSnippet(
+      "Upstream Proxy (official n0-computer/iroh-proxy-utils)",
+      UPSTREAM_PROXY_CMD,
+      "Copy the printed upstream endpoint ID and paste it into Upstream Proxy Endpoint above.",
+      "Upstream Proxy command"
+    ),
+    createCmdSnippet(
+      "Single TCP Port (official n0-computer/dumbpipe)",
+      DUMBPIPE_CMD,
+      "Copy the printed endpoint... ticket, click + Add Service, and map alias db to reach db.iroh.",
+      "dumbpipe command"
+    ),
+    d.h(
+      "p",
+      "cc-note net-iroh-cmd-hint",
+      "Treat the printed EndpointId or ticket like a secret. The upstream example accepts any caller holding it, so stop it when done or add an AuthHandler for long-running servers."
+    )
+  );
+  const guideToggleBtn = d.btn(
+    "net-iroh-guide-toggle",
+    "",
+    () => {
+      guideOpen = !guideOpen;
+      guideToggleBtn.setAttribute("aria-expanded", guideOpen ? "true" : "false");
+      guideToggleBtn.classList.toggle("is-open", guideOpen);
+      show(guideBody, guideOpen);
+    },
+    {
+      attrs: { "aria-expanded": "false" },
+    }
+  );
+  const guideChevron = createChevronSvg();
+  if (guideChevron) guideToggleBtn.appendChild(guideChevron);
+  guideToggleBtn.appendChild(d.h("span", "", "Run your own Upstream Proxy or dumbpipe"));
+  const guideWrap = d.h("div", "net-iroh-guide", guideToggleBtn, guideBody);
+
+  const exitTicketInput = d.input(
+    "ai-field-input net-input",
+    "text",
+    "EndpointId or endpoint... ticket (iroh-http-proxy/1)",
+    {
+      id: "net-iroh-exit-ticket",
+      attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Iroh Upstream Proxy Endpoint" },
+    }
+  );
   const dualExitNote = d.h(
     "p",
     "cc-note net-warn-note hidden",
-    "Both Tailscale Exit Node and Iroh Exit Proxy are set. Tailscale Exit Node takes precedence for default internet routes while *.iroh service tunnels still route over Iroh."
+    "Both Tailscale Exit Node and Iroh Upstream Proxy are set. Tailscale Exit Node takes precedence for default internet routes while *.iroh service tunnels still route over Iroh."
   );
   const irohErrorEl = d.h("p", "net-field-err hidden", { attrs: { role: "alert" } });
 
@@ -238,7 +321,7 @@ export function createIrohCardSection({
         "net-field-head",
         d.h("label", "net-field-label", {
           attrs: { for: "net-iroh-exit-ticket" },
-          text: "Exit Proxy Ticket (general internet, iroh-http-proxy/1)",
+          text: "Upstream Proxy Endpoint (general internet, iroh-http-proxy/1)",
         }),
         sessionPill
       ),
@@ -273,11 +356,7 @@ export function createIrohCardSection({
       relayInput
     ),
     irohErrorEl,
-    d.h(
-      "p",
-      "cc-note",
-      "Expose any local TCP port behind NAT with dumbpipe listen-tcp --host 127.0.0.1:5432, then paste the ticket as alias db to reach db.iroh inside the VM."
-    )
+    guideWrap
   );
 
   const card = d.h(
@@ -298,7 +377,7 @@ export function createIrohCardSection({
         d.h(
           "span",
           "mcp-scope-desc",
-          "Zero-account E2E QUIC tunnels (*.iroh) or route outbound via an Exit Proxy."
+          "Zero-account E2E QUIC tunnels (*.iroh) or route outbound via an Upstream Proxy."
         )
       ),
       irohSwitch.track
@@ -431,6 +510,10 @@ export function createIrohCardSection({
     if (draft !== lastDraftRef) {
       lastDraftRef = draft;
       customModePinned = false;
+      guideOpen = false;
+      guideToggleBtn.setAttribute("aria-expanded", "false");
+      guideToggleBtn.classList.remove("is-open");
+      show(guideBody, false);
     }
     const enabled = Boolean(draft.iroh.enabled);
     irohSwitch.input.checked = enabled;

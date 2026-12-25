@@ -123,7 +123,7 @@ export function validateIrohOptions(raw) {
   if (relayRes.url) spec.relayURL = relayRes.url;
 
   if (typeof raw.exitProxyTicket === "string" && raw.exitProxyTicket.trim()) {
-    const exitRes = validateIrohTarget(raw.exitProxyTicket, "Iroh Exit Proxy ticket");
+    const exitRes = validateIrohTarget(raw.exitProxyTicket, "Iroh Upstream Proxy endpoint");
     if (!exitRes.ok) return { ok: false, error: exitRes.error };
     spec.exitProxyTicket = exitRes.value;
   }
@@ -175,7 +175,7 @@ export function validateIrohOptions(raw) {
     return {
       ok: false,
       error:
-        "Add an Exit Proxy Ticket (for general internet access) or at least one Service Tunnel (*.iroh). Iroh relays only connect Iroh peers and do not proxy public websites.",
+        "Add an Upstream Proxy Endpoint (for general internet access) or at least one Service Tunnel (*.iroh). P2P relays only connect Iroh peers and do not proxy public websites.",
     };
   }
 

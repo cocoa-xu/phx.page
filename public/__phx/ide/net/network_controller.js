@@ -299,7 +299,7 @@ export function createNetworkController(ctx) {
     const bodyEl = doc.createElement("p");
     bodyEl.className = "net-toast-body";
     bodyEl.textContent =
-      "The built-in relay only proxies public developer, AI, and managed database services. Configure Custom Wisp, a Tailscale Exit Node, or an Iroh Exit Proxy to reach other hosts.";
+      "The built-in relay only proxies public developer, AI, and managed database services. Configure Custom Wisp, a Tailscale Exit Node, or an Iroh Upstream Proxy to reach other hosts.";
 
     const openBtn = doc.createElement("button");
     openBtn.type = "button";

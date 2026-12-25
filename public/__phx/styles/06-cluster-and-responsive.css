@@ -6308,6 +6308,89 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 .net-iroh-alpn-row.hidden {
   display: none;
 }
+.net-iroh-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+.net-iroh-guide-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.12s ease;
+}
+.net-iroh-guide-toggle:hover,
+.net-iroh-guide-toggle:focus-visible {
+  color: var(--text);
+  outline: none;
+}
+.net-iroh-chevron {
+  display: block;
+  flex-shrink: 0;
+  transition: transform 0.14s ease;
+}
+.net-iroh-guide-toggle.is-open .net-iroh-chevron {
+  transform: rotate(90deg);
+}
+.net-iroh-guide-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.net-iroh-guide-body.hidden {
+  display: none;
+}
+.net-iroh-cmd-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.02);
+}
+.net-iroh-cmd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.net-iroh-cmd-title {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text);
+}
+.net-iroh-cmd-copy {
+  flex-shrink: 0;
+}
+.net-iroh-cmd-pre {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: rgba(0, 0, 0, 0.34);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.net-iroh-cmd-hint {
+  margin: 0;
+  font-size: 11px;
+}
 .net-blocked-list {
   display: flex;
   flex-direction: column;

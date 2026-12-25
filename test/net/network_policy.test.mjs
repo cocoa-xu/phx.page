@@ -836,7 +836,7 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   assert.ok(allText.includes("Open Tailscale Login"), "Tailscale login link text must render");
   assert.ok(allText.includes("Iroh"), "Peer-level Iroh card title must render");
   assert.ok(allText.includes("P2P QUIC"), "Peer-level Iroh badge must render");
-  assert.ok(allText.includes("Internet -> Iroh Exit Proxy | *.iroh -> Iroh"), "Dynamic routing summary must render");
+  assert.ok(allText.includes("Internet -> Iroh Upstream Proxy | *.iroh -> Iroh"), "Dynamic routing summary must render");
   assert.ok(allText.includes("P2P Relay (rendezvous)"), "Iroh P2P Relay label must render");
   assert.ok(allText.includes("Auto (n0 global)"), "Iroh Auto n0 global preset chip must render");
   assert.ok(allText.includes("Asia Pacific"), "Iroh Asia Pacific preset chip must render");
@@ -847,7 +847,14 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
     (infoTips[0].getAttribute("data-phx-tip") || "").includes("not affiliated with phx.page"),
     "Iroh hover tip must carry the independent n0 computer disclaimer"
   );
-  assert.ok(allText.includes("Exit Proxy Ticket (general internet, iroh-http-proxy/1)"), "Iroh Exit Proxy label must render");
+  assert.ok(
+    allText.includes("Upstream Proxy Endpoint (general internet, iroh-http-proxy/1)"),
+    "Iroh Upstream Proxy label must render"
+  );
+  assert.ok(
+    allText.includes("Run your own Upstream Proxy or dumbpipe"),
+    "Default-collapsed Iroh self-host command guide toggle must render"
+  );
   assert.ok(allText.includes("Service Tunnels (*.iroh)"), "Iroh Service Tunnels label must render");
   assert.ok(allText.includes("Iroh running"), "Iroh live status must render");
   assert.ok(allText.includes("example.com:443"), "Blocked host history row must render");
@@ -897,10 +904,10 @@ test("validateIrohOptions, buildKernelNetSpec, and createNetworkController suppo
     { offline: false, text: "Internet -> Tailscale Exit Node | *.ts.net -> Tailscale | *.iroh -> Iroh" }
   );
 
-  // Empty enabled Iroh (neither Exit Proxy nor Service Tunnel) must fail validation with clear guidance
+  // Empty enabled Iroh (neither Upstream Proxy nor Service Tunnel) must fail validation with clear guidance
   const emptyEnabled = validateIrohOptions({ enabled: true, relayURL: "https://aps1-1.relay.n0.iroh.link" });
   assert.equal(emptyEnabled.ok, false);
-  assert.ok(emptyEnabled.error.includes("Exit Proxy Ticket"));
+  assert.ok(emptyEnabled.error.includes("Upstream Proxy Endpoint"));
 
   // Disabled returns null spec
   assert.deepEqual(validateIrohOptions({ enabled: false }), { ok: true, spec: null });

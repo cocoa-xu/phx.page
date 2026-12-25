@@ -559,7 +559,7 @@ export function summarizeNetworkRouting(draft, isOfficialOrigin = true) {
   if (tsExit) {
     parts.push("Internet -> Tailscale Exit Node");
   } else if (irohExit) {
-    parts.push("Internet -> Iroh Exit Proxy");
+    parts.push("Internet -> Iroh Upstream Proxy");
   } else if (wispMode === "custom") {
     parts.push("Internet -> Custom Wisp");
   } else if (wispMode === "public") {
@@ -572,7 +572,7 @@ export function summarizeNetworkRouting(draft, isOfficialOrigin = true) {
   if (irohOn && irohServices > 0) {
     parts.push("*.iroh -> Iroh");
   } else if (irohOn && !irohExit) {
-    parts.push("Iroh (needs Exit Proxy or *.iroh service)");
+    parts.push("Iroh (needs Upstream Proxy or *.iroh service)");
   }
 
   if (!wispOn && !tsOn && !irohOn) {
