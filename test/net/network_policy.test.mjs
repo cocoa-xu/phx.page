@@ -216,7 +216,7 @@ test("validateTailscaleOptions validates HTTPS controlURL and persisted prefs st
   const valid = validateTailscaleOptions({
     enabled: true,
     controlURL: "https://headscale.example.com/",
-    authKey: "tskey-auth-secret-12345",
+    authKey: "demo-preauth-token-12345",
     exitNode: "100.64.0.1",
   });
   assert.equal(valid.ok, true);
@@ -224,7 +224,7 @@ test("validateTailscaleOptions validates HTTPS controlURL and persisted prefs st
     ephemeral: true,
     hostname: "phx-page",
     controlURL: "https://headscale.example.com",
-    authKey: "tskey-auth-secret-12345",
+    authKey: "demo-preauth-token-12345",
     exitNode: "100.64.0.1",
   });
 
@@ -240,7 +240,7 @@ test("validateTailscaleOptions validates HTTPS controlURL and persisted prefs st
     tailscale: {
       enabled: true,
       controlURL: "https://headscale.example.com",
-      authKey: "tskey-auth-TOP-SECRET",
+      authKey: "demo-preauth-TOP-SECRET",
       state: { privateKey: "SUPER-SECRET" },
       exitNode: "my-exit",
     },
@@ -295,7 +295,7 @@ test("buildKernelNetSpec handles manifestHasNet gating, official origins, local 
     {
       mode: "custom",
       customWispUrl: "wss://my-relay.example.com/wisp",
-      tailscale: { enabled: true, authKey: "tskey-auth-1", exitNode: "exit-1" },
+      tailscale: { enabled: true, authKey: "demo-preauth-1", exitNode: "exit-1" },
     },
     { pageOrigin: "http://127.0.0.1:8080", manifestHasNet: true }
   );
@@ -304,7 +304,7 @@ test("buildKernelNetSpec handles manifestHasNet gating, official origins, local 
   assert.deepEqual(customSpec.backend.servers, ["wss://my-relay.example.com/wisp/"]);
   assert.equal("hostRules" in customSpec.backend, false);
   assert.deepEqual(customSpec.backend.routes, BROWSER_FETCH_ROUTES);
-  assert.equal(customSpec.tailscale.authKey, "tskey-auth-1");
+  assert.equal(customSpec.tailscale.authKey, "demo-preauth-1");
   assert.equal(customSpec.tailscale.exitNode, "exit-1");
 
   // Offline mode with Tailscale
@@ -499,7 +499,7 @@ test("createNetworkController handles blocked-host toast, Tailscale events, and 
   const applyRes = await ctrl.applyNetworkConfig({
     mode: "custom",
     customWispUrl: "wss://relay.example.com/wisp",
-    tailscale: { enabled: true, authKey: "tskey-auth-RAM-ONLY", exitNode: "exit-1" },
+    tailscale: { enabled: true, authKey: "demo-preauth-RAM-ONLY", exitNode: "exit-1" },
   });
   assert.equal(applyRes.ok, true);
   assert.equal(bootCalls.length, 1);
@@ -515,7 +515,7 @@ test("createNetworkController handles blocked-host toast, Tailscale events, and 
   assert.equal(nextSpec.backend.kind, "wisp");
   assert.deepEqual(nextSpec.backend.servers, ["wss://relay.example.com/wisp/"]);
   assert.equal("hostRules" in nextSpec.backend, false);
-  assert.equal(nextSpec.tailscale.authKey, "tskey-auth-RAM-ONLY");
+  assert.equal(nextSpec.tailscale.authKey, "demo-preauth-RAM-ONLY");
   assert.equal(nextSpec.tailscale.exitNode, "exit-1");
   assert.ok(logs.some((l) => l.includes("secret.internal:5432")));
 });
@@ -630,7 +630,7 @@ test("createNetworkController forwards non-[net] diagnostics, matches exact Tail
     const cancelledRes = await ctrl.applyNetworkConfig({
       mode: "custom",
       customWispUrl: "wss://relay.example.com/wisp?token=SUPERSECRET",
-      tailscale: { enabled: true, authKey: "tskey-auth-1" },
+      tailscale: { enabled: true, authKey: "demo-preauth-1" },
     });
     assert.equal(cancelledRes.ok, false);
     assert.equal(cancelledRes.cancelled, true);
@@ -644,7 +644,7 @@ test("createNetworkController forwards non-[net] diagnostics, matches exact Tail
     const okRes = await ctrl.applyNetworkConfig({
       mode: "custom",
       customWispUrl: "wss://relay.example.com/wisp?token=SUPERSECRET",
-      tailscale: { enabled: true, controlURL: "https://headscale.example.com", authKey: "tskey-auth-1" },
+      tailscale: { enabled: true, controlURL: "https://headscale.example.com", authKey: "demo-preauth-1" },
     });
     assert.equal(okRes.ok, true);
     assert.equal(bootCalls.length, 1);
@@ -1157,7 +1157,7 @@ test("sandbox origins and trustStore sandbox/taint locks hard-block Tailscale, I
   const aggressiveCfg = {
     mode: "custom",
     customWispUrl: "wss://private-relay.example.com/",
-    tailscale: { enabled: true, authKey: "tskey-auth-secret", exitNode: "home-exit" },
+    tailscale: { enabled: true, authKey: "demo-preauth-sandbox", exitNode: "home-exit" },
     iroh: { enabled: true, exitProxyTicket: sampleTicket, services: [{ alias: "db", ticket: sampleTicket, protocol: "dumbpipe" }] },
   };
 
@@ -1253,7 +1253,7 @@ test("sandbox origins and trustStore sandbox/taint locks hard-block Tailscale, I
   const applyOk = await ctrl.applyNetworkConfig(
     {
       mode: "public",
-      tailscale: { enabled: true, authKey: "tskey-auth-live" },
+      tailscale: { enabled: true, authKey: "demo-preauth-live" },
       iroh: { enabled: true, exitProxyTicket: sampleTicket, services: [] },
     },
     { confirmedPrivateNet: true }
