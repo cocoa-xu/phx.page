@@ -75,10 +75,16 @@
   white-space: nowrap;
 }
 .cc-hover-count {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
   font-family: var(--mono);
   font-size: 10.5px;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   color: var(--text-dim);
-  padding: 2px 7px;
+  padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: rgba(255, 255, 255, 0.04);
@@ -510,9 +516,15 @@
   color: var(--text-muted);
 }
 .cc-mono-pill {
+  display: inline-flex;
+  align-items: center;
+  min-height: 20px;
   font-family: var(--mono);
   font-size: 10.5px;
-  padding: 2px 6px;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+  padding: 3px 6px;
   border-radius: 5px;
   background: rgba(255, 255, 255, 0.06);
   border: 1px solid var(--border);
@@ -5380,6 +5392,12 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   gap: 5px;
   cursor: default;
 }
+.phx-ephemeral-pill > span {
+  display: inline-block;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+}
 .phx-ephemeral-icon {
   display: block;
   flex-shrink: 0;
@@ -5550,6 +5568,8 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   font-weight: 500;
   letter-spacing: 0.015em;
   line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
 }
 .mcp-scope-pill.is-emerald {
   border-color: rgba(69, 212, 131, 0.3);
@@ -5578,6 +5598,9 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   color: #8ee6b4;
   font-size: 11px;
   font-weight: 500;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   white-space: nowrap;
   flex-shrink: 0;
 }
@@ -5762,14 +5785,16 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   display: inline-flex;
   align-items: center;
   min-height: 20px;
-  padding: 2px 7px;
+  padding: 4px 7px;
   border-radius: 5px;
   border: 1px solid var(--border);
   background: rgba(0, 0, 0, 0.28);
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 10.5px;
-  line-height: 1.35;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
 }
 
 /* Unified Session Duration & Primary CTA Footer */
@@ -6257,6 +6282,9 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   color: var(--text-dim);
   font-family: var(--mono);
   font-size: 11px;
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
   white-space: nowrap;
 }
 .net-route-hop.is-active {
@@ -6528,6 +6556,11 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 }
 #network-settings-modal .net-iroh-status .btn.sm.net-iroh-copy-btn {
   padding: 0 9px;
+}
+.net-iroh-relay-chip {
+  line-height: 1;
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
 }
 .net-ts-card.is-locked .mcp-scope-main {
   opacity: 0.72;
