@@ -9,6 +9,7 @@ import {
   createBlockedToastDeduper,
   createDefaultNetworkConfig,
   isOfficialPhxOrigin,
+  isPrivateNetworkingBlocked,
   parseBlockedNetLog,
   sanitizePersistedNetworkPrefs,
   serializePersistedNetworkPrefs,
@@ -16,7 +17,7 @@ import {
   validateTailscaleOptions,
   validateWispUrl,
 } from "./network_policy.js";
-import { createNetworkTelemetry } from "./network_telemetry.js";
+import { createNetworkTelemetry, resolveNetworkUiStatus } from "./network_telemetry.js";
 import { createNetworkTopbarPopover } from "./network_topbar_popover.js";
 
 const TOAST_AUTO_DISMISS_MS = 12000;
@@ -38,18 +39,10 @@ function normalizeSafeHttpsUrl(raw) {
   }
 }
 
-function redactWispUrlForLabel(rawUrl) {
-  try {
-    const parsed = new URL(rawUrl);
-    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-  } catch {
-    return "custom relay";
-  }
-}
-
 export function createNetworkController(ctx) {
   const doc = ctx.doc;
   const runtimeEnv = ctx.stores?.runtimeEnv;
+  const trustStore = ctx.stores?.trustStore;
   const btn = ctx.$("btn-network-settings");
   const dot = ctx.$("net-btn-dot");
   const labelEl = ctx.$("net-btn-label");
@@ -58,6 +51,7 @@ export function createNetworkController(ctx) {
   const toastEl = ctx.$("net-blocked-toast");
 
   const deduper = createBlockedToastDeduper({ cooldownMs: 30000, maxHistory: 30 });
+  const confirmedTransports = new Set();
   let toastHideTimer = null;
   let toastHovered = false;
   let openPromise = null;
@@ -66,6 +60,7 @@ export function createNetworkController(ctx) {
   let tailscaleSessionState = null;
   let irohStatus = null;
   let activeIrohTransportId = 0;
+  let bootedHasPrivateNet = false;
   const telemetry = createNetworkTelemetry({
     getVmStats: () => ctx.state.vm?.stats?.() || null,
     getPkgStats: () => ctx.state.pkgProxy?.getStats?.() || null,
@@ -76,6 +71,16 @@ export function createNetworkController(ctx) {
   let applyInFlight = false;
   let lastEffectiveMode = "public";
   let lastManifestHasNet = false;
+
+  function isPrivateNetLocked() {
+    const tState = trustStore?.getState?.();
+    const sandboxLocked = Boolean(
+      runtimeEnv?.IS_DEDICATED_SANDBOX_ORIGIN ||
+      trustStore?.isSandboxLocked?.() ||
+      tState?.sessionTaintedByUntrustedImport
+    );
+    return isPrivateNetworkingBlocked({ pageOrigin: getPageOrigin(), isSandboxLocked: sandboxLocked });
+  }
 
   function ensureIrohSessionSecretHex() {
     if (irohSessionSecretHex) return irohSessionSecretHex;
@@ -113,80 +118,15 @@ export function createNetworkController(ctx) {
   }
 
   function resolveUiStatus() {
-    const pageOrigin = getPageOrigin();
-    const manifestHasNet = detectManifestHasNet();
-    const tsEnabled = Boolean(config.tailscale?.enabled);
-    const tsState = String(tailscaleStatus?.state || "").toLowerCase();
-    const tsRunning = tsState === "running";
-    const tsNeedsLogin =
-      Boolean(tailscaleAuthUrl) || tsState === "needs-login" || tsState === "needs-machine-auth";
-    const tsConnecting = tsState === "starting" || tsState === "connecting";
-
-    const irohEnabled = Boolean(config.iroh?.enabled);
-    const irohCheck = irohEnabled ? validateIrohOptions(config.iroh) : { ok: true };
-    const irohState = String(irohStatus?.state || "").toLowerCase();
-    const irohRunning = irohState === "running";
-    const irohConnecting = irohState === "starting" || irohState === "connecting";
-    const irohError = irohState === "error";
-    const wispCheck = config.mode === "custom" ? validateWispUrl(config.customWispUrl, pageOrigin) : { ok: false };
-    const wispOnline =
-      (config.mode === "public" && isOfficialPhxOrigin(pageOrigin)) ||
-      (config.mode === "custom" && wispCheck.ok);
-    const wispInvalid = config.mode === "custom" && !wispCheck.ok;
-    const tsExitActive = tsEnabled && tsRunning && Boolean((config.tailscale?.exitNode || "").trim());
-    const irohUpstreamActive = irohEnabled && irohRunning && Boolean((config.iroh?.exitProxyTicket || "").trim());
-    const wispEffectivelyServing = wispOnline && !tsExitActive && !irohUpstreamActive;
-    const baseEffectiveMode =
-      config.mode === "public" && !isOfficialPhxOrigin(pageOrigin)
-        ? "offline"
-        : wispInvalid
-          ? "offline"
-          : config.mode;
-
-    const activeNames = [];
-    if (wispEffectivelyServing) activeNames.push(config.mode === "custom" ? "Custom Wisp" : "Public Wisp");
-    if (tsEnabled && tsRunning) activeNames.push("Tailscale");
-    if (irohEnabled && irohRunning) activeNames.push("Iroh");
-    const compactNames = activeNames.map((n) => (n === "Public Wisp" || n === "Custom Wisp" ? (activeNames.length > 1 ? "Wisp" : n) : n));
-
-    if (!manifestHasNet) {
-      return { dotClass: "", pillText: "Offline", title: "Virtual NIC unavailable in current snapshot", effectiveMode: "offline" };
-    }
-    if (tsEnabled && tsNeedsLogin) {
-      return { dotClass: "is-connecting", pillText: "Tailscale login", title: "Tailscale login required (click to open Network Settings)", effectiveMode: baseEffectiveMode };
-    }
-    if (irohEnabled && !irohCheck.ok) {
-      return { dotClass: "is-error", pillText: "Iroh error", title: `Iroh configuration invalid (${irohCheck.error || "check settings"})`, effectiveMode: baseEffectiveMode };
-    }
-    if (irohEnabled && irohError) {
-      return { dotClass: "is-error", pillText: "Iroh error", title: `Iroh error (${irohStatus?.error || "relay connection failed"})`, effectiveMode: baseEffectiveMode };
-    }
-    if ((tsEnabled && tsConnecting) || (irohEnabled && irohConnecting)) {
-      const connectingNames = [...(tsEnabled && tsConnecting ? ["Tailscale"] : []), ...(irohEnabled && irohConnecting ? ["Iroh"] : [])];
-      const label = connectingNames.join(" + ");
-      return { dotClass: "is-connecting", pillText: label, title: `${label} connecting`, effectiveMode: baseEffectiveMode };
-    }
-    if (wispInvalid && compactNames.length === 0) {
-      return { dotClass: "is-error", pillText: "Offline", title: "Custom Wisp URL invalid (running offline)", effectiveMode: "offline" };
-    }
-    if (compactNames.length > 0) {
-      const pillText = compactNames.join(" + ");
-      const titleParts = [];
-      if (wispEffectivelyServing) {
-        titleParts.push(config.mode === "custom" ? `Custom Wisp (${redactWispUrlForLabel(wispCheck.url)})` : "Public Wisp (wss://wisp.phx.page/)");
-      }
-      if (tsEnabled && tsRunning) titleParts.push("Tailscale connected");
-      if (irohEnabled && irohRunning) {
-        const eid = irohStatus?.endpointId || "";
-        const shortId = eid.length > 13 ? `${eid.slice(0, 6)}...${eid.slice(-4)}` : eid;
-        titleParts.push(`Iroh connected${shortId ? ` (${shortId})` : ""}`);
-      }
-      return { dotClass: "is-live", pillText, title: titleParts.join(" | "), effectiveMode: baseEffectiveMode };
-    }
-    if (config.mode === "public" && !isOfficialPhxOrigin(pageOrigin)) {
-      return { dotClass: "", pillText: "Offline", title: "Local origin defaults to Offline (configure Custom Wisp to enable outbound relay)", effectiveMode: "offline" };
-    }
-    return { dotClass: "", pillText: "Offline", title: "Outbound internet disabled (Offline)", effectiveMode: "offline" };
+    return resolveNetworkUiStatus({
+      config,
+      pageOrigin: getPageOrigin(),
+      manifestHasNet: detectManifestHasNet(),
+      isSandboxLocked: isPrivateNetLocked(),
+      tailscaleStatus,
+      tailscaleAuthUrl,
+      irohStatus,
+    });
   }
 
   function syncNetworkUi() {
@@ -303,12 +243,14 @@ export function createNetworkController(ctx) {
 
   function getKernelNetSpec({ manifestHasNet = false } = {}) {
     lastManifestHasNet = Boolean(manifestHasNet);
+    const locked = isPrivateNetLocked();
     tailscaleAuthUrl = "";
     tailscaleStatus = null;
     irohStatus = null;
     const spec = buildKernelNetSpec(config, {
       pageOrigin: getPageOrigin(),
       manifestHasNet: lastManifestHasNet,
+      isSandboxLocked: locked,
     });
     if (spec?.tailscale && tailscaleSessionState && !spec.tailscale.authKey) {
       spec.tailscale = { ...spec.tailscale, state: tailscaleSessionState };
@@ -319,12 +261,48 @@ export function createNetworkController(ctx) {
         spec.iroh = { ...spec.iroh, secretKeyHex };
       }
     }
+    bootedHasPrivateNet = Boolean(
+      spec?.tailscale || spec?.iroh || (!locked && config.mode === "custom" && spec?.backend?.kind === "wisp")
+    );
     syncNetworkUi();
     return spec;
   }
 
+  function hasActivePrivateNetworking() {
+    return Boolean(bootedHasPrivateNet || tailscaleSessionState || tailscaleAuthUrl);
+  }
+
+  function detachPrivateNetworking({ clearSaved = false } = {}) {
+    const hadActive = Boolean(
+      bootedHasPrivateNet ||
+      tailscaleSessionState ||
+      tailscaleAuthUrl ||
+      config.tailscale?.enabled ||
+      config.iroh?.enabled ||
+      config.mode === "custom"
+    );
+    const needsVmReboot = bootedHasPrivateNet;
+    if (config.mode === "custom") config.mode = "public";
+    config.tailscale = { ...config.tailscale, enabled: false, authKey: "" };
+    config.iroh = { ...config.iroh, enabled: false };
+    tailscaleSessionState = null;
+    tailscaleAuthUrl = "";
+    tailscaleStatus = null;
+    irohStatus = null;
+    irohSessionSecretHex = "";
+    confirmedTransports.clear();
+    if (clearSaved && !isPrivateNetLocked()) {
+      runtimeEnv?.writePref?.(NETWORK_PREFS_STORAGE_KEY, serializePersistedNetworkPrefs(config));
+    }
+    syncNetworkUi();
+    return { hadActive, needsVmReboot };
+  }
+
   function getIrohLoader() {
     return async (spec, callbacks) => {
+      if (isPrivateNetLocked()) {
+        throw new Error("Iroh is disabled in isolated sandbox mode.");
+      }
       if (!irohLoaderPromise) {
         irohLoaderPromise = import("./iroh_loader.js").catch((err) => {
           irohLoaderPromise = null;
@@ -427,6 +405,9 @@ export function createNetworkController(ctx) {
       },
       pageOrigin: getPageOrigin(),
       isOfficialOrigin: isOfficialPhxOrigin(getPageOrigin()),
+      isPrivateNetLocked: isPrivateNetLocked(),
+      isDedicatedSandboxOrigin: Boolean(runtimeEnv?.IS_DEDICATED_SANDBOX_ORIGIN),
+      confirmedTransports: Array.from(confirmedTransports),
       manifestHasNet: detectManifestHasNet(),
       uiStatus,
       tailscaleAuthUrl,
@@ -436,10 +417,13 @@ export function createNetworkController(ctx) {
     };
   }
 
-  async function applyAndRestart(nextConfig) {
+  async function applyAndRestart(nextConfig, { confirmedPrivateNet = false } = {}) {
     if (applyInFlight) return { ok: false, error: "Network restart already in progress." };
     const pageOrigin = getPageOrigin();
     const mode = nextConfig?.mode || "public";
+    if (isPrivateNetLocked() && (mode === "custom" || nextConfig?.tailscale?.enabled || nextConfig?.iroh?.enabled)) {
+      return { ok: false, error: "Custom Wisp, Tailscale, and Iroh are disabled in isolated sandbox mode." };
+    }
     if (mode === "custom") {
       const wispCheck = validateWispUrl(nextConfig?.customWispUrl || "", pageOrigin);
       if (!wispCheck.ok) return { ok: false, error: wispCheck.error };
@@ -492,8 +476,14 @@ export function createNetworkController(ctx) {
         irohStatus = null;
         if (!config.iroh.enabled) irohSessionSecretHex = "";
       }
+      if (confirmedPrivateNet) {
+        if (config.tailscale.enabled) confirmedTransports.add("tailscale");
+        if (config.iroh.enabled) confirmedTransports.add("iroh");
+      }
       // Persist non-secret preferences only (authKey, state, and Iroh secretKeyHex are never persisted)
-      runtimeEnv?.writePref?.(NETWORK_PREFS_STORAGE_KEY, serializePersistedNetworkPrefs(config));
+      if (!isPrivateNetLocked()) {
+        runtimeEnv?.writePref?.(NETWORK_PREFS_STORAGE_KEY, serializePersistedNetworkPrefs(config));
+      }
       syncNetworkUi();
       closeModal();
       hideBlockedToast();
@@ -585,9 +575,17 @@ export function createNetworkController(ctx) {
     closeOnVmTeardown: false,
   });
 
+  trustStore?.subscribe?.(() => {
+    if (isPrivateNetLocked()) detachPrivateNetworking({ clearSaved: false });
+    else syncNetworkUi();
+  });
+
   const api = {
     getKernelNetSpec,
     getIrohLoader,
+    hasActivePrivateNetworking,
+    detachPrivateNetworking,
+    isPrivateNetworkingLocked: isPrivateNetLocked,
     handleKernelLog,
     handleTailscaleEvent,
     handleIrohEvent,

@@ -112,6 +112,9 @@ export function createExternalImportController(ctx, { createDropdown = null } = 
       ) {
         throw new Error("Refusing sandboxed repository write while persistent storage is attached");
       }
+      if (ctx.actions.hasActivePrivateNetworking?.()) {
+        throw new Error("Refusing external repository write while private networking is attached");
+      }
 
       ctx.actions.setSaveMetric?.(
         `Writing ${extracted.files.length} files to project ${spec.projectSlug}...`,
@@ -283,6 +286,9 @@ export function createExternalImportController(ctx, { createDropdown = null } = 
         (st.vmDataDiskPersistent || st.opfsMountedInVm)
       ) {
         throw new Error("Refusing sandboxed .exs import while persistent storage is attached");
+      }
+      if (ctx.actions.hasActivePrivateNetworking?.()) {
+        throw new Error("Refusing remote .exs import while private networking is attached");
       }
 
       if (!policy.allowVault) {

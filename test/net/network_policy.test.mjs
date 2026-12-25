@@ -11,7 +11,9 @@ import {
   createBlockedToastDeduper,
   isIpLiteral,
   isOfficialPhxOrigin,
+  isPrivateNetworkingBlocked,
   isPublicWispTargetAllowed,
+  isSandboxHostOrigin,
   parseBlockedNetLog,
   parseHostRules,
   sanitizePersistedNetworkPrefs,
@@ -31,7 +33,9 @@ import {
   formatBytes,
   formatRate,
   formatShortEndpointId,
+  resolveNetworkUiStatus,
 } from "../../public/__phx/ide/net/network_telemetry.js";
+import { createTrustStore } from "../../public/__phx/ide/core/trust_store.js";
 import { createNetworkController } from "../../public/__phx/ide/net/network_controller.js";
 import { createNetworkModalUi } from "../../public/__phx/ide/net/network_modal_ui.js";
 import { resolveBootPresetConfig } from "../../public/__phx/ide/vm/disk_specs.js";
@@ -1139,4 +1143,291 @@ test("validateIrohOptions, buildKernelNetSpec, and createNetworkController suppo
   assert.equal(rm.transports[0].detail, "Standby (Iroh active)");
   assert.ok(rm.routingRules.every((r) => r.target !== "Plain HTTP CDNs"), "Iroh Upstream Proxy must not falsely claim Wisp HTTP CDN fallback");
   tel.destroy();
+});
+
+test("sandbox origins and trustStore sandbox/taint locks hard-block Tailscale, Iroh, and Custom Wisp across policy, controller, and loader", async () => {
+  const sampleTicket = "a".repeat(64);
+  assert.equal(isSandboxHostOrigin("https://sandbox.phx.page"), true);
+  assert.equal(isSandboxHostOrigin("https://sandbox-staging.phx.page"), true);
+  assert.equal(isSandboxHostOrigin("https://phx.page"), false);
+  assert.equal(isPrivateNetworkingBlocked({ pageOrigin: "https://sandbox.phx.page", isSandboxLocked: false }), true);
+  assert.equal(isPrivateNetworkingBlocked({ pageOrigin: "https://phx.page", isSandboxLocked: true }), true);
+  assert.equal(isPrivateNetworkingBlocked({ pageOrigin: "https://phx.page", isSandboxLocked: false }), false);
+
+  const aggressiveCfg = {
+    mode: "custom",
+    customWispUrl: "wss://private-relay.example.com/",
+    tailscale: { enabled: true, authKey: "tskey-auth-secret", exitNode: "home-exit" },
+    iroh: { enabled: true, exitProxyTicket: sampleTicket, services: [{ alias: "db", ticket: sampleTicket, protocol: "dumbpipe" }] },
+  };
+
+  // Dedicated sandbox origin strips private networking and downgrades custom Wisp to built-in Public Wisp
+  const sandboxSpec = buildKernelNetSpec(aggressiveCfg, {
+    pageOrigin: "https://sandbox.phx.page",
+    manifestHasNet: true,
+    isSandboxLocked: false,
+  });
+  assert.equal(sandboxSpec.backend.kind, "wisp");
+  assert.deepEqual(sandboxSpec.backend.servers, [DEFAULT_WISP_URL]);
+  assert.equal(sandboxSpec.backend.hostRules.length, 62);
+  assert.equal(sandboxSpec.tailscale, undefined);
+  assert.equal(sandboxSpec.iroh, undefined);
+
+  // In-tab sandbox lock on main phx.page strips private networking and preserves offline mode when selected
+  const offlineSandboxSpec = buildKernelNetSpec(
+    { ...aggressiveCfg, mode: "offline" },
+    { pageOrigin: "https://phx.page", manifestHasNet: true, isSandboxLocked: true }
+  );
+  assert.equal(offlineSandboxSpec.backend.kind, "offline");
+  assert.equal(offlineSandboxSpec.tailscale, undefined);
+  assert.equal(offlineSandboxSpec.iroh, undefined);
+
+  const sandboxRoute = buildRouteModel(aggressiveCfg, {
+    pageOrigin: "https://sandbox.phx.page",
+    isOfficialOrigin: true,
+    manifestHasNet: true,
+    isSandboxLocked: true,
+  });
+  assert.equal(sandboxRoute.transports[1].detail, "Disabled (sandbox)");
+  assert.equal(sandboxRoute.transports[1].locked, true);
+  assert.equal(sandboxRoute.transports[2].detail, "Disabled (sandbox)");
+  assert.equal(sandboxRoute.transports[2].locked, true);
+
+  const sandboxStatus = resolveNetworkUiStatus({
+    config: aggressiveCfg,
+    pageOrigin: "https://sandbox.phx.page",
+    manifestHasNet: true,
+    isSandboxLocked: true,
+  });
+  assert.equal(sandboxStatus.pillText, "Public Wisp");
+
+  const summary = summarizeNetworkRouting(aggressiveCfg, true, { isSandboxLocked: true });
+  assert.equal(summary.text, "Internet -> Built-in Wisp (62 hosts)");
+
+  // Controller runtime test: starts trusted on phx.page with Tailscale + Iroh, then trustStore taints
+  const prefs = new Map();
+  const makeEl = () => ({
+    className: "",
+    textContent: "",
+    title: "",
+    classList: {
+      _set: new Set(),
+      add(c) { this._set.add(c); },
+      remove(c) { this._set.delete(c); },
+      contains(c) { return this._set.has(c); },
+    },
+    setAttribute() {},
+    removeAttribute() {},
+    addEventListener() {},
+    replaceChildren() {},
+  });
+  const elements = {
+    "btn-network-settings": makeEl(),
+    "net-btn-dot": makeEl(),
+    "net-btn-label": makeEl(),
+    "network-settings-modal": makeEl(),
+    "network-settings-root": makeEl(),
+    "net-blocked-toast": makeEl(),
+  };
+  const trustStore = createTrustStore({ isDedicatedSandboxOrigin: false });
+  const actions = { logVm: () => {}, bootPreset: async () => {} };
+  const ctx = {
+    doc: { createElement: () => makeEl() },
+    win: { location: { origin: "https://phx.page" }, crypto: globalThis.crypto },
+    $: (id) => elements[id] || null,
+    state: { bootGen: 1, currentPresetKey: "4c-1g", manifest: { net: true, defaultPreset: "4c-1g", presets: { "4c-1g": { net: true } } } },
+    stores: {
+      trustStore,
+      runtimeEnv: {
+        IS_DEDICATED_SANDBOX_ORIGIN: false,
+        readPref: (k) => prefs.get(k) ?? null,
+        writePref: (k, v) => prefs.set(k, String(v)),
+      },
+      modalManager: { registerModal: () => {}, noteOpened: () => {}, noteClosed: () => {} },
+    },
+    actions,
+    register: (m) => Object.assign(actions, m),
+  };
+
+  const ctrl = createNetworkController(ctx);
+  const applyOk = await ctrl.applyNetworkConfig(
+    {
+      mode: "public",
+      tailscale: { enabled: true, authKey: "tskey-auth-live" },
+      iroh: { enabled: true, exitProxyTicket: sampleTicket, services: [] },
+    },
+    { confirmedPrivateNet: true }
+  );
+  assert.equal(applyOk.ok, true);
+  const bootedSpec = ctrl.getKernelNetSpec({ manifestHasNet: true });
+  assert.ok(bootedSpec.tailscale);
+  assert.ok(bootedSpec.iroh);
+  assert.equal(ctrl.hasActivePrivateNetworking(), true);
+  assert.deepEqual(ctrl.getNetworkSnapshot().confirmedTransports.sort(), ["iroh", "tailscale"]);
+
+  // External import detach reports needsVmReboot and clears confirmations
+  const detachRes = ctrl.detachPrivateNetworking({ clearSaved: true });
+  assert.equal(detachRes.hadActive, true);
+  assert.equal(detachRes.needsVmReboot, true);
+  assert.deepEqual(ctrl.getNetworkSnapshot().confirmedTransports, []);
+  const cleanSpec = ctrl.getKernelNetSpec({ manifestHasNet: true });
+  assert.equal(cleanSpec.tailscale, undefined);
+  assert.equal(cleanSpec.iroh, undefined);
+  assert.equal(ctrl.hasActivePrivateNetworking(), false);
+
+  // Monotonic sandbox taint blocks re-enabling private networking and blocks Iroh WASM loader
+  trustStore.taintSession();
+  assert.equal(ctrl.isPrivateNetworkingLocked(), true);
+  const deniedTs = await ctrl.applyNetworkConfig({ mode: "public", tailscale: { enabled: true } });
+  assert.equal(deniedTs.ok, false);
+  const deniedIroh = await ctrl.applyNetworkConfig({ mode: "public", iroh: { enabled: true, exitProxyTicket: sampleTicket } });
+  assert.equal(deniedIroh.ok, false);
+  const deniedCustom = await ctrl.applyNetworkConfig({ mode: "custom", customWispUrl: "wss://relay.example.com/" });
+  assert.equal(deniedCustom.ok, false);
+  await assert.rejects(() => ctrl.getIrohLoader()({}, {}), /disabled in isolated sandbox mode/i);
+});
+
+test("createNetworkModalUi shows restrained first-connect confirmation on trusted origin and disables private transports in sandbox", () => {
+  const sampleTicket = "b".repeat(64);
+  const makeNode = (tag) => {
+    const attrs = new Map();
+    const listeners = new Map();
+    const classSet = new Set();
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      id: "",
+      type: "",
+      value: "",
+      checked: false,
+      disabled: false,
+      title: "",
+      tabIndex: 0,
+      textContent: "",
+      children: [],
+      parentNode: null,
+      style: {},
+      classList: {
+        add(...cs) { cs.forEach((c) => c && classSet.add(c)); },
+        remove(...cs) { cs.forEach((c) => classSet.delete(c)); },
+        toggle(c, force) {
+          const on = force === undefined ? !classSet.has(c) : Boolean(force);
+          if (on) classSet.add(c);
+          else classSet.delete(c);
+        },
+        contains(c) { return classSet.has(c); },
+      },
+      get className() { return Array.from(classSet).join(" "); },
+      set className(v) {
+        classSet.clear();
+        String(v || "").split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c));
+      },
+      setAttribute(k, v) { attrs.set(k, String(v)); if (k === "id") this.id = String(v); },
+      getAttribute(k) { return attrs.get(k) ?? null; },
+      removeAttribute(k) { attrs.delete(k); },
+      addEventListener(ev, fn) {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch(ev) {
+        for (const fn of listeners.get(ev) || []) fn({ target: this, preventDefault() {}, stopPropagation() {} });
+      },
+      appendChild(child) {
+        if (!child) return child;
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      append(...nodes) { for (const n of nodes) this.appendChild(n); },
+      removeChild(child) {
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) this.children.splice(idx, 1);
+        child.parentNode = null;
+      },
+      replaceChildren(...nodes) {
+        this.children.length = 0;
+        for (const n of nodes) this.appendChild(n);
+      },
+      remove() { this.parentNode?.removeChild(this); },
+      focus() {},
+    };
+    return node;
+  };
+  const doc = {
+    createElement: (tag) => makeNode(tag),
+    createElementNS: (_ns, tag) => makeNode(tag),
+  };
+  const findAll = (root, pred, out = []) => {
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const c of root.children || []) findAll(c, pred, out);
+    return out;
+  };
+
+  let snap = {
+    config: { mode: "public", customWispUrl: "", tailscale: { enabled: false, controlURL: "", authKey: "", exitNode: "" }, iroh: { enabled: false, relayURL: "", exitProxyTicket: "", services: [] } },
+    pageOrigin: "https://phx.page",
+    isOfficialOrigin: true,
+    isPrivateNetLocked: false,
+    isDedicatedSandboxOrigin: false,
+    confirmedTransports: [],
+    manifestHasNet: true,
+    uiStatus: { dotClass: "is-live", pillText: "Public Wisp", title: "Public Wisp" },
+    tailscaleAuthUrl: "",
+    tailscaleStatus: null,
+    irohStatus: null,
+    blockedHistory: [],
+  };
+
+  const applyCalls = [];
+  const rootEl = makeNode("div");
+  const ui = createNetworkModalUi({
+    ctx: { doc },
+    rootEl,
+    telemetry: null,
+    getSnapshot: () => snap,
+    onApplyAndRestart: async (draft, opts) => {
+      applyCalls.push({ draft: JSON.parse(JSON.stringify(draft)), opts });
+      if (opts?.confirmedPrivateNet && draft.tailscale?.enabled) {
+        snap = { ...snap, confirmedTransports: ["tailscale"] };
+      }
+      return { ok: true };
+    },
+    onClearBlocked: () => {},
+    onClose: () => {},
+  });
+
+  ui.open({ tab: "tailscale" });
+  const tsSwitch = findAll(rootEl, (n) => n.getAttribute("aria-label") === "Enable Tailscale")[0];
+  tsSwitch.checked = true;
+  tsSwitch.dispatch("change");
+
+  const btnApply = findAll(rootEl, (n) => n.tagName === "BUTTON" && n.textContent === "Apply & Restart VM")[0];
+  btnApply.dispatch("click");
+
+  // First time enabling Tailscale must open restrained confirmation instead of calling apply immediately
+  assert.equal(applyCalls.length, 0);
+  const confirmPane = findAll(rootEl, (n) => n.id === "net-private-confirm")[0];
+  assert.equal(confirmPane.classList.contains("hidden"), false);
+  const confirmTitle = findAll(confirmPane, (n) => n.id === "net-confirm-title")[0];
+  assert.equal(confirmTitle.textContent, "Connect this VM to your tailnet?");
+  assert.equal(/[\u2013\u2014\u00b7\uff1a]/.test(confirmTitle.textContent), false);
+
+  // Clicking Connect & Restart VM applies with confirmedPrivateNet: true
+  const btnConnect = findAll(confirmPane, (n) => n.tagName === "BUTTON" && n.textContent === "Connect & Restart VM")[0];
+  btnConnect.dispatch("click");
+  assert.equal(applyCalls.length, 1);
+  assert.equal(applyCalls[0].opts.confirmedPrivateNet, true);
+
+  // Sandbox lock disables Tailscale and Iroh switches and hides confirmation
+  snap = {
+    ...snap,
+    isPrivateNetLocked: true,
+    isDedicatedSandboxOrigin: true,
+    config: { ...snap.config, iroh: { enabled: true, relayURL: "", exitProxyTicket: sampleTicket, services: [] } },
+  };
+  ui.open({ tab: "iroh" });
+  const irohSwitch = findAll(rootEl, (n) => n.getAttribute("aria-label") === "Enable Iroh")[0];
+  assert.equal(irohSwitch.disabled, true);
+  assert.equal(irohSwitch.checked, false);
+  assert.equal(tsSwitch.disabled, true);
 });

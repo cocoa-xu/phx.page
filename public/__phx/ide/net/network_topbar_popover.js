@@ -86,7 +86,10 @@ export function createNetworkTopbarPopover({
     }
     const snap = getSnapshot();
     const stats = telemetry?.getSnapshot?.() || null;
-    const route = buildRouteModel(snap.config, snap);
+    const route = buildRouteModel(snap.config, {
+      ...snap,
+      isSandboxLocked: Boolean(snap.isPrivateNetLocked),
+    });
     const badgeState = badgeStateFromUi(snap.uiStatus);
 
     clearChildren(popEl);

@@ -370,6 +370,7 @@ export function createIrohCardSection({
     irohErrorEl
   );
 
+  const sandboxIrohNote = d.h("p", "cc-note net-warn-note net-sandbox-note hidden");
   const card = d.h(
     "div",
     "mcp-scope-card is-option net-ts-card",
@@ -393,6 +394,7 @@ export function createIrohCardSection({
       ),
       irohSwitch.track
     ),
+    sandboxIrohNote,
     fieldsWrap
   );
 
@@ -524,10 +526,22 @@ export function createIrohCardSection({
       upstreamGuide.reset();
       dumbpipeGuide.reset();
     }
-    const enabled = Boolean(draft.iroh.enabled);
+    const locked = Boolean(snap.isPrivateNetLocked);
+    if (locked) draft.iroh.enabled = false;
+    const enabled = !locked && Boolean(draft.iroh.enabled);
+    irohSwitch.input.disabled = locked;
     irohSwitch.input.checked = enabled;
     card.classList.toggle("is-on", enabled);
+    card.classList.toggle("is-locked", locked);
     show(fieldsWrap, enabled);
+    if (locked) {
+      sandboxIrohNote.textContent = snap.isDedicatedSandboxOrigin
+        ? "Iroh private tunnels and upstream proxies are disabled in the isolated sandbox origin. Open your workspace on phx.page to connect."
+        : "Iroh is disabled in isolated sandbox mode. Reload this tab into a clean workspace before connecting private peers.";
+      show(sandboxIrohNote, true);
+    } else {
+      show(sandboxIrohNote, false);
+    }
 
     if (relayInput.value !== draft.iroh.relayURL) {
       relayInput.value = draft.iroh.relayURL;

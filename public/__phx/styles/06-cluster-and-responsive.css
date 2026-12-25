@@ -6529,6 +6529,56 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 #network-settings-modal .net-iroh-status .btn.sm.net-iroh-copy-btn {
   padding: 0 9px;
 }
+.net-ts-card.is-locked .mcp-scope-main {
+  opacity: 0.72;
+  cursor: not-allowed;
+}
+.net-sandbox-note {
+  margin-top: 10px;
+}
+.net-private-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px 16px;
+}
+.net-private-confirm.hidden {
+  display: none;
+}
+.net-confirm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 198, 92, 0.28);
+  background: rgba(255, 198, 92, 0.06);
+}
+.net-confirm-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.net-confirm-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+}
+.net-confirm-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.net-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 0;
+  margin: 0;
+  border-top: 0;
+}
 .net-field-label-wrap {
   display: inline-flex;
   align-items: center;

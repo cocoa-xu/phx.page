@@ -231,6 +231,19 @@ export function isOfficialPhxOrigin(pageOrigin) {
   }
 }
 
+export function isSandboxHostOrigin(pageOrigin) {
+  if (typeof pageOrigin !== "string" || !pageOrigin.trim()) return false;
+  try {
+    return /^sandbox(?:-staging)?\.phx\.page$/i.test(new URL(pageOrigin.trim()).hostname);
+  } catch {
+    return false;
+  }
+}
+
+export function isPrivateNetworkingBlocked({ pageOrigin = "", isSandboxLocked = false } = {}) {
+  return Boolean(isSandboxLocked || isSandboxHostOrigin(pageOrigin));
+}
+
 export function validateWispUrl(raw, pageOrigin = "https://phx.page") {
   if (typeof raw !== "string") {
     return { ok: false, error: "Enter a Wisp relay URL (for example wss://wisp.example.com/)." };
@@ -421,13 +434,18 @@ export function serializePersistedNetworkPrefs(config) {
   });
 }
 
-export function buildKernelNetSpec(config, { pageOrigin = "", manifestHasNet = false } = {}) {
+export function buildKernelNetSpec(
+  config,
+  { pageOrigin = "", manifestHasNet = false, isSandboxLocked = false } = {}
+) {
   if (!manifestHasNet) return undefined;
 
-  const mode = NETWORK_MODES.includes(config?.mode) ? config.mode : "public";
-  const tsRes = validateTailscaleOptions(config?.tailscale);
+  const privateBlocked = isPrivateNetworkingBlocked({ pageOrigin, isSandboxLocked });
+  const rawMode = NETWORK_MODES.includes(config?.mode) ? config.mode : "public";
+  const mode = privateBlocked && rawMode === "custom" ? "public" : rawMode;
+  const tsRes = privateBlocked ? { ok: true, spec: null } : validateTailscaleOptions(config?.tailscale);
   const tailscale = tsRes.ok && tsRes.spec ? tsRes.spec : undefined;
-  const irohRes = validateIrohOptions(config?.iroh);
+  const irohRes = privateBlocked ? { ok: true, spec: null } : validateIrohOptions(config?.iroh);
   const iroh = irohRes.ok && irohRes.spec ? irohRes.spec : undefined;
   const overlays = {
     ...(tailscale ? { tailscale } : {}),
@@ -537,22 +555,27 @@ export function createBlockedToastDeduper({
   return { record, getHistory, clear };
 }
 
-export function summarizeNetworkRouting(draft, isOfficialOrigin = true) {
+export function summarizeNetworkRouting(
+  draft,
+  isOfficialOrigin = true,
+  { isSandboxLocked = false } = {}
+) {
   if (!draft || typeof draft !== "object") {
     return {
       offline: true,
       text: "All transports off. VM runs offline (local preview, OPFS, and P2P Cluster stay active).",
     };
   }
-  const tsOn = Boolean(draft.tailscale?.enabled);
+  const tsOn = !isSandboxLocked && Boolean(draft.tailscale?.enabled);
   const tsExit = tsOn && Boolean((draft.tailscale?.exitNode || "").trim());
-  const irohOn = Boolean(draft.iroh?.enabled);
+  const irohOn = !isSandboxLocked && Boolean(draft.iroh?.enabled);
   const irohExit = irohOn && Boolean((draft.iroh?.exitProxyTicket || "").trim());
   const irohServices =
     irohOn && Array.isArray(draft.iroh?.services)
       ? draft.iroh.services.filter((s) => (s?.alias || "").trim() || (s?.ticket || "").trim()).length
       : 0;
-  const wispMode = draft.mode === "custom" ? "custom" : draft.mode === "offline" ? "offline" : "public";
+  const rawMode = draft.mode === "custom" ? "custom" : draft.mode === "offline" ? "offline" : "public";
+  const wispMode = isSandboxLocked && rawMode === "custom" ? "public" : rawMode;
   const wispOn = wispMode !== "offline";
 
   const parts = [];

@@ -82,6 +82,7 @@ export function createNetworkModalUi({
   let noticeText = "";
   let noticeIsErr = false;
   let applying = false;
+  let pendingPrivateConfirm = null;
   let telemetryRetained = false;
   let unsubTelemetry = null;
 
@@ -254,24 +255,109 @@ export function createNetworkModalUi({
     "The active VM snapshot does not include a virtual NIC yet. Saved settings will activate once a net-enabled snapshot is loaded."
   );
 
-  const routeSummaryEl = d.h("span", "net-footer-route");
-  const btnCancel = d.btn("btn", "Cancel", () => onClose?.());
-  const btnApply = d.btn("btn primary", "Apply & Restart VM", async () => {
+  const confirmTitleEl = d.h("h4", "net-confirm-title", "Connect this VM to your private network?");
+  const confirmLeadEl = d.h("p", "net-confirm-body");
+  const confirmNoteEl = d.h("p", "cc-note net-confirm-note");
+  const btnConfirmCancel = d.btn("btn", "Cancel", () => {
+    setPendingPrivateConfirm(null);
+  });
+  const btnConfirmConnect = d.btn("btn primary", "Connect & Restart VM", () => {
+    void executeApply({ confirmedPrivateNet: true });
+  });
+  const confirmPane = d.h(
+    "div",
+    "net-private-confirm hidden",
+    { id: "net-private-confirm", attrs: { role: "alertdialog", "aria-labelledby": "net-confirm-title" } },
+    d.h("div", "net-confirm-card", confirmTitleEl, confirmLeadEl, confirmNoteEl),
+    d.h("div", "modal-actions ai-modal-footer net-confirm-actions", btnConfirmCancel, btnConfirmConnect)
+  );
+  confirmTitleEl.id = "net-confirm-title";
+
+  function setPendingPrivateConfirm(info) {
+    pendingPrivateConfirm = info || null;
+    const active = Boolean(pendingPrivateConfirm);
+    if (active) {
+      confirmTitleEl.textContent = pendingPrivateConfirm.title;
+      confirmLeadEl.textContent = pendingPrivateConfirm.lead;
+      confirmNoteEl.textContent = pendingPrivateConfirm.note;
+    }
+    show(confirmPane, active);
+    show(tabBar, !active);
+    show(body, !active);
+    show(footer, !active);
+  }
+
+  async function executeApply({ confirmedPrivateNet = false } = {}) {
     if (applying || !draft) return;
     if (!renderValidation()) return;
     applying = true;
     btnApply.disabled = true;
+    btnConfirmConnect.disabled = true;
     btnApply.textContent = "Restarting VM...";
+    btnConfirmConnect.textContent = "Restarting VM...";
     try {
-      const res = await onApplyAndRestart?.(draft);
-      if (res && !res.ok && res.error) setNotice(res.error, true);
+      const res = await onApplyAndRestart?.(draft, { confirmedPrivateNet });
+      if (res && !res.ok && res.error) {
+        setPendingPrivateConfirm(null);
+        setNotice(res.error, true);
+      } else if (res?.cancelled) {
+        setPendingPrivateConfirm(null);
+      }
     } catch (err) {
+      setPendingPrivateConfirm(null);
       setNotice(err?.message || "Failed to restart VM with updated network settings.", true);
     } finally {
       applying = false;
       btnApply.textContent = "Apply & Restart VM";
+      btnConfirmConnect.textContent = "Connect & Restart VM";
+      btnConfirmConnect.disabled = false;
       renderValidation();
     }
+  }
+
+  function buildPrivateNetConfirmCopy(draftCfg, snap) {
+    if (snap.isPrivateNetLocked) return null;
+    const confirmed = new Set(Array.isArray(snap.confirmedTransports) ? snap.confirmedTransports : []);
+    const needsTs = Boolean(
+      draftCfg.tailscale?.enabled && !snap.config?.tailscale?.enabled && !confirmed.has("tailscale")
+    );
+    const needsIroh = Boolean(
+      draftCfg.iroh?.enabled && !snap.config?.iroh?.enabled && !confirmed.has("iroh")
+    );
+    if (!needsTs && !needsIroh) return null;
+    if (needsTs && needsIroh) {
+      return {
+        title: "Connect this VM to private networks?",
+        lead: "Code running in this VM, including project dependencies, may reach private services permitted by your tailnet policy and configured Iroh peers.",
+        note: "Only connect workspaces you trust. Ephemeral mode stays on, and a restricted Tailscale ACL tag (such as tag:phx-page) is recommended.",
+      };
+    }
+    if (needsTs) {
+      return {
+        title: "Connect this VM to your tailnet?",
+        lead: "Code running in this VM, including project dependencies, may access private services permitted by your tailnet policy.",
+        note: "Only connect workspaces you trust. Ephemeral mode stays on, and a restricted Tailscale ACL tag (such as tag:phx-page) is recommended.",
+      };
+    }
+    return {
+      title: "Connect this VM over Iroh?",
+      lead: "Code running in this VM, including project dependencies, may reach the Iroh upstream proxy and *.iroh peers configured in this tab.",
+      note: "Only connect workspaces you trust, and keep peer tickets private.",
+    };
+  }
+
+  const routeSummaryEl = d.h("span", "net-footer-route");
+  const btnCancel = d.btn("btn", "Cancel", () => onClose?.());
+  const btnApply = d.btn("btn primary", "Apply & Restart VM", () => {
+    if (applying || !draft) return;
+    if (!renderValidation()) return;
+    const confirmCopy = buildPrivateNetConfirmCopy(draft, getSnapshot());
+    if (confirmCopy) {
+      setPendingPrivateConfirm(confirmCopy);
+      btnConfirmConnect.focus?.();
+      return;
+    }
+    void executeApply({ confirmedPrivateNet: false });
   });
 
   const footer = d.h(
@@ -292,7 +378,7 @@ export function createNetworkModalUi({
   );
 
   clearChildren(rootEl);
-  rootEl.append(headerBar, tabBar, noticeEl, body, footer);
+  rootEl.append(headerBar, tabBar, noticeEl, body, footer, confirmPane);
 
   function syncTabDots(wispOk, tsOk, irohOk) {
     const setDot = (key, enabled, ok, stateStr) => {
@@ -310,19 +396,21 @@ export function createNetworkModalUi({
       el.className = `p2p-status-dot net-tab-dot ${cls}`;
     };
     const snap = getSnapshot();
+    const locked = Boolean(snap.isPrivateNetLocked);
     setDot("wisp", draft.mode !== "offline", wispOk, "live");
-    setDot("tailscale", Boolean(draft.tailscale.enabled), tsOk, String(snap.tailscaleStatus?.state || ""));
-    setDot("iroh", Boolean(draft.iroh.enabled), irohOk, String(snap.irohStatus?.state || ""));
+    setDot("tailscale", !locked && Boolean(draft.tailscale.enabled), tsOk, String(snap.tailscaleStatus?.state || ""));
+    setDot("iroh", !locked && Boolean(draft.iroh.enabled), irohOk, String(snap.irohStatus?.state || ""));
   }
 
   function renderValidation() {
     if (!draft) return true;
     const snap = getSnapshot();
+    const locked = Boolean(snap.isPrivateNetLocked);
     let wispOk = true;
     let tsOk = true;
     let irohOk = true;
 
-    if (draft.mode === "custom") {
+    if (!locked && draft.mode === "custom") {
       const wispRes = validateWispUrl(draft.customWispUrl, snap.pageOrigin);
       wispSection.setError(wispRes.ok ? "" : wispRes.error);
       wispOk = wispRes.ok;
@@ -330,7 +418,7 @@ export function createNetworkModalUi({
       wispSection.setError("");
     }
 
-    if (draft.tailscale.enabled) {
+    if (!locked && draft.tailscale.enabled) {
       const tsRes = validateTailscaleOptions(draft.tailscale);
       tsSection.setError(tsRes.ok ? "" : tsRes.error);
       tsOk = tsRes.ok;
@@ -338,7 +426,7 @@ export function createNetworkModalUi({
       tsSection.setError("");
     }
 
-    if (draft.iroh.enabled) {
+    if (!locked && draft.iroh.enabled) {
       const irohRes = validateIrohOptions(draft.iroh);
       irohSection.setError(irohRes.ok ? "" : irohRes.error);
       irohOk = irohRes.ok;
@@ -349,7 +437,9 @@ export function createNetworkModalUi({
     irohSection.updateDualExitNotice(draft);
     syncTabDots(wispOk, tsOk, irohOk);
 
-    const routeSummary = summarizeNetworkRouting(draft, snap.isOfficialOrigin);
+    const routeSummary = summarizeNetworkRouting(draft, snap.isOfficialOrigin, {
+      isSandboxLocked: locked,
+    });
     routeSummaryEl.textContent = routeSummary.text;
     routeSummaryEl.classList.toggle("is-offline", routeSummary.offline);
 
@@ -360,6 +450,9 @@ export function createNetworkModalUi({
   function render() {
     const cur = ensureDraft();
     const snap = getSnapshot();
+    if (snap.isPrivateNetLocked && pendingPrivateConfirm) {
+      setPendingPrivateConfirm(null);
+    }
 
     const badgeState = badgeStateFromUi(snap.uiStatus);
     statusText.textContent = snap.uiStatus.pillText;
@@ -390,6 +483,7 @@ export function createNetworkModalUi({
   }
 
   function onClosed() {
+    setPendingPrivateConfirm(null);
     if (!telemetryRetained) return;
     telemetryRetained = false;
     if (unsubTelemetry) {
@@ -401,9 +495,11 @@ export function createNetworkModalUi({
 
   function open({ focusCustomOrTailscale = false, tab = "" } = {}) {
     loadDraftFromSnapshot();
+    setPendingPrivateConfirm(null);
     setNotice("");
+    const locked = Boolean(getSnapshot().isPrivateNetLocked);
     if (focusCustomOrTailscale) {
-      if (draft.mode === "public") draft.mode = "custom";
+      if (!locked && draft.mode === "public") draft.mode = "custom";
       selectTab("wisp");
     } else if (tab && tabButtons.has(tab)) {
       selectTab(tab);
@@ -412,7 +508,7 @@ export function createNetworkModalUi({
     }
     startTelemetry();
     render();
-    if (focusCustomOrTailscale) {
+    if (focusCustomOrTailscale && !locked) {
       wispSection.focusCustomInput();
     }
   }

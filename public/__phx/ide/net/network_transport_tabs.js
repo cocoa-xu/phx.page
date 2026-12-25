@@ -60,6 +60,7 @@ export function createWispTabSection({
   });
 
   const publicOriginNote = d.h("p", "cc-note net-warn-note hidden");
+  const sandboxWispNote = d.h("p", "cc-note net-warn-note net-sandbox-note hidden");
   const wispStandbyNote = d.h("p", "cc-note hidden");
   const publicCats = d.h(
     "div",
@@ -112,7 +113,7 @@ export function createWispTabSection({
     )
   );
 
-  const fieldsWrap = d.h("div", "net-ts-fields", wispStandbyNote, modeSeg.el, publicPanel, customPanel);
+  const fieldsWrap = d.h("div", "net-ts-fields", sandboxWispNote, wispStandbyNote, modeSeg.el, publicPanel, customPanel);
   const card = d.h(
     "div",
     "mcp-scope-card is-option net-ts-card",
@@ -150,14 +151,30 @@ export function createWispTabSection({
       show(wispErrorEl, Boolean(msg));
     },
     render(draft, snap) {
+      const locked = Boolean(snap.isPrivateNetLocked);
+      if (locked && draft.mode === "custom") draft.mode = "public";
       const enabled = draft.mode !== "offline";
       if (enabled) lastWispMode = draft.mode === "custom" ? "custom" : "public";
       wispSwitch.input.checked = enabled;
       card.classList.toggle("is-on", enabled);
       show(fieldsWrap, enabled);
-      modeSeg.setActive(draft.mode === "custom" ? "custom" : "public");
-      show(publicPanel, draft.mode === "public");
-      show(customPanel, draft.mode === "custom");
+      const customBtn = modeSeg.buttons?.get("custom");
+      if (customBtn) {
+        customBtn.disabled = locked;
+        customBtn.title = locked ? "Disabled in isolated sandbox mode" : "";
+      }
+      modeSeg.setActive(!locked && draft.mode === "custom" ? "custom" : "public");
+      show(publicPanel, locked || draft.mode === "public");
+      show(customPanel, !locked && draft.mode === "custom");
+
+      if (locked) {
+        sandboxWispNote.textContent = snap.isDedicatedSandboxOrigin
+          ? "Custom Wisp relays are disabled in the isolated sandbox origin. Built-in Public Wisp and direct package mirrors remain available."
+          : "Custom Wisp relays are disabled in isolated sandbox mode. Reload this tab into a clean workspace to use custom relays.";
+        show(sandboxWispNote, true);
+      } else {
+        show(sandboxWispNote, false);
+      }
 
       if (draft.mode === "public" && !snap.isOfficialOrigin) {
         publicOriginNote.textContent =
@@ -166,8 +183,9 @@ export function createWispTabSection({
       } else {
         show(publicOriginNote, false);
       }
-      const overriddenBy =
-        draft.tailscale?.enabled && (draft.tailscale?.exitNode || "").trim()
+      const overriddenBy = locked
+        ? ""
+        : draft.tailscale?.enabled && (draft.tailscale?.exitNode || "").trim()
           ? "Tailscale Exit Node"
           : draft.iroh?.enabled && (draft.iroh?.exitProxyTicket || "").trim()
             ? "Iroh Upstream Proxy"
@@ -282,6 +300,7 @@ export function createTailscaleTabSection({
     )
   );
 
+  const sandboxTsNote = d.h("p", "cc-note net-warn-note net-sandbox-note hidden");
   const card = d.h(
     "div",
     "mcp-scope-card is-option net-ts-card",
@@ -305,6 +324,7 @@ export function createTailscaleTabSection({
       ),
       tsSwitch.track
     ),
+    sandboxTsNote,
     tsFieldsWrap
   );
   const pane = d.h("div", "net-tab-pane hidden", card);
@@ -316,10 +336,22 @@ export function createTailscaleTabSection({
       show(tsErrorEl, Boolean(msg));
     },
     render(draft, snap) {
-      const enabled = Boolean(draft.tailscale.enabled);
+      const locked = Boolean(snap.isPrivateNetLocked);
+      if (locked) draft.tailscale.enabled = false;
+      const enabled = !locked && Boolean(draft.tailscale.enabled);
+      tsSwitch.input.disabled = locked;
       tsSwitch.input.checked = enabled;
       card.classList.toggle("is-on", enabled);
+      card.classList.toggle("is-locked", locked);
       show(tsFieldsWrap, enabled);
+      if (locked) {
+        sandboxTsNote.textContent = snap.isDedicatedSandboxOrigin
+          ? "Tailscale is disabled in the isolated sandbox origin so untrusted code cannot reach your private tailnet. Open your workspace on phx.page to connect."
+          : "Tailscale is disabled in isolated sandbox mode. Reload this tab into a clean workspace before connecting your tailnet.";
+        show(sandboxTsNote, true);
+      } else {
+        show(sandboxTsNote, false);
+      }
       if (tsControlInput.value !== draft.tailscale.controlURL) tsControlInput.value = draft.tailscale.controlURL;
       if (tsAuthKeyInput.value !== draft.tailscale.authKey) tsAuthKeyInput.value = draft.tailscale.authKey;
       if (tsExitNodeInput.value !== draft.tailscale.exitNode) tsExitNodeInput.value = draft.tailscale.exitNode;

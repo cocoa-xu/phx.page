@@ -174,6 +174,7 @@ export function createNetworkOverviewTab({
       pageOrigin: snap.pageOrigin,
       isOfficialOrigin: snap.isOfficialOrigin,
       manifestHasNet: snap.manifestHasNet,
+      isSandboxLocked: Boolean(snap.isPrivateNetLocked),
       tailscaleStatus: snap.tailscaleStatus,
       tailscaleAuthUrl: snap.tailscaleAuthUrl,
       irohStatus: snap.irohStatus,
@@ -212,7 +213,8 @@ export function createNetworkOverviewTab({
     clearChildren(transportsListEl);
     for (const tr of route.transports) {
       const dotCls = dotClassForState(tr.state);
-      const btnCfg = d.btn("btn sm", tr.enabled ? "Configure" : "Set up", () => onSelectTab?.(tr.key));
+      const btnLabel = tr.locked ? "Info" : tr.enabled ? "Configure" : "Set up";
+      const btnCfg = d.btn("btn sm", btnLabel, () => onSelectTab?.(tr.key));
       transportsListEl.appendChild(
         d.h(
           "div",

@@ -116,7 +116,7 @@ export function createTrustPolicyController(ctx) {
       allowVault: effectiveAllowVault,
     };
 
-    // 1. Always unmount any local File System Access folder so host files are never silently exposed
+    // 1. Always unmount any local File System Access folder and detach active private networking
     const hadMount = Boolean(ctx.state.activeMount || ctx.state.activeMountInfo);
     const mountLabel = ctx.state.activeMountInfo?.name || "/mnt/local";
     await ctx.actions.unmountLocalFolder?.({ refreshTree: false, throwOnError: true });
@@ -124,6 +124,15 @@ export function createTrustPolicyController(ctx) {
       ctx.actions.addAgentLog?.(
         "status",
         `Unmounted local folder "${mountLabel}" before importing ${sourceLabel}.`
+      );
+    }
+    const netDetach = ctx.actions.detachPrivateNetworking?.({
+      clearSaved: effectiveAllowStorage,
+    });
+    if (netDetach?.hadActive) {
+      ctx.actions.addAgentLog?.(
+        "status",
+        `Disconnected private networking before importing ${sourceLabel}.`
       );
     }
 
@@ -171,7 +180,7 @@ export function createTrustPolicyController(ctx) {
 
       const stBefore = storageStore.getState();
       const needsSandboxReboot = Boolean(
-        stBefore.vmDataDiskPersistent || stBefore.opfsMountedInVm || !ctx.state.vm
+        stBefore.vmDataDiskPersistent || stBefore.opfsMountedInVm || !ctx.state.vm || netDetach?.needsVmReboot
       );
       if (needsSandboxReboot) {
         ctx.actions.addAgentLog?.(
@@ -200,23 +209,34 @@ export function createTrustPolicyController(ctx) {
       ctx.actions.syncStorageBadge?.();
       ctx.actions.showTempStorageBanner?.("sandbox");
 
-      // Verify persistent OPFS is detached before writing or executing any imported file
+      // Verify persistent OPFS and private networking are detached before writing or executing imported files
       const stAfter = storageStore.getState();
-      if (!ctx.state.vm || stAfter.vmDataDiskPersistent || stAfter.opfsMountedInVm) {
+      if (
+        !ctx.state.vm ||
+        stAfter.vmDataDiskPersistent ||
+        stAfter.opfsMountedInVm ||
+        ctx.actions.hasActivePrivateNetworking?.()
+      ) {
         throw new Error(
-          "Isolated sandbox verification failed because persistent storage remained attached"
+          "Isolated sandbox verification failed because persistent storage or private networking remained attached"
         );
       }
       return { ok: true, activeGen: ctx.state.bootGen, policy: effectivePolicy };
     }
 
-    // 5. Trusted storage path, reboot cleanly into persistent OPFS when cold URL boot started sterile
+    // 5. Trusted storage path, reboot cleanly when cold URL boot started sterile or prior VM had private networking
     let persistentFallbackWarning = null;
     const stNow = storageStore.getState();
-    if (needsPersistentReboot && (!ctx.state.vm || !stNow.vmDataDiskPersistent)) {
+    const needsCleanTrustedReboot = Boolean(
+      (needsPersistentReboot && (!ctx.state.vm || !stNow.vmDataDiskPersistent)) ||
+      netDetach?.needsVmReboot
+    );
+    if (needsCleanTrustedReboot) {
       ctx.actions.addAgentLog?.(
         "status",
-        `Mounting persistent workspace before importing ${sourceLabel}...`
+        netDetach?.needsVmReboot
+          ? `Restarting VM without private networking before importing ${sourceLabel}...`
+          : `Mounting persistent workspace before importing ${sourceLabel}...`
       );
       const beforeGen = ctx.state.bootGen;
       await ctx.actions.bootPreset?.(ctx.state.currentPresetKey || "4c-1g", {

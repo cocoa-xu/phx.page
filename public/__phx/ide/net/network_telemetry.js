@@ -8,6 +8,7 @@
 import {
   BROWSER_FETCH_ROUTES,
   DEFAULT_WISP_URL,
+  isOfficialPhxOrigin,
   validateIrohOptions,
   validateWispUrl,
 } from "./network_policy.js";
@@ -44,15 +45,111 @@ function shortHostFromUrl(rawUrl, fallback) {
   }
 }
 
-export function buildRouteModel(config, {
+function redactWispUrlForLabel(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
+  } catch {
+    return "custom relay";
+  }
+}
+
+export function resolveNetworkUiStatus({
+  config,
   pageOrigin = "",
-  isOfficialOrigin = true,
-  manifestHasNet = true,
+  manifestHasNet = false,
+  isSandboxLocked = false,
   tailscaleStatus = null,
   tailscaleAuthUrl = "",
   irohStatus = null,
 } = {}) {
-  const mode = config?.mode === "custom" ? "custom" : config?.mode === "offline" ? "offline" : "public";
+  const locked = Boolean(isSandboxLocked);
+  const effMode = locked && config?.mode === "custom" ? "public" : config?.mode || "public";
+  const tsEnabled = !locked && Boolean(config?.tailscale?.enabled);
+  const tsState = String(tailscaleStatus?.state || "").toLowerCase();
+  const tsRunning = tsState === "running";
+  const tsNeedsLogin =
+    Boolean(tailscaleAuthUrl) || tsState === "needs-login" || tsState === "needs-machine-auth";
+  const tsConnecting = tsState === "starting" || tsState === "connecting";
+
+  const irohEnabled = !locked && Boolean(config?.iroh?.enabled);
+  const irohCheck = irohEnabled ? validateIrohOptions(config?.iroh) : { ok: true };
+  const irohState = String(irohStatus?.state || "").toLowerCase();
+  const irohRunning = irohState === "running";
+  const irohConnecting = irohState === "starting" || irohState === "connecting";
+  const irohError = irohState === "error";
+  const wispCheck = effMode === "custom" ? validateWispUrl(config?.customWispUrl, pageOrigin) : { ok: false };
+  const wispOnline =
+    (effMode === "public" && isOfficialPhxOrigin(pageOrigin)) ||
+    (effMode === "custom" && wispCheck.ok);
+  const wispInvalid = effMode === "custom" && !wispCheck.ok;
+  const tsExitActive = tsEnabled && tsRunning && Boolean((config?.tailscale?.exitNode || "").trim());
+  const irohUpstreamActive = irohEnabled && irohRunning && Boolean((config?.iroh?.exitProxyTicket || "").trim());
+  const wispEffectivelyServing = wispOnline && !tsExitActive && !irohUpstreamActive;
+  const baseEffectiveMode =
+    effMode === "public" && !isOfficialPhxOrigin(pageOrigin)
+      ? "offline"
+      : wispInvalid
+        ? "offline"
+        : effMode;
+
+  const activeNames = [];
+  if (wispEffectivelyServing) activeNames.push(effMode === "custom" ? "Custom Wisp" : "Public Wisp");
+  if (tsEnabled && tsRunning) activeNames.push("Tailscale");
+  if (irohEnabled && irohRunning) activeNames.push("Iroh");
+  const compactNames = activeNames.map((n) => (n === "Public Wisp" || n === "Custom Wisp" ? (activeNames.length > 1 ? "Wisp" : n) : n));
+
+  if (!manifestHasNet) {
+    return { dotClass: "", pillText: "Offline", title: "Virtual NIC unavailable in current snapshot", effectiveMode: "offline" };
+  }
+  if (tsEnabled && tsNeedsLogin) {
+    return { dotClass: "is-connecting", pillText: "Tailscale login", title: "Tailscale login required (click to open Network Settings)", effectiveMode: baseEffectiveMode };
+  }
+  if (irohEnabled && !irohCheck.ok) {
+    return { dotClass: "is-error", pillText: "Iroh error", title: `Iroh configuration invalid (${irohCheck.error || "check settings"})`, effectiveMode: baseEffectiveMode };
+  }
+  if (irohEnabled && irohError) {
+    return { dotClass: "is-error", pillText: "Iroh error", title: `Iroh error (${irohStatus?.error || "relay connection failed"})`, effectiveMode: baseEffectiveMode };
+  }
+  if ((tsEnabled && tsConnecting) || (irohEnabled && irohConnecting)) {
+    const connectingNames = [...(tsEnabled && tsConnecting ? ["Tailscale"] : []), ...(irohEnabled && irohConnecting ? ["Iroh"] : [])];
+    const label = connectingNames.join(" + ");
+    return { dotClass: "is-connecting", pillText: label, title: `${label} connecting`, effectiveMode: baseEffectiveMode };
+  }
+  if (wispInvalid && compactNames.length === 0) {
+    return { dotClass: "is-error", pillText: "Offline", title: "Custom Wisp URL invalid (running offline)", effectiveMode: "offline" };
+  }
+  if (compactNames.length > 0) {
+    const pillText = compactNames.join(" + ");
+    const titleParts = [];
+    if (wispEffectivelyServing) {
+      titleParts.push(effMode === "custom" ? `Custom Wisp (${redactWispUrlForLabel(wispCheck.url)})` : "Public Wisp (wss://wisp.phx.page/)");
+    }
+    if (tsEnabled && tsRunning) titleParts.push("Tailscale connected");
+    if (irohEnabled && irohRunning) {
+      const shortId = formatShortEndpointId(irohStatus?.endpointId || "");
+      titleParts.push(`Iroh connected${shortId ? ` (${shortId})` : ""}`);
+    }
+    return { dotClass: "is-live", pillText, title: titleParts.join(" | "), effectiveMode: baseEffectiveMode };
+  }
+  if (effMode === "public" && !isOfficialPhxOrigin(pageOrigin)) {
+    return { dotClass: "", pillText: "Offline", title: "Local origin defaults to Offline (configure Custom Wisp to enable outbound relay)", effectiveMode: "offline" };
+  }
+  return { dotClass: "", pillText: "Offline", title: "Outbound internet disabled (Offline)", effectiveMode: "offline" };
+}
+
+export function buildRouteModel(config, {
+  pageOrigin = "",
+  isOfficialOrigin = true,
+  manifestHasNet = true,
+  isSandboxLocked = false,
+  tailscaleStatus = null,
+  tailscaleAuthUrl = "",
+  irohStatus = null,
+} = {}) {
+  const locked = Boolean(isSandboxLocked);
+  const rawMode = config?.mode === "custom" ? "custom" : config?.mode === "offline" ? "offline" : "public";
+  const mode = locked && rawMode === "custom" ? "public" : rawMode;
   const wispCustomCheck = mode === "custom" ? validateWispUrl(config?.customWispUrl, pageOrigin) : { ok: false };
   const wispActive =
     manifestHasNet &&
@@ -62,14 +159,14 @@ export function buildRouteModel(config, {
       ? shortHostFromUrl(wispCustomCheck.url, "custom-wisp")
       : shortHostFromUrl(DEFAULT_WISP_URL, "wisp.phx.page");
 
-  const tsEnabled = manifestHasNet && Boolean(config?.tailscale?.enabled);
+  const tsEnabled = manifestHasNet && !locked && Boolean(config?.tailscale?.enabled);
   const tsExit = tsEnabled && Boolean((config?.tailscale?.exitNode || "").trim());
   const tsState = String(tailscaleStatus?.state || "").toLowerCase();
   const tsNeedsLogin =
     tsEnabled && (Boolean(tailscaleAuthUrl) || tsState === "needs-login" || tsState === "needs-machine-auth");
   const tsRunning = tsEnabled && tsState === "running";
 
-  const irohEnabled = manifestHasNet && Boolean(config?.iroh?.enabled);
+  const irohEnabled = manifestHasNet && !locked && Boolean(config?.iroh?.enabled);
   const irohCheck = irohEnabled ? validateIrohOptions(config?.iroh) : { ok: false };
   const irohValid = irohEnabled && irohCheck.ok;
   const irohUpstream = irohValid && Boolean((config?.iroh?.exitProxyTicket || "").trim());
@@ -185,14 +282,17 @@ export function buildRouteModel(config, {
       key: "tailscale",
       name: "Tailscale",
       enabled: tsEnabled,
+      locked,
       state: !tsEnabled ? "off" : tsNeedsLogin ? "connecting" : tsRunning ? "live" : "connecting",
-      detail: !tsEnabled
-        ? "Off"
-        : tsNeedsLogin
-          ? "Login required"
-          : tsRunning
-            ? (tailscaleStatus?.addresses?.[0] || "Connected")
-            : (tsState || "Starting"),
+      detail: locked
+        ? "Disabled (sandbox)"
+        : !tsEnabled
+          ? "Off"
+          : tsNeedsLogin
+            ? "Login required"
+            : tsRunning
+              ? (tailscaleStatus?.addresses?.[0] || "Connected")
+              : (tsState || "Starting"),
       copyValue: tsRunning && tailscaleStatus?.addresses?.[0] ? tailscaleStatus.addresses[0] : "",
       copyLabel: "Tailscale IP",
     },
@@ -200,16 +300,19 @@ export function buildRouteModel(config, {
       key: "iroh",
       name: "Iroh",
       enabled: irohEnabled,
+      locked,
       state: !irohEnabled ? "off" : irohError ? "error" : irohRunning ? "live" : "connecting",
-      detail: !irohEnabled
-        ? "Off"
-        : !irohCheck.ok
-          ? "Needs target"
-          : irohState === "error"
-            ? "Error"
-            : irohRunning
-              ? (shortIrohId || "Running")
-              : (irohState || "Connecting"),
+      detail: locked
+        ? "Disabled (sandbox)"
+        : !irohEnabled
+          ? "Off"
+          : !irohCheck.ok
+            ? "Needs target"
+            : irohState === "error"
+              ? "Error"
+              : irohRunning
+                ? (shortIrohId || "Running")
+                : (irohState || "Connecting"),
       copyValue: irohRunning ? fullIrohId : "",
       copyLabel: "Iroh EndpointId",
     },
