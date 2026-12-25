@@ -16,6 +16,8 @@ import {
   validateTailscaleOptions,
   validateWispUrl,
 } from "./network_policy.js";
+import { createNetworkTelemetry } from "./network_telemetry.js";
+import { createNetworkTopbarPopover } from "./network_topbar_popover.js";
 
 const TOAST_AUTO_DISMISS_MS = 12000;
 const CONTROL_OR_SPACE_RE = /[\u0000-\u001f\u007f\s]/;
@@ -64,6 +66,10 @@ export function createNetworkController(ctx) {
   let tailscaleSessionState = null;
   let irohStatus = null;
   let activeIrohTransportId = 0;
+  const telemetry = createNetworkTelemetry({
+    getVmStats: () => ctx.state.vm?.stats?.() || null,
+  });
+  let topbarPopover = null;
   let irohSessionSecretHex = "";
   let irohLoaderPromise = null;
   let applyInFlight = false;
@@ -121,122 +127,71 @@ export function createNetworkController(ctx) {
     const irohRunning = irohState === "running";
     const irohConnecting = irohState === "starting" || irohState === "connecting";
     const irohError = irohState === "error";
+    const wispCheck = config.mode === "custom" ? validateWispUrl(config.customWispUrl, pageOrigin) : { ok: false };
+    const wispOnline =
+      (config.mode === "public" && isOfficialPhxOrigin(pageOrigin)) ||
+      (config.mode === "custom" && wispCheck.ok);
+    const wispInvalid = config.mode === "custom" && !wispCheck.ok;
     const baseEffectiveMode =
-      config.mode === "public" && !isOfficialPhxOrigin(pageOrigin) ? "offline" : config.mode;
+      config.mode === "public" && !isOfficialPhxOrigin(pageOrigin)
+        ? "offline"
+        : wispInvalid
+          ? "offline"
+          : config.mode;
+
+    const activeNames = [];
+    if (wispOnline) activeNames.push(config.mode === "custom" ? "Custom Wisp" : "Public Wisp");
+    if (tsEnabled && tsRunning) activeNames.push("Tailscale");
+    if (irohEnabled && irohRunning) activeNames.push("Iroh");
+    const compactNames = activeNames.map((n) => (n === "Public Wisp" || n === "Custom Wisp" ? (activeNames.length > 1 ? "Wisp" : n) : n));
 
     if (!manifestHasNet) {
-      return {
-        dotClass: "",
-        pillText: "Offline",
-        title: "Virtual NIC unavailable in current snapshot",
-        effectiveMode: "offline",
-      };
+      return { dotClass: "", pillText: "Offline", title: "Virtual NIC unavailable in current snapshot", effectiveMode: "offline" };
     }
     if (tsEnabled && tsNeedsLogin) {
-      return {
-        dotClass: "is-connecting",
-        pillText: "Tailscale login",
-        title: "Tailscale login required (click to open Network Settings)",
-        effectiveMode: baseEffectiveMode,
-      };
+      return { dotClass: "is-connecting", pillText: "Tailscale login", title: "Tailscale login required (click to open Network Settings)", effectiveMode: baseEffectiveMode };
     }
     if (irohEnabled && !irohCheck.ok) {
-      return {
-        dotClass: "is-error",
-        pillText: "Iroh error",
-        title: `Iroh configuration invalid (${irohCheck.error || "check settings"})`,
-        effectiveMode: baseEffectiveMode,
-      };
+      return { dotClass: "is-error", pillText: "Iroh error", title: `Iroh configuration invalid (${irohCheck.error || "check settings"})`, effectiveMode: baseEffectiveMode };
     }
     if (irohEnabled && irohError) {
-      return {
-        dotClass: "is-error",
-        pillText: "Iroh error",
-        title: `Iroh error (${irohStatus?.error || "relay connection failed"})`,
-        effectiveMode: baseEffectiveMode,
-      };
-    }
-    if (tsEnabled && tsRunning && irohEnabled && irohRunning) {
-      return {
-        dotClass: "is-live",
-        pillText: "Tailscale + Iroh",
-        title: "Tailscale and Iroh connected",
-        effectiveMode: baseEffectiveMode,
-      };
-    }
-    if (tsEnabled && tsRunning) {
-      return {
-        dotClass: "is-live",
-        pillText: "Tailscale",
-        title: "Tailscale connected",
-        effectiveMode: baseEffectiveMode,
-      };
-    }
-    if (irohEnabled && irohRunning) {
-      const idPrefix = irohStatus?.endpointId ? ` (${irohStatus.endpointId.slice(0, 10)}...)` : "";
-      return {
-        dotClass: "is-live",
-        pillText: "Iroh",
-        title: `Iroh connected${idPrefix}`,
-        effectiveMode: baseEffectiveMode,
-      };
+      return { dotClass: "is-error", pillText: "Iroh error", title: `Iroh error (${irohStatus?.error || "relay connection failed"})`, effectiveMode: baseEffectiveMode };
     }
     if ((tsEnabled && tsConnecting) || (irohEnabled && irohConnecting)) {
-      const both = tsEnabled && tsConnecting && irohEnabled && irohConnecting;
-      const pillText = both ? "Mesh connecting" : tsEnabled && tsConnecting ? "Tailscale" : "Iroh";
-      return {
-        dotClass: "is-connecting",
-        pillText,
-        title: `${pillText} connecting`,
-        effectiveMode: baseEffectiveMode,
-      };
+      const connectingNames = [...(tsEnabled && tsConnecting ? ["Tailscale"] : []), ...(irohEnabled && irohConnecting ? ["Iroh"] : [])];
+      const label = connectingNames.join(" + ");
+      return { dotClass: "is-connecting", pillText: label, title: `${label} connecting`, effectiveMode: baseEffectiveMode };
     }
-    if (config.mode === "offline") {
-      return {
-        dotClass: "",
-        pillText: "Offline",
-        title: "Outbound internet disabled (Offline)",
-        effectiveMode: "offline",
-      };
+    if (wispInvalid && compactNames.length === 0) {
+      return { dotClass: "is-error", pillText: "Offline", title: "Custom Wisp URL invalid (running offline)", effectiveMode: "offline" };
     }
-    if (config.mode === "custom") {
-      const check = validateWispUrl(config.customWispUrl, pageOrigin);
-      if (check.ok) {
-        return {
-          dotClass: "is-live",
-          pillText: "Custom Wisp",
-          title: `Custom Wisp (${redactWispUrlForLabel(check.url)})`,
-          effectiveMode: "custom",
-        };
+    if (compactNames.length > 0) {
+      const pillText = compactNames.join(" + ");
+      const titleParts = [];
+      if (wispOnline) {
+        titleParts.push(config.mode === "custom" ? `Custom Wisp (${redactWispUrlForLabel(wispCheck.url)})` : "Public Wisp (wss://wisp.phx.page/)");
       }
-      return {
-        dotClass: "is-error",
-        pillText: "Offline",
-        title: "Custom Wisp URL invalid (running offline)",
-        effectiveMode: "offline",
-      };
+      if (tsEnabled && tsRunning) titleParts.push("Tailscale connected");
+      if (irohEnabled && irohRunning) {
+        titleParts.push(`Iroh connected${irohStatus?.endpointId ? ` (${irohStatus.endpointId.slice(0, 10)}...)` : ""}`);
+      }
+      return { dotClass: "is-live", pillText, title: titleParts.join(" | "), effectiveMode: baseEffectiveMode };
     }
-    if (!isOfficialPhxOrigin(pageOrigin)) {
-      return {
-        dotClass: "",
-        pillText: "Offline",
-        title: "Local origin defaults to Offline (configure Custom Wisp to enable outbound relay)",
-        effectiveMode: "offline",
-      };
+    if (config.mode === "public" && !isOfficialPhxOrigin(pageOrigin)) {
+      return { dotClass: "", pillText: "Offline", title: "Local origin defaults to Offline (configure Custom Wisp to enable outbound relay)", effectiveMode: "offline" };
     }
-    return {
-      dotClass: "is-live",
-      pillText: "Public relay",
-      title: "Public relay (wss://wisp.phx.page/)",
-      effectiveMode: "public",
-    };
+    return { dotClass: "", pillText: "Offline", title: "Outbound internet disabled (Offline)", effectiveMode: "offline" };
   }
 
   function syncNetworkUi() {
     const st = resolveUiStatus();
     lastEffectiveMode = st.effectiveMode;
     if (btn) {
-      btn.title = st.title;
+      if (topbarPopover) {
+        btn.removeAttribute?.("title");
+      } else {
+        btn.title = st.title;
+      }
       btn.setAttribute("aria-label", st.title);
     }
     if (labelEl) {
@@ -245,6 +200,7 @@ export function createNetworkController(ctx) {
     if (dot) {
       dot.className = st.dotClass ? `cc-topbar-dot ${st.dotClass}` : "cc-topbar-dot";
     }
+    topbarPopover?.update?.();
     ctx.state.networkModalInstance?.render?.();
   }
 
@@ -558,11 +514,13 @@ export function createNetworkController(ctx) {
   function closeModal() {
     if (!modal) return;
     modal.classList.add("hidden");
+    ctx.state.networkModalInstance?.onClosed?.();
     ctx.stores.modalManager?.noteClosed?.("network", { restoreFocus: true });
   }
 
   async function openModal(opts = {}) {
     if (!modal || !root) return;
+    topbarPopover?.hide?.();
     if (!openPromise) {
       openPromise = ctx.modules
         .getNetworkModal()
@@ -571,10 +529,12 @@ export function createNetworkController(ctx) {
             ctx.state.networkModalInstance = mod.createNetworkModalUi({
               ctx,
               rootEl: root,
+              telemetry,
               getSnapshot,
               onApplyAndRestart: applyAndRestart,
               onClearBlocked: () => {
                 deduper.clear();
+                topbarPopover?.update?.();
                 ctx.state.networkModalInstance?.render?.();
               },
               onClose: closeModal,
@@ -590,6 +550,17 @@ export function createNetworkController(ctx) {
     ui.open(opts);
     modal.classList.remove("hidden");
     ctx.stores.modalManager?.noteOpened?.("network");
+  }
+
+  if (btn && doc?.body) {
+    topbarPopover = createNetworkTopbarPopover({
+      doc,
+      btnEl: btn,
+      telemetry,
+      getSnapshot,
+      isModalOpen: isOpen,
+      onOpenSettings: () => void openModal(),
+    });
   }
 
   btn?.addEventListener("click", () => {

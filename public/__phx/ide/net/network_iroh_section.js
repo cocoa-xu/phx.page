@@ -208,45 +208,55 @@ export function createIrohCardSection({
     );
   }
 
-  let guideOpen = false;
-  const guideBody = d.h(
-    "div",
-    "net-iroh-guide-body hidden",
-    createCmdSnippet(
-      "Upstream Proxy (official n0-computer/iroh-proxy-utils)",
-      UPSTREAM_PROXY_CMD,
-      "Copy the printed upstream endpoint ID and paste it into Upstream Proxy Endpoint above.",
-      "Upstream Proxy command"
-    ),
-    createCmdSnippet(
-      "Single TCP Port (official n0-computer/dumbpipe)",
-      DUMBPIPE_CMD,
-      "Copy the printed endpoint... ticket, click + Add Service, and map alias db to reach db.iroh.",
-      "dumbpipe command"
-    ),
-    d.h(
-      "p",
-      "cc-note net-iroh-cmd-hint",
-      "Treat the printed EndpointId or ticket like a secret. The upstream example accepts any caller holding it, so stop it when done or add an AuthHandler for long-running servers."
-    )
+  function createLocalGuide(toggleLabel, title, cmd, hint, copyLabel, extraNote = "") {
+    let open = false;
+    const body = d.h(
+      "div",
+      "net-iroh-guide-body hidden",
+      createCmdSnippet(title, cmd, hint, copyLabel),
+      extraNote ? d.h("p", "cc-note net-iroh-cmd-hint", extraNote) : null
+    );
+    const btn = d.btn(
+      "net-iroh-guide-toggle",
+      "",
+      () => {
+        open = !open;
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        btn.classList.toggle("is-open", open);
+        show(body, open);
+      },
+      { attrs: { "aria-expanded": "false" } }
+    );
+    const chev = createChevronSvg();
+    if (chev) btn.appendChild(chev);
+    btn.appendChild(d.h("span", "", toggleLabel));
+    return {
+      el: d.h("div", "net-iroh-guide", btn, body),
+      reset() {
+        open = false;
+        btn.setAttribute("aria-expanded", "false");
+        btn.classList.remove("is-open");
+        show(body, false);
+      },
+    };
+  }
+
+  const upstreamGuide = createLocalGuide(
+    "Run your own Upstream Proxy",
+    "Official n0-computer/iroh-proxy-utils",
+    UPSTREAM_PROXY_CMD,
+    "Copy the printed upstream endpoint ID and paste it into the field above.",
+    "Upstream Proxy command",
+    "Treat the printed EndpointId like a secret. The example accepts any caller holding it, so stop it when done or add an AuthHandler."
   );
-  const guideToggleBtn = d.btn(
-    "net-iroh-guide-toggle",
-    "",
-    () => {
-      guideOpen = !guideOpen;
-      guideToggleBtn.setAttribute("aria-expanded", guideOpen ? "true" : "false");
-      guideToggleBtn.classList.toggle("is-open", guideOpen);
-      show(guideBody, guideOpen);
-    },
-    {
-      attrs: { "aria-expanded": "false" },
-    }
+
+  const dumbpipeGuide = createLocalGuide(
+    "Run dumbpipe for a local port",
+    "Official n0-computer/dumbpipe",
+    DUMBPIPE_CMD,
+    "Copy the printed endpoint... ticket, click + Add Service, and map alias db to reach db.iroh.",
+    "dumbpipe command"
   );
-  const guideChevron = createChevronSvg();
-  if (guideChevron) guideToggleBtn.appendChild(guideChevron);
-  guideToggleBtn.appendChild(d.h("span", "", "Run your own Upstream Proxy or dumbpipe"));
-  const guideWrap = d.h("div", "net-iroh-guide", guideToggleBtn, guideBody);
 
   const exitTicketInput = d.input(
     "ai-field-input net-input",
@@ -325,7 +335,8 @@ export function createIrohCardSection({
         }),
         sessionPill
       ),
-      exitTicketInput
+      exitTicketInput,
+      upstreamGuide.el
     ),
     dualExitNote,
     d.h(
@@ -337,7 +348,8 @@ export function createIrohCardSection({
         d.h("span", "net-field-label", "Service Tunnels (*.iroh)"),
         btnAddService
       ),
-      servicesListEl
+      servicesListEl,
+      dumbpipeGuide.el
     ),
     d.h(
       "div",
@@ -355,8 +367,7 @@ export function createIrohCardSection({
       relayPresetRow,
       relayInput
     ),
-    irohErrorEl,
-    guideWrap
+    irohErrorEl
   );
 
   const card = d.h(
@@ -510,10 +521,8 @@ export function createIrohCardSection({
     if (draft !== lastDraftRef) {
       lastDraftRef = draft;
       customModePinned = false;
-      guideOpen = false;
-      guideToggleBtn.setAttribute("aria-expanded", "false");
-      guideToggleBtn.classList.remove("is-open");
-      show(guideBody, false);
+      upstreamGuide.reset();
+      dumbpipeGuide.reset();
     }
     const enabled = Boolean(draft.iroh.enabled);
     irohSwitch.input.checked = enabled;

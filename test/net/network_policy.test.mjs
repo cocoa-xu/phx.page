@@ -25,6 +25,12 @@ import {
   IROH_PUBLIC_RELAY_PRESETS,
   matchIrohRelayPreset,
 } from "../../public/__phx/ide/net/iroh_policy.js";
+import {
+  buildRouteModel,
+  createNetworkTelemetry,
+  formatBytes,
+  formatRate,
+} from "../../public/__phx/ide/net/network_telemetry.js";
 import { createNetworkController } from "../../public/__phx/ide/net/network_controller.js";
 import { createNetworkModalUi } from "../../public/__phx/ide/net/network_modal_ui.js";
 import { resolveBootPresetConfig } from "../../public/__phx/ide/vm/disk_specs.js";
@@ -654,7 +660,7 @@ test("createNetworkController forwards non-[net] diagnostics, matches exact Tail
     assert.equal(ctrl.getNetworkSnapshot().config.tailscale.authKey, "");
     ctrl.handleTailscaleEvent({ type: "status", status: { state: "running" } }, 1);
     assert.equal(ctrl.getNetworkSnapshot().uiStatus.dotClass, "is-live");
-    assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Tailscale");
+    assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Wisp + Tailscale");
 
     // Switching controlURL clears cached tailscaleSessionState
     dirtyFiles = [];
@@ -826,7 +832,8 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   };
   const allText = collectText(rootEl);
   assert.ok(allText.includes("Network Settings"), "Header title must render inside DOM node");
-  assert.ok(allText.includes("Network Transports"), "Unified Network Transports section header must render");
+  assert.ok(allText.includes("Overview"), "Overview tab must render");
+  assert.ok(allText.includes("Live Traffic & Route"), "Overview live traffic panel must render");
   assert.ok(allText.includes("Wisp Relay"), "Peer-level Wisp Relay card title must render");
   assert.ok(allText.includes("Wisp Relay URL"), "Custom Wisp label must render");
   assert.ok(allText.includes("Tailscale"), "Peer-level Tailscale card title must render");
@@ -841,6 +848,11 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   assert.ok(allText.includes("Auto (n0 global)"), "Iroh Auto n0 global preset chip must render");
   assert.ok(allText.includes("Asia Pacific"), "Iroh Asia Pacific preset chip must render");
   assert.ok(!allText.includes("staging-relay"), "Iroh staging test relays must not appear in presets");
+  const headerBadgeDots = findNodesByClass(rootEl, "p2p-status-badge")[0]?.children || [];
+  assert.ok(
+    headerBadgeDots.some((c) => c.className.includes("p2p-status-dot") && c.className.includes("state-live")),
+    "Header status dot inside live badge must carry state-live class (never grey)"
+  );
   const infoTips = findNodesByClass(rootEl, "net-iroh-info-tip");
   assert.equal(infoTips.length, 1, "Iroh relay disclaimer hover tip icon must render");
   assert.ok(
@@ -852,8 +864,12 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
     "Iroh Upstream Proxy label must render"
   );
   assert.ok(
-    allText.includes("Run your own Upstream Proxy or dumbpipe"),
-    "Default-collapsed Iroh self-host command guide toggle must render"
+    allText.includes("Run your own Upstream Proxy"),
+    "Local collapsible Upstream Proxy guide must render under Upstream Proxy input"
+  );
+  assert.ok(
+    allText.includes("Run dumbpipe for a local port"),
+    "Local collapsible dumbpipe guide must render under Service Tunnels"
   );
   assert.ok(allText.includes("Service Tunnels (*.iroh)"), "Iroh Service Tunnels label must render");
   assert.ok(allText.includes("Iroh running"), "Iroh live status must render");
@@ -1068,16 +1084,37 @@ test("validateIrohOptions, buildKernelNetSpec, and createNetworkController suppo
 
   ctrl.handleIrohEvent({ type: "status", status: { transportId: 2, state: "running", endpointId: "abc1234567890", relayURL: "https://use1-1.relay.n0.iroh.link/" } }, 1);
   assert.equal(ctrl.getNetworkSnapshot().uiStatus.dotClass, "is-live");
-  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Iroh");
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Wisp + Iroh");
 
   // Superseded older transportId "stopped" event MUST NOT clobber newer live status
   ctrl.handleIrohEvent({ type: "status", status: { transportId: 1, state: "stopped", endpointId: "old", relayURL: "" } }, 1);
   assert.equal(ctrl.getNetworkSnapshot().uiStatus.dotClass, "is-live");
-  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Iroh");
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Wisp + Iroh");
 
   ctrl.handleTailscaleEvent({ type: "status", status: { state: "running" } }, 1);
-  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Tailscale + Iroh");
+  assert.equal(ctrl.getNetworkSnapshot().uiStatus.pillText, "Wisp + Tailscale + Iroh");
 
   ctrl.handleKernelLog("[iroh] Connected via relay", 1);
   assert.ok(logs.includes("[iroh] Connected via relay"));
+
+  // Telemetry byte/rate formatter, delta computation, VM-restart reset, and route model
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(644), "644 B");
+  assert.equal(formatRate(2048), "2.0 KB/s");
+  let fakeNow = 1000;
+  let fakeNet = { rxBytes: 1000, txBytes: 500, tcpOpened: 2, udpOpened: 0, dns: 3 };
+  const tel = createNetworkTelemetry({ getVmStats: () => ({ net: fakeNet }), now: () => fakeNow });
+  const s1 = tel.getSnapshot();
+  assert.equal(s1.totalInBytes, 1000);
+  fakeNow = 2000;
+  fakeNet = { rxBytes: 3048, txBytes: 1524, tcpOpened: 4, udpOpened: 1, dns: 5 };
+  const s2 = tel.getSnapshot();
+  assert.equal(Math.round(s2.inBps), 2048);
+  assert.equal(Math.round(s2.outBps), 1024);
+  const rm = buildRouteModel(
+    { mode: "public", iroh: { enabled: true, exitProxyTicket: sampleTicketA, services: [] } },
+    { pageOrigin: "https://phx.page", isOfficialOrigin: true, manifestHasNet: true }
+  );
+  assert.deepEqual(rm.hops, ["Guest", "Browser", "Iroh Upstream Proxy", "Internet"]);
+  tel.destroy();
 });

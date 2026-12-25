@@ -1,20 +1,21 @@
 // ============================================================================
-// Network Settings Modal UI (Lazy-Loaded, Safe DOM Only, Zero Raw HTML)
+// Network Settings Modal UI (Tabbed Peer Transports + Live Overview Telemetry)
 // ============================================================================
-// Reuses the Cluster Console / Browser-Tab MCP dark chrome (.cc-header-bar,
-// .cc-panel, .cc-mode-seg, .mcp-scope-card, .mcp-switch) for pixel parity.
+// Lazy-loaded on demand. Uses safe DOM construction exclusively (zero raw HTML).
+// Four equal tabs (Overview, Wisp, Tailscale, Iroh) keep vertical height calm
+// and compact while giving every transport first-class parity.
 
-import { clearChildren, copyText } from "../../cluster/ui_helpers.js";
+import { clearChildren } from "../../cluster/ui_helpers.js";
 import { createDom, show } from "../../cluster/console_onboarding.js";
 import {
-  DEFAULT_WISP_URL,
-  PUBLIC_WISP_CATEGORIES,
   summarizeNetworkRouting,
   validateIrohOptions,
   validateTailscaleOptions,
   validateWispUrl,
 } from "./network_policy.js";
 import { createIrohCardSection } from "./network_iroh_section.js";
+import { createNetworkOverviewTab } from "./network_overview_tab.js";
+import { createTailscaleTabSection, createWispTabSection } from "./network_transport_tabs.js";
 
 function createSwitchControl(d, { checked = false, ariaLabel = "", onChange }) {
   const input = d.input("mcp-switch-input", "checkbox", "", {
@@ -26,80 +27,94 @@ function createSwitchControl(d, { checked = false, ariaLabel = "", onChange }) {
     "span",
     "mcp-switch",
     input,
-    d.h("span", "mcp-switch-track", { attrs: { "aria-hidden": "true" } }, d.h("span", "mcp-switch-thumb"))
+    d.h("span", "mcp-switch-track", d.h("span", "mcp-switch-thumb"))
   );
   return { input, track };
 }
 
 function createTabScopeSvg(doc) {
-  if (!doc || typeof doc.createElementNS !== "function") return null;
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = doc.createElementNS(ns, "svg");
-  svg.setAttribute("class", "phx-ephemeral-icon");
+  const svgNs = "http://www.w3.org/2000/svg";
+  const svg = doc.createElementNS(svgNs, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
   svg.setAttribute("width", "12");
   svg.setAttribute("height", "12");
-  svg.setAttribute("viewBox", "0 0 16 16");
   svg.setAttribute("fill", "none");
   svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "1.45");
+  svg.setAttribute("stroke-width", "1.4");
   svg.setAttribute("stroke-linecap", "round");
   svg.setAttribute("stroke-linejoin", "round");
   svg.setAttribute("aria-hidden", "true");
-  const rect = doc.createElementNS(ns, "rect");
-  rect.setAttribute("x", "2");
-  rect.setAttribute("y", "3");
-  rect.setAttribute("width", "12");
-  rect.setAttribute("height", "10");
+  svg.setAttribute("class", "phx-ephemeral-icon");
+  const rect = doc.createElementNS(svgNs, "rect");
+  rect.setAttribute("x", "1.75");
+  rect.setAttribute("y", "2.75");
+  rect.setAttribute("width", "12.5");
+  rect.setAttribute("height", "10.5");
   rect.setAttribute("rx", "2");
-  const bar = doc.createElementNS(ns, "path");
-  bar.setAttribute("d", "M2 6.5H14");
-  const tab = doc.createElementNS(ns, "path");
-  tab.setAttribute("d", "M6.5 3V6.5");
-  svg.append(rect, bar, tab);
+  const bar = doc.createElementNS(svgNs, "path");
+  bar.setAttribute("d", "M2 6h12M6 2.8v3.2");
+  svg.appendChild(rect);
+  svg.appendChild(bar);
   return svg;
+}
+
+function badgeStateFromUi(uiStatus) {
+  if (uiStatus?.dotClass === "is-live") return "state-live";
+  if (uiStatus?.dotClass === "is-connecting") return "state-starting";
+  if (uiStatus?.dotClass === "is-error") return "state-error";
+  return "state-off";
 }
 
 export function createNetworkModalUi({
   ctx,
   rootEl,
+  telemetry,
   getSnapshot,
   onApplyAndRestart,
   onClearBlocked,
   onClose,
 }) {
-  const doc = ctx.doc || document;
+  const doc = ctx.doc;
   const d = createDom(doc);
 
   let draft = null;
+  let activeTab = "overview";
   let noticeText = "";
   let noticeIsErr = false;
   let applying = false;
+  let telemetryRetained = false;
+  let unsubTelemetry = null;
 
   function loadDraftFromSnapshot() {
-    const snap = getSnapshot();
+    const cfg = getSnapshot().config;
     draft = {
-      mode: snap.config.mode || "public",
-      customWispUrl: snap.config.customWispUrl || "",
+      mode: cfg.mode || "public",
+      customWispUrl: cfg.customWispUrl || "",
       tailscale: {
-        enabled: Boolean(snap.config.tailscale?.enabled),
-        controlURL: snap.config.tailscale?.controlURL || "",
-        authKey: snap.config.tailscale?.authKey || "",
-        exitNode: snap.config.tailscale?.exitNode || "",
+        enabled: Boolean(cfg.tailscale?.enabled),
+        controlURL: cfg.tailscale?.controlURL || "",
+        authKey: cfg.tailscale?.authKey || "",
+        exitNode: cfg.tailscale?.exitNode || "",
       },
       iroh: {
-        enabled: Boolean(snap.config.iroh?.enabled),
-        relayURL: snap.config.iroh?.relayURL || "",
-        exitProxyTicket: snap.config.iroh?.exitProxyTicket || "",
-        services: Array.isArray(snap.config.iroh?.services)
-          ? snap.config.iroh.services.map((s) => ({
-              alias: s.alias || "",
-              ticket: s.ticket || "",
-              protocol: s.protocol === "raw" ? "raw" : "dumbpipe",
-              alpn: s.alpn || "",
+        enabled: Boolean(cfg.iroh?.enabled),
+        relayURL: cfg.iroh?.relayURL || "",
+        exitProxyTicket: cfg.iroh?.exitProxyTicket || "",
+        services: Array.isArray(cfg.iroh?.services)
+          ? cfg.iroh.services.map((s) => ({
+              alias: s?.alias || "",
+              ticket: s?.ticket || "",
+              protocol: s?.protocol === "raw" ? "raw" : "dumbpipe",
+              alpn: s?.alpn || "",
             }))
           : [],
       },
     };
+  }
+
+  function ensureDraft() {
+    if (!draft) loadDraftFromSnapshot();
+    return draft;
   }
 
   function createSessionPill(tipText, ariaText) {
@@ -108,10 +123,7 @@ export function createNetworkModalUi({
       "cc-mono-pill phx-ephemeral-pill phx-tip",
       {
         tabIndex: 0,
-        attrs: {
-          "data-phx-tip": tipText,
-          "aria-label": ariaText,
-        },
+        attrs: { "data-phx-tip": tipText, "aria-label": ariaText },
       },
       createTabScopeSvg(doc),
       d.h("span", "", "Session only")
@@ -124,16 +136,16 @@ export function createNetworkModalUi({
     renderNotice();
   }
 
-  // ---- Header ----
-  const statusDot = d.h("span", "p2p-status-dot", { attrs: { "aria-hidden": "true" } });
-  const statusText = d.h("span", "", "Public relay");
+  // ---- Header (pixel-aligned title + live dot inside badge) ----
+  const statusDot = d.h("span", "p2p-status-dot state-live", { attrs: { "aria-hidden": "true" } });
+  const statusText = d.h("span", "", "Public Wisp");
   const statusPill = d.h("span", "p2p-status-badge state-live", statusDot, statusText);
   const btnClose = d.btn("icon-btn sm ai-modal-close", "\u00d7", () => onClose?.(), {
     attrs: { title: "Close (Esc)", "aria-label": "Close Network Settings" },
   });
   const headerBar = d.h(
     "div",
-    "cc-header-bar is-empty",
+    "cc-header-bar net-header-bar",
     d.h(
       "div",
       "cc-header-left",
@@ -144,7 +156,6 @@ export function createNetworkModalUi({
   );
 
   const noticeEl = d.h("div", "cc-notice hidden", { attrs: { role: "status" } });
-
   function renderNotice() {
     if (!noticeText) {
       noticeEl.className = "cc-notice hidden";
@@ -155,308 +166,105 @@ export function createNetworkModalUi({
     noticeEl.textContent = noticeText;
   }
 
-  // ---- Peer-Level Card 1 (Wisp Relay) ----
-  let lastWispMode = "public";
-  const wispSwitch = createSwitchControl(d, {
-    ariaLabel: "Enable Wisp Relay",
-    onChange: () => {
-      if (!draft) loadDraftFromSnapshot();
-      if (wispSwitch.input.checked) {
-        draft.mode = lastWispMode === "custom" ? "custom" : "public";
-      } else {
-        if (draft.mode === "public" || draft.mode === "custom") {
-          lastWispMode = draft.mode;
-        }
-        draft.mode = "offline";
-      }
-      setNotice("");
-      render();
-    },
-  });
+  // ---- 4 Peer-Level Tabs (Overview, Wisp, Tailscale, Iroh) ----
+  const tabDefs = [
+    { key: "overview", label: "Overview", hasDot: false },
+    { key: "wisp", label: "Wisp", hasDot: true },
+    { key: "tailscale", label: "Tailscale", hasDot: true },
+    { key: "iroh", label: "Iroh", hasDot: true },
+  ];
+  const tabButtons = new Map();
+  const tabDots = new Map();
+  const tabBar = d.h("div", "cc-tab-bar net-tab-bar", { attrs: { role: "tablist", "aria-label": "Network tabs" } });
 
-  const modeSeg = d.segGroup("mp-seg cc-mode-seg", {
-    ariaLabel: "Wisp relay mode",
-    items: [
-      {
-        key: "public",
-        label: "Public Services",
-        onClick: () => {
-          if (!draft) loadDraftFromSnapshot();
-          lastWispMode = "public";
-          draft.mode = "public";
-          setNotice("");
-          render();
-        },
-      },
-      {
-        key: "custom",
-        label: "Custom Wisp",
-        onClick: () => {
-          if (!draft) loadDraftFromSnapshot();
-          lastWispMode = "custom";
-          draft.mode = "custom";
-          setNotice("");
-          render();
-          wispInput.focus?.();
-        },
-      },
-    ],
-  });
-
-  const publicOriginNote = d.h("p", "cc-note net-warn-note hidden");
-  const publicCats = d.h(
-    "div",
-    "mcp-guard-chips",
-    ...PUBLIC_WISP_CATEGORIES.map((cat) => d.h("span", "mcp-guard-chip", cat))
-  );
-  const publicPanel = d.h(
-    "div",
-    "net-mode-pane",
-    d.h(
-      "div",
-      "net-endpoint-row",
-      d.h("span", "cc-muted", "Built-in relay"),
-      d.h("span", "cc-mono-pill", DEFAULT_WISP_URL)
-    ),
-    publicOriginNote,
-    publicCats,
-    d.h(
-      "p",
-      "cc-note",
-      "Proxies 62 curated public developer, AI, CDN, and managed database hosts. Use Custom Wisp, Tailscale, or Iroh for private IPs or other hosts."
-    )
-  );
-
-  const wispInput = d.input("ai-field-input net-input", "url", "wss://wisp.example.com/", {
-    id: "net-custom-wisp-url",
-    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Custom Wisp relay URL" },
-  });
-  const wispErrorEl = d.h("p", "net-field-err hidden", { attrs: { role: "alert" } });
-  const btnClearWisp = d.btn("btn sm", "Clear", () => {
-    if (!draft) loadDraftFromSnapshot();
-    draft.customWispUrl = "";
-    wispInput.value = "";
-    render();
-  });
-  wispInput.addEventListener("input", () => {
-    if (!draft) loadDraftFromSnapshot();
-    draft.customWispUrl = wispInput.value;
-    renderValidation();
-  });
-  const customPanel = d.h(
-    "div",
-    "net-mode-pane hidden",
-    d.h("label", "net-field-label", { attrs: { for: "net-custom-wisp-url" }, text: "Wisp Relay URL" }),
-    d.h("div", "net-input-row", wispInput, btnClearWisp),
-    wispErrorEl,
-    d.h(
-      "p",
-      "cc-note",
-      "Requires wss:// on HTTPS pages (ws:// is allowed for localhost or 127.0.0.1 only). Saved locally in this browser."
-    )
-  );
-
-  const wispFieldsWrap = d.h("div", "net-ts-fields", modeSeg.el, publicPanel, customPanel);
-  const wispCard = d.h(
-    "div",
-    "mcp-scope-card is-option net-ts-card",
-    d.h(
-      "label",
-      "mcp-scope-main",
-      d.h(
-        "span",
-        "mcp-scope-copy",
-        d.h(
-          "span",
-          "mcp-scope-head",
-          d.h("span", "mcp-scope-title", "Wisp Relay"),
-          d.h("span", "mcp-scope-pill", "Default")
-        ),
-        d.h(
-          "span",
-          "mcp-scope-desc",
-          "Outbound TCP/UDP over WebSocket via built-in public hosts or your own Wisp server."
-        )
-      ),
-      wispSwitch.track
-    ),
-    wispFieldsWrap
-  );
-
-  // ---- Peer-Level Card 2 (Tailscale) ----
-  const tsSwitch = createSwitchControl(d, {
-    ariaLabel: "Enable Tailscale",
-    onChange: () => {
-      if (!draft) loadDraftFromSnapshot();
-      draft.tailscale.enabled = Boolean(tsSwitch.input.checked);
-      setNotice("");
-      render();
-    },
-  });
-  const tsControlInput = d.input("ai-field-input net-input", "url", "https://controlplane.tailscale.com", {
-    id: "net-ts-control-url",
-    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Tailscale Control URL" },
-  });
-  const tsAuthKeyInput = d.input("ai-field-input net-input", "password", "tskey-auth-...", {
-    id: "net-ts-auth-key",
-    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Tailscale pre-auth key" },
-  });
-  const tsExitNodeInput = d.input("ai-field-input net-input", "text", "exit-node or 100.x.y.z", {
-    id: "net-ts-exit-node",
-    attrs: { autocomplete: "off", spellcheck: "false", "aria-label": "Tailscale exit node" },
-  });
-  const tsErrorEl = d.h("p", "net-field-err hidden", { attrs: { role: "alert" } });
-
-  tsControlInput.addEventListener("input", () => {
-    if (!draft) loadDraftFromSnapshot();
-    draft.tailscale.controlURL = tsControlInput.value;
-    renderValidation();
-  });
-  tsAuthKeyInput.addEventListener("input", () => {
-    if (!draft) loadDraftFromSnapshot();
-    draft.tailscale.authKey = tsAuthKeyInput.value;
-    renderValidation();
-  });
-  tsExitNodeInput.addEventListener("input", () => {
-    if (!draft) loadDraftFromSnapshot();
-    draft.tailscale.exitNode = tsExitNodeInput.value;
-    renderValidation();
-  });
-
-  const sessionOnlyPill = createSessionPill(
-    "Pre-auth key is held in RAM for this tab only and never written to localStorage.",
-    "Session only. Held in RAM and never saved to localStorage."
-  );
-
-  const tsStatusRow = d.h("div", "net-ts-status hidden");
-  const tsAuthLink = d.h("a", "btn sm primary", {
-    attrs: { target: "_blank", rel: "noopener noreferrer" },
-    text: "Open Tailscale Login",
-  });
-  const btnCopyAuthUrl = d.btn("btn sm", "Copy Login URL", async () => {
-    const url = getSnapshot().tailscaleAuthUrl;
-    if (!url) return;
-    const ok = await copyText(url);
-    setNotice(ok ? "Copied Tailscale login URL" : "Could not copy URL", !ok);
-  });
-  const tsAuthRow = d.h("div", "net-ts-auth hidden", tsAuthLink, btnCopyAuthUrl);
-
-  const tsFieldsWrap = d.h(
-    "div",
-    "net-ts-fields hidden",
-    d.h(
-      "div",
-      "net-field-group",
-      d.h("label", "net-field-label", { attrs: { for: "net-ts-control-url" }, text: "Control URL (optional)" }),
-      tsControlInput
-    ),
-    d.h(
-      "div",
-      "net-field-group",
-      d.h(
-        "div",
-        "net-field-head",
-        d.h("label", "net-field-label", { attrs: { for: "net-ts-auth-key" }, text: "Pre-auth Key (optional)" }),
-        sessionOnlyPill
-      ),
-      tsAuthKeyInput
-    ),
-    d.h(
-      "div",
-      "net-field-group",
-      d.h("label", "net-field-label", { attrs: { for: "net-ts-exit-node" }, text: "Exit Node (optional)" }),
-      tsExitNodeInput
-    ),
-    tsErrorEl,
-    tsStatusRow,
-    tsAuthRow,
-    d.h(
-      "p",
-      "cc-note",
-      "Leave Pre-auth Key blank for interactive browser login. Keys stay in RAM only and clear on reload."
-    )
-  );
-
-  const tsCard = d.h(
-    "div",
-    "mcp-scope-card is-option net-ts-card",
-    d.h(
-      "label",
-      "mcp-scope-main",
-      d.h(
-        "span",
-        "mcp-scope-copy",
-        d.h(
-          "span",
-          "mcp-scope-head",
-          d.h("span", "mcp-scope-title", "Tailscale"),
-          d.h("span", "mcp-scope-pill", "Mesh VPN")
-        ),
-        d.h(
-          "span",
-          "mcp-scope-desc",
-          "Reach private tailnet peers and subnet routes, or route outbound via an Exit Node."
-        )
-      ),
-      tsSwitch.track
-    ),
-    tsFieldsWrap
-  );
-
-  // ---- Peer-Level Card 3 (Iroh) ----
-  const irohSection = createIrohCardSection({
+  const overviewTab = createNetworkOverviewTab({
     d,
     doc,
+    onSelectTab: (key) => selectTab(key),
+    onClearBlocked,
+  });
+
+  const wispSection = createWispTabSection({
+    d,
+    createSwitchControl,
+    getDraft: ensureDraft,
+    onDraftChanged: () => render(),
+    onValidationChanged: () => renderValidation(),
+    setNotice,
+  });
+
+  const tsSection = createTailscaleTabSection({
+    d,
     createSwitchControl,
     createSessionPill,
-    getDraft: () => {
-      if (!draft) loadDraftFromSnapshot();
-      return draft;
-    },
+    getDraft: ensureDraft,
     getSnapshot,
     onDraftChanged: () => render(),
     onValidationChanged: () => renderValidation(),
     setNotice,
   });
 
-  const routeSummaryEl = d.h("div", "net-route-summary", { attrs: { role: "status" } });
-
-  const transportsPanel = d.panel("Network Transports", {
-    children: [
-      d.h("div", "net-mesh-stack", wispCard, tsCard, irohSection.card),
-      routeSummaryEl,
-    ],
+  const irohSection = createIrohCardSection({
+    d,
+    doc,
+    createSwitchControl,
+    createSessionPill,
+    getDraft: ensureDraft,
+    getSnapshot,
+    onDraftChanged: () => render(),
+    onValidationChanged: () => renderValidation(),
+    setNotice,
   });
+  const irohPane = d.h("div", "net-tab-pane hidden", irohSection.card);
 
-  // ---- Recent Blocked Connections ----
-  const blockedListEl = d.h("div", "net-blocked-list");
-  const btnClearBlocked = d.btn("btn sm", "Clear", () => onClearBlocked?.());
-  const blockedPanel = d.panel("Recent Blocked Connections", {
-    right: btnClearBlocked,
-    children: [blockedListEl],
-  });
-  blockedPanel.classList.add("hidden");
+  function selectTab(key) {
+    activeTab = key;
+    for (const [k, btn] of tabButtons.entries()) {
+      const on = k === activeTab;
+      btn.classList.toggle("is-active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    }
+    show(overviewTab.el, activeTab === "overview");
+    show(wispSection.pane, activeTab === "wisp");
+    show(tsSection.pane, activeTab === "tailscale");
+    show(irohPane, activeTab === "iroh");
+    if (activeTab === "overview" && draft) {
+      overviewTab.render(draft, getSnapshot(), telemetry?.getSnapshot?.());
+    }
+  }
 
-  // ---- Snapshot Compatibility Banner & Footer ----
+  for (const t of tabDefs) {
+    const dotEl = t.hasDot ? d.h("span", "p2p-status-dot net-tab-dot hidden", { attrs: { "aria-hidden": "true" } }) : null;
+    if (dotEl) tabDots.set(t.key, dotEl);
+    const btn = d.btn(
+      `cc-tab-btn${t.key === activeTab ? " is-active" : ""}`,
+      "",
+      () => selectTab(t.key),
+      { attrs: { role: "tab", "aria-selected": t.key === activeTab ? "true" : "false" } }
+    );
+    btn.appendChild(d.h("span", "", t.label));
+    if (dotEl) btn.appendChild(dotEl);
+    tabButtons.set(t.key, btn);
+    tabBar.appendChild(btn);
+  }
+
   const snapCompatNote = d.h(
     "p",
     "cc-note net-warn-note hidden",
     "The active VM snapshot does not include a virtual NIC yet. Saved settings will activate once a net-enabled snapshot is loaded."
   );
 
+  const routeSummaryEl = d.h("span", "net-footer-route");
   const btnCancel = d.btn("btn", "Cancel", () => onClose?.());
   const btnApply = d.btn("btn primary", "Apply & Restart VM", async () => {
     if (applying || !draft) return;
-    const valid = renderValidation();
-    if (!valid) return;
+    if (!renderValidation()) return;
     applying = true;
     btnApply.disabled = true;
     btnApply.textContent = "Restarting VM...";
     try {
       const res = await onApplyAndRestart?.(draft);
-      if (res && !res.ok && res.error) {
-        setNotice(res.error, true);
-      }
+      if (res && !res.ok && res.error) setNotice(res.error, true);
     } catch (err) {
       setNotice(err?.message || "Failed to restart VM with updated network settings.", true);
     } finally {
@@ -469,176 +277,143 @@ export function createNetworkModalUi({
   const footer = d.h(
     "div",
     "modal-actions ai-modal-footer net-modal-footer",
-    d.h("span", "cc-muted", "OPFS workspace and databases stay intact on restart."),
+    routeSummaryEl,
     d.h("div", "ai-modal-footer-right", btnCancel, btnApply)
   );
 
-  const body = d.h("div", "cc-body", transportsPanel, blockedPanel, snapCompatNote);
+  const body = d.h(
+    "div",
+    "cc-body net-modal-body",
+    overviewTab.el,
+    wispSection.pane,
+    tsSection.pane,
+    irohPane,
+    snapCompatNote
+  );
 
   clearChildren(rootEl);
-  rootEl.append(headerBar, noticeEl, body, footer);
+  rootEl.append(headerBar, tabBar, noticeEl, body, footer);
+
+  function syncTabDots(wispOk, tsOk, irohOk) {
+    const setDot = (key, enabled, ok, stateStr) => {
+      const el = tabDots.get(key);
+      if (!el) return;
+      if (!enabled) {
+        el.className = "p2p-status-dot net-tab-dot hidden";
+        return;
+      }
+      const cls = !ok
+        ? "state-error"
+        : stateStr === "connecting" || stateStr === "starting" || stateStr === "needs-login"
+          ? "state-starting"
+          : "state-live";
+      el.className = `p2p-status-dot net-tab-dot ${cls}`;
+    };
+    const snap = getSnapshot();
+    setDot("wisp", draft.mode !== "offline", wispOk, "live");
+    setDot("tailscale", Boolean(draft.tailscale.enabled), tsOk, String(snap.tailscaleStatus?.state || ""));
+    setDot("iroh", Boolean(draft.iroh.enabled), irohOk, String(snap.irohStatus?.state || ""));
+  }
 
   function renderValidation() {
     if (!draft) return true;
     const snap = getSnapshot();
-    let ok = true;
+    let wispOk = true;
+    let tsOk = true;
+    let irohOk = true;
 
     if (draft.mode === "custom") {
       const wispRes = validateWispUrl(draft.customWispUrl, snap.pageOrigin);
-      if (!wispRes.ok) {
-        wispErrorEl.textContent = wispRes.error;
-        show(wispErrorEl, true);
-        ok = false;
-      } else {
-        wispErrorEl.textContent = "";
-        show(wispErrorEl, false);
-      }
+      wispSection.setError(wispRes.ok ? "" : wispRes.error);
+      wispOk = wispRes.ok;
     } else {
-      wispErrorEl.textContent = "";
-      show(wispErrorEl, false);
+      wispSection.setError("");
     }
 
     if (draft.tailscale.enabled) {
       const tsRes = validateTailscaleOptions(draft.tailscale);
-      if (!tsRes.ok) {
-        tsErrorEl.textContent = tsRes.error;
-        show(tsErrorEl, true);
-        ok = false;
-      } else {
-        tsErrorEl.textContent = "";
-        show(tsErrorEl, false);
-      }
+      tsSection.setError(tsRes.ok ? "" : tsRes.error);
+      tsOk = tsRes.ok;
     } else {
-      tsErrorEl.textContent = "";
-      show(tsErrorEl, false);
+      tsSection.setError("");
     }
 
     if (draft.iroh.enabled) {
       const irohRes = validateIrohOptions(draft.iroh);
-      if (!irohRes.ok) {
-        irohSection.setError(irohRes.error);
-        ok = false;
-      } else {
-        irohSection.setError("");
-      }
+      irohSection.setError(irohRes.ok ? "" : irohRes.error);
+      irohOk = irohRes.ok;
     } else {
       irohSection.setError("");
     }
 
     irohSection.updateDualExitNotice(draft);
+    syncTabDots(wispOk, tsOk, irohOk);
+
     const routeSummary = summarizeNetworkRouting(draft, snap.isOfficialOrigin);
     routeSummaryEl.textContent = routeSummary.text;
     routeSummaryEl.classList.toggle("is-offline", routeSummary.offline);
-    btnApply.disabled = applying || !ok;
-    return ok;
-  }
 
-  function renderBlocked(history) {
-    show(blockedPanel, history.length > 0);
-    if (history.length === 0) return;
-    clearChildren(blockedListEl);
-    for (const item of history.slice(0, 12)) {
-      const countText = item.count > 1 ? `${item.count}x` : "1x";
-      const row = d.h(
-        "div",
-        "net-blocked-row",
-        d.h("span", "cc-mono-pill", item.key),
-        d.h("span", "cc-muted", countText)
-      );
-      blockedListEl.appendChild(row);
-    }
-  }
-
-  function renderTailscaleLive(snap) {
-    const st = snap.tailscaleStatus;
-    const authUrl = snap.tailscaleAuthUrl;
-    if (st) {
-      const parts = [`Tailscale ${st.state || "starting"}`];
-      if (Array.isArray(st.addresses) && st.addresses.length > 0) {
-        parts.push(st.addresses.join(", "));
-      }
-      if (st.error) parts.push(`(${st.error})`);
-      tsStatusRow.textContent = parts.join(" | ");
-      show(tsStatusRow, true);
-    } else {
-      tsStatusRow.textContent = "";
-      show(tsStatusRow, false);
-    }
-
-    if (authUrl) {
-      tsAuthLink.setAttribute("href", authUrl);
-      show(tsAuthRow, true);
-    } else {
-      tsAuthLink.removeAttribute("href");
-      show(tsAuthRow, false);
-    }
+    btnApply.disabled = applying || !(wispOk && tsOk && irohOk);
+    return wispOk && tsOk && irohOk;
   }
 
   function render() {
-    if (!draft) loadDraftFromSnapshot();
+    const cur = ensureDraft();
     const snap = getSnapshot();
 
+    const badgeState = badgeStateFromUi(snap.uiStatus);
     statusText.textContent = snap.uiStatus.pillText;
-    const badgeState =
-      snap.uiStatus.dotClass === "is-live"
-        ? "state-live"
-        : snap.uiStatus.dotClass === "is-connecting"
-          ? "state-starting"
-          : snap.uiStatus.dotClass === "is-error"
-            ? "state-error"
-            : "state-off";
     statusPill.className = `p2p-status-badge ${badgeState}`;
+    statusDot.className = `p2p-status-dot ${badgeState}`;
 
-    const wispEnabled = draft.mode !== "offline";
-    if (wispEnabled) lastWispMode = draft.mode === "custom" ? "custom" : "public";
-    wispSwitch.input.checked = wispEnabled;
-    wispCard.classList.toggle("is-on", wispEnabled);
-    show(wispFieldsWrap, wispEnabled);
-    modeSeg.setActive(draft.mode === "custom" ? "custom" : "public");
-    show(publicPanel, draft.mode === "public");
-    show(customPanel, draft.mode === "custom");
-
-    if (draft.mode === "public" && !snap.isOfficialOrigin) {
-      publicOriginNote.textContent =
-        "Running on a local or unofficial origin. Built-in wss://wisp.phx.page/ requires an official phx.page origin, so this VM defaults to Offline unless you select Custom Wisp.";
-      show(publicOriginNote, true);
-    } else {
-      show(publicOriginNote, false);
-    }
-
-    if (wispInput.value !== draft.customWispUrl) wispInput.value = draft.customWispUrl;
-    tsSwitch.input.checked = Boolean(draft.tailscale.enabled);
-    tsCard.classList.toggle("is-on", Boolean(draft.tailscale.enabled));
-    show(tsFieldsWrap, Boolean(draft.tailscale.enabled));
-    if (tsControlInput.value !== draft.tailscale.controlURL) {
-      tsControlInput.value = draft.tailscale.controlURL;
-    }
-    if (tsAuthKeyInput.value !== draft.tailscale.authKey) {
-      tsAuthKeyInput.value = draft.tailscale.authKey;
-    }
-    if (tsExitNodeInput.value !== draft.tailscale.exitNode) {
-      tsExitNodeInput.value = draft.tailscale.exitNode;
-    }
-
+    wispSection.render(cur, snap);
+    tsSection.render(cur, snap);
+    irohSection.render(cur, snap);
+    overviewTab.render(cur, snap, telemetry?.getSnapshot?.());
     show(snapCompatNote, !snap.manifestHasNet);
-    renderTailscaleLive(snap);
-    irohSection.render(draft, snap);
-    renderBlocked(snap.blockedHistory);
     renderNotice();
     renderValidation();
   }
 
-  function open({ focusCustomOrTailscale = false } = {}) {
+  function startTelemetry() {
+    if (telemetryRetained) return;
+    telemetryRetained = true;
+    telemetry?.retain?.();
+    unsubTelemetry =
+      telemetry?.subscribe?.((stats) => {
+        if (activeTab === "overview") {
+          overviewTab.renderTelemetry(stats, getSnapshot().manifestHasNet);
+        }
+      }) || null;
+  }
+
+  function onClosed() {
+    if (!telemetryRetained) return;
+    telemetryRetained = false;
+    if (unsubTelemetry) {
+      unsubTelemetry();
+      unsubTelemetry = null;
+    }
+    telemetry?.release?.();
+  }
+
+  function open({ focusCustomOrTailscale = false, tab = "" } = {}) {
     loadDraftFromSnapshot();
     setNotice("");
-    if (focusCustomOrTailscale && draft.mode === "public") {
-      draft.mode = "custom";
+    if (focusCustomOrTailscale) {
+      if (draft.mode === "public") draft.mode = "custom";
+      selectTab("wisp");
+    } else if (tab && tabButtons.has(tab)) {
+      selectTab(tab);
+    } else {
+      selectTab("overview");
     }
+    startTelemetry();
     render();
     if (focusCustomOrTailscale) {
-      wispInput.focus?.();
+      wispSection.focusCustomInput();
     }
   }
 
-  return { open, render };
+  return { open, render, onClosed, selectTab };
 }
