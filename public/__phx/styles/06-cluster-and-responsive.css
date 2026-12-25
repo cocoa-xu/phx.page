@@ -6514,7 +6514,7 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   white-space: nowrap;
 }
 .net-iroh-status .phx-ephemeral-pill,
-.net-iroh-copy-btn {
+#network-settings-modal .net-iroh-status .btn.sm.net-iroh-copy-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -6526,7 +6526,7 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   line-height: 1;
   flex-shrink: 0;
 }
-.net-iroh-copy-btn {
+#network-settings-modal .net-iroh-status .btn.sm.net-iroh-copy-btn {
   padding: 0 9px;
 }
 .net-field-label-wrap {
