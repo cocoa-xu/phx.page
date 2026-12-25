@@ -266,6 +266,7 @@ export function createPhoenixRuntime(ctx) {
 
   async function _restartPhoenixInternal({
     fetchDeps = false,
+    cleanUnusedDeps = false,
     runMigrations = false,
     needCompile = false,
     skipStop = false,
@@ -332,17 +333,38 @@ export function createPhoenixRuntime(ctx) {
         return restartAppName;
       };
 
-      if (fetchDeps) {
-        ctx.emitServerState("fetching_deps", "Checking dependencies and compiling...");
-        ctx.log("Checking dependencies and running mix compile...");
-        const depRes = await ctx.runStreamingShell(
+      if (fetchDeps || cleanUnusedDeps) {
+        const cleanBlock = cleanUnusedDeps
+          ? `
+            mix deps.unlock --unused || true
+            mix deps.clean --unused --build || true
           `
-            set -e
-            ${ctx.buildMixEnvHeader(ctx.state.activeProject)}
+          : "";
+        const fetchBlock = fetchDeps
+          ? `
             if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then
               echo "PHX_RAN_DEPS_GET=1"
               mix deps.get
             fi
+          `
+          : "";
+        ctx.emitServerState(
+          "fetching_deps",
+          cleanUnusedDeps && !fetchDeps
+            ? "Cleaning unused dependencies and compiling..."
+            : "Checking dependencies and compiling..."
+        );
+        ctx.log(
+          cleanUnusedDeps && !fetchDeps
+            ? "Cleaning unused dependencies and running mix compile..."
+            : "Checking dependencies and running mix compile..."
+        );
+        const depRes = await ctx.runStreamingShell(
+          `
+            set -e
+            ${ctx.buildMixEnvHeader(ctx.state.activeProject)}
+            ${cleanBlock}
+            ${fetchBlock}
             mix compile
           `,
           { cwd: WORKSPACE_APP_DIR, onOutput: forwardOutput }

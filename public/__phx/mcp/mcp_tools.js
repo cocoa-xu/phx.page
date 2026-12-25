@@ -21,6 +21,12 @@ import {
   getPreviewSelection,
   listOpenEditorFiles,
 } from "./mcp_context_tools.js";
+import {
+  runHexAddPackages,
+  runHexListDeps,
+  runHexRemovePackages,
+  runHexSearchPackages,
+} from "../ide/shared/hex_package_tools.js";
 
 const LIVEVIEW_PID_RE = /^(?:\d{1,8}\.\d{1,8}\.\d{1,8}|<\d{1,8}\.\d{1,8}\.\d{1,8}>)$/;
 const MCP_CDP_ALLOWED_PORTS = Object.freeze(new Set(["4000"]));
@@ -423,6 +429,74 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       const res = await exportMod.fetchHexDocsLlmsTxt(pkg, page, { signal });
       const text = typeof res === "string" ? res : String(res?.content ?? JSON.stringify(res));
       return { kind: "text", source: `hexdocs:${pkg}`, text };
+    }
+
+    if (name === "hex_search_packages") {
+      const hexMod = await ctx.modules.getHexPickerModule();
+      const data = await runHexSearchPackages({
+        query: a.query,
+        limit: a.limit,
+        readMixExs: async () => (await fileOps.readJailedFile("mix.exs", { signal })).content,
+        hexMod,
+        signal,
+      });
+      return { kind: "json", source: "hex_search", data };
+    }
+
+    if (name === "hex_list_deps") {
+      const data = await runHexListDeps({
+        readMixExs: async () => (await fileOps.readJailedFile("mix.exs", { signal })).content,
+      });
+      return { kind: "json", source: "hex_deps", data };
+    }
+
+    if (name === "hex_add_packages" || name === "hex_remove_packages") {
+      const readMixExs = async () => (await fileOps.readJailedFile("mix.exs", { signal })).content;
+      const writeMixExs = async (content, { overwriteDirty }) =>
+        fileOps.writeJailedFile("mix.exs", content, { overwriteDirty: Boolean(overwriteDirty), agentName, signal });
+      const restartPhoenixServer = (opts) => ctx.actions.restartPhoenixServer(opts);
+      const onPendingMixBanner = (msg) => ctx.actions.showMixDepsBanner?.(msg);
+      const res = name === "hex_add_packages"
+        ? await runHexAddPackages({
+            packages: a.packages,
+            install: a.install !== false,
+            overwriteDirty: Boolean(a.overwrite_dirty),
+            readMixExs,
+            writeMixExs,
+            hexMod: await ctx.modules.getHexPickerModule(),
+            restartPhoenixServer,
+            onPendingMixBanner,
+            signal,
+          })
+        : await runHexRemovePackages({
+            packages: a.packages,
+            cleanAndRestart: a.clean_and_restart !== false,
+            force: Boolean(a.force),
+            overwriteDirty: Boolean(a.overwrite_dirty),
+            readMixExs,
+            writeMixExs,
+            restartPhoenixServer,
+            onPendingMixBanner,
+          });
+      const { mix_write: mixWrite, ...publicData } = res;
+      if (mixWrite?.revision) publicData.mix_revision = mixWrite.revision;
+      return {
+        kind: "json",
+        source: name,
+        data: publicData,
+        ...(mixWrite
+          ? {
+              presence: {
+                action: "writing",
+                path: "mix.exs",
+                ranges: mixWrite.changed_ranges,
+                caretLine: mixWrite.changed_ranges?.[0]?.fromLine || 1,
+                fileLevelOnly: false,
+                revision: mixWrite.revision,
+              },
+            }
+          : {}),
+      };
     }
 
     if (name === "cdp_screenshot" || name === "cdp_eval" || name === "cdp_perf_metrics") {

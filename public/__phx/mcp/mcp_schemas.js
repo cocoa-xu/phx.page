@@ -309,6 +309,50 @@ function annotateLocalTool(t) {
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     };
   }
+  if (t.name === "hex_search_packages") {
+    return {
+      ...t,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    };
+  }
+  if (t.name === "hex_list_deps") {
+    return {
+      ...t,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    };
+  }
+  if (t.name === "hex_add_packages") {
+    return {
+      ...t,
+      inputSchema: {
+        ...t.inputSchema,
+        properties: {
+          ...t.inputSchema.properties,
+          overwrite_dirty: {
+            type: "boolean",
+            description: "Set true only to overwrite unsaved editor edits in mix.exs",
+          },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    };
+  }
+  if (t.name === "hex_remove_packages") {
+    return {
+      ...t,
+      inputSchema: {
+        ...t.inputSchema,
+        properties: {
+          ...t.inputSchema.properties,
+          overwrite_dirty: {
+            type: "boolean",
+            description: "Set true only to overwrite unsaved editor edits in mix.exs",
+          },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    };
+  }
   if (t.name === "live_debugger_get_trace_detail") {
     return {
       ...t,

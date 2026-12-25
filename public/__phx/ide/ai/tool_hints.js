@@ -42,6 +42,13 @@ export function formatToolArgsHint(name, args) {
     return page ? compactHint(`${pkg}/${page}`, 64) : pkg;
   }
 
+  if ((name === "hex_add_packages" || name === "hex_remove_packages") && Array.isArray(args.packages)) {
+    const names = args.packages
+      .map((p) => (typeof p === "string" ? p : p && typeof p === "object" ? p.name : ""))
+      .filter(Boolean);
+    if (names.length > 0) return compactHint(names.join(", "), 64);
+  }
+
   for (const key of PRIORITY_ARG_KEYS) {
     if (typeof args[key] === "string" || typeof args[key] === "number") {
       const hit = compactHint(args[key], 64);

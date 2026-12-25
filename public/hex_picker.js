@@ -228,6 +228,70 @@ export async function searchHexPackages(
   return results;
 }
 
+/**
+ * Fetches exact metadata for a single Hex package directly from https://hex.pm/api/packages/<name>.
+ *
+ * @param {string} pkgName
+ * @param {{ signal?: AbortSignal, fetchImpl?: typeof fetch }} [options]
+ */
+export async function fetchHexPackageInfo(
+  pkgName,
+  { signal, fetchImpl = globalThis.fetch } = {}
+) {
+  const cleanName = String(pkgName ?? "").trim().toLowerCase();
+  if (!MIX_DEP_NAME_RE.test(cleanName)) {
+    throw new Error(
+      `Invalid Hex package name "${String(pkgName)}" must match /^[a-z][a-z0-9_]{0,63}$/`
+    );
+  }
+  if (typeof fetchImpl !== "function") {
+    throw new Error("fetch is not available in this environment");
+  }
+  const url = `${HEX_API_BASE}/${encodeURIComponent(cleanName)}`;
+  const resp = await fetchImpl(url, {
+    method: "GET",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (resp.status === 404) {
+    throw new Error(`Hex package "${cleanName}" was not found on hex.pm`);
+  }
+  if (!resp.ok) {
+    throw new Error(`Hex.pm lookup for "${cleanName}" failed (HTTP ${resp.status})`);
+  }
+  const item = await resp.json();
+  if (!item || typeof item !== "object") {
+    throw new Error(`Invalid Hex.pm response for "${cleanName}"`);
+  }
+  const name = String(item.name || cleanName).trim();
+  const version = String(
+    item.latest_stable_version ||
+      item.latest_version ||
+      item.releases?.[0]?.version ||
+      ""
+  ).trim();
+  const description = String(item.meta?.description || "").trim();
+  const downloads = Number(item.downloads?.all ?? item.downloads?.recent ?? 0) || 0;
+  const htmlUrl =
+    typeof item.html_url === "string" && /^https:\/\/hex\.pm\//.test(item.html_url)
+      ? item.html_url
+      : `https://hex.pm/packages/${encodeURIComponent(name)}`;
+  const docsUrl =
+    typeof item.docs_html_url === "string" && /^https:\/\/hexdocs\.pm\//.test(item.docs_html_url)
+      ? item.docs_html_url
+      : `https://hexdocs.pm/${encodeURIComponent(name)}`;
+  return {
+    name,
+    version,
+    requirement: version ? computeRequirement(version) : "",
+    description,
+    downloads,
+    htmlUrl,
+    docsUrl,
+    isLikelyNif: isLikelyNifPackage(name, description),
+  };
+}
+
 export { parseMixDeps };
 
 /**

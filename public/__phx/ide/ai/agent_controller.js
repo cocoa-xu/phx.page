@@ -7,6 +7,12 @@ import {
   normalizeReasoningEffort,
   validateEndpointUrl,
 } from "./provider_catalog.js";
+import {
+  runHexAddPackages,
+  runHexListDeps,
+  runHexRemovePackages,
+  runHexSearchPackages,
+} from "../shared/hex_package_tools.js";
 
 export function createAgentController(ctx) {
   const trustStore = ctx.stores?.trustStore;
@@ -213,6 +219,68 @@ export function createAgentController(ctx) {
         },
       };
 
+      const readMixExsForAgent = () => {
+        assertTurnActive();
+        return guardedVmFileOps.readFile("mix.exs");
+      };
+      const writeMixExsForAgent = async (content) => {
+        assertTurnActive();
+        await guardedVmFileOps.writeFile("mix.exs", content, {
+          syncWorkbench: true,
+          triggerReload: false,
+        });
+        return { path: "mix.exs", content };
+      };
+      const hexTools = {
+        searchPackages: async (args, sig) => {
+          assertTurnActive();
+          const hexMod = await ctx.modules.getHexPickerModule();
+          return runHexSearchPackages({
+            query: args.query,
+            limit: args.limit,
+            readMixExs: readMixExsForAgent,
+            hexMod,
+            signal: sig,
+          });
+        },
+        listDeps: async () => {
+          assertTurnActive();
+          return runHexListDeps({ readMixExs: readMixExsForAgent });
+        },
+        addPackages: async (args, sig) => {
+          assertTurnActive();
+          const hexMod = await ctx.modules.getHexPickerModule();
+          return runHexAddPackages({
+            packages: args.packages,
+            install: args.install !== false,
+            readMixExs: readMixExsForAgent,
+            writeMixExs: writeMixExsForAgent,
+            hexMod,
+            restartPhoenixServer: (opts) => {
+              assertTurnActive();
+              return ctx.actions.restartPhoenixServer?.(opts);
+            },
+            onPendingMixBanner: (msg) => ctx.actions.showMixDepsBanner?.(msg),
+            signal: sig,
+          });
+        },
+        removePackages: async (args) => {
+          assertTurnActive();
+          return runHexRemovePackages({
+            packages: args.packages,
+            cleanAndRestart: args.clean_and_restart !== false,
+            force: Boolean(args.force),
+            readMixExs: readMixExsForAgent,
+            writeMixExs: writeMixExsForAgent,
+            restartPhoenixServer: (opts) => {
+              assertTurnActive();
+              return ctx.actions.restartPhoenixServer?.(opts);
+            },
+            onPendingMixBanner: (msg) => ctx.actions.showMixDepsBanner?.(msg),
+          });
+        },
+      };
+
       await runAgentTurn({
         provider: activeProvider,
         providerLabel: ctx.actions.getProviderDisplayName?.(activeProvider) || activeProvider,
@@ -230,6 +298,7 @@ export function createAgentController(ctx) {
         cdpManager,
         expertLsp: ctx.state.expertLspInstance,
         fetchHexDocs: exportMod.fetchHexDocsLlmsTxt,
+        hexTools,
         vmFileOps: guardedVmFileOps,
         signal: turnController.signal,
         onTurnEnd: () => {

@@ -164,10 +164,11 @@ export function createPhoenixLifecycleController(ctx) {
 
   async function restartPhoenixServerUnlocked({
     fetchDeps = false,
+    cleanUnusedDeps = false,
     runMigrations = false,
     needCompile = false,
     skipStop = false,
-    openLogs = fetchDeps,
+    openLogs = fetchDeps || cleanUnusedDeps,
     reason = "",
     skipWaitWorkspaceInit = false,
   } = {}) {
@@ -220,6 +221,7 @@ export function createPhoenixLifecycleController(ctx) {
       if (myGen !== ctx.state.bootGen) return { ok: false };
       const res = await wdb.restartPhoenix({
         fetchDeps,
+        cleanUnusedDeps: Boolean(cleanUnusedDeps),
         runMigrations: Boolean(runMigrations),
         needCompile: Boolean(needCompile || fetchDeps),
         skipStop: Boolean(skipStop),
@@ -259,6 +261,7 @@ export function createPhoenixLifecycleController(ctx) {
     const queued = ctx.state.queuedPhoenixRestart;
     if (queued && queued.reqBootGen === reqBootGen) {
       queued.opts.fetchDeps = Boolean(queued.opts.fetchDeps || opts.fetchDeps);
+      queued.opts.cleanUnusedDeps = Boolean(queued.opts.cleanUnusedDeps || opts.cleanUnusedDeps);
       queued.opts.runMigrations = Boolean(queued.opts.runMigrations || opts.runMigrations);
       queued.opts.needCompile = Boolean(queued.opts.needCompile || opts.needCompile);
       queued.opts.openLogs = Boolean(queued.opts.openLogs || opts.openLogs);

@@ -25,7 +25,8 @@ const MAX_STEP_LIMIT_MESSAGE = "Stopped after reaching the maximum tool step lim
 
 export const SYSTEM_PROMPT = [
   "You are an expert Elixir & Phoenix LiveView engineer running inside a browser-native Phoenix IDE.",
-  "You have direct access to Tidewave MCP tools (tidewave__project_eval, tidewave__execute_sql_query, tidewave__get_logs, tidewave__get_source_location, tidewave__get_docs), LiveDebugger runtime inspection tools (live_debugger_list_views, live_debugger_get_state, live_debugger_get_traces, live_debugger_get_trace_detail), HexDocs llms.txt (hexdocs_llms_txt), optional Headless Chromium CDP tools (cdp_screenshot, cdp_eval, cdp_perf_metrics), and workspace file tools (vm_list_files, vm_read_file, vm_write_file).",
+  "You have direct access to Tidewave MCP tools (tidewave__project_eval, tidewave__execute_sql_query, tidewave__get_logs, tidewave__get_source_location, tidewave__get_docs), LiveDebugger runtime inspection tools (live_debugger_list_views, live_debugger_get_state, live_debugger_get_traces, live_debugger_get_trace_detail), Hex package and docs tools (hex_search_packages, hex_list_deps, hex_add_packages, hex_remove_packages, hexdocs_llms_txt), optional Headless Chromium CDP tools (cdp_screenshot, cdp_eval, cdp_perf_metrics), and workspace file tools (vm_list_files, vm_read_file, vm_write_file).",
+  "When adding or removing Elixir dependencies, prefer hex_search_packages, hex_list_deps, hex_add_packages (batching multiple packages in one call so Mix fetches and compiles once), and hex_remove_packages instead of manually rewriting mix.exs.",
   "When the user sends Live Preview annotations or LiveDebugger traces or assigns, inspect the exact HEEx @caller or callback clause location provided, read the relevant file with vm_read_file, and update it cleanly with vm_write_file.",
   "Keep edits clean, minimal, and valid Elixir/HEEx. Tailwind v4 browser runtime is loaded so any standard Tailwind v4 class works immediately.",
 ].join("\n");
@@ -123,6 +124,7 @@ export async function runAgentTurn({
   cdpManager = null,
   expertLsp = null,
   fetchHexDocs = null,
+  hexTools = null,
   vmFileOps = null,
   fetchImpl = null,
   maxSteps = Infinity,
@@ -285,6 +287,22 @@ export async function runAgentTurn({
         );
       } else if (name === "hexdocs_llms_txt" && fetchHexDocs) {
         result = await fetchHexDocs(safeArgs.package, safeArgs.page || "");
+      } else if (name === "hex_search_packages" && hexTools?.searchPackages) {
+        result = await hexTools.searchPackages(safeArgs, signal);
+      } else if (name === "hex_list_deps" && hexTools?.listDeps) {
+        result = await hexTools.listDeps(signal);
+      } else if (name === "hex_add_packages" && hexTools?.addPackages) {
+        result = await hexTools.addPackages(safeArgs, signal);
+        if (result?.mix_write?.content) {
+          pendingLspWrites.push({ path: "mix.exs", content: result.mix_write.content });
+          delete result.mix_write;
+        }
+      } else if (name === "hex_remove_packages" && hexTools?.removePackages) {
+        result = await hexTools.removePackages(safeArgs, signal);
+        if (result?.mix_write?.content) {
+          pendingLspWrites.push({ path: "mix.exs", content: result.mix_write.content });
+          delete result.mix_write;
+        }
       } else if (name === "cdp_screenshot" && cdpManager) {
         const targetUrl = safeArgs.url || "http://127.0.0.1:4000/";
         const shot = await cdpManager.captureScreenshot({

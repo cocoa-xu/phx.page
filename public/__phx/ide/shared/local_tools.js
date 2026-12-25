@@ -99,6 +99,78 @@ export const LOCAL_FILE_TOOLS = Object.freeze([
     },
   },
   {
+    name: "hex_search_packages",
+    description:
+      "Search Hex.pm for Elixir/Erlang packages, returning latest version, ~> requirement, download count, docs URL, native NIF warning, and whether already in mix.exs.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search query, e.g. ash, oban, timex" },
+        limit: { type: "integer", description: "Max results to return (1 to 20, default 10)" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "hex_list_deps",
+    description: "List all Elixir/Hex dependencies currently declared in mix.exs.",
+    inputSchema: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "hex_add_packages",
+    description:
+      "Safely add one or more Hex packages to mix.exs and run a single mix deps.get, compile, and Phoenix restart. Omit version to auto-resolve the latest stable release from hex.pm. Batch multiple packages in one call to avoid redundant compiles.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        packages: {
+          type: "array",
+          description: "List of Hex packages to add (batch multiple packages in one call)",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Hex package name, e.g. ash, ash_sqlite" },
+              version: {
+                type: "string",
+                description: "Optional Hex version requirement, e.g. ~> 3.0 (auto-resolved from hex.pm if omitted)",
+              },
+            },
+            required: ["name"],
+          },
+        },
+        install: {
+          type: "boolean",
+          description: "Run mix deps.get, compile, and restart Phoenix immediately after updating mix.exs (default true)",
+        },
+      },
+      required: ["packages"],
+    },
+  },
+  {
+    name: "hex_remove_packages",
+    description:
+      "Safely remove one or more Hex packages from mix.exs, unlock and clean unused dependencies, recompile, and restart Phoenix.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        packages: {
+          type: "array",
+          description: "List of Hex package names to remove, e.g. [\"req_llm\"]",
+          items: { type: "string" },
+        },
+        clean_and_restart: {
+          type: "boolean",
+          description: "Unlock/clean unused deps, compile, and restart Phoenix after updating mix.exs (default true)",
+        },
+        force: {
+          type: "boolean",
+          description: "Allow removing protected core packages (phoenix, bandit); default false",
+        },
+      },
+      required: ["packages"],
+    },
+  },
+  {
     name: "cdp_screenshot",
     description:
       "Capture a 100% pixel-exact PNG screenshot of the running Phoenix app via in-VM Headless Chromium CDP (requires Headless CDP enabled).",
