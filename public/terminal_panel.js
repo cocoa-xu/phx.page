@@ -55,8 +55,10 @@ export const DEFAULT_TERMINAL_ENV = Object.freeze({
 
 export const DEFAULT_TERMINAL_BOOTSTRAP_CMD =
   'if [ -r /tmp/phx_env.sh ]; then unset PHX_DB_PATH DATABASE_URL PHX_PG_DATABASE PGHOST PGPORT PGUSER PGPASSWORD PGDATABASE POSTGRES_HOST POSTGRES_PORT POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB; . /tmp/phx_env.sh; fi; ' +
-  'if ! mountpoint -q /data 2>/dev/null; then ' +
-  '[ -d /opt/phx/hex_home ] && export HEX_HOME=/opt/phx/hex_home; ' +
+  'if ! mountpoint -q /data 2>/dev/null || [ ! -f /data/hex/.phx_seed_ok ]; then ' +
+  'export HEX_HOME=/tmp/phx_hex_home; if [ ! -d /tmp/phx_hex_home ]; then mkdir -p /tmp/phx_hex_home 2>/dev/null || true; [ -d /opt/phx/hex_home ] && cp -a /opt/phx/hex_home/. /tmp/phx_hex_home/ 2>/dev/null || true; fi; ' +
+  'fi; ' +
+  'if ! mountpoint -q /data 2>/dev/null || [ ! -f /data/mix/.phx_seed_ok ]; then ' +
   '[ -d /opt/phx/mix_home ] && export MIX_HOME=/opt/phx/mix_home; ' +
   'fi; ' +
   'if [ -n "${PHX_PS1:-}" ]; then export PS1="$PHX_PS1"; fi; unset PHX_PS1; ' +

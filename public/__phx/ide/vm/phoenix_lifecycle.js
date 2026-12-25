@@ -164,6 +164,7 @@ export function createPhoenixLifecycleController(ctx) {
 
   async function restartPhoenixServerUnlocked({
     fetchDeps = false,
+    forceDepsGet = false,
     cleanUnusedDeps = false,
     runMigrations = false,
     needCompile = false,
@@ -224,6 +225,7 @@ export function createPhoenixLifecycleController(ctx) {
         cleanUnusedDeps: Boolean(cleanUnusedDeps),
         runMigrations: Boolean(runMigrations),
         needCompile: Boolean(needCompile || fetchDeps),
+        forceDepsGet: Boolean(forceDepsGet),
         skipStop: Boolean(skipStop),
         onOutput: (chunk) => appendStreamingVmLog(chunk),
       });
@@ -261,6 +263,7 @@ export function createPhoenixLifecycleController(ctx) {
     const queued = ctx.state.queuedPhoenixRestart;
     if (queued && queued.reqBootGen === reqBootGen) {
       queued.opts.fetchDeps = Boolean(queued.opts.fetchDeps || opts.fetchDeps);
+      queued.opts.forceDepsGet = Boolean(queued.opts.forceDepsGet || opts.forceDepsGet);
       queued.opts.cleanUnusedDeps = Boolean(queued.opts.cleanUnusedDeps || opts.cleanUnusedDeps);
       queued.opts.runMigrations = Boolean(queued.opts.runMigrations || opts.runMigrations);
       queued.opts.needCompile = Boolean(queued.opts.needCompile || opts.needCompile);

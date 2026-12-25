@@ -75,15 +75,21 @@ export function createWorkspaceEnvAndIo(ctx) {
 
   function buildHexMixHomeExports() {
     return [
-      `if mountpoint -q ${OPFS_DATA_DIR} 2>/dev/null || [ ! -d /opt/phx/hex_home ]; then`,
+      `if mountpoint -q ${OPFS_DATA_DIR} 2>/dev/null && [ -f /data/hex/.phx_seed_ok ]; then`,
       `  export HEX_HOME="/data/hex"`,
       `else`,
-      `  export HEX_HOME="/opt/phx/hex_home"`,
+      `  export HEX_HOME="/tmp/phx_hex_home"`,
+      `  if [ ! -d /tmp/phx_hex_home ]; then`,
+      `    mkdir -p /tmp/phx_hex_home 2>/dev/null || true`,
+      `    [ -d /opt/phx/hex_home ] && cp -a /opt/phx/hex_home/. /tmp/phx_hex_home/ 2>/dev/null || true`,
+      `  fi`,
       `fi`,
-      `if mountpoint -q ${OPFS_DATA_DIR} 2>/dev/null || [ ! -d /opt/phx/mix_home ]; then`,
+      `if mountpoint -q ${OPFS_DATA_DIR} 2>/dev/null && [ -f /data/mix/.phx_seed_ok ]; then`,
       `  export MIX_HOME="/data/mix"`,
-      `else`,
+      `elif [ -d /opt/phx/mix_home ]; then`,
       `  export MIX_HOME="/opt/phx/mix_home"`,
+      `else`,
+      `  export MIX_HOME="/data/mix"`,
       `fi`,
     ].join("\n");
   }

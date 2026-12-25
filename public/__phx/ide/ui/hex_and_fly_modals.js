@@ -1,8 +1,15 @@
-// Hex.pm package search modal (#hex-picker-modal) and Deploy to Fly.io
-// graduation modal (#fly-graduate-modal) using safe DOM construction and
-// shared clipboard copy fallback.
+// Hex.pm package search + installed management modal (#hex-picker-modal) and
+// Deploy to Fly.io graduation modal (#fly-graduate-modal) using safe DOM
+// construction and shared clipboard copy fallback.
 
 import { copyTextWithFallback } from "../../shared/clipboard_download.js";
+import { removeMixDep } from "../elixir/mix_exs_parser.js";
+import { PROTECTED_CORE_DEPS } from "../shared/hex_package_tools.js";
+import {
+  HEX_INSTALLED_PAGE_SIZE,
+  renderInstalledDepsView,
+  renderSearchResultsView,
+} from "./hex_installed_view.js";
 
 export function createHexAndFlyModalsController(ctx) {
   const { modalManager } = ctx.stores;
@@ -13,9 +20,22 @@ export function createHexAndFlyModalsController(ctx) {
   const btnHexModalClose = ctx.$("btn-hex-modal-close");
   const btnHexModalDone = ctx.$("btn-hex-modal-done");
   const btnHexInstallRestart = ctx.$("btn-hex-install-restart");
+  const btnHexTabSearch = ctx.$("btn-hex-tab-search");
+  const btnHexTabInstalled = ctx.$("btn-hex-tab-installed");
+  const hexInstalledCountEl = ctx.$("hex-installed-count");
+  const hexPaneSearch = ctx.$("hex-pane-search");
+  const hexPaneInstalled = ctx.$("hex-pane-installed");
   const hexSearchInput = ctx.$("hex-search-input");
   const hexStatusMsg = ctx.$("hex-status-msg");
   const hexResultsList = ctx.$("hex-results-list");
+  const hexInstalledFilterInput = ctx.$("hex-installed-filter");
+  const btnHexCleanUnused = ctx.$("btn-hex-clean-unused");
+  const hexInstalledStatusMsg = ctx.$("hex-installed-status");
+  const hexInstalledList = ctx.$("hex-installed-list");
+  const hexInstalledPagination = ctx.$("hex-installed-pagination");
+  const btnHexPagePrev = ctx.$("btn-hex-page-prev");
+  const btnHexPageNext = ctx.$("btn-hex-page-next");
+  const hexPageInfoEl = ctx.$("hex-page-info");
   const hexFooterNote = ctx.$("hex-footer-note");
 
   const flyGraduateModal = ctx.$("fly-graduate-modal");
@@ -29,7 +49,13 @@ export function createHexAndFlyModalsController(ctx) {
   let hexInstalledDeps = new Map();
   let hexSearchDebounce = null;
   let hexSearchAbort = null;
+  let hexActiveTab = "search";
+  let hexInstalledFilter = "";
+  let hexInstalledPage = 1;
+  let hexLastSearchResults = [];
+  let hexLastSearchMod = null;
   let hexAddedAnyInSession = false;
+  let hexRemovedAnyInSession = false;
   let hexAddInFlight = false;
 
   let flyCopyTimer = null;
@@ -68,6 +94,119 @@ export function createHexAndFlyModalsController(ctx) {
     hexStatusMsg.classList.toggle("is-error", Boolean(isError));
   }
 
+  function setHexInstalledStatus(msg, { isError = false } = {}) {
+    if (!hexInstalledStatusMsg) return;
+    hexInstalledStatusMsg.textContent = msg;
+    hexInstalledStatusMsg.classList.toggle("is-error", Boolean(isError));
+  }
+
+  function syncHexApplyButton() {
+    if (!btnHexInstallRestart) return;
+    const hasChanges = hexAddedAnyInSession || hexRemovedAnyInSession;
+    btnHexInstallRestart.classList.toggle("hidden", !hasChanges);
+    if (!hasChanges) return;
+    if (hexAddedAnyInSession && hexRemovedAnyInSession) {
+      btnHexInstallRestart.textContent = "Apply & Restart Phoenix";
+    } else if (hexRemovedAnyInSession) {
+      btnHexInstallRestart.textContent = "Clean & Restart Phoenix";
+    } else {
+      btnHexInstallRestart.textContent = "Install & Restart Phoenix";
+    }
+  }
+
+  function renderHexInstalledTab() {
+    const view = renderInstalledDepsView({
+      doc,
+      listEl: hexInstalledList,
+      statusEl: hexInstalledStatusMsg,
+      paginationEl: hexInstalledPagination,
+      prevBtn: btnHexPagePrev,
+      nextBtn: btnHexPageNext,
+      pageInfoEl: hexPageInfoEl,
+      countBadgeEl: hexInstalledCountEl,
+      depsMap: hexInstalledDeps,
+      filterQuery: hexInstalledFilter,
+      page: hexInstalledPage,
+      pageSize: HEX_INSTALLED_PAGE_SIZE,
+      busy: hexAddInFlight || !ctx.state.vm,
+      onRemoveDep: (depName, btnEl) => {
+        void removeHexDepFromMix(depName, btnEl);
+      },
+    });
+    hexInstalledPage = view.page;
+    if (btnHexCleanUnused) {
+      btnHexCleanUnused.disabled = hexAddInFlight || !ctx.state.vm;
+    }
+    return view;
+  }
+
+  function setHexActiveTab(tab, { focusInput = false } = {}) {
+    hexActiveTab = tab === "installed" ? "installed" : "search";
+    const isInstalled = hexActiveTab === "installed";
+    btnHexTabSearch?.classList.toggle("is-active", !isInstalled);
+    btnHexTabSearch?.setAttribute("aria-selected", isInstalled ? "false" : "true");
+    btnHexTabInstalled?.classList.toggle("is-active", isInstalled);
+    btnHexTabInstalled?.setAttribute("aria-selected", isInstalled ? "true" : "false");
+    hexPaneSearch?.classList.toggle("hidden", isInstalled);
+    hexPaneInstalled?.classList.toggle("hidden", !isInstalled);
+    if (isInstalled) {
+      renderHexInstalledTab();
+      if (focusInput) hexInstalledFilterInput?.focus();
+    } else {
+      if (hexLastSearchResults.length > 0 && hexLastSearchMod) {
+        renderHexResults(hexLastSearchResults, hexLastSearchMod);
+      }
+      if (focusInput) hexSearchInput?.focus();
+    }
+  }
+
+  async function removeHexDepFromMix(depName, triggerBtn = null) {
+    if (!ctx.state.vm || hexAddInFlight) return false;
+    if (PROTECTED_CORE_DEPS.has(depName)) {
+      const msg = `${depName} is required by phx.page runtime`;
+      setHexInstalledStatus(msg, { isError: true });
+      setHexStatus(msg, { isError: true });
+      return false;
+    }
+    hexAddInFlight = true;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Removing...";
+    }
+    try {
+      const curSrc = await readLiveMixExs();
+      const res = removeMixDep(curSrc, depName);
+      if (!res.ok) {
+        throw new Error(res.reason || `Failed to remove ${depName} from mix.exs`);
+      }
+      if (res.changed) {
+        await ctx.state.vmFileOps.writeFile("mix.exs", res.content, {
+          syncWorkbench: true,
+          triggerReload: false,
+        });
+        hexInstalledDeps.delete(depName);
+        hexRemovedAnyInSession = true;
+        syncHexApplyButton();
+        ctx.actions.showMixDepsBanner?.(`Removed ${depName} from mix.exs`);
+        setHexStatus(`Removed ${depName} from mix.exs`);
+      } else {
+        hexInstalledDeps.delete(depName);
+      }
+      return true;
+    } catch (err) {
+      const msg = err?.message || "Failed to update mix.exs";
+      setHexInstalledStatus(msg, { isError: true });
+      setHexStatus(msg, { isError: true });
+      return false;
+    } finally {
+      hexAddInFlight = false;
+      renderHexInstalledTab();
+      if (hexLastSearchResults.length > 0 && hexLastSearchMod) {
+        renderHexResults(hexLastSearchResults, hexLastSearchMod);
+      }
+    }
+  }
+
   function closeHexPickerModal({ restoreFocus = true } = {}) {
     const wasOpen = isHexPickerModalOpen();
     if (hexSearchDebounce) {
@@ -84,131 +223,60 @@ export function createHexAndFlyModalsController(ctx) {
     modalManager?.noteClosed("hexPicker", { restoreFocus: wasOpen && restoreFocus });
   }
 
+  async function addHexDepToMix(pkg, hexMod, triggerBtn = null) {
+    if (!ctx.state.vm || hexAddInFlight) return false;
+    hexAddInFlight = true;
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Adding...";
+    }
+    try {
+      const curSrc = await readLiveMixExs();
+      const req = hexMod.computeRequirement(pkg.version);
+      const res = hexMod.addDepToMixExs(curSrc, pkg.name, req);
+      if (res.changed) {
+        await ctx.state.vmFileOps.writeFile("mix.exs", res.content, {
+          syncWorkbench: true,
+          triggerReload: false,
+        });
+        hexInstalledDeps.set(pkg.name, req);
+        hexAddedAnyInSession = true;
+        syncHexApplyButton();
+        ctx.actions.showMixDepsBanner?.(`Added ${pkg.name} (${req}) to mix.exs`);
+        setHexStatus(`Added ${pkg.name} (${req}) to mix.exs`);
+      } else if (res.alreadyPresent) {
+        hexInstalledDeps.set(pkg.name, req);
+      }
+      return true;
+    } catch (err) {
+      setHexStatus(err?.message || "Failed to update mix.exs", { isError: true });
+      return false;
+    } finally {
+      hexAddInFlight = false;
+      renderHexInstalledTab();
+      renderHexResults(hexLastSearchResults, hexMod);
+    }
+  }
+
   function renderHexResults(packages, hexMod) {
-    if (!hexResultsList || !doc) return;
-    const frag = doc.createDocumentFragment();
-    if (!Array.isArray(packages) || packages.length === 0) {
-      hexResultsList.replaceChildren();
-      return;
-    }
-
-    for (const pkg of packages) {
-      const row = doc.createElement("div");
-      row.className = "hex-pkg-row";
-      row.setAttribute("role", "listitem");
-
-      const main = doc.createElement("div");
-      main.className = "hex-pkg-main";
-
-      const head = doc.createElement("div");
-      head.className = "hex-pkg-head";
-
-      const nameEl = doc.createElement("span");
-      nameEl.className = "hex-pkg-name";
-      nameEl.textContent = pkg.name;
-      head.appendChild(nameEl);
-
-      let reqSpec = "";
-      try {
-        reqSpec = pkg.version ? hexMod.computeRequirement(pkg.version) : "";
-      } catch {
-        reqSpec = pkg.version ? `~> ${pkg.version}` : "";
-      }
-
-      if (reqSpec) {
-        const verEl = doc.createElement("span");
-        verEl.className = "hex-pkg-ver";
-        verEl.textContent = reqSpec;
-        verEl.title = pkg.version ? `Latest ${pkg.version}` : reqSpec;
-        head.appendChild(verEl);
-      }
-
-      if (pkg.downloads > 0) {
-        const dlEl = doc.createElement("span");
-        dlEl.className = "hex-pkg-dl";
-        dlEl.textContent = formatDownloadCount(pkg.downloads);
-        head.appendChild(dlEl);
-      }
-
-      if (pkg.isLikelyNif) {
-        const nifTag = doc.createElement("span");
-        nifTag.className = "hex-nif-tag";
-        nifTag.textContent = "Native NIF";
-        nifTag.title = "Requires a native C, C++, or Rust compiler and may not compile in browser";
-        head.appendChild(nifTag);
-      }
-
-      main.appendChild(head);
-
-      if (pkg.description) {
-        const desc = doc.createElement("p");
-        desc.className = "hex-pkg-desc";
-        desc.textContent = pkg.description;
-        desc.title = pkg.description;
-        main.appendChild(desc);
-      }
-
-      const actions = doc.createElement("div");
-      actions.className = "hex-pkg-actions";
-
-      if (pkg.docsUrl) {
-        const docsLink = doc.createElement("a");
-        docsLink.className = "hex-docs-link";
-        docsLink.href = pkg.docsUrl;
-        docsLink.target = "_blank";
-        docsLink.rel = "noopener noreferrer";
-        docsLink.textContent = "Docs";
-        docsLink.title = `Open HexDocs for ${pkg.name}`;
-        actions.appendChild(docsLink);
-      }
-
-      const isInstalled = hexInstalledDeps.has(pkg.name);
-      const addBtn = doc.createElement("button");
-      addBtn.type = "button";
-      addBtn.className = `btn sm hex-add-btn${isInstalled ? " is-installed" : " primary"}`;
-      addBtn.textContent = isInstalled ? "Installed" : "Add";
-      addBtn.disabled = isInstalled || !reqSpec;
-
-      addBtn.addEventListener("click", async () => {
-        if (!ctx.state.vm || addBtn.disabled || hexAddInFlight) return;
-        hexAddInFlight = true;
-        addBtn.disabled = true;
-        addBtn.textContent = "Adding...";
-        try {
-          const curSrc = await readLiveMixExs();
-          const req = hexMod.computeRequirement(pkg.version);
-          const res = hexMod.addDepToMixExs(curSrc, pkg.name, req);
-          if (res.changed) {
-            await ctx.state.vmFileOps.writeFile("mix.exs", res.content, {
-              syncWorkbench: true,
-              triggerReload: false,
-            });
-            hexInstalledDeps.set(pkg.name, req);
-            hexAddedAnyInSession = true;
-            btnHexInstallRestart?.classList.remove("hidden");
-            ctx.actions.showMixDepsBanner?.(`Added ${pkg.name} (${req}) to mix.exs`);
-            setHexStatus(`Added ${pkg.name} (${req}) to mix.exs`);
-          } else if (res.alreadyPresent) {
-            hexInstalledDeps.set(pkg.name, req);
-          }
-          addBtn.className = "btn sm hex-add-btn is-installed";
-          addBtn.textContent = "Installed";
-        } catch (err) {
-          addBtn.disabled = false;
-          addBtn.className = "btn sm hex-add-btn primary";
-          addBtn.textContent = "Add";
-          setHexStatus(err?.message || "Failed to update mix.exs", { isError: true });
-        } finally {
-          hexAddInFlight = false;
-        }
-      });
-
-      actions.appendChild(addBtn);
-      row.append(main, actions);
-      frag.appendChild(row);
-    }
-
-    hexResultsList.replaceChildren(frag);
+    hexLastSearchResults = Array.isArray(packages) ? packages : [];
+    hexLastSearchMod = hexMod || hexLastSearchMod;
+    renderSearchResultsView({
+      doc,
+      listEl: hexResultsList,
+      packages: hexLastSearchResults,
+      hexMod: hexLastSearchMod,
+      installedDeps: hexInstalledDeps,
+      formatDownloadCount,
+      hasVm: Boolean(ctx.state.vm),
+      busy: hexAddInFlight,
+      onAddDep: (pkg, mod, btnEl) => {
+        void addHexDepToMix(pkg, mod, btnEl);
+      },
+      onRemoveDep: (depName, btnEl) => {
+        void removeHexDepFromMix(depName, btnEl);
+      },
+    });
   }
 
   async function runHexSearch(query) {
@@ -220,6 +288,7 @@ export function createHexAndFlyModalsController(ctx) {
       hexSearchAbort = null;
     }
     if (!q) {
+      hexLastSearchResults = [];
       setHexStatus("Type a package name to search Hex.pm");
       hexResultsList?.replaceChildren();
       return;
@@ -232,6 +301,7 @@ export function createHexAndFlyModalsController(ctx) {
       const results = await hexMod.searchHexPackages(q, { signal: ac.signal });
       if (hexSearchAbort !== ac) return;
       if (results.length === 0) {
+        hexLastSearchResults = [];
         setHexStatus(`No Hex packages found for "${q}"`);
         hexResultsList?.replaceChildren();
       } else {
@@ -244,13 +314,17 @@ export function createHexAndFlyModalsController(ctx) {
     }
   }
 
-  async function openHexPickerModal() {
+  async function openHexPickerModal(initialTab = "search") {
     ctx.actions.closeAllDropdowns?.();
     ctx.actions.setMachinePopoverOpen?.(false);
     ctx.actions.hideLiveQrHoverPopover?.();
     modalManager?.noteOpened("hexPicker");
     hexAddedAnyInSession = false;
-    btnHexInstallRestart?.classList.add("hidden");
+    hexRemovedAnyInSession = false;
+    hexInstalledFilter = "";
+    hexInstalledPage = 1;
+    if (hexInstalledFilterInput) hexInstalledFilterInput.value = "";
+    syncHexApplyButton();
     hexPickerModal?.classList.remove("hidden");
     if (hexFooterNote) {
       hexFooterNote.textContent = "Pure-Elixir packages compile in browser";
@@ -258,6 +332,7 @@ export function createHexAndFlyModalsController(ctx) {
 
     try {
       const hexMod = await ctx.modules.getHexPickerModule();
+      hexLastSearchMod = hexMod;
       if (ctx.state.vm) {
         const mixSrc = await readLiveMixExs().catch(() => "");
         hexInstalledDeps = hexMod.parseMixDeps(mixSrc);
@@ -268,16 +343,54 @@ export function createHexAndFlyModalsController(ctx) {
       hexInstalledDeps = new Map();
     }
 
-    if (hexSearchInput) {
-      hexSearchInput.focus();
+    renderHexInstalledTab();
+    setHexActiveTab(initialTab, { focusInput: true });
+
+    if (hexActiveTab === "search" && hexSearchInput) {
       if (hexSearchInput.value.trim()) {
         void runHexSearch(hexSearchInput.value.trim());
       } else {
+        hexLastSearchResults = [];
         setHexStatus("Type a package name to search Hex.pm");
         hexResultsList?.replaceChildren();
       }
     }
   }
+
+  btnHexTabSearch?.addEventListener("click", () => setHexActiveTab("search", { focusInput: true }));
+  btnHexTabInstalled?.addEventListener("click", () =>
+    setHexActiveTab("installed", { focusInput: true })
+  );
+
+  hexInstalledFilterInput?.addEventListener("input", () => {
+    hexInstalledFilter = hexInstalledFilterInput.value;
+    hexInstalledPage = 1;
+    renderHexInstalledTab();
+  });
+
+  btnHexPagePrev?.addEventListener("click", () => {
+    if (hexInstalledPage > 1) {
+      hexInstalledPage -= 1;
+      renderHexInstalledTab();
+    }
+  });
+
+  btnHexPageNext?.addEventListener("click", () => {
+    hexInstalledPage += 1;
+    renderHexInstalledTab();
+  });
+
+  btnHexCleanUnused?.addEventListener("click", () => {
+    if (!ctx.state.vm || hexAddInFlight) return;
+    closeHexPickerModal({ restoreFocus: false });
+    void ctx.actions.restartPhoenixServer?.({
+      fetchDeps: false,
+      cleanUnusedDeps: true,
+      needCompile: true,
+      openLogs: true,
+      reason: "Cleaning unused Hex dependencies",
+    });
+  });
 
   hexSearchInput?.addEventListener("input", () => {
     if (hexSearchDebounce) clearTimeout(hexSearchDebounce);
@@ -294,8 +407,16 @@ export function createHexAndFlyModalsController(ctx) {
     if (ev.target === hexPickerModal) closeHexPickerModal();
   });
   btnHexInstallRestart?.addEventListener("click", () => {
+    const fetchDeps = Boolean(hexAddedAnyInSession);
+    const cleanUnusedDeps = Boolean(hexRemovedAnyInSession);
     closeHexPickerModal({ restoreFocus: false });
-    void ctx.actions.restartPhoenixServer?.({ fetchDeps: true, needCompile: true, openLogs: true });
+    void ctx.actions.restartPhoenixServer?.({
+      fetchDeps,
+      forceDepsGet: fetchDeps,
+      cleanUnusedDeps,
+      needCompile: true,
+      openLogs: true,
+    });
   });
 
   // Deploy to Fly.io Graduation Modal
@@ -402,6 +523,9 @@ export function createHexAndFlyModalsController(ctx) {
     isHexPickerModalOpen,
     formatDownloadCount,
     setHexStatus,
+    setHexActiveTab,
+    renderHexInstalledTab,
+    removeHexDepFromMix,
     closeHexPickerModal,
     renderHexResults,
     runHexSearch,
@@ -412,6 +536,7 @@ export function createHexAndFlyModalsController(ctx) {
     closeFlyGraduateModal,
     openFlyGraduateModal,
     getHexAddedAnyInSession: () => hexAddedAnyInSession,
+    getHexRemovedAnyInSession: () => hexRemovedAnyInSession,
   };
 
   ctx.register(api);

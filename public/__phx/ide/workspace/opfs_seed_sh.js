@@ -33,23 +33,31 @@ export function buildOpfsPrepSh() {
         OPFS_MOUNTED=1
       fi
       if [ "$OPFS_MOUNTED" = "1" ]; then
-        _SEEDED_TOOL_CACHE=0
-        if [ -d /opt/phx/hex_home ] && [ -z "$(ls -A /data/hex 2>/dev/null)" ]; then
-          cp -a /opt/phx/hex_home/. /data/hex/ 2>/dev/null || true
-          _SEEDED_TOOL_CACHE=1
+        if [ -d /opt/phx/hex_home ] && [ ! -f /data/hex/.phx_seed_ok ]; then
+          if cp -a /opt/phx/hex_home/. /data/hex/ 2>/dev/null; then
+            sync 2>/dev/null || true
+            touch /data/hex/.phx_seed_ok 2>/dev/null || true
+          fi
         fi
-        if [ -d /opt/phx/mix_home ] && [ -z "$(ls -A /data/mix 2>/dev/null)" ]; then
-          cp -a /opt/phx/mix_home/. /data/mix/ 2>/dev/null || true
-          _SEEDED_TOOL_CACHE=1
+        _NEED_MIX_SEED=0
+        if [ -d /opt/phx/mix_home ]; then
+          if [ ! -f /data/mix/.phx_seed_ok ]; then
+            _NEED_MIX_SEED=1
+          elif [ -d /opt/phx/mix_home/archives ] && ! find /data/mix/archives -name 'Elixir.Hex.beam' 2>/dev/null | grep -q .; then
+            _NEED_MIX_SEED=1
+          fi
         fi
-        if [ "$_SEEDED_TOOL_CACHE" = "1" ]; then
-          sync 2>/dev/null || true
+        if [ "$_NEED_MIX_SEED" = "1" ]; then
+          if cp -a /opt/phx/mix_home/. /data/mix/ 2>/dev/null; then
+            sync 2>/dev/null || true
+            touch /data/mix/.phx_seed_ok 2>/dev/null || true
+          fi
         fi
-        if [ -n "$(ls -A /data/hex 2>/dev/null)" ]; then
+        if [ -f /data/hex/.phx_seed_ok ]; then
           rm -rf /root/.hex 2>/dev/null || true
           ln -sfn /data/hex /root/.hex
         fi
-        if [ -n "$(ls -A /data/mix 2>/dev/null)" ]; then
+        if [ -f /data/mix/.phx_seed_ok ]; then
           rm -rf /root/.mix 2>/dev/null || true
           ln -sfn /data/mix /root/.mix
         fi

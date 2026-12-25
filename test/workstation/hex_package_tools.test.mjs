@@ -18,6 +18,10 @@ import { LOCAL_FILE_TOOLS } from "../../public/__phx/ide/shared/local_tools.js";
 import { formatToolSummaryHint } from "../../public/__phx/ide/ai/tool_hints.js";
 import { runAgentTurn } from "../../public/__phx/ide/ai/agent_step_loop.js";
 import { TOOL_TIER_MAP, getToolTier } from "../../public/__phx/mcp/mcp_policy.js";
+import {
+  HEX_INSTALLED_PAGE_SIZE,
+  filterAndPaginateDeps,
+} from "../../public/__phx/ide/ui/hex_installed_view.js";
 import { ALL_MCP_TOOLS } from "../../public/__phx/mcp/mcp_schemas.js";
 
 const SAMPLE_MIX_EXS = `defmodule Demo.MixProject do
@@ -149,6 +153,7 @@ test("runHexAddPackages batches edits atomically into mix.exs, runs one install/
   assert.equal(writes.length, 1, "Batch add must write mix.exs only once");
   assert.equal(restarts.length, 1, "Batch add must trigger only one mix deps.get + restart");
   assert.equal(restarts[0].fetchDeps, true);
+  assert.equal(restarts[0].forceDepsGet, true);
   assert.equal(restarts[0].needCompile, true);
   assert.deepEqual(res.added.map((a) => a.name), ["ash", "ash_sqlite", "exqlite"]);
   assert.deepEqual(res.already_present.map((a) => a.name), ["jason"]);
@@ -311,4 +316,59 @@ test("runAgentTurn executes hex_list_deps, hex_search_packages, hex_add_packages
     { path: "mix.exs", content: "added_mix" },
     { path: "mix.exs", content: "removed_mix" },
   ]);
+});
+
+test("filterAndPaginateDeps filters by name or spec, clamps pages, and tags protected core deps", () => {
+  const deps = new Map([
+    ["phoenix", "~> 1.8.0"],
+    ["bandit", "~> 1.5"],
+    ["ecto_sql", "~> 3.12"],
+    ["ecto_sqlite3", "~> 0.27.0"],
+    ["postgrex", "~> 0.23.0"],
+    ["jason", "~> 1.4"],
+    ["ash", "~> 3.5"],
+    ["ash_sqlite", "~> 0.2"],
+  ]);
+
+  const p1 = filterAndPaginateDeps(deps, "", 1, HEX_INSTALLED_PAGE_SIZE);
+  assert.equal(p1.total, 8);
+  assert.equal(p1.filteredTotal, 8);
+  assert.equal(p1.totalPages, 2);
+  assert.equal(p1.page, 1);
+  assert.equal(p1.items.length, 6);
+  assert.equal(p1.items[0].name, "phoenix");
+  assert.equal(p1.items[0].isCore, true);
+  assert.equal(p1.items[1].name, "bandit");
+  assert.equal(p1.items[1].isCore, true);
+  assert.equal(p1.items[2].isCore, false);
+
+  // Page clamping beyond end
+  const pOver = filterAndPaginateDeps(deps, "", 99, HEX_INSTALLED_PAGE_SIZE);
+  assert.equal(pOver.page, 2);
+  assert.deepEqual(
+    pOver.items.map((d) => d.name),
+    ["ash", "ash_sqlite"]
+  );
+
+  // Case-insensitive search by name
+  const ashFiltered = filterAndPaginateDeps(deps, "ASH", 1, HEX_INSTALLED_PAGE_SIZE);
+  assert.equal(ashFiltered.filteredTotal, 2);
+  assert.equal(ashFiltered.totalPages, 1);
+  assert.deepEqual(
+    ashFiltered.items.map((d) => d.name),
+    ["ash", "ash_sqlite"]
+  );
+
+  // Search by version spec
+  const specFiltered = filterAndPaginateDeps(deps, "0.27", 1, HEX_INSTALLED_PAGE_SIZE);
+  assert.deepEqual(
+    specFiltered.items.map((d) => d.name),
+    ["ecto_sqlite3"]
+  );
+
+  // Empty result
+  const none = filterAndPaginateDeps(deps, "nonexistent", 1, HEX_INSTALLED_PAGE_SIZE);
+  assert.equal(none.filteredTotal, 0);
+  assert.equal(none.items.length, 0);
+  assert.equal(none.totalPages, 1);
 });

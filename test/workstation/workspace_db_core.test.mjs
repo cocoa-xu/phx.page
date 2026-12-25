@@ -1583,7 +1583,7 @@ test("R3 COLD BLOCKER-2 + CONTEXT M-2 + COLD MEDIUM-5 + COLD LOW-2: atomic templ
       }
       if (cmd.includes("[ -d '/opt/phx/templates/")) return { code: 0, stdout: "NO\n", stderr: "" };
       if (cmd.includes("[ -d /workspace/app/deps/postgrex ]")) return { code: 0, stdout: "NO\n", stderr: "" };
-      if (cmd.includes("mix deps.get") && cmd.includes("mix compile")) {
+      if (/mix (?:do )?deps\.get/.test(cmd) && cmd.includes("compile")) {
         timeline.push("depsGetFail");
         afterDepsFail = true;
         return { code: 1, stdout: "", stderr: "hex offline boom" };
@@ -1672,7 +1672,7 @@ test("R3 COLD BLOCKER-2 + CONTEXT M-2 + COLD MEDIUM-5 + COLD LOW-2: atomic templ
     onServerState: (s) => standaloneStates.push(s),
     execInVm: async (cmd) => {
       if (cmd.includes("pkill -TERM") && cmd.includes("phx_restarting")) standaloneEvents.push("stopPhoenix");
-      if (cmd.includes("mix deps.get") && cmd.includes("mix compile")) {
+      if (/mix (?:do )?deps\.get/.test(cmd) && cmd.includes("compile")) {
         standaloneEvents.push("depsFail");
         return { code: 1, stdout: "", stderr: "compile error" };
       }
@@ -1880,7 +1880,7 @@ test("Context M-1: _switchProjectInternal defers active_project.json commit, rol
           stderr: "",
         };
       }
-      if (cmd.includes("mix deps.get") && cmd.includes("mix compile")) {
+      if (/mix (?:do )?deps\.get/.test(cmd) && cmd.includes("compile")) {
         events.push("targetDepsFail");
         return { code: 1, stdout: "", stderr: "target deps failure" };
       }
@@ -2369,7 +2369,7 @@ test("R6 MEDIUM-3: enforceDeletedSqliteAfterBoot guards restartPhoenix error rec
       if (cmd.includes("MODE=SEEDED")) {
         return { code: 0, stdout: "MODE=RESTORED\nMIX_CHANGED=0\nCONFIG_CHANGED=0\nCODE_CHANGED=0\nSUPERVISION_CHANGED=0\n", stderr: "" };
       }
-      if (cmd.includes("mix deps.get")) {
+      if (/mix (?:do )?deps\.get/.test(cmd)) {
         rEvents.push("depsFail");
         return { code: 1, stdout: "", stderr: "hex timeout" };
       }
@@ -2669,7 +2669,7 @@ test("Round 9 MEDIUM-3: failed resetDatabase and applyTemplate on a deleted Post
           stderr: "",
         };
       }
-      if (cmd.includes("mix deps.get") || cmd.includes("mix compile") || cmd.includes("mix ecto.migrate")) {
+      if (/mix (?:do )?deps\.get/.test(cmd) || cmd.includes("mix compile") || cmd.includes("mix ecto.migrate")) {
         return { code: 1, stdout: "", stderr: "simulated compile failure" };
       }
       if (cmd.includes("pg-drop-db") || cmd.includes("dropdb")) {
@@ -3325,9 +3325,79 @@ test("Wave 7c restartPhoenix({ fetchDeps: true }) guards mix deps.get behind loc
   assert.ok(
     ranShells[0].includes("if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then") &&
       ranShells[0].includes('echo "PHX_RAN_DEPS_GET=1"') &&
-      ranShells[0].includes("mix deps.get") &&
+      ranShells[0].includes("mix do deps.get, compile") &&
       ranShells[0].includes("mix compile"),
-    "fetchDeps shell must skip network mix deps.get when local baked deps already satisfy mix.exs + mix.lock"
+    "fetchDeps shell must skip network mix deps.get when local baked deps already satisfy mix.exs + mix.lock and batch deps.get + compile in one BEAM"
   );
+  ctrl.dispose();
+});
+
+test("restartPhoenix single-BEAM forceDepsGet and cleanUnusedDeps skip redundant BEAM boots and pass --no-compile on supervisor start", async () => {
+  const ranShells = [];
+  const supervisorCmds = [];
+  const ctrl = createWorkspaceDbController({
+    fetchInVm: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      async text() {
+        return "<html>Task Board</html>";
+      },
+      async json() {
+        return {};
+      },
+    }),
+    execInVm: async (cmd) => {
+      if (cmd.includes("mix do ")) ranShells.push(cmd);
+      if (cmd.includes("phx-server-loop")) supervisorCmds.push(cmd);
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  // 1. forceDepsGet skips mix deps.loadpaths probe and batches deps.get + compile in one BEAM
+  const rForce = await ctrl.restartPhoenix({
+    fetchDeps: true,
+    forceDepsGet: true,
+    needCompile: true,
+    skipStop: true,
+  });
+  assert.equal(rForce.ok, true);
+  assert.equal(ranShells.length, 1);
+  assert.equal(ranShells[0].includes("deps.loadpaths"), false, "forceDepsGet must skip redundant loadpaths probe");
+  assert.ok(ranShells[0].includes("mix do deps.get, compile"));
+  assert.ok(
+    supervisorCmds[0].includes("rm -f '/tmp/phx_need_compile'"),
+    "Supervisor must launch with --no-compile right after mix compile succeeded"
+  );
+
+  // 2. cleanUnusedDeps batches unlock + clean + compile in one BEAM
+  const rClean = await ctrl.restartPhoenix({
+    fetchDeps: false,
+    cleanUnusedDeps: true,
+    needCompile: true,
+    skipStop: true,
+  });
+  assert.equal(rClean.ok, true);
+  assert.equal(ranShells.length, 2);
+  assert.ok(ranShells[1].includes("mix do deps.unlock --unused, deps.clean --unused --build, compile"));
+  assert.ok(supervisorCmds[1].includes("rm -f '/tmp/phx_need_compile'"));
+
+  // 3. Combined add + remove batches all 4 Mix tasks in one single BEAM
+  const rBoth = await ctrl.restartPhoenix({
+    fetchDeps: true,
+    forceDepsGet: true,
+    cleanUnusedDeps: true,
+    needCompile: true,
+    skipStop: true,
+  });
+  assert.equal(rBoth.ok, true);
+  assert.equal(ranShells.length, 3);
+  assert.ok(ranShells[2].includes("mix do deps.get, deps.unlock --unused, deps.clean --unused --build, compile"));
+
+  // 4. OPFS seed script uses .phx_seed_ok sentinel and buildPhxEnvScript falls back to writable /tmp/phx_hex_home
+  const envScript = ctrl.buildPhxEnvScript();
+  assert.ok(envScript.includes("/data/mix/.phx_seed_ok"));
+  assert.ok(envScript.includes("/tmp/phx_hex_home"));
+
   ctrl.dispose();
 });

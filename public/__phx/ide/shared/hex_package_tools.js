@@ -203,6 +203,7 @@ export async function runHexAddPackages({
     if (install) {
       restartResult = await restartPhoenixServer({
         fetchDeps: true,
+        forceDepsGet: true,
         needCompile: true,
         openLogs: true,
         reason: `Installing Hex packages (${summaryNames})`,

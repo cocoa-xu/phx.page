@@ -1583,17 +1583,40 @@
       <div class="ai-modal-header hex-modal-header">
         <div>
           <h3 id="hex-picker-title">Hex.pm Packages</h3>
-          <p class="ai-modal-sub">Search Hex packages directly and add dependencies to mix.exs</p>
+          <p class="ai-modal-sub">Search Hex.pm, manage mix.exs dependencies, or clean unused packages</p>
         </div>
         <button id="btn-hex-modal-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Hex Package Picker">×</button>
       </div>
 
-      <div class="hex-search-row">
-        <input id="hex-search-input" type="search" class="ai-field-input hex-search-input" placeholder="Search Hex.pm (e.g. req, timex, floki, oban, nimble_csv)..." autocomplete="off" spellcheck="false" aria-label="Search Hex.pm packages" />
+      <div class="cc-tab-bar hex-tab-bar" role="tablist" aria-label="Hex package views">
+        <button id="btn-hex-tab-search" class="cc-tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="hex-pane-search" data-hex-tab="search">Search Hex.pm</button>
+        <button id="btn-hex-tab-installed" class="cc-tab-btn" type="button" role="tab" aria-selected="false" aria-controls="hex-pane-installed" data-hex-tab="installed">
+          <span>Installed</span>
+          <span id="hex-installed-count" class="hex-tab-count">0</span>
+        </button>
       </div>
 
-      <div id="hex-status-msg" class="hex-status-msg">Type a package name to search Hex.pm</div>
-      <div id="hex-results-list" class="hex-results-list" role="list" aria-label="Hex package search results"></div>
+      <div id="hex-pane-search" class="hex-tab-pane" role="tabpanel" aria-labelledby="btn-hex-tab-search">
+        <div class="hex-search-row">
+          <input id="hex-search-input" type="search" class="ai-field-input hex-search-input" placeholder="Search Hex.pm (e.g. req, ash, timex, floki, oban)..." autocomplete="off" spellcheck="false" aria-label="Search Hex.pm packages" />
+        </div>
+        <div id="hex-status-msg" class="hex-status-msg">Type a package name to search Hex.pm</div>
+        <div id="hex-results-list" class="hex-results-list" role="list" aria-label="Hex package search results"></div>
+      </div>
+
+      <div id="hex-pane-installed" class="hex-tab-pane hidden" role="tabpanel" aria-labelledby="btn-hex-tab-installed">
+        <div class="hex-installed-toolbar">
+          <input id="hex-installed-filter" type="search" class="ai-field-input hex-search-input hex-installed-filter" placeholder="Filter installed dependencies..." autocomplete="off" spellcheck="false" aria-label="Filter installed dependencies" />
+          <button id="btn-hex-clean-unused" class="btn sm hex-clean-unused-btn" type="button" title="Unlock and clean unused transitive dependencies, then restart Phoenix">Clean unused deps</button>
+        </div>
+        <div id="hex-installed-status" class="hex-status-msg">Loading dependencies...</div>
+        <div id="hex-installed-list" class="hex-results-list hex-installed-list" role="list" aria-label="Installed mix.exs dependencies"></div>
+        <div id="hex-installed-pagination" class="hex-pagination hidden" aria-label="Installed dependencies pagination">
+          <button id="btn-hex-page-prev" class="btn sm hex-page-btn" type="button">Prev</button>
+          <span id="hex-page-info" class="hex-page-info">Page 1 of 1</span>
+          <button id="btn-hex-page-next" class="btn sm hex-page-btn" type="button">Next</button>
+        </div>
+      </div>
 
       <div class="modal-actions ai-modal-footer hex-modal-footer">
         <span id="hex-footer-note" class="hex-footer-note">Pure-Elixir packages compile in browser</span>

@@ -266,6 +266,7 @@ export function createPhoenixRuntime(ctx) {
 
   async function _restartPhoenixInternal({
     fetchDeps = false,
+    forceDepsGet = false,
     cleanUnusedDeps = false,
     runMigrations = false,
     needCompile = false,
@@ -333,21 +334,34 @@ export function createPhoenixRuntime(ctx) {
         return restartAppName;
       };
 
+      let compiledInRestart = false;
       if (fetchDeps || cleanUnusedDeps) {
-        const cleanBlock = cleanUnusedDeps
-          ? `
-            mix deps.unlock --unused || true
-            mix deps.clean --unused --build || true
-          `
+        const cleanTasks = cleanUnusedDeps
+          ? "deps.unlock --unused, deps.clean --unused --build, "
           : "";
-        const fetchBlock = fetchDeps
-          ? `
+        let mixDepBlock = "";
+        if (fetchDeps && forceDepsGet) {
+          mixDepBlock = `
+            echo "PHX_RAN_DEPS_GET=1"
+            mix do deps.get, ${cleanTasks}compile
+          `;
+        } else if (fetchDeps) {
+          const skipFetchCmd = cleanUnusedDeps
+            ? `mix do ${cleanTasks}compile`
+            : "mix compile";
+          mixDepBlock = `
             if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then
               echo "PHX_RAN_DEPS_GET=1"
-              mix deps.get
+              mix do deps.get, ${cleanTasks}compile
+            else
+              ${skipFetchCmd}
             fi
-          `
-          : "";
+          `;
+        } else {
+          mixDepBlock = `
+            mix do ${cleanTasks}compile
+          `;
+        }
         ctx.emitServerState(
           "fetching_deps",
           cleanUnusedDeps && !fetchDeps
@@ -363,9 +377,7 @@ export function createPhoenixRuntime(ctx) {
           `
             set -e
             ${ctx.buildMixEnvHeader(ctx.state.activeProject)}
-            ${cleanBlock}
-            ${fetchBlock}
-            mix compile
+            ${mixDepBlock}
           `,
           { cwd: WORKSPACE_APP_DIR, onOutput: forwardOutput }
         );
@@ -383,6 +395,7 @@ export function createPhoenixRuntime(ctx) {
             output: combinedOutput,
           };
         }
+        compiledInRestart = true;
 
         if (!callerManagesRollback) {
           await ctx.persistExtraDepsToOpfs({ appName: await resolveRestartAppName() });
@@ -414,7 +427,9 @@ export function createPhoenixRuntime(ctx) {
       }
 
       ctx.emitServerState("starting", "Starting Phoenix server...");
-      await startPhoenixSupervisor({ needCompile: Boolean(needCompile || fetchDeps) });
+      await startPhoenixSupervisor({
+        needCompile: Boolean(needCompile || fetchDeps) && !compiledInRestart,
+      });
       startedSupervisor = true;
 
       const ready = await pollPhoenixReady(timeoutMs);

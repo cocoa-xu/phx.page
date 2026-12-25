@@ -3,6 +3,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use iroh::address_lookup::PkarrResolver;
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, Watcher};
 use iroh_tickets::endpoint::EndpointTicket;
@@ -77,7 +78,12 @@ impl PhxIrohNode {
         relay_url: Option<String>,
         secret_key_hex: Option<String>,
     ) -> Result<PhxIrohNode, JsError> {
-        let mut builder = Endpoint::builder(presets::N0);
+        // Dial-only endpoint configuration. Omits PkarrPublisher so this browser
+        // tab never publishes its ephemeral EndpointId to dns.iroh.link, while
+        // keeping PkarrResolver so bare 64-hex peer EndpointIds still resolve.
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .address_lookup(PkarrResolver::n0_dns())
+            .relay_mode(RelayMode::Default);
         if let Some(ref raw_relay) = relay_url {
             let trimmed = raw_relay.trim();
             if !trimmed.is_empty() {
