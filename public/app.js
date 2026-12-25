@@ -33,6 +33,8 @@ import { createDbControlsController } from "./__phx/ide/ui/db_controls.js";
 import { createWorkstationChromeController } from "./__phx/ide/ui/workstation_chrome.js";
 import { createServicesAndBridgesController } from "./__phx/ide/ui/services_and_bridges.js";
 import { createHexAndFlyModalsController } from "./__phx/ide/ui/hex_and_fly_modals.js";
+import { createCommandPaletteController } from "./__phx/ide/ui/command_palette.js";
+import { createQuickTourController } from "./__phx/ide/ui/quick_tour.js";
 import { createAiDropdownsController } from "./__phx/ide/ai/ai_dropdowns.js";
 import { createAiSettingsModalController } from "./__phx/ide/ai/ai_settings_modal.js";
 import { createAgentChatView } from "./__phx/ide/ai/agent_chat_view.js";
@@ -123,6 +125,8 @@ createAiSettingsModalController(ctx, { closeAllDropdowns });
 createAgentChatView(ctx);
 createAgentController(ctx);
 createHexAndFlyModalsController(ctx);
+createCommandPaletteController(ctx);
+createQuickTourController(ctx);
 createTrustPolicyController(ctx);
 createExternalImportController(ctx, { createDropdown });
 

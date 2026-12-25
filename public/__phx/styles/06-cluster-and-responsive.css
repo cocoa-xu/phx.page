@@ -5857,12 +5857,49 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   white-space: pre-wrap;
   word-break: break-all;
 }
-.mcp-audit-list {
+.mcp-audit-list,
+.mcp-history-list {
   display: flex;
   flex-direction: column;
   gap: 5px;
   max-height: 190px;
   overflow-y: auto;
+}
+.mcp-history-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.mcp-history-head-right .btn.sm {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+.mcp-history-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: rgba(10, 10, 13, 0.52);
+  font-size: 11px;
+}
+.mcp-history-files {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mcp-undo-btn {
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
 }
 .mcp-audit-row {
   display: flex;

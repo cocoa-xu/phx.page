@@ -10,6 +10,7 @@ import { buildGuestPathGuardSh, shellQuote } from "../ide/vm/vm_upload_ops.js";
 import { safeWorkspacePath } from "../ide/shared/workspace_paths.js";
 import { assertJailedMcpWorkspacePath } from "./mcp_policy.js";
 import { createMcpClusterWriteGuard, assertNoCrossNodeAdvance } from "./mcp_cluster_write_guard.js";
+import { createBoundedChangesetHistory, executeBoundedChangesetUndo } from "./mcp_changeset_history.js";
 import {
   applyPatchEdits,
   classifyPhoenixReloadFailure,
@@ -46,22 +47,18 @@ function sliceLines(text, startLine, endLine) {
   const hasStart = startLine !== undefined && startLine !== null;
   const hasEnd = endLine !== undefined && endLine !== null;
   if (!hasStart && !hasEnd) return text;
-  if (hasStart && (typeof startLine !== "number" || !Number.isInteger(startLine) || startLine < 1)) {
-    throw new Error("start_line must be a positive integer");
-  }
-  if (hasEnd && (typeof endLine !== "number" || !Number.isInteger(endLine) || endLine < 1)) {
-    throw new Error("end_line must be a positive integer");
-  }
-  const s = hasStart ? startLine : 1;
-  const e = hasEnd ? endLine : Number.MAX_SAFE_INTEGER;
+  if (hasStart && (!Number.isInteger(startLine) || startLine < 1)) throw new Error("start_line must be a positive integer");
+  if (hasEnd && (!Number.isInteger(endLine) || endLine < 1)) throw new Error("end_line must be a positive integer");
+  const s = hasStart ? startLine : 1, e = hasEnd ? endLine : Number.MAX_SAFE_INTEGER;
   if (e < s) throw new Error("end_line must be greater than or equal to start_line");
   return text.split("\n").slice(s - 1, e).join("\n");
 }
 
-export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
+export function createMcpWorkspaceFileOps({ ctx, execInVm, onHistoryChange = () => {} }) {
   let changesetSeq = 1;
   // Bounded metadata-only commit log (zero file contents in RAM) for safe non-overlapping patch rebase
   const recentCommitsByPath = new Map();
+  const historyStore = createBoundedChangesetHistory({ onChange: onHistoryChange });
   const writeGuard = createMcpClusterWriteGuard({ ctx });
 
   function syncWorkbenchMcpFile(path, content, { force = false } = {}) {
@@ -97,13 +94,8 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
   function getDirtyPaths() {
     const wb = ctx.state.workbenchInstance;
     const rawDirty = wb?.getDirtyOpenPaths?.() ?? wb?.getLocalEditedPaths?.();
-    return new Set(
-      Array.isArray(rawDirty)
-        ? rawDirty
-        : rawDirty && typeof rawDirty[Symbol.iterator] === "function"
-          ? Array.from(rawDirty)
-          : []
-    );
+    if (Array.isArray(rawDirty)) return new Set(rawDirty);
+    return new Set(rawDirty && typeof rawDirty[Symbol.iterator] === "function" ? Array.from(rawDirty) : []);
   }
 
   function buildStrictPathCmd(abs, cleanRel, modeLines) {
@@ -339,10 +331,15 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
           const revision = await computeContentRevision(content);
           const changedRanges = cur.existed ? computeLineDiffRanges(beforeContent, content) : [{ fromLine: 1, toLine: Math.max(1, content ? content.split("\n").length : 1), kind: "added" }];
           if (cur.existed) recordCommitTransition(cleanRel, { fromRevision: previousRevision, toRevision: revision, beforeText: beforeContent, afterText: content, changedRanges, agentName });
+          const csId = `cs_${String(changesetSeq++).padStart(4, "0")}`;
+          historyStore.record({
+            changesetId: csId, agentName, toolName: "vm_write_file",
+            files: [{ path: cleanRel, existed: cur.existed, beforeRevision: previousRevision, afterRevision: revision, beforeContent }],
+          });
           return {
             clusterFlushEntries: [{ path: cleanRel, content, revision, crdtDocKey }],
             rolledBack: false,
-            result: { ok: true, path: cleanRel, revision, previous_revision: previousRevision, changed_ranges: changedRanges, reloaded: triggerReload, bytes: byteLen, detail: res || null },
+            result: { ok: true, changeset_id: csId, path: cleanRel, revision, previous_revision: previousRevision, changed_ranges: changedRanges, reloaded: triggerReload, bytes: byteLen, detail: res || null },
           };
         };
         return typeof runExclusive === "function" ? runExclusive("mcp-write", doWrite) : doWrite();
@@ -571,6 +568,9 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
         try { ctx.state.expertLspInstance?.syncExternalWrites?.(lspSynced); } catch {}
       }
       if (createdAny && !rolledBack) void ctx.actions.refreshFileTree?.()?.catch?.(() => {});
+      const recordedUndo = applied && !rolledBack
+        ? historyStore.record({ changesetId, agentName, toolName: "vm_apply_changeset", files: planned })
+        : null;
 
           return {
             clusterFlushEntries: planned.map((p) => {
@@ -599,7 +599,7 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
               ...(rollbackConflicts.length > 0 ? { rollback_conflicts: rollbackConflicts } : {}),
               ...(rollbackFailed.length > 0 ? { rollback_failed: rollbackFailed } : {}),
               ...(postRollbackCompiled !== null ? { post_rollback_compiled: postRollbackCompiled } : {}),
-              recovery: { can_undo: false, rollback_supported_via: "rollback_on_compile_error" },
+              recovery: { can_undo: Boolean(recordedUndo?.canUndo), rollback_supported_via: "rollback_on_compile_error" },
               presenceFiles: rolledBack ? [] : planned.filter((p) => !restoredPaths.has(p.path)).map((p) => ({
                 path: p.path, ranges: p.changedRanges, caretLine: p.changedRanges[0]?.fromLine || 1, revision: p.afterRevision,
               })),
@@ -625,8 +625,13 @@ export function createMcpWorkspaceFileOps({ ctx, execInVm }) {
     };
   }
 
+  function undoChangeset(changesetId) {
+    return executeBoundedChangesetUndo({ changesetId, historyStore, writeGuard, runExclusive: ctx.stores?.fileBus?.runWorkspaceExclusive, safeRollbackFiles, recentCommitsByPath });
+  }
+
   return {
     readJailedFileRaw, readJailedFile, writeJailedFile, applyPatch, applyChangeset,
-    clearHistory: () => { recentCommitsByPath.clear(); },
+    undoChangeset, getHistorySnapshot: historyStore.getSnapshot,
+    clearHistory: () => { recentCommitsByPath.clear(); historyStore.clear(); },
   };
 }

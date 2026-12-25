@@ -1,6 +1,68 @@
 // Phoenix server lifecycle controller covering mix.exs change banners,
 // streaming build logs, server state transitions, and serialized restarts.
 
+const PROGRESS_THROTTLE_MS = 1200;
+
+export function parseMixProgressLine(rawLine) {
+  const line = String(rawLine || "").trim();
+  if (!line) return null;
+  if (/^Resolving Hex dependencies/i.test(line)) return "Resolving Hex dependencies";
+  const fetchMatch = /^Fetching\s+([a-z0-9_.-]+(?:\s+[0-9A-Za-z.+-]+)?)/i.exec(line);
+  if (fetchMatch) return `Fetching ${fetchMatch[1]}`;
+  const appMatch = /^==>\s+([a-z0-9_.-]+)/i.exec(line);
+  if (appMatch) return `Compiling ${appMatch[1]}`;
+  const compMatch = /^Compiling\s+(\d+\s+files?\s+\([^)]+\))/i.exec(line);
+  if (compMatch) return `Compiling ${compMatch[1]}`;
+  const genMatch = /^Generated\s+([a-z0-9_.-]+)\s+app/i.exec(line);
+  if (genMatch) return `Compiled ${genMatch[1]}`;
+  if (/^Unlocking unused dependencies/i.test(line)) return "Unlocking unused dependencies";
+  if (/^Cleaning\s+/i.test(line)) return line.slice(0, 72);
+  return null;
+}
+
+function createRestartProgressRelay(callbacks) {
+  const list = Array.isArray(callbacks) ? callbacks.filter((fn) => typeof fn === "function") : [];
+  if (list.length === 0) {
+    return { emitStage: () => {}, onChunk: () => {} };
+  }
+  let step = 0;
+  let lastEmitAt = 0;
+  let lastMsg = "";
+  let lineBuf = "";
+
+  function send(msg, { force = false } = {}) {
+    const clean = String(msg || "").trim();
+    if (!clean) return;
+    const nowMs = Date.now();
+    if (!force && (clean === lastMsg || nowMs - lastEmitAt < PROGRESS_THROTTLE_MS)) return;
+    lastMsg = clean;
+    lastEmitAt = nowMs;
+    step += 1;
+    for (const fn of list) {
+      try {
+        fn(step, undefined, clean);
+      } catch {}
+    }
+  }
+
+  function onChunk(chunk) {
+    const text = String(chunk || "").replace(/\r/g, "");
+    if (!text) return;
+    lineBuf += text;
+    const lines = lineBuf.split("\n");
+    lineBuf = lines.pop() ?? "";
+    for (const line of lines) {
+      const parsed = parseMixProgressLine(line);
+      if (parsed) send(parsed, { force: parsed.startsWith("Compiling ") && !parsed.includes("file") });
+    }
+  }
+
+  return {
+    emitStage: (msg) => send(msg, { force: true }),
+    onChunk,
+  };
+}
+
 export function createPhoenixLifecycleController(ctx) {
   const { fileBus } = ctx.stores;
   let streamLogLineBuf = "";
@@ -172,6 +234,7 @@ export function createPhoenixLifecycleController(ctx) {
     openLogs = fetchDeps || cleanUnusedDeps,
     reason = "",
     skipWaitWorkspaceInit = false,
+    onProgressCallbacks = null,
   } = {}) {
     const myGen = ctx.state.bootGen;
     if (!ctx.state.vm || ctx.state.phoenixRestartInFlightGen === myGen) return { ok: false };
@@ -186,6 +249,14 @@ export function createPhoenixLifecycleController(ctx) {
       return { ok: false };
     }
     ctx.state.phoenixRestartInFlightGen = myGen;
+    const progressRelay = createRestartProgressRelay(onProgressCallbacks);
+    progressRelay.emitStage(
+      fetchDeps
+        ? "Stopping Phoenix and installing dependencies"
+        : cleanUnusedDeps
+          ? "Stopping Phoenix and cleaning unused dependencies"
+          : "Restarting Phoenix server"
+    );
     disablePhoenixRestartButtons(fetchDeps);
     if (openLogs) {
       ctx.actions.focusLogsPanel?.();
@@ -227,12 +298,16 @@ export function createPhoenixLifecycleController(ctx) {
         needCompile: Boolean(needCompile || fetchDeps),
         forceDepsGet: Boolean(forceDepsGet),
         skipStop: Boolean(skipStop),
-        onOutput: (chunk) => appendStreamingVmLog(chunk),
+        onOutput: (chunk) => {
+          appendStreamingVmLog(chunk);
+          progressRelay.onChunk(chunk);
+        },
       });
       flushStreamingVmLog();
       if (myGen !== ctx.state.bootGen) return { ok: false };
       if (res.ok) {
         hideMixDepsBanner();
+        progressRelay.emitStage(`Phoenix ready (${res.ms} ms)`);
         ctx.actions.setSaveMetric?.(`Phoenix ready (${res.ms} ms)`, "ok");
       } else {
         ctx.actions.setSaveMetric?.(res.nifHint || res.error || "Phoenix restart failed", "err");
@@ -275,10 +350,16 @@ export function createPhoenixLifecycleController(ctx) {
       if (opts.reason && !queued.opts.reason) {
         queued.opts.reason = opts.reason;
       }
+      if (typeof opts.onProgress === "function") {
+        queued.opts.onProgressCallbacks.push(opts.onProgress);
+      }
       disablePhoenixRestartButtons(queued.opts.fetchDeps);
       return queued.promise;
     }
-    const mergedOpts = { ...opts };
+    const mergedOpts = {
+      ...opts,
+      onProgressCallbacks: typeof opts.onProgress === "function" ? [opts.onProgress] : [],
+    };
     disablePhoenixRestartButtons(Boolean(mergedOpts.fetchDeps));
     const entry = { opts: mergedOpts, reqBootGen, promise: null };
     ctx.state.queuedPhoenixRestart = entry;

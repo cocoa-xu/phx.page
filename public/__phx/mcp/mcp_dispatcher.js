@@ -477,6 +477,7 @@ export function createMcpDispatcher({
             allowUnsavedBuffers: Boolean(liveEff.readUnsavedBuffers),
             isUnsavedBuffersAllowed: () => Boolean(getEffectiveScopes().readUnsavedBuffers),
             agentMeta,
+            onProgress,
             getActiveEditorsForPath: (p) => presence?.getActiveEditorsForPath?.(p, { excludeAgentId: selfAgentId }) || [],
           }),
           ctrl.signal

@@ -143,9 +143,15 @@ export async function runHexAddPackages({
   hexMod,
   restartPhoenixServer,
   onPendingMixBanner,
+  onProgress = null,
   signal,
   fetchImpl,
 }) {
+  const emitProgress = (step, total, msg) => {
+    if (typeof onProgress === "function") {
+      try { onProgress(step, total, msg); } catch {}
+    }
+  };
   const specs = normalizeAddSpecList(packages);
   const currentMix = await readMixExs();
   const existing = parseMixDeps(currentMix || "");
@@ -155,7 +161,8 @@ export async function runHexAddPackages({
   const nifWarnings = [];
   let nextMix = currentMix;
 
-  for (const spec of specs) {
+  for (let idx = 0; idx < specs.length; idx += 1) {
+    const spec = specs[idx];
     if (existing.has(spec.name)) {
       alreadyPresent.push({ name: spec.name, spec: existing.get(spec.name) });
       continue;
@@ -164,6 +171,7 @@ export async function runHexAddPackages({
     let resolvedVersion = "";
     let isLikelyNif = hexMod.isLikelyNifPackage(spec.name);
     if (!requirement) {
+      emitProgress(idx + 1, specs.length + 2, `Resolving ${spec.name} on hex.pm`);
       const info = await hexMod.fetchHexPackageInfo(spec.name, { signal, fetchImpl });
       if (!info.requirement) {
         throw new Error(`Could not determine a stable Hex version for "${spec.name}"`);
@@ -198,6 +206,7 @@ export async function runHexAddPackages({
   let restartResult = null;
 
   if (added.length > 0) {
+    emitProgress(specs.length + 1, specs.length + 2, "Updating mix.exs");
     mixWrite = await writeMixExs(nextMix, { overwriteDirty });
     const summaryNames = added.map((a) => a.name).join(", ");
     if (install) {
@@ -207,6 +216,7 @@ export async function runHexAddPackages({
         needCompile: true,
         openLogs: true,
         reason: `Installing Hex packages (${summaryNames})`,
+        onProgress,
       });
       installed = Boolean(restartResult?.ok);
       restarted = Boolean(restartResult?.ok);
@@ -241,7 +251,13 @@ export async function runHexRemovePackages({
   writeMixExs,
   restartPhoenixServer,
   onPendingMixBanner,
+  onProgress = null,
 }) {
+  const emitProgress = (step, total, msg) => {
+    if (typeof onProgress === "function") {
+      try { onProgress(step, total, msg); } catch {}
+    }
+  };
   const names = normalizeRemoveNameList(packages);
   if (!force) {
     const blocked = names.filter((n) => PROTECTED_CORE_DEPS.has(n));
@@ -276,6 +292,7 @@ export async function runHexRemovePackages({
   let restartResult = null;
 
   if (removed.length > 0) {
+    emitProgress(1, 3, "Updating mix.exs");
     mixWrite = await writeMixExs(nextMix, { overwriteDirty });
     const summaryNames = removed.join(", ");
     if (cleanAndRestart) {
@@ -285,6 +302,7 @@ export async function runHexRemovePackages({
         needCompile: true,
         openLogs: true,
         reason: `Removing Hex packages (${summaryNames})`,
+        onProgress,
       });
       cleaned = Boolean(restartResult?.ok);
       restarted = Boolean(restartResult?.ok);

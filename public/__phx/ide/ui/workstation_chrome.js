@@ -36,6 +36,7 @@ export function createWorkstationChromeController(ctx, opts = {}) {
   const btnNewFolder = ctx.$("btn-new-folder");
   const btnUploadFiles = ctx.$("btn-upload-files");
   const btnOpenHex = ctx.$("btn-open-hex");
+  const btnExplorerHex = ctx.$("btn-explorer-hex");
   const btnCollapseFiles = ctx.$("btn-collapse-files");
   const btnRefreshFiles = ctx.$("btn-refresh-files");
   const inpUploadFiles = ctx.$("inp-upload-files");
@@ -289,6 +290,9 @@ export function createWorkstationChromeController(ctx, opts = {}) {
   });
 
   btnOpenHex?.addEventListener("click", () => {
+    void ctx.actions.openHexPickerModal?.();
+  });
+  btnExplorerHex?.addEventListener("click", () => {
     void ctx.actions.openHexPickerModal?.();
   });
 

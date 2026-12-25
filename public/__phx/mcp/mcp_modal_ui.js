@@ -20,6 +20,7 @@ import {
   formatMcpClock as formatClock,
 } from "./mcp_presence_ui.js";
 import { createMcpScopeSection, createSwitchControl } from "./mcp_scope_cards.js";
+import { createMcpHistoryPanel } from "./mcp_history_panel.js";
 
 export function createBrowserMcpHost({
   ctx,
@@ -103,6 +104,7 @@ export function createBrowserMcpHost({
     getInflightCount: () => dispatcher?.getInflightCount?.() || 0,
     getEventLoopLagMs: () => lastEventLoopLagMs,
     onShowInviteInBrowser: (inv) => { browserOnlyInvite = inv || null; render(); },
+    onHistoryChange: () => { if (historyPanel) render(); },
   });
 
   dispatcher = createMcpDispatcher({
@@ -450,7 +452,21 @@ export function createBrowserMcpHost({
     ],
   });
 
-  // ---- Panel 3: Live Audit Log ----
+  // ---- Panel 3: Bounded Recent Agent Changes & 1-Click Undo ----
+  let historyPanel = null;
+  historyPanel = createMcpHistoryPanel({
+    d, formatClock, requireTrustedClick,
+    onUndo: async (csId) => {
+      const res = await executor.undoChangeset(csId);
+      setNotice(
+        res?.ok ? `Undid ${csId} (${(res.restoredFiles || []).join(", ")})` : (res?.error || `Undo failed for ${csId}`),
+        !res?.ok
+      );
+    },
+    onClear: () => { executor.clearChangesetHistory(); setNotice("Cleared undo snapshots from memory"); },
+  });
+
+  // ---- Panel 4: Live Audit Log ----
   const auditCountPill = d.h("span", "cc-mono-pill", "0 calls");
   const auditList = d.h("div", "mcp-audit-list");
   const auditPanel = d.panel("Live Activity Log", {
@@ -458,7 +474,7 @@ export function createBrowserMcpHost({
     children: [auditList],
   });
 
-  const bodyEl = d.h("div", "cc-body", noticeEl, apprCard, scopePanel, connectPanel, invitePanel, auditPanel);
+  const bodyEl = d.h("div", "cc-body", noticeEl, apprCard, scopePanel, connectPanel, invitePanel, historyPanel.el, auditPanel);
   clearChildren(rootEl);
   rootEl.appendChild(headerEl);
   rootEl.appendChild(bodyEl);
@@ -568,6 +584,9 @@ export function createBrowserMcpHost({
       inviteUrlInput.value = "";
       clearChildren(inviteQrBox);
     }
+
+    // Bounded agent changeset history
+    historyPanel.update(executor.getChangesetHistory());
 
     // Audit log
     auditCountPill.textContent = `${ds.auditLog.length} ${ds.auditLog.length === 1 ? "call" : "calls"}`;

@@ -67,6 +67,13 @@
           <path d="M5.75 2.5v11"/>
         </svg>
       </button>
+      <button id="btn-cmd-palette" class="topbar-ghost-btn cmd-k-trigger" type="button" title="Command Palette (Cmd+K)" aria-haspopup="dialog" aria-label="Command Palette">
+        <svg class="mc-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5"/>
+          <path d="M10.5 10.5L13.75 13.75"/>
+        </svg>
+        <kbd id="cmd-palette-kbd" class="cmd-k-kbd">⌘K</kbd>
+      </button>
       <button id="btn-shortcuts" class="icon-btn topbar-icon-btn" type="button" title="Keyboard Shortcuts (?)" aria-label="Keyboard Shortcuts">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <rect x="1.75" y="3.5" width="12.5" height="9" rx="1.75"/>
@@ -455,6 +462,15 @@
         </div>
       </div>
       <div id="file-tree" class="file-tree"></div>
+      <div class="explorer-hex-bar">
+        <button id="btn-explorer-hex" class="explorer-hex-btn" type="button" title="Search Hex.pm and manage mix.exs dependencies">
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.1L13.1 5v6L8 13.9 2.9 11V5L8 2.1z"/>
+            <path d="M8 8.1V13.9M8 8.1L13.1 5M8 8.1L2.9 5"/>
+          </svg>
+          <span>Hex Packages</span>
+        </button>
+      </div>
       <div id="explorer-footer" class="sidebar-footer hidden">
         <span id="reload-metric" class="status-metric"></span>
       </div>
@@ -1680,10 +1696,42 @@
       </div>
       <div id="shortcuts-grid" class="shortcuts-grid"></div>
       <div class="shortcuts-footer">
-        <span>Press</span>
-        <kbd class="kbd-cap">?</kbd>
-        <span>anywhere outside an editor to toggle</span>
+        <div class="shortcuts-footer-hint">
+          <span>Press</span>
+          <kbd class="kbd-cap">?</kbd>
+          <span>anywhere outside an editor to toggle</span>
+        </div>
+        <button id="btn-shortcuts-tour" class="mp-link-btn" type="button">Quick Tour</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Obsidian Cmd+K Command Palette -->
+  <div id="cmd-palette-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Command Palette">
+    <div class="modal-card ai-modal-card cmd-palette-card">
+      <div class="cmd-palette-input-wrap">
+        <svg class="cmd-palette-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="7" cy="7" r="4.5"/>
+          <path d="M10.5 10.5L13.75 13.75"/>
+        </svg>
+        <input id="cmd-palette-input" type="text" class="cmd-palette-input" placeholder="Type a command, package, or panel..." autocomplete="off" spellcheck="false" aria-label="Search commands" />
+        <kbd class="kbd-cap">Esc</kbd>
+      </div>
+      <div id="cmd-palette-list" class="cmd-palette-list" role="listbox" aria-label="Available commands"></div>
+    </div>
+  </div>
+
+  <!-- Restrained Floating Quick Tour Popover -->
+  <div id="quick-tour-popover" class="quick-tour-popover hidden" role="dialog" aria-labelledby="quick-tour-title">
+    <div class="quick-tour-head">
+      <span id="quick-tour-step" class="quick-tour-step">1 / 5</span>
+      <button id="btn-quick-tour-close" class="icon-btn xs" type="button" title="Close tour (Esc)" aria-label="Close Quick Tour">×</button>
+    </div>
+    <h4 id="quick-tour-title" class="quick-tour-title"></h4>
+    <p id="quick-tour-body" class="quick-tour-body"></p>
+    <div class="quick-tour-actions">
+      <button id="btn-quick-tour-prev" class="btn sm" type="button">Back</button>
+      <button id="btn-quick-tour-next" class="btn sm primary" type="button">Next</button>
     </div>
   </div>
 

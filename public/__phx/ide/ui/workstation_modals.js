@@ -14,6 +14,7 @@ export function createWorkstationModalsController(ctx) {
   const shortcutsModal = ctx.$("shortcuts-modal");
   const btnShortcuts = ctx.$("btn-shortcuts");
   const btnShortcutsClose = ctx.$("btn-shortcuts-close");
+  const btnShortcutsTour = ctx.$("btn-shortcuts-tour");
   const shortcutsGridEl = ctx.$("shortcuts-grid");
 
   const dbConfirmModal = ctx.$("db-confirm-modal");
@@ -64,6 +65,7 @@ export function createWorkstationModalsController(ctx) {
       {
         title: "Workspace",
         items: [
+          { label: "Command Palette", combos: [[MOD, "K"]] },
           { label: "Toggle File Explorer", combos: [[MOD, "B"]] },
           { label: "Open or focus Terminal", combos: [[MOD, "J"], [CTRL, "`"]] },
           { label: "Toggle Preview fullscreen", combos: [[MOD, SHIFT, "F"]] },
@@ -333,6 +335,10 @@ export function createWorkstationModalsController(ctx) {
     else openShortcutsModal();
   });
   btnShortcutsClose?.addEventListener("click", () => closeShortcutsModal());
+  btnShortcutsTour?.addEventListener("click", () => {
+    closeShortcutsModal({ restoreFocus: false });
+    ctx.actions.startQuickTour?.();
+  });
   shortcutsModal?.addEventListener("click", (ev) => {
     if (ev.target === shortcutsModal) closeShortcutsModal();
   });

@@ -182,7 +182,7 @@ export function buildSanitizedClusterStatus(manager) {
   };
 }
 
-export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs, onShowInviteInBrowser }) {
+export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs, onShowInviteInBrowser, onHistoryChange }) {
   async function execInVm(cmd) {
     const vm = ctx.state.vm;
     if (!vm) throw new Error("VM is not running");
@@ -190,7 +190,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     return { code: r.exitCode ?? r.code ?? 0, stdout: r.stdout || "", stderr: r.stderr || "" };
   }
 
-  const fileOps = createMcpWorkspaceFileOps({ ctx, execInVm });
+  const fileOps = createMcpWorkspaceFileOps({ ctx, execInVm, onHistoryChange });
 
   async function collectHealth() {
     const vm = ctx.state.vm;
@@ -247,7 +247,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
   async function execute(
     name,
     args,
-    { signal, mcpSessionId = "", allowUnsavedBuffers = false, isUnsavedBuffersAllowed = null, agentMeta = null, getActiveEditorsForPath = null } = {}
+    { signal, mcpSessionId = "", allowUnsavedBuffers = false, isUnsavedBuffersAllowed = null, agentMeta = null, onProgress = null, getActiveEditorsForPath = null } = {}
   ) {
     assertNotAborted(signal);
     const a = args && typeof args === "object" ? args : {};
@@ -363,7 +363,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     }
     if (name === "phoenix_restart") {
       const needCompile = a.need_compile !== false;
-      const res = await ctx.actions.restartPhoenixServer({ fetchDeps: false, needCompile, openLogs: false });
+      const res = await ctx.actions.restartPhoenixServer({ fetchDeps: false, needCompile, openLogs: false, onProgress });
       if (res && res.ok === false) throw new Error(res.error || "Phoenix server restart failed");
       return { kind: "json", source: "phoenix_restart", data: { ok: true, needCompile } };
     }
@@ -466,6 +466,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
             hexMod: await ctx.modules.getHexPickerModule(),
             restartPhoenixServer,
             onPendingMixBanner,
+            onProgress,
             signal,
           })
         : await runHexRemovePackages({
@@ -477,6 +478,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
             writeMixExs,
             restartPhoenixServer,
             onPendingMixBanner,
+            onProgress,
           });
       const { mix_write: mixWrite, ...publicData } = res;
       if (mixWrite?.revision) publicData.mix_revision = mixWrite.revision;
@@ -619,6 +621,8 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
   return {
     execute,
     collectHealth,
+    undoChangeset: fileOps.undoChangeset,
+    getChangesetHistory: fileOps.getHistorySnapshot,
     clearChangesetHistory: fileOps.clearHistory,
   };
 }

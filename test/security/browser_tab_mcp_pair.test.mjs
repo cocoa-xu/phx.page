@@ -352,7 +352,7 @@ test("M3.2 vm_read_file revision metadata, vm_apply_patch, and 5-case vm_apply_c
   assert.equal(keepData.applied, true);
   assert.equal(keepData.compiled, false);
   assert.equal(keepData.rolled_back, false);
-  assert.equal(keepData.recovery.can_undo, false);
+  assert.equal(keepData.recovery.can_undo, true);
   assert.equal(keepData.diagnostics[0].file, "lib/a.ex");
   assert.equal(keepData.diagnostics[0].line, 2);
   assert.equal(h3.files.get("lib/a.ex"), "defmodule A do\n  def ok, do: oops\nend\n");
