@@ -16,6 +16,7 @@ import {
 } from "../../public/__phx/ide/shared/hex_package_tools.js";
 import { LOCAL_FILE_TOOLS } from "../../public/__phx/ide/shared/local_tools.js";
 import { formatToolSummaryHint } from "../../public/__phx/ide/ai/tool_hints.js";
+import { runAgentTurn } from "../../public/__phx/ide/ai/agent_step_loop.js";
 import { TOOL_TIER_MAP, getToolTier } from "../../public/__phx/mcp/mcp_policy.js";
 import { ALL_MCP_TOOLS } from "../../public/__phx/mcp/mcp_schemas.js";
 
@@ -246,4 +247,68 @@ test("Hex package tools are registered cleanly in LOCAL_FILE_TOOLS, MCP policy/s
     formatToolSummaryHint("hex_remove_packages", { packages: ["req_llm"] }),
     "req_llm"
   );
+});
+
+test("runAgentTurn executes hex_list_deps, hex_search_packages, hex_add_packages, and hex_remove_packages and syncs Expert LSP", async () => {
+  const lspSynced = [];
+  const toolResults = [];
+  let turnStep = 0;
+
+  const fakeFetch = async () => {
+    turnStep += 1;
+    const payload = turnStep === 1
+      ? {
+          choices: [
+            {
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  { id: "c1", type: "function", function: { name: "hex_list_deps", arguments: "{}" } },
+                  { id: "c2", type: "function", function: { name: "hex_search_packages", arguments: '{"query":"ash","limit":2}' } },
+                  { id: "c3", type: "function", function: { name: "hex_add_packages", arguments: '{"packages":[{"name":"ash"}]}' } },
+                  { id: "c4", type: "function", function: { name: "hex_remove_packages", arguments: '{"packages":["req_llm"]}' } },
+                ],
+              },
+            },
+          ],
+        }
+      : {
+          choices: [{ message: { role: "assistant", content: "Updated Hex packages cleanly." } }],
+        };
+    return new Response(JSON.stringify(payload), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+
+  await runAgentTurn({
+    provider: "openai",
+    apiFormat: "openai_chat",
+    baseUrl: "http://127.0.0.1:11434/v1",
+    apiKey: "",
+    model: "test-model",
+    userPrompt: "Add ash and remove req_llm",
+    expertLsp: { syncExternalWrites: (entries) => lspSynced.push(...entries) },
+    hexTools: {
+      listDeps: async () => ({ count: 2, deps: [{ name: "phoenix", spec: "~> 1.8.0" }, { name: "req_llm", spec: "~> 1.33" }] }),
+      searchPackages: async (args) => ({ query: args.query, count: 1, packages: [{ name: "ash", version: "3.5.12", requirement: "~> 3.5" }] }),
+      addPackages: async () => ({ ok: true, added: [{ name: "ash", requirement: "~> 3.5" }], installed: true, restarted: true, mix_write: { path: "mix.exs", content: "added_mix" } }),
+      removePackages: async () => ({ ok: true, removed: ["req_llm"], cleaned: true, restarted: true, mix_write: { path: "mix.exs", content: "removed_mix" } }),
+    },
+    fetchImpl: fakeFetch,
+    onEvent: (ev) => {
+      if (ev.type === "tool_result") toolResults.push(ev);
+    },
+  });
+
+  assert.equal(toolResults.length, 4);
+  assert.ok(toolResults.every((r) => r.ok === true));
+  // mix_write must be stripped from LLM payload while forwarded to Expert LSP
+  assert.equal(toolResults[2].result.includes("mix_write"), false);
+  assert.equal(toolResults[3].result.includes("mix_write"), false);
+  assert.deepEqual(lspSynced, [
+    { path: "mix.exs", content: "added_mix" },
+    { path: "mix.exs", content: "removed_mix" },
+  ]);
 });
