@@ -28,6 +28,13 @@ export function formatRate(bytesPerSec) {
   return `${formatBytes(bytesPerSec)}/s`;
 }
 
+export function formatShortEndpointId(raw) {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  if (!s) return "";
+  if (s.length <= 13) return s;
+  return `${s.slice(0, 6)}...${s.slice(-4)}`;
+}
+
 function shortHostFromUrl(rawUrl, fallback) {
   try {
     const parsed = new URL(String(rawUrl || ""));
@@ -75,6 +82,7 @@ export function buildRouteModel(config, {
   let internetVia = "Blocked (Offline)";
   let internetShort = "Offline";
   const wispOwnsDefault = wispActive && !tsExit && !irohUpstream;
+  const wispOverriddenBy = wispActive && !wispOwnsDefault ? (tsExit ? "Tailscale" : "Iroh") : "";
 
   if (!manifestHasNet) {
     hops = ["Guest", "No NIC"];
@@ -83,16 +91,18 @@ export function buildRouteModel(config, {
   } else if (tsExit) {
     const exitName = config.tailscale.exitNode.trim();
     hops = ["Guest", "Browser", "Tailscale Exit Node", "Internet"];
-    internetVia = `Tailscale Exit Node (${exitName})`;
+    internetVia = wispActive
+      ? `Tailscale Exit Node (${exitName}, Wisp standby)`
+      : `Tailscale Exit Node (${exitName})`;
     internetShort = "Tailscale Exit";
   } else if (irohUpstream) {
     hops = ["Guest", "Browser", "Iroh Upstream Proxy", "Internet"];
-    internetVia = "Iroh Upstream Proxy";
+    internetVia = wispActive ? "Iroh Upstream Proxy (Wisp standby)" : "Iroh Upstream Proxy";
     internetShort = "Iroh Upstream";
   } else if (wispActive) {
     hops = ["Guest", "Browser", wispHost, "Internet"];
-    internetVia = mode === "custom" ? `Custom Wisp (${wispHost})` : `Built-in Wisp (62 dev, AI & DB sites)`;
-    internetShort = mode === "custom" ? wispHost : "Built-in Wisp (62 sites)";
+    internetVia = mode === "custom" ? `Custom Wisp (${wispHost})` : "Built-in Wisp (62 dev, AI & DB sites)";
+    internetShort = mode === "custom" ? wispHost : "Built-in Wisp";
   } else if (tsEnabled || irohValid) {
     hops = ["Guest", "Browser", "Private Tunnels Only"];
     internetVia = "Blocked (private tunnels only)";
@@ -102,15 +112,17 @@ export function buildRouteModel(config, {
   // Human-readable routing table explaining exactly what goes where
   const routingRules = [
     {
-      target: "apt & hex packages",
-      shortTarget: "apt & hex",
-      via: "Browser fetch (direct, no relay)",
+      target: "Package mirrors",
+      shortTarget: "Package mirrors",
+      tip: "Debian apt and Hex.pm packages are fetched directly by your browser (no relay needed).",
+      via: "Browser fetch (direct)",
       shortVia: "Browser fetch",
       tone: "live",
     },
     {
-      target: "General internet",
-      shortTarget: "Internet",
+      target: "All other internet",
+      shortTarget: "All other internet",
+      tip: "HTTPS, git, GitHub, APIs, databases, and other outbound connections over eth0.",
       via: internetVia,
       shortVia: internetShort,
       tone: tsExit || irohUpstream || wispActive ? "live" : "off",
@@ -149,19 +161,25 @@ export function buildRouteModel(config, {
     });
   }
 
+  const wispFullUrl = mode === "custom" && wispCustomCheck.ok ? wispCustomCheck.url : DEFAULT_WISP_URL;
+  const fullIrohId = irohStatus?.endpointId || "";
+  const shortIrohId = formatShortEndpointId(fullIrohId);
+
   const transports = [
     {
       key: "wisp",
       name: "Wisp Relay",
       enabled: wispActive,
-      state: wispActive ? "live" : mode === "custom" ? "error" : "off",
-      detail: wispActive
+      state: !wispActive ? (mode === "custom" ? "error" : "off") : wispOverriddenBy ? "standby" : "live",
+      detail: !wispActive
         ? mode === "custom"
-          ? wispHost
-          : `${wispHost} (62 sites)`
-        : mode === "custom"
           ? "Invalid URL"
-          : "Off",
+          : "Off"
+        : wispOverriddenBy
+          ? `Standby (${wispOverriddenBy} active)`
+          : wispHost,
+      copyValue: wispActive && !wispOverriddenBy ? wispFullUrl : "",
+      copyLabel: "Wisp relay URL",
     },
     {
       key: "tailscale",
@@ -175,6 +193,8 @@ export function buildRouteModel(config, {
           : tsRunning
             ? (tailscaleStatus?.addresses?.[0] || "Connected")
             : (tsState || "Starting"),
+      copyValue: tsRunning && tailscaleStatus?.addresses?.[0] ? tailscaleStatus.addresses[0] : "",
+      copyLabel: "Tailscale IP",
     },
     {
       key: "iroh",
@@ -188,8 +208,10 @@ export function buildRouteModel(config, {
           : irohState === "error"
             ? "Error"
             : irohRunning
-              ? (irohStatus?.endpointId ? `${irohStatus.endpointId.slice(0, 10)}...` : "Running")
+              ? (shortIrohId || "Running")
               : (irohState || "Connecting"),
+      copyValue: irohRunning ? fullIrohId : "",
+      copyLabel: "Iroh EndpointId",
     },
   ];
 

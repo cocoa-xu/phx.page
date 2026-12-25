@@ -60,6 +60,7 @@ export function createWispTabSection({
   });
 
   const publicOriginNote = d.h("p", "cc-note net-warn-note hidden");
+  const wispStandbyNote = d.h("p", "cc-note hidden");
   const publicCats = d.h(
     "div",
     "mcp-guard-chips",
@@ -111,7 +112,7 @@ export function createWispTabSection({
     )
   );
 
-  const fieldsWrap = d.h("div", "net-ts-fields", modeSeg.el, publicPanel, customPanel);
+  const fieldsWrap = d.h("div", "net-ts-fields", wispStandbyNote, modeSeg.el, publicPanel, customPanel);
   const card = d.h(
     "div",
     "mcp-scope-card is-option net-ts-card",
@@ -164,6 +165,18 @@ export function createWispTabSection({
         show(publicOriginNote, true);
       } else {
         show(publicOriginNote, false);
+      }
+      const overriddenBy =
+        draft.tailscale?.enabled && (draft.tailscale?.exitNode || "").trim()
+          ? "Tailscale Exit Node"
+          : draft.iroh?.enabled && (draft.iroh?.exitProxyTicket || "").trim()
+            ? "Iroh Upstream Proxy"
+            : "";
+      if (enabled && overriddenBy) {
+        wispStandbyNote.textContent = `On standby while ${overriddenBy} handles all general internet traffic (Wisp is bypassed).`;
+        show(wispStandbyNote, true);
+      } else {
+        show(wispStandbyNote, false);
       }
       if (wispInput.value !== draft.customWispUrl) wispInput.value = draft.customWispUrl;
     },

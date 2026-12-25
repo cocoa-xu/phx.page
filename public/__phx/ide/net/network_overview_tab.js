@@ -95,6 +95,12 @@ export function createNetworkOverviewTab({
   }
   const sparkWrap = d.h("div", "net-sparkline-wrap", sparkSvg);
 
+  const pkgMirrorsTip = "Debian apt and Hex.pm packages are fetched directly by your browser (no relay needed).";
+  const pkgMirrorsLabel = d.h("span", "net-kv-k net-tip-label phx-tip phx-tip-left", {
+    tabIndex: 0,
+    attrs: { "data-phx-tip": pkgMirrorsTip },
+    text: "Package mirrors",
+  });
   const totalVal = d.h("span", "net-kv-v", "in 0 B, out 0 B");
   const ethVal = d.h("span", "net-kv-v", "eth0 up | in 0 B, out 0 B");
   const pkgVal = d.h("span", "net-kv-v", "in 0 B, out 0 B");
@@ -103,7 +109,7 @@ export function createNetworkOverviewTab({
     "net-kv-grid",
     d.h("div", "net-kv-row", d.h("span", "net-kv-k", "Total since boot"), totalVal),
     d.h("div", "net-kv-row", d.h("span", "net-kv-k", "VM network (eth0)"), ethVal),
-    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "Browser fetch (apt, hex)"), pkgVal)
+    d.h("div", "net-kv-row", pkgMirrorsLabel, pkgVal)
   );
 
   const trafficPanel = d.panel("Traffic", {
@@ -184,11 +190,18 @@ export function createNetworkOverviewTab({
 
     clearChildren(rulesGridEl);
     for (const rule of route.routingRules) {
+      const kNode = rule.tip
+        ? d.h("span", "net-kv-k net-tip-label phx-tip phx-tip-left", {
+            tabIndex: 0,
+            attrs: { "data-phx-tip": rule.tip },
+            text: rule.target,
+          })
+        : d.h("span", "net-kv-k", rule.target);
       rulesGridEl.appendChild(
         d.h(
           "div",
           "net-kv-row",
-          d.h("span", "net-kv-k", rule.target),
+          kNode,
           d.h("span", `net-kv-v is-${rule.tone}`, rule.via)
         )
       );

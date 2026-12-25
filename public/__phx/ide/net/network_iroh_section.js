@@ -12,6 +12,7 @@ import {
   MAX_IROH_SERVICES,
   matchIrohRelayPreset,
 } from "./iroh_policy.js";
+import { formatShortEndpointId } from "./network_telemetry.js";
 
 const UPSTREAM_PROXY_CMD =
   "git clone --depth 1 https://github.com/n0-computer/iroh-proxy-utils.git\ncd iroh-proxy-utils && cargo run --release --example cli -- upstream";
@@ -292,7 +293,12 @@ export function createIrohCardSection({
     const id = getSnapshot().irohStatus?.endpointId || "";
     if (!id) return;
     const ok = await copyText(id);
-    setNotice(ok ? "Copied Iroh EndpointId" : "Could not copy EndpointId", !ok);
+    setNotice(ok ? "Copied this tab's full 64-char Iroh EndpointId" : "Could not copy EndpointId", !ok);
+  }, {
+    attrs: {
+      title: "Copy this browser tab's full 64-char public EndpointId (for server allowlists)",
+      "aria-label": "Copy full Iroh EndpointId",
+    },
   });
   const statusRow = d.h("div", "net-ts-status net-iroh-status hidden", statusTextEl, btnCopyEndpoint);
 
@@ -544,9 +550,11 @@ export function createIrohCardSection({
     const st = snap.irohStatus;
     if (st && (st.endpointId || st.state)) {
       const parts = [`Iroh ${sanitizeInlineText(st.state || "starting", 32)}`];
-      if (st.endpointId) parts.push(`${sanitizeInlineText(st.endpointId, 16).slice(0, 12)}...`);
+      if (st.endpointId) {
+        parts.push(`This tab ${formatShortEndpointId(sanitizeInlineText(st.endpointId, 64))}`);
+      }
       const safeRelay = redactRelayDisplay(st.relayURL);
-      if (safeRelay) parts.push(safeRelay);
+      if (safeRelay) parts.push(safeRelay.replace(/^https:\/\//, "").replace(/\/+$/, ""));
       if (st.error) parts.push(`(${sanitizeInlineText(st.error, 120)})`);
       statusTextEl.textContent = parts.join(" | ");
       show(btnCopyEndpoint, Boolean(st.endpointId));

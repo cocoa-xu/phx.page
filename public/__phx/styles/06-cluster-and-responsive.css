@@ -6436,17 +6436,62 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   color: var(--text-muted);
   line-height: 1.35;
 }
+.net-hover-popover .p2p-status-dot.state-live,
+#network-settings-modal .p2p-status-dot.state-live {
+  animation: none;
+}
+.net-hover-popover .p2p-status-dot.state-live.is-flowing,
+#network-settings-modal .p2p-status-dot.state-live.is-flowing {
+  animation: p2pPulseRing 2.6s ease-in-out infinite;
+}
+.net-tip-label {
+  text-decoration: underline dotted rgba(255, 255, 255, 0.28);
+  text-underline-offset: 3px;
+  cursor: help;
+}
+.net-hover-copy-val {
+  padding: 1px 5px;
+  margin-right: -5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  max-width: 158px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.net-hover-copy-val.is-live {
+  color: #8ee6b4;
+}
+.net-hover-copy-val:hover,
+.net-hover-copy-val:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--border-hi);
+  color: var(--text);
+  outline: none;
+}
+.net-hover-copy-val.is-copied {
+  color: var(--accent-hi);
+}
 .net-hover-tr-detail {
   font-family: var(--mono);
   font-size: 10.5px;
   color: var(--text-muted);
-  max-width: 148px;
+  max-width: 158px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .net-hover-tr-detail.is-live {
   color: #8ee6b4;
+}
+.net-hover-tr-detail.is-standby {
+  color: var(--text-dim);
 }
 .net-hover-tr-detail.is-connecting {
   color: #f8c667;

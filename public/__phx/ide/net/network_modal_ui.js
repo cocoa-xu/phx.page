@@ -381,6 +381,8 @@ export function createNetworkModalUi({
     telemetry?.retain?.();
     unsubTelemetry =
       telemetry?.subscribe?.((stats) => {
+        const flowing = (stats?.inBps || 0) > 1 || (stats?.outBps || 0) > 1;
+        statusDot.classList.toggle("is-flowing", flowing && statusDot.classList.contains("state-live"));
         if (activeTab === "overview") {
           overviewTab.renderTelemetry(stats, getSnapshot().manifestHasNet);
         }

@@ -133,6 +133,9 @@ export function createNetworkController(ctx) {
       (config.mode === "public" && isOfficialPhxOrigin(pageOrigin)) ||
       (config.mode === "custom" && wispCheck.ok);
     const wispInvalid = config.mode === "custom" && !wispCheck.ok;
+    const tsExitActive = tsEnabled && tsRunning && Boolean((config.tailscale?.exitNode || "").trim());
+    const irohUpstreamActive = irohEnabled && irohRunning && Boolean((config.iroh?.exitProxyTicket || "").trim());
+    const wispEffectivelyServing = wispOnline && !tsExitActive && !irohUpstreamActive;
     const baseEffectiveMode =
       config.mode === "public" && !isOfficialPhxOrigin(pageOrigin)
         ? "offline"
@@ -141,7 +144,7 @@ export function createNetworkController(ctx) {
           : config.mode;
 
     const activeNames = [];
-    if (wispOnline) activeNames.push(config.mode === "custom" ? "Custom Wisp" : "Public Wisp");
+    if (wispEffectivelyServing) activeNames.push(config.mode === "custom" ? "Custom Wisp" : "Public Wisp");
     if (tsEnabled && tsRunning) activeNames.push("Tailscale");
     if (irohEnabled && irohRunning) activeNames.push("Iroh");
     const compactNames = activeNames.map((n) => (n === "Public Wisp" || n === "Custom Wisp" ? (activeNames.length > 1 ? "Wisp" : n) : n));
@@ -169,12 +172,14 @@ export function createNetworkController(ctx) {
     if (compactNames.length > 0) {
       const pillText = compactNames.join(" + ");
       const titleParts = [];
-      if (wispOnline) {
+      if (wispEffectivelyServing) {
         titleParts.push(config.mode === "custom" ? `Custom Wisp (${redactWispUrlForLabel(wispCheck.url)})` : "Public Wisp (wss://wisp.phx.page/)");
       }
       if (tsEnabled && tsRunning) titleParts.push("Tailscale connected");
       if (irohEnabled && irohRunning) {
-        titleParts.push(`Iroh connected${irohStatus?.endpointId ? ` (${irohStatus.endpointId.slice(0, 10)}...)` : ""}`);
+        const eid = irohStatus?.endpointId || "";
+        const shortId = eid.length > 13 ? `${eid.slice(0, 6)}...${eid.slice(-4)}` : eid;
+        titleParts.push(`Iroh connected${shortId ? ` (${shortId})` : ""}`);
       }
       return { dotClass: "is-live", pillText, title: titleParts.join(" | "), effectiveMode: baseEffectiveMode };
     }

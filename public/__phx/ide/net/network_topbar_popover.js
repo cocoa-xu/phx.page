@@ -5,12 +5,12 @@
 // Shows combined live traffic (eth0 + Browser fetch for apt/hex) and plain
 // human routing rules. Retains telemetry strictly while open (0% CPU idle).
 
-import { clearChildren } from "../../cluster/ui_helpers.js";
+import { clearChildren, copyText } from "../../cluster/ui_helpers.js";
 import { createDom, show } from "../../cluster/console_onboarding.js";
 import { buildRouteModel, formatBytes, formatRate } from "./network_telemetry.js";
 
-function dotClassForState(state) {
-  if (state === "live") return "state-live";
+function dotClassForState(state, hasActivity = false) {
+  if (state === "live") return hasActivity ? "state-live is-flowing" : "state-live";
   if (state === "connecting") return "state-starting";
   if (state === "error") return "state-error";
   return "";
@@ -41,6 +41,8 @@ export function createNetworkTopbarPopover({
   let openTimer = null;
   let closeTimer = null;
   let unsubTelemetry = null;
+  let copiedKey = "";
+  let copiedTimer = null;
 
   const popEl = d.h("div", "cc-hover-popover net-hover-popover hidden", {
     id: "net-hover-popover",
@@ -51,6 +53,7 @@ export function createNetworkTopbarPopover({
   const clearTimers = () => {
     if (openTimer) { clearTimeout(openTimer); openTimer = null; }
     if (closeTimer) { clearTimeout(closeTimer); closeTimer = null; }
+    if (copiedTimer) { clearTimeout(copiedTimer); copiedTimer = null; }
   };
 
   function positionPopover() {
@@ -88,7 +91,12 @@ export function createNetworkTopbarPopover({
 
     clearChildren(popEl);
 
-    const statusDot = d.h("span", `p2p-status-dot ${badgeState}`, { attrs: { "aria-hidden": "true" } });
+    const hasActivity = (stats?.inBps || 0) > 1 || (stats?.outBps || 0) > 1;
+    const statusDot = d.h(
+      "span",
+      `p2p-status-dot ${badgeState}${hasActivity && badgeState === "state-live" ? " is-flowing" : ""}`,
+      { attrs: { "aria-hidden": "true" } }
+    );
     const statusBadge = d.h(
       "span",
       `p2p-status-badge ${badgeState}`,
@@ -103,7 +111,7 @@ export function createNetworkTopbarPopover({
     );
 
     const splitLine = stats?.hasStats
-      ? `eth0 ${formatBytes(stats.ethInBytes + stats.ethOutBytes)} | apt/hex ${formatBytes(stats.pkgInBytes + stats.pkgOutBytes)}`
+      ? `eth0 ${formatBytes(stats.ethInBytes + stats.ethOutBytes)} | mirrors ${formatBytes(stats.pkgInBytes + stats.pkgOutBytes)}`
       : snap.manifestHasNet
         ? "Waiting for VM boot"
         : "Virtual NIC unavailable";
@@ -140,11 +148,18 @@ export function createNetworkTopbarPopover({
     const rulesListEl = d.h("div", "mcp-hover-agents");
     for (const rule of route.routingRules) {
       if (rule.shortTarget === "HTTP CDNs") continue;
+      const labelNode = rule.tip
+        ? d.h("span", "mcp-hover-agent-name net-tip-label phx-tip phx-tip-left", {
+            tabIndex: 0,
+            attrs: { "data-phx-tip": rule.tip },
+            text: rule.shortTarget,
+          })
+        : d.h("span", "mcp-hover-agent-name", rule.shortTarget);
       rulesListEl.appendChild(
         d.h(
           "div",
           "mcp-hover-agent-row",
-          d.h("span", "mcp-hover-agent-name", rule.shortTarget),
+          labelNode,
           d.h("span", `net-hover-tr-detail is-${rule.tone}`, rule.shortVia)
         )
       );
@@ -158,7 +173,33 @@ export function createNetworkTopbarPopover({
 
     const transportsListEl = d.h("div", "mcp-hover-agents");
     for (const t of route.transports) {
-      const dotCls = dotClassForState(t.state);
+      const dotCls = dotClassForState(t.state, false);
+      const isCopied = copiedKey === t.key;
+      const rightEl = t.copyValue
+        ? d.btn(
+            `net-hover-copy-val is-${t.state}${isCopied ? " is-copied" : ""}`,
+            isCopied ? "Copied" : t.detail,
+            async () => {
+              const ok = await copyText(t.copyValue);
+              if (!ok) return;
+              copiedKey = t.key;
+              if (copiedTimer) clearTimeout(copiedTimer);
+              copiedTimer = setTimeout(() => {
+                copiedTimer = null;
+                copiedKey = "";
+                if (open) render();
+              }, 1200);
+              copiedTimer.unref?.();
+              if (open) render();
+            },
+            {
+              attrs: {
+                title: `Copy ${t.copyLabel}`,
+                "aria-label": `Copy ${t.copyLabel}`,
+              },
+            }
+          )
+        : d.h("span", `net-hover-tr-detail is-${t.state}`, t.detail);
       transportsListEl.appendChild(
         d.h(
           "div",
@@ -169,7 +210,7 @@ export function createNetworkTopbarPopover({
             d.h("span", `p2p-status-dot ${dotCls}`, { attrs: { "aria-hidden": "true" } }),
             d.h("span", "mcp-hover-agent-name", t.name)
           ),
-          d.h("span", `net-hover-tr-detail is-${t.state}`, t.detail)
+          rightEl
         )
       );
     }

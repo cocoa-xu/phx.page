@@ -30,6 +30,7 @@ import {
   createNetworkTelemetry,
   formatBytes,
   formatRate,
+  formatShortEndpointId,
 } from "../../public/__phx/ide/net/network_telemetry.js";
 import { createNetworkController } from "../../public/__phx/ide/net/network_controller.js";
 import { createNetworkModalUi } from "../../public/__phx/ide/net/network_modal_ui.js";
@@ -834,8 +835,9 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   assert.ok(allText.includes("Network Settings"), "Header title must render inside DOM node");
   assert.ok(allText.includes("Overview"), "Overview tab must render");
   assert.ok(allText.includes("Where Traffic Goes"), "Human-readable Where Traffic Goes panel must render");
-  assert.ok(allText.includes("Browser fetch (apt, hex)"), "Browser fetch (apt, hex) traffic row must render");
-  assert.ok(allText.includes("apt & hex packages"), "Human-readable apt & hex routing rule must render");
+  assert.ok(allText.includes("Package mirrors"), "Package mirrors label must render");
+  assert.ok(allText.includes("All other internet"), "All other internet routing rule must render");
+  assert.ok(allText.includes("012345...cdef"), "Iroh status must mask middle of EndpointId showing first 6 and last 4");
   assert.ok(allText.includes("Wisp Relay"), "Peer-level Wisp Relay card title must render");
   assert.ok(allText.includes("Wisp Relay URL"), "Custom Wisp label must render");
   assert.ok(allText.includes("Tailscale"), "Peer-level Tailscale card title must render");
@@ -1103,6 +1105,10 @@ test("validateIrohOptions, buildKernelNetSpec, and createNetworkController suppo
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(644), "644 B");
   assert.equal(formatRate(2048), "2.0 KB/s");
+  assert.equal(
+    formatShortEndpointId("249c01089771abcdef0123456789abcdef0123456789abcdef01234567898f4a"),
+    "249c01...8f4a"
+  );
   let fakeNow = 1000;
   let fakeNet = { rxBytes: 1000, txBytes: 500, tcpOpened: 2, udpOpened: 0, dns: 3 };
   let fakePkg = { bytesIn: 4000, bytesOut: 200, requests: 1 };
@@ -1127,8 +1133,10 @@ test("validateIrohOptions, buildKernelNetSpec, and createNetworkController suppo
     { pageOrigin: "https://phx.page", isOfficialOrigin: true, manifestHasNet: true }
   );
   assert.deepEqual(rm.hops, ["Guest", "Browser", "Iroh Upstream Proxy", "Internet"]);
-  assert.equal(rm.routingRules[0].target, "apt & hex packages");
-  assert.equal(rm.routingRules[1].via, "Iroh Upstream Proxy");
+  assert.equal(rm.routingRules[0].target, "Package mirrors");
+  assert.equal(rm.routingRules[1].via, "Iroh Upstream Proxy (Wisp standby)");
+  assert.equal(rm.transports[0].state, "standby");
+  assert.equal(rm.transports[0].detail, "Standby (Iroh active)");
   assert.ok(rm.routingRules.every((r) => r.target !== "Plain HTTP CDNs"), "Iroh Upstream Proxy must not falsely claim Wisp HTTP CDN fallback");
   tel.destroy();
 });
