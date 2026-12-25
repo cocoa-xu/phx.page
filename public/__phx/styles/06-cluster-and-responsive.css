@@ -6213,14 +6213,18 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
 }
 .net-iroh-status-text {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.net-iroh-copy-btn {
+  flex-shrink: 0;
 }
 .net-field-label-wrap {
   display: inline-flex;

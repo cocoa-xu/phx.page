@@ -171,6 +171,14 @@ export function validateIrohOptions(raw) {
     spec.services.push(entry);
   }
 
+  if (!spec.exitProxyTicket && spec.services.length === 0) {
+    return {
+      ok: false,
+      error:
+        "Add an Exit Proxy Ticket (for general internet access) or at least one Service Tunnel (*.iroh). Iroh relays only connect Iroh peers and do not proxy public websites.",
+    };
+  }
+
   return { ok: true, spec };
 }
 

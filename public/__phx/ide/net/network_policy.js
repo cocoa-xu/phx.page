@@ -569,8 +569,10 @@ export function summarizeNetworkRouting(draft, isOfficialOrigin = true) {
   if (tsOn) {
     parts.push("*.ts.net -> Tailscale");
   }
-  if (irohOn && (irohServices > 0 || !irohExit)) {
+  if (irohOn && irohServices > 0) {
     parts.push("*.iroh -> Iroh");
+  } else if (irohOn && !irohExit) {
+    parts.push("Iroh (needs Exit Proxy or *.iroh service)");
   }
 
   if (!wispOn && !tsOn && !irohOn) {

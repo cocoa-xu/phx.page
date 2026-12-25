@@ -195,7 +195,7 @@ export function createIrohCardSection({
   });
 
   const statusTextEl = d.h("span", "net-iroh-status-text");
-  const btnCopyEndpoint = d.btn("btn sm", "Copy ID", async () => {
+  const btnCopyEndpoint = d.btn("btn sm net-iroh-copy-btn", "Copy ID", async () => {
     const id = getSnapshot().irohStatus?.endpointId || "";
     if (!id) return;
     const ok = await copyText(id);
@@ -236,24 +236,12 @@ export function createIrohCardSection({
       d.h(
         "div",
         "net-field-head",
-        d.h(
-          "span",
-          "net-field-label-wrap",
-          d.h("label", "net-field-label", { attrs: { for: "net-iroh-relay-url" }, text: "Relay Server (optional)" }),
-          relayInfoTip
-        ),
+        d.h("label", "net-field-label", {
+          attrs: { for: "net-iroh-exit-ticket" },
+          text: "Exit Proxy Ticket (general internet, iroh-http-proxy/1)",
+        }),
         sessionPill
       ),
-      relayPresetRow,
-      relayInput
-    ),
-    d.h(
-      "div",
-      "net-field-group",
-      d.h("label", "net-field-label", {
-        attrs: { for: "net-iroh-exit-ticket" },
-        text: "Exit Proxy Ticket (optional, iroh-http-proxy/1)",
-      }),
       exitTicketInput
     ),
     dualExitNote,
@@ -267,6 +255,22 @@ export function createIrohCardSection({
         btnAddService
       ),
       servicesListEl
+    ),
+    d.h(
+      "div",
+      "net-field-group",
+      d.h(
+        "div",
+        "net-field-head",
+        d.h(
+          "span",
+          "net-field-label-wrap",
+          d.h("label", "net-field-label", { attrs: { for: "net-iroh-relay-url" }, text: "P2P Relay (rendezvous)" }),
+          relayInfoTip
+        )
+      ),
+      relayPresetRow,
+      relayInput
     ),
     irohErrorEl,
     d.h(
