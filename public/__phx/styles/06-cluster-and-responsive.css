@@ -6314,7 +6314,7 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   background: var(--accent-hi);
 }
 .net-sparkline-wrap {
-  height: 44px;
+  height: 40px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: rgba(0, 0, 0, 0.24);
@@ -6323,7 +6323,7 @@ body.mobile-mode .ai-field-input.p2p-url-input {
 .net-sparkline-svg {
   display: block;
   width: 100%;
-  height: 44px;
+  height: 40px;
 }
 .net-spark-grid {
   stroke: rgba(255, 255, 255, 0.06);
@@ -6369,6 +6369,19 @@ body.mobile-mode .ai-field-input.p2p-url-input {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.net-kv-v.is-live {
+  color: #8ee6b4;
+}
+.net-kv-v.is-connecting {
+  color: #f8c667;
+}
+.net-kv-v.is-error {
+  color: #ff9498;
+}
+.net-kv-v.is-off,
+.net-kv-v.is-muted {
+  color: var(--text-muted);
 }
 .net-ov-transports {
   display: flex;

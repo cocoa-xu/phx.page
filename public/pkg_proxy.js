@@ -389,6 +389,7 @@ export function attachPkgProxy(
   const mirror = normalizeMirrorBase(mirrorBase);
   const activeConns = new Set();
   const activeControllers = new Set();
+  const stats = { bytesIn: 0, bytesOut: 0, requests: 0 };
   let closed = false;
 
   function emitLog(entry) {
@@ -429,6 +430,7 @@ export function attachPkgProxy(
           break;
         }
         if (rawHead === null) break;
+        stats.bytesOut += rawHead.byteLength;
 
         const parsed = parseRequestHead(rawHead);
         if (parsed.error) {
@@ -529,6 +531,7 @@ export function attachPkgProxy(
         }
 
         const startedAt = Date.now();
+        stats.requests += 1;
         let res;
         try {
           res = await doFetch(fetchUrl, {
@@ -624,7 +627,9 @@ export function attachPkgProxy(
         let bytesWritten = 0;
         let bodyReader = null;
         try {
-          await writer.write(latin1Enc(respHead));
+          const respHeadBytes = latin1Enc(respHead);
+          await writer.write(respHeadBytes);
+          stats.bytesIn += respHeadBytes.byteLength;
 
           if (noBody) {
             try {
@@ -650,6 +655,7 @@ export function attachPkgProxy(
               } else {
                 await writer.write(value);
               }
+              stats.bytesIn += value.byteLength;
             }
             if (streamOk) {
               if (knownLen !== null && bytesWritten !== knownLen) {
@@ -761,5 +767,6 @@ export function attachPkgProxy(
   detach.detach = detach;
   detach.port = port;
   detach.listener = listener;
+  detach.getStats = () => ({ ...stats });
   return detach;
 }

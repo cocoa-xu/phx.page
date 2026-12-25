@@ -2,7 +2,8 @@
 // Network Topbar Hover Overview Popover (Safe DOM Only, Zero Raw HTML)
 // ============================================================================
 // Matches the MCP and Cluster dark frosted-glass topbar hover popover.
-// Retains telemetry polling strictly while open (0% CPU when closed).
+// Shows combined live traffic (eth0 + Browser fetch for apt/hex) and plain
+// human routing rules. Retains telemetry strictly while open (0% CPU idle).
 
 import { clearChildren } from "../../cluster/ui_helpers.js";
 import { createDom, show } from "../../cluster/console_onboarding.js";
@@ -55,7 +56,7 @@ export function createNetworkTopbarPopover({
   function positionPopover() {
     if (!open || !win) return;
     const rect = btnEl.getBoundingClientRect();
-    const popW = popEl.offsetWidth || 292;
+    const popW = popEl.offsetWidth || 300;
     const vw = win.innerWidth || 1280;
     const left = Math.max(10, Math.min(vw - popW - 10, rect.right - popW));
     const top = Math.max(10, rect.bottom + 8);
@@ -101,15 +102,11 @@ export function createNetworkTopbarPopover({
       statusBadge
     );
 
-    const pathRow = d.h(
-      "div",
-      "cc-hover-row",
-      d.h("span", "cc-hover-k", "Route"),
-      d.h("div", "net-hover-path", route.hops.join(" -> "))
-    );
-    if (route.secondary.length > 0) {
-      pathRow.appendChild(d.h("div", "net-hover-sub", route.secondary.join(" | ")));
-    }
+    const splitLine = stats?.hasStats
+      ? `eth0 ${formatBytes(stats.ethInBytes + stats.ethOutBytes)} | apt/hex ${formatBytes(stats.pkgInBytes + stats.pkgOutBytes)}`
+      : snap.manifestHasNet
+        ? "Waiting for VM boot"
+        : "Virtual NIC unavailable";
 
     const trafficRow = d.h(
       "div",
@@ -135,17 +132,34 @@ export function createNetworkTopbarPopover({
         "div",
         "net-hover-sub",
         stats?.hasStats
-          ? `eth0 up | in ${formatBytes(stats.totalInBytes)}, out ${formatBytes(stats.totalOutBytes)}`
-          : snap.manifestHasNet
-            ? "Waiting for VM boot"
-            : "Virtual NIC unavailable"
+          ? `in ${formatBytes(stats.totalInBytes)}, out ${formatBytes(stats.totalOutBytes)} | ${splitLine}`
+          : splitLine
       )
     );
 
-    const listEl = d.h("div", "mcp-hover-agents");
+    const rulesListEl = d.h("div", "mcp-hover-agents");
+    for (const rule of route.routingRules) {
+      if (rule.shortTarget === "HTTP CDNs") continue;
+      rulesListEl.appendChild(
+        d.h(
+          "div",
+          "mcp-hover-agent-row",
+          d.h("span", "mcp-hover-agent-name", rule.shortTarget),
+          d.h("span", `net-hover-tr-detail is-${rule.tone}`, rule.shortVia)
+        )
+      );
+    }
+    const routeRow = d.h(
+      "div",
+      "cc-hover-row",
+      d.h("span", "cc-hover-k", "Where traffic goes"),
+      rulesListEl
+    );
+
+    const transportsListEl = d.h("div", "mcp-hover-agents");
     for (const t of route.transports) {
       const dotCls = dotClassForState(t.state);
-      listEl.appendChild(
+      transportsListEl.appendChild(
         d.h(
           "div",
           "mcp-hover-agent-row",
@@ -160,7 +174,7 @@ export function createNetworkTopbarPopover({
       );
     }
 
-    popEl.append(head, pathRow, trafficRow, listEl);
+    popEl.append(head, trafficRow, routeRow, transportsListEl);
 
     if (Array.isArray(snap.blockedHistory) && snap.blockedHistory.length > 0) {
       const latestBlocked = snap.blockedHistory[0];
@@ -192,9 +206,10 @@ export function createNetworkTopbarPopover({
     if (open || isModalOpen()) return;
     open = true;
     telemetry?.retain?.();
-    unsubTelemetry = telemetry?.subscribe?.(() => {
-      if (open) render();
-    }) || null;
+    unsubTelemetry =
+      telemetry?.subscribe?.(() => {
+        if (open) render();
+      }) || null;
     render();
     show(popEl, true);
     positionPopover();

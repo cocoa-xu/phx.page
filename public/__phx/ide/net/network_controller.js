@@ -68,6 +68,7 @@ export function createNetworkController(ctx) {
   let activeIrohTransportId = 0;
   const telemetry = createNetworkTelemetry({
     getVmStats: () => ctx.state.vm?.stats?.() || null,
+    getPkgStats: () => ctx.state.pkgProxy?.getStats?.() || null,
   });
   let topbarPopover = null;
   let irohSessionSecretHex = "";

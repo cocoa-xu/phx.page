@@ -1,9 +1,9 @@
 // ============================================================================
-// Network Settings Overview Tab (Live Route Path, Traffic Meter & Summary)
+// Network Settings Overview Tab (Traffic Breakdown & Plain-English Routing)
 // ============================================================================
-// Renders live VM network telemetry (eth0, In/Out B/s sparkline, totals,
-// HTTP mirrors, active transports with 1-click tab jumps, and blocked hosts)
-// in phx.page's dark glass design language. Safe DOM only, zero raw HTML.
+// Shows combined VM traffic (eth0 + Browser fetch for apt/hex) with a live
+// sparkline, a crystal-clear "Where Traffic Goes" table, active transport
+// shortcuts, and blocked hosts. Safe DOM only, zero raw HTML.
 
 import { clearChildren } from "../../cluster/ui_helpers.js";
 import { show } from "../../cluster/console_onboarding.js";
@@ -42,11 +42,7 @@ export function createNetworkOverviewTab({
   onSelectTab,
   onClearBlocked,
 }) {
-  // ---- Route Path Chain ----
-  const routeChainEl = d.h("div", "net-route-chain");
-  const routeSecondaryEl = d.h("div", "net-route-secondary hidden");
-
-  // ---- Traffic Rates + Sparkline ----
+  // ---- Panel 1 (Traffic) ----
   const inRateVal = d.h("span", "net-rate-val", "0 B/s");
   const outRateVal = d.h("span", "net-rate-val", "0 B/s");
   const rateRow = d.h(
@@ -73,25 +69,25 @@ export function createNetworkOverviewTab({
   let polyOut = null;
   if (doc && typeof doc.createElementNS === "function") {
     sparkSvg = doc.createElementNS(SVG_NS, "svg");
-    sparkSvg.setAttribute("viewBox", "0 0 360 44");
+    sparkSvg.setAttribute("viewBox", "0 0 360 40");
     sparkSvg.setAttribute("preserveAspectRatio", "none");
     sparkSvg.setAttribute("class", "net-sparkline-svg");
     sparkSvg.setAttribute("aria-hidden", "true");
 
     const midLine = doc.createElementNS(SVG_NS, "line");
     midLine.setAttribute("x1", "0");
-    midLine.setAttribute("y1", "22");
+    midLine.setAttribute("y1", "20");
     midLine.setAttribute("x2", "360");
-    midLine.setAttribute("y2", "22");
+    midLine.setAttribute("y2", "20");
     midLine.setAttribute("class", "net-spark-grid");
 
     polyOut = doc.createElementNS(SVG_NS, "polyline");
     polyOut.setAttribute("class", "net-spark-line is-out");
-    polyOut.setAttribute("points", "0,42 360,42");
+    polyOut.setAttribute("points", "0,38 360,38");
 
     polyIn = doc.createElementNS(SVG_NS, "polyline");
     polyIn.setAttribute("class", "net-spark-line is-in");
-    polyIn.setAttribute("points", "0,42 360,42");
+    polyIn.setAttribute("points", "0,38 360,38");
 
     sparkSvg.appendChild(midLine);
     sparkSvg.appendChild(polyOut);
@@ -99,31 +95,35 @@ export function createNetworkOverviewTab({
   }
   const sparkWrap = d.h("div", "net-sparkline-wrap", sparkSvg);
 
-  // ---- Telemetry Key-Value Grid ----
-  const ifaceVal = d.h("span", "net-kv-v", "eth0");
-  const totalsVal = d.h("span", "net-kv-v", "in 0 B, out 0 B");
-  const connsVal = d.h("span", "net-kv-v", "0 TCP, 0 DNS");
-  const mirrorsVal = d.h("span", "net-kv-v", "None");
-  const kvGrid = d.h(
+  const totalVal = d.h("span", "net-kv-v", "in 0 B, out 0 B");
+  const ethVal = d.h("span", "net-kv-v", "eth0 up | in 0 B, out 0 B");
+  const pkgVal = d.h("span", "net-kv-v", "in 0 B, out 0 B");
+  const trafficGrid = d.h(
     "div",
     "net-kv-grid",
-    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "Interface"), ifaceVal),
-    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "Since boot"), totalsVal),
-    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "Activity"), connsVal),
-    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "HTTP mirrors"), mirrorsVal)
+    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "Total since boot"), totalVal),
+    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "VM network (eth0)"), ethVal),
+    d.h("div", "net-kv-row", d.h("span", "net-kv-k", "Browser fetch (apt, hex)"), pkgVal)
   );
 
-  const livePanel = d.panel("Live Traffic & Route", {
-    children: [routeChainEl, routeSecondaryEl, rateRow, sparkWrap, kvGrid],
+  const trafficPanel = d.panel("Traffic", {
+    children: [rateRow, sparkWrap, trafficGrid],
   });
 
-  // ---- Active Transports Quick Summary ----
+  // ---- Panel 2 (Where Traffic Goes) ----
+  const routeChainEl = d.h("div", "net-route-chain");
+  const rulesGridEl = d.h("div", "net-kv-grid");
+  const routingPanel = d.panel("Where Traffic Goes", {
+    children: [routeChainEl, rulesGridEl],
+  });
+
+  // ---- Panel 3 (Transports) ----
   const transportsListEl = d.h("div", "net-ov-transports");
   const transportsPanel = d.panel("Transports", {
     children: [transportsListEl],
   });
 
-  // ---- Recent Blocked Connections ----
+  // ---- Panel 4 (Recent Blocked Connections) ----
   const blockedListEl = d.h("div", "net-blocked-list");
   const btnClearBlocked = d.btn("btn sm", "Clear", () => onClearBlocked?.());
   const blockedPanel = d.panel("Recent Blocked Connections", {
@@ -132,20 +132,23 @@ export function createNetworkOverviewTab({
   });
   blockedPanel.classList.add("hidden");
 
-  const el = d.h("div", "net-tab-pane", livePanel, transportsPanel, blockedPanel);
+  const el = d.h("div", "net-tab-pane", trafficPanel, routingPanel, transportsPanel, blockedPanel);
 
   function renderTelemetry(stats, manifestHasNet) {
     inRateVal.textContent = formatRate(stats?.inBps || 0);
     outRateVal.textContent = formatRate(stats?.outBps || 0);
 
     if (stats?.hasStats) {
-      ifaceVal.textContent = "eth0 up";
-      totalsVal.textContent = `in ${formatBytes(stats.totalInBytes)}, out ${formatBytes(stats.totalOutBytes)}`;
-      connsVal.textContent = `${stats.tcpOpened} TCP, ${stats.udpOpened} UDP, ${stats.dns} DNS`;
+      totalVal.textContent = `in ${formatBytes(stats.totalInBytes)}, out ${formatBytes(stats.totalOutBytes)}`;
+      const ethPrefix = stats.ifaceUp ? "up" : manifestHasNet ? "booting" : "off";
+      const connSuffix = stats.tcpOpened > 0 || stats.dns > 0 ? ` (${stats.tcpOpened} TCP, ${stats.dns} DNS)` : "";
+      ethVal.textContent = `${ethPrefix} | in ${formatBytes(stats.ethInBytes)}, out ${formatBytes(stats.ethOutBytes)}${connSuffix}`;
+      const reqSuffix = stats.pkgRequests > 0 ? ` (${stats.pkgRequests} req)` : "";
+      pkgVal.textContent = `in ${formatBytes(stats.pkgInBytes)}, out ${formatBytes(stats.pkgOutBytes)}${reqSuffix}`;
     } else {
-      ifaceVal.textContent = manifestHasNet ? "eth0 (booting)" : "Unavailable";
-      totalsVal.textContent = "in 0 B, out 0 B";
-      connsVal.textContent = "0 TCP, 0 DNS";
+      totalVal.textContent = "in 0 B, out 0 B";
+      ethVal.textContent = manifestHasNet ? "booting | in 0 B, out 0 B" : "unavailable";
+      pkgVal.textContent = "in 0 B, out 0 B";
     }
 
     if (polyIn && polyOut) {
@@ -155,8 +158,8 @@ export function createNetworkOverviewTab({
         if (s.inBps > peak) peak = s.inBps;
         if (s.outBps > peak) peak = s.outBps;
       }
-      polyIn.setAttribute("points", buildSparklinePoints(hist, "inBps", peak, 360, 44));
-      polyOut.setAttribute("points", buildSparklinePoints(hist, "outBps", peak, 360, 44));
+      polyIn.setAttribute("points", buildSparklinePoints(hist, "inBps", peak, 360, 40));
+      polyOut.setAttribute("points", buildSparklinePoints(hist, "outBps", peak, 360, 40));
     }
   }
 
@@ -179,17 +182,18 @@ export function createNetworkOverviewTab({
       routeChainEl.appendChild(d.h("span", `net-route-hop${isHighlight ? " is-active" : ""}`, hop));
     });
 
-    clearChildren(routeSecondaryEl);
-    if (route.secondary.length > 0) {
-      for (const label of route.secondary) {
-        routeSecondaryEl.appendChild(d.h("span", "mcp-guard-chip", label));
-      }
-      show(routeSecondaryEl, true);
-    } else {
-      show(routeSecondaryEl, false);
+    clearChildren(rulesGridEl);
+    for (const rule of route.routingRules) {
+      rulesGridEl.appendChild(
+        d.h(
+          "div",
+          "net-kv-row",
+          d.h("span", "net-kv-k", rule.target),
+          d.h("span", `net-kv-v is-${rule.tone}`, rule.via)
+        )
+      );
     }
 
-    mirrorsVal.textContent = route.mirrorsText;
     renderTelemetry(stats, snap.manifestHasNet);
 
     clearChildren(transportsListEl);

@@ -1,9 +1,9 @@
 // ============================================================================
-// Network Telemetry Sampler & Route Path Model (Zero Idle Cost)
+// Network Telemetry Sampler & Human-Readable Routing Model (Zero Idle Cost)
 // ============================================================================
-// Reads Unkernel's cached synchronous vm.stats().net snapshot (rxBytes, txBytes,
-// tcpOpened, udpOpened, dns) only while at least one UI surface (hover popover
-// or Network modal) calls retain(). Stops its timer immediately on release().
+// Combines Unkernel's cached synchronous vm.stats().net counters (eth0) with
+// pkg_proxy's zero-overhead streaming counters (vsock:4098 browser fetch for
+// apt & hex). Polls strictly while a UI surface calls retain() (0% CPU idle).
 
 import {
   BROWSER_FETCH_ROUTES,
@@ -58,7 +58,8 @@ export function buildRouteModel(config, {
   const tsEnabled = manifestHasNet && Boolean(config?.tailscale?.enabled);
   const tsExit = tsEnabled && Boolean((config?.tailscale?.exitNode || "").trim());
   const tsState = String(tailscaleStatus?.state || "").toLowerCase();
-  const tsNeedsLogin = tsEnabled && (Boolean(tailscaleAuthUrl) || tsState === "needs-login" || tsState === "needs-machine-auth");
+  const tsNeedsLogin =
+    tsEnabled && (Boolean(tailscaleAuthUrl) || tsState === "needs-login" || tsState === "needs-machine-auth");
   const tsRunning = tsEnabled && tsState === "running";
 
   const irohEnabled = manifestHasNet && Boolean(config?.iroh?.enabled);
@@ -70,32 +71,82 @@ export function buildRouteModel(config, {
   const irohRunning = irohValid && irohState === "running";
   const irohError = irohEnabled && (!irohCheck.ok || irohState === "error");
 
-  // Primary default-route hop chain (Guest -> Browser -> Relay/Proxy -> Internet)
   let hops = ["Guest", "Browser", "Offline"];
-  let primaryLabel = "Offline";
+  let internetVia = "Blocked (Offline)";
+  let internetShort = "Offline";
+  const wispOwnsDefault = wispActive && !tsExit && !irohUpstream;
+
   if (!manifestHasNet) {
     hops = ["Guest", "No NIC"];
-    primaryLabel = "No virtual NIC";
+    internetVia = "Unavailable (no virtual NIC)";
+    internetShort = "Unavailable";
   } else if (tsExit) {
+    const exitName = config.tailscale.exitNode.trim();
     hops = ["Guest", "Browser", "Tailscale Exit Node", "Internet"];
-    primaryLabel = `Tailscale Exit (${config.tailscale.exitNode.trim()})`;
+    internetVia = `Tailscale Exit Node (${exitName})`;
+    internetShort = "Tailscale Exit";
   } else if (irohUpstream) {
     hops = ["Guest", "Browser", "Iroh Upstream Proxy", "Internet"];
-    primaryLabel = "Iroh Upstream Proxy";
+    internetVia = "Iroh Upstream Proxy";
+    internetShort = "Iroh Upstream";
   } else if (wispActive) {
     hops = ["Guest", "Browser", wispHost, "Internet"];
-    primaryLabel = mode === "custom" ? `Custom Wisp (${wispHost})` : `Built-in Wisp (${wispHost})`;
+    internetVia = mode === "custom" ? `Custom Wisp (${wispHost})` : `Built-in Wisp (62 dev, AI & DB sites)`;
+    internetShort = mode === "custom" ? wispHost : "Built-in Wisp (62 sites)";
   } else if (tsEnabled || irohValid) {
     hops = ["Guest", "Browser", "Private Tunnels Only"];
-    primaryLabel = "Private tunnels only";
+    internetVia = "Blocked (private tunnels only)";
+    internetShort = "Private only";
   }
 
-  const secondary = [];
-  if (tsEnabled) {
-    secondary.push(tsExit ? "*.ts.net -> Tailscale (Exit Node)" : "*.ts.net -> Tailscale");
-  }
+  // Human-readable routing table explaining exactly what goes where
+  const routingRules = [
+    {
+      target: "apt & hex packages",
+      shortTarget: "apt & hex",
+      via: "Browser fetch (direct, no relay)",
+      shortVia: "Browser fetch",
+      tone: "live",
+    },
+    {
+      target: "General internet",
+      shortTarget: "Internet",
+      via: internetVia,
+      shortVia: internetShort,
+      tone: tsExit || irohUpstream || wispActive ? "live" : "off",
+    },
+  ];
+
   if (irohValid && irohServiceCount > 0) {
-    secondary.push(`*.iroh -> Iroh (${irohServiceCount} ${irohServiceCount === 1 ? "service" : "services"})`);
+    const svcText = `${irohServiceCount} ${irohServiceCount === 1 ? "service" : "services"}`;
+    routingRules.push({
+      target: "*.iroh domains",
+      shortTarget: "*.iroh",
+      via: `Iroh P2P (${svcText})`,
+      shortVia: `Iroh (${svcText})`,
+      tone: irohRunning ? "live" : irohError ? "error" : "connecting",
+    });
+  }
+
+  if (tsEnabled) {
+    routingRules.push({
+      target: "*.ts.net & tailnet",
+      shortTarget: "*.ts.net",
+      via: tsExit ? "Tailscale Mesh + Exit Node" : "Tailscale Mesh",
+      shortVia: "Tailscale",
+      tone: tsRunning ? "live" : "connecting",
+    });
+  }
+
+  const cdnCount = Object.keys(BROWSER_FETCH_ROUTES || {}).length;
+  if (wispOwnsDefault && cdnCount > 0) {
+    routingRules.push({
+      target: "Plain HTTP CDNs",
+      shortTarget: "HTTP CDNs",
+      via: `Browser fetch (${cdnCount} CORS hosts)`,
+      shortVia: `Browser (${cdnCount} CDNs)`,
+      tone: "muted",
+    });
   }
 
   const transports = [
@@ -107,7 +158,7 @@ export function buildRouteModel(config, {
       detail: wispActive
         ? mode === "custom"
           ? wispHost
-          : `${wispHost} (62 hosts)`
+          : `${wispHost} (62 sites)`
         : mode === "custom"
           ? "Invalid URL"
           : "Off",
@@ -142,30 +193,20 @@ export function buildRouteModel(config, {
     },
   ];
 
-  const mirrorHosts = Object.keys(BROWSER_FETCH_ROUTES || {});
-  const mirrorsText =
-    wispActive && mode === "public" && mirrorHosts.length > 0
-      ? mirrorHosts.length > 2
-        ? `${mirrorHosts[0]}, ${mirrorHosts[1]} (+${mirrorHosts.length - 2} via browser fetch)`
-        : `${mirrorHosts.join(", ")} via browser fetch`
-      : "None";
-
   return {
     hops,
-    primaryLabel,
-    secondary,
+    routingRules,
     transports,
-    mirrorsText,
     anyOnline: wispActive || tsRunning || irohRunning,
   };
 }
 
-export function createNetworkTelemetry({ getVmStats, now = () => Date.now() }) {
+export function createNetworkTelemetry({ getVmStats, getPkgStats = () => null, now = () => Date.now() }) {
   let retainers = 0;
   let timer = null;
   let prevAt = 0;
-  let prevIn = 0;
-  let prevOut = 0;
+  let prevTotalIn = 0;
+  let prevTotalOut = 0;
   const listeners = new Set();
   const history = [];
 
@@ -176,6 +217,11 @@ export function createNetworkTelemetry({ getVmStats, now = () => Date.now() }) {
     outBps: 0,
     totalInBytes: 0,
     totalOutBytes: 0,
+    ethInBytes: 0,
+    ethOutBytes: 0,
+    pkgInBytes: 0,
+    pkgOutBytes: 0,
+    pkgRequests: 0,
     tcpOpened: 0,
     udpOpened: 0,
     dns: 0,
@@ -183,14 +229,19 @@ export function createNetworkTelemetry({ getVmStats, now = () => Date.now() }) {
   };
 
   function sampleOnce() {
-    let raw = null;
+    let rawNet = null;
+    let rawPkg = null;
     try {
-      raw = getVmStats?.()?.net || null;
-    } catch {
-      raw = null;
-    }
+      rawNet = getVmStats?.()?.net || null;
+    } catch {}
+    try {
+      rawPkg = getPkgStats?.() || null;
+    } catch {}
+
     const ts = now();
-    if (!raw) {
+    const hasNet = Boolean(rawNet);
+    const hasPkg = Boolean(rawPkg);
+    if (!hasNet && !hasPkg) {
       latest = {
         hasStats: false,
         ifaceUp: false,
@@ -198,50 +249,64 @@ export function createNetworkTelemetry({ getVmStats, now = () => Date.now() }) {
         outBps: 0,
         totalInBytes: 0,
         totalOutBytes: 0,
+        ethInBytes: 0,
+        ethOutBytes: 0,
+        pkgInBytes: 0,
+        pkgOutBytes: 0,
+        pkgRequests: 0,
         tcpOpened: 0,
         udpOpened: 0,
         dns: 0,
         history,
       };
       prevAt = 0;
-      prevIn = 0;
-      prevOut = 0;
+      prevTotalIn = 0;
+      prevTotalOut = 0;
       return latest;
     }
 
-    const totalIn = Number(raw.rxBytes) || 0;
-    const totalOut = Number(raw.txBytes) || 0;
+    const ethIn = Number(rawNet?.rxBytes) || 0;
+    const ethOut = Number(rawNet?.txBytes) || 0;
+    const pkgIn = Number(rawPkg?.bytesIn) || 0;
+    const pkgOut = Number(rawPkg?.bytesOut) || 0;
+    const totalIn = ethIn + pkgIn;
+    const totalOut = ethOut + pkgOut;
+
     let inBps = 0;
     let outBps = 0;
 
-    if (prevAt > 0 && ts > prevAt && totalIn >= prevIn && totalOut >= prevOut) {
+    if (prevAt > 0 && ts > prevAt && totalIn >= prevTotalIn && totalOut >= prevTotalOut) {
       const dtSec = (ts - prevAt) / 1000;
       if (dtSec > 0.05) {
-        inBps = (totalIn - prevIn) / dtSec;
-        outBps = (totalOut - prevOut) / dtSec;
+        inBps = (totalIn - prevTotalIn) / dtSec;
+        outBps = (totalOut - prevTotalOut) / dtSec;
       }
-    } else if (totalIn < prevIn || totalOut < prevOut) {
-      // VM restarted -> reset ring history cleanly
+    } else if (totalIn < prevTotalIn || totalOut < prevTotalOut) {
       history.length = 0;
     }
 
     prevAt = ts;
-    prevIn = totalIn;
-    prevOut = totalOut;
+    prevTotalIn = totalIn;
+    prevTotalOut = totalOut;
 
     history.push({ inBps, outBps });
     if (history.length > MAX_HISTORY_SAMPLES) history.shift();
 
     latest = {
       hasStats: true,
-      ifaceUp: true,
+      ifaceUp: hasNet,
       inBps,
       outBps,
       totalInBytes: totalIn,
       totalOutBytes: totalOut,
-      tcpOpened: Number(raw.tcpOpened) || 0,
-      udpOpened: Number(raw.udpOpened) || 0,
-      dns: Number(raw.dns) || 0,
+      ethInBytes: ethIn,
+      ethOutBytes: ethOut,
+      pkgInBytes: pkgIn,
+      pkgOutBytes: pkgOut,
+      pkgRequests: Number(rawPkg?.requests) || 0,
+      tcpOpened: Number(rawNet?.tcpOpened) || 0,
+      udpOpened: Number(rawNet?.udpOpened) || 0,
+      dns: Number(rawNet?.dns) || 0,
       history,
     };
     return latest;

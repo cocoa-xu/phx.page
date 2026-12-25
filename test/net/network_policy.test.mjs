@@ -833,7 +833,9 @@ test("createNetworkModalUi mounts and renders under strict DOM Node.appendChild 
   const allText = collectText(rootEl);
   assert.ok(allText.includes("Network Settings"), "Header title must render inside DOM node");
   assert.ok(allText.includes("Overview"), "Overview tab must render");
-  assert.ok(allText.includes("Live Traffic & Route"), "Overview live traffic panel must render");
+  assert.ok(allText.includes("Where Traffic Goes"), "Human-readable Where Traffic Goes panel must render");
+  assert.ok(allText.includes("Browser fetch (apt, hex)"), "Browser fetch (apt, hex) traffic row must render");
+  assert.ok(allText.includes("apt & hex packages"), "Human-readable apt & hex routing rule must render");
   assert.ok(allText.includes("Wisp Relay"), "Peer-level Wisp Relay card title must render");
   assert.ok(allText.includes("Wisp Relay URL"), "Custom Wisp label must render");
   assert.ok(allText.includes("Tailscale"), "Peer-level Tailscale card title must render");
@@ -1097,24 +1099,36 @@ test("validateIrohOptions, buildKernelNetSpec, and createNetworkController suppo
   ctrl.handleKernelLog("[iroh] Connected via relay", 1);
   assert.ok(logs.includes("[iroh] Connected via relay"));
 
-  // Telemetry byte/rate formatter, delta computation, VM-restart reset, and route model
+  // Telemetry byte/rate formatter, combined eth0 + pkg_proxy delta computation, and human routing rules
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(644), "644 B");
   assert.equal(formatRate(2048), "2.0 KB/s");
   let fakeNow = 1000;
   let fakeNet = { rxBytes: 1000, txBytes: 500, tcpOpened: 2, udpOpened: 0, dns: 3 };
-  const tel = createNetworkTelemetry({ getVmStats: () => ({ net: fakeNet }), now: () => fakeNow });
+  let fakePkg = { bytesIn: 4000, bytesOut: 200, requests: 1 };
+  const tel = createNetworkTelemetry({
+    getVmStats: () => ({ net: fakeNet }),
+    getPkgStats: () => fakePkg,
+    now: () => fakeNow,
+  });
   const s1 = tel.getSnapshot();
-  assert.equal(s1.totalInBytes, 1000);
+  assert.equal(s1.totalInBytes, 5000);
+  assert.equal(s1.ethInBytes, 1000);
+  assert.equal(s1.pkgInBytes, 4000);
   fakeNow = 2000;
   fakeNet = { rxBytes: 3048, txBytes: 1524, tcpOpened: 4, udpOpened: 1, dns: 5 };
+  fakePkg = { bytesIn: 14240, bytesOut: 400, requests: 3 };
   const s2 = tel.getSnapshot();
-  assert.equal(Math.round(s2.inBps), 2048);
-  assert.equal(Math.round(s2.outBps), 1024);
+  assert.equal(Math.round(s2.inBps), 12288);
+  assert.equal(Math.round(s2.outBps), 1224);
+  assert.equal(s2.pkgRequests, 3);
   const rm = buildRouteModel(
     { mode: "public", iroh: { enabled: true, exitProxyTicket: sampleTicketA, services: [] } },
     { pageOrigin: "https://phx.page", isOfficialOrigin: true, manifestHasNet: true }
   );
   assert.deepEqual(rm.hops, ["Guest", "Browser", "Iroh Upstream Proxy", "Internet"]);
+  assert.equal(rm.routingRules[0].target, "apt & hex packages");
+  assert.equal(rm.routingRules[1].via, "Iroh Upstream Proxy");
+  assert.ok(rm.routingRules.every((r) => r.target !== "Plain HTTP CDNs"), "Iroh Upstream Proxy must not falsely claim Wisp HTTP CDN fallback");
   tel.destroy();
 });
