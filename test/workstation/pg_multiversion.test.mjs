@@ -267,11 +267,17 @@ test("Cluster HA db_charter pgMajor lock and pg_ha_commands PG 18/19 tuning", ()
   assert.ok(probe19.includes("PG_MAJOR_MISMATCH"));
 });
 
-test("Plan A UI elements exist cleanly in public/ide.html", () => {
+test("Plan A UI elements exist cleanly in public/ide.html and pre-OPFS overlay stays version-neutral when pgMajor is unknown", () => {
   const html = fs.readFileSync(path.join(ROOT, "public/ide.html"), "utf8");
   assert.ok(html.includes('id="pg-version-row"'));
   assert.ok(html.includes('id="btn-pg-v19"'));
   assert.ok(html.includes('id="btn-pg-v18"'));
   assert.ok(html.includes('id="btn-pg-v17"'));
   assert.ok(html.includes('id="db-pg-migrate-modal"'));
+
+  const hydrateSrc = fs.readFileSync(path.join(ROOT, "public/__phx/ide/vm/post_boot_hydrate.js"), "utf8");
+  assert.ok(
+    hydrateSrc.includes('const bootPgLabel = knownPrebootPgMajor !== null ? `PostgreSQL ${knownPrebootPgMajor}` : "PostgreSQL";'),
+    "Pre-OPFS PG restore overlay must avoid guessing PostgreSQL 19 before OPFS/pref version is known"
+  );
 });

@@ -34,19 +34,22 @@ export function createVmBootController(
 
   const isActiveBoot = (myGen, targetVm) => myGen === ctx.state.bootGen && ctx.state.vm === targetVm;
   const hasRemoteClusterPg = () => Boolean(ctx.state.remoteClusterPg || ctx.state.workspaceDbInstance?.getRemoteClusterPg?.());
-  const getActivePgMajor = (overrideMajor = null) =>
-    normalizePgMajor(
-      overrideMajor ??
-        ctx.state.workspaceDbInstance?.getActiveProject?.()?.pgMajor ??
-        dbStore.getLastDbInfo?.()?.pgMajor ??
-        dbStore.getPrebootPgMajor?.(),
-      DEFAULT_PG_MAJOR
-    );
-  const pgLabel = (overrideMajor = null) => `PostgreSQL ${getActivePgMajor(overrideMajor)}`;
+  const getKnownPgMajor = (overrideMajor = null) =>
+    parsePgMajor(overrideMajor) ??
+    parsePgMajor(ctx.state.workspaceDbInstance?.getActiveProject?.()?.pgMajor) ??
+    parsePgMajor(dbStore.getLastDbInfo?.()?.pgMajor) ??
+    null;
+  const pgLabel = (overrideMajor = null, { allowUnknown = false } = {}) => {
+    const known = getKnownPgMajor(overrideMajor);
+    if (known !== null) return `PostgreSQL ${known}`;
+    if (allowUnknown) return "PostgreSQL";
+    return `PostgreSQL ${normalizePgMajor(dbStore.getPrebootPgMajor?.(), DEFAULT_PG_MAJOR)}`;
+  };
 
   function showWaitingForClusterPgOverlay() {
+    const label = pgLabel(ctx.state.remoteClusterPg?.pgMajor ?? ctx.state.joinPrefersPgMajor, { allowUnknown: true });
     ctx.actions.showPreviewBusyOverlay?.(
-      { title: `Waiting for cluster ${pgLabel()}...`, steps: ["Connecting to shared cluster database"], activeIndex: 0 },
+      { title: `Waiting for cluster ${label}...`, steps: ["Connecting to shared cluster database"], activeIndex: 0 },
       { parkFrame: true }
     );
   }
@@ -526,11 +529,13 @@ export function createVmBootController(
       if (dbParam.wantsPg && !dbParam.pgMajor) dbParam.pgMajor = parsePgMajor(sp.get("pgMajor"));
     } catch {}
     const requestedPgMajor = dbParam.pgMajor ?? startupJoinPgMajor;
+    const savedPgMajorPref = readPref(LAST_PG_MAJOR_PREF_KEY);
+    const knownPrebootPgMajor = parsePgMajor(requestedPgMajor) ?? parsePgMajor(savedPgMajorPref);
     const bootPlan = resolveBootPresetConfig({
       presetKey, manifest: ctx.state.manifest, crossOriginIsolated: isCrossOriginIsolated,
       usePersistentOpfsDisk, effectiveForceTemporary, sandboxStorageLocked: trustStore.isSandboxLocked(),
       lastDbPref: readPref(LAST_DB_ENGINE_PREF_KEY),
-      lastPgMajorPref: readPref(LAST_PG_MAJOR_PREF_KEY),
+      lastPgMajorPref: savedPgMajorPref,
       requestedPgMajor,
       clusterJoinPrefersPg: Boolean(startupJoinPrefersPg || dbParam.wantsPg),
       manifestBaseUrl: runtimeEnv.MANIFEST_BASE_URL, currentOrigin: ctx.win?.location?.origin,
@@ -578,7 +583,7 @@ export function createVmBootController(
       if (bootPlan.usePgPreboot) {
         if (ctx.state.clusterPgEnrollmentPending) showWaitingForClusterPgOverlay();
         else {
-          const bootPgLabel = pgLabel(bootPlan.bootedPgMajor);
+          const bootPgLabel = knownPrebootPgMajor !== null ? `PostgreSQL ${knownPrebootPgMajor}` : "PostgreSQL";
           ctx.actions.showPreviewBusyOverlay?.(
             { title: `Restoring ${bootPgLabel} workspace`, steps: [`Start ${bootPgLabel}`, `Connect ${bootPgLabel}`], activeIndex: 0 },
             { parkFrame: true }
