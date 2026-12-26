@@ -8,6 +8,7 @@
 
 import { filterTidewaveTools, isBlockedTidewaveTool } from "../shared/tidewave_mcp.js";
 import { LOCAL_FILE_TOOLS } from "../shared/local_tools.js";
+import { runLocalApplyPatch, runMixTask, runVmSearchFiles } from "../shared/workspace_agent_tools.js";
 export { LOCAL_FILE_TOOLS };
 import {
   API_FORMATS,
@@ -25,9 +26,10 @@ const MAX_STEP_LIMIT_MESSAGE = "Stopped after reaching the maximum tool step lim
 
 export const SYSTEM_PROMPT = [
   "You are an expert Elixir & Phoenix LiveView engineer running inside a browser-native Phoenix IDE.",
-  "You have direct access to Tidewave MCP tools (tidewave__project_eval, tidewave__execute_sql_query, tidewave__get_logs, tidewave__get_source_location, tidewave__get_docs), LiveDebugger runtime inspection tools (live_debugger_list_views, live_debugger_get_state, live_debugger_get_traces, live_debugger_get_trace_detail), Hex package and docs tools (hex_search_packages, hex_list_deps, hex_add_packages, hex_remove_packages, hexdocs_llms_txt), optional Headless Chromium CDP tools (cdp_screenshot, cdp_eval, cdp_perf_metrics), and workspace file tools (vm_list_files, vm_read_file, vm_write_file).",
+  "You have direct access to Tidewave MCP tools (tidewave__project_eval, tidewave__execute_sql_query, tidewave__get_logs, tidewave__get_source_location, tidewave__get_docs), LiveDebugger runtime inspection tools (live_debugger_list_views, live_debugger_get_state, live_debugger_get_traces, live_debugger_get_trace_detail), Hex package and docs tools (hex_search_packages, hex_list_deps, hex_add_packages, hex_remove_packages, hexdocs_llms_txt), optional Headless Chromium CDP tools (cdp_screenshot, cdp_eval, cdp_perf_metrics), and workspace tools (vm_list_files, vm_search_files, vm_read_file, vm_apply_patch, vm_write_file, mix_task).",
+  "Prefer vm_search_files to locate definitions and call sites, vm_apply_patch for targeted incremental edits, and mix_task for allowlisted Mix workflows (compile, format, phx.routes, test, ecto.migrate).",
   "When adding or removing Elixir dependencies, prefer hex_search_packages, hex_list_deps, hex_add_packages (batching multiple packages in one call so Mix fetches and compiles once), and hex_remove_packages instead of manually rewriting mix.exs.",
-  "When the user sends Live Preview annotations or LiveDebugger traces or assigns, inspect the exact HEEx @caller or callback clause location provided, read the relevant file with vm_read_file, and update it cleanly with vm_write_file.",
+  "When the user sends Live Preview annotations or LiveDebugger traces or assigns, inspect the exact HEEx @caller or callback clause location provided, read the relevant file with vm_read_file, and update it cleanly with vm_apply_patch or vm_write_file.",
   "Keep edits clean, minimal, and valid Elixir/HEEx. Tailwind v4 browser runtime is loaded so any standard Tailwind v4 class works immediately.",
 ].join("\n");
 
@@ -262,6 +264,17 @@ export async function runAgentTurn({
         result = await vmFileOps.listFiles();
       } else if (name === "vm_read_file") {
         result = await vmFileOps.readFile(safeArgs.path);
+      } else if (name === "vm_search_files") {
+        result =
+          typeof vmFileOps?.searchFiles === "function"
+            ? await vmFileOps.searchFiles(safeArgs, signal)
+            : await runVmSearchFiles({
+                vm: vmFileOps?.vm || null,
+                execArgv: vmFileOps?.execArgv || null,
+                vmFileOps,
+                args: safeArgs,
+                signal,
+              });
       } else if (name === "vm_write_file") {
         if (typeof safeArgs.content !== "string") {
           result = {
@@ -273,6 +286,37 @@ export async function runAgentTurn({
           result = await vmFileOps.writeFile(safeArgs.path, safeArgs.content);
           pendingLspWrites.push({ path: result?.path || safeArgs.path, content: safeArgs.content });
         }
+      } else if (name === "vm_apply_patch") {
+        const patchRes =
+          typeof vmFileOps?.applyPatch === "function"
+            ? await vmFileOps.applyPatch(safeArgs, signal)
+            : await runLocalApplyPatch({
+                path: safeArgs.path,
+                edits: safeArgs.edits,
+                expectedRevision: safeArgs.expected_revision,
+                readFile: vmFileOps?.readFile,
+                writeFile: vmFileOps?.writeFile,
+                signal,
+              });
+        if (typeof patchRes?.content === "string") {
+          pendingLspWrites.push({ path: patchRes.path || safeArgs.path, content: patchRes.content });
+          const { content: _patchedContent, ...publicPatchRes } = patchRes;
+          result = publicPatchRes;
+        } else {
+          result = patchRes;
+        }
+      } else if (name === "mix_task") {
+        result =
+          typeof vmFileOps?.runMixTask === "function"
+            ? await vmFileOps.runMixTask(safeArgs, signal)
+            : await runMixTask({
+                vm: vmFileOps?.vm || null,
+                execArgv: vmFileOps?.execArgv || null,
+                args: safeArgs,
+                runWorkspaceExclusive: vmFileOps?.runWorkspaceExclusive || null,
+                onAfterFormat: vmFileOps?.onAfterFormat || null,
+                signal,
+              });
       } else if (name === "live_debugger_list_views" && ldBridge) {
         result = await ldBridge.listViews();
       } else if (name === "live_debugger_get_state" && ldBridge) {

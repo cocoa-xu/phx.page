@@ -217,6 +217,22 @@ export function createAgentController(ctx) {
           assertTurnActive();
           return ctx.state.vmFileOps.writeFile(...args);
         },
+        execArgv: (cmd, argv, opts) => {
+          assertTurnActive();
+          const activeVm = ctx.state.vm;
+          if (!activeVm || typeof activeVm.exec !== "function") {
+            throw new Error("VM is not running");
+          }
+          return activeVm.exec(cmd, argv, opts);
+        },
+        runWorkspaceExclusive: (opName, fn) => {
+          assertTurnActive();
+          const runEx = ctx.stores?.fileBus?.runWorkspaceExclusive;
+          return typeof runEx === "function" ? runEx(opName, fn) : fn();
+        },
+        onAfterFormat: () => {
+          ctx.state.workspaceDbInstance?.scheduleSyncToOpfs?.(null);
+        },
       };
 
       const readMixExsForAgent = () => {

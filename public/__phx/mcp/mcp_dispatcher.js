@@ -34,6 +34,18 @@ function summarizeNonOpsArgs(name, args) {
     const p = typeof a.path === "string" ? stripBidiAndControl(a.path, 80) : "";
     return `${p}${dirtyFlag}`.trim();
   }
+  if (name === "vm_search_files") {
+    const q = typeof a.query === "string" ? stripBidiAndControl(a.query, 48) : "";
+    const p = typeof a.path === "string" && a.path.trim() ? ` in ${stripBidiAndControl(a.path, 36)}` : "";
+    return `${q}${p}`.trim();
+  }
+  if (name === "mix_task") {
+    const t = typeof a.task === "string" ? stripBidiAndControl(a.task, 32) : "";
+    const rest = Array.isArray(a.args)
+      ? a.args.slice(0, 3).map((x) => stripBidiAndControl(String(x || ""), 28)).filter(Boolean).join(" ")
+      : "";
+    return stripBidiAndControl(`mix ${t}${rest ? ` ${rest}` : ""}`, 96);
+  }
   if (name === "vm_apply_changeset" && Array.isArray(a.files)) {
     const paths = a.files
       .map((f) => (typeof f?.path === "string" ? stripBidiAndControl(f.path, 48) : ""))

@@ -7,6 +7,7 @@
 
 import { assertJailedMcpWorkspacePath, stripBidiAndControl } from "./mcp_policy.js";
 import { computeContentRevision } from "./mcp_diff.js";
+import { extractSafePreviewPath, normalizePreviewRouteInput } from "../../preview_nav.js";
 
 const MAX_SELECTION_TEXT_CHARS = 16_384;
 const MAX_PREVIEW_ITEMS = 12;
@@ -262,6 +263,38 @@ function sanitizeHtmlSnippet(rawSnippet) {
   return stripBidiAndControl(redacted, MAX_PREVIEW_SNIPPET_CHARS);
 }
 
+function toPathnameOnly(rawRoute) {
+  const norm = normalizePreviewRouteInput(rawRoute);
+  if (!norm.ok) return null;
+  try {
+    const parsed = new URL(norm.path, "http://localhost:4000");
+    const clean = stripBidiAndControl(parsed.pathname || "/", 200);
+    return clean.startsWith("/") ? clean : "/";
+  } catch {
+    return null;
+  }
+}
+
+function resolvePreviewCurrentPath(ctx) {
+  if (!ctx || typeof ctx !== "object") return null;
+  const expectedOrigin = ctx.win?.location?.origin || "";
+  try {
+    const frame = typeof ctx.$ === "function" ? ctx.$("preview-frame") : ctx.state?.previewFrame || null;
+    const loc = frame?.contentWindow?.location;
+    if (loc) {
+      const safePath = extractSafePreviewPath(loc, expectedOrigin);
+      if (safePath) return toPathnameOnly(safePath);
+    }
+  } catch {}
+  try {
+    const fromNav = ctx.actions?.getPreviewCurrentPath?.();
+    if (typeof fromNav === "string" && fromNav.trim()) {
+      return toPathnameOnly(fromNav);
+    }
+  } catch {}
+  return null;
+}
+
 export function getPreviewSelection({ ctx } = {}) {
   const annotator = ctx.state.annotatorInstance;
   const payload = annotator?.getPayload?.() || null;
@@ -289,6 +322,7 @@ export function getPreviewSelection({ ctx } = {}) {
   });
 
   return {
+    current_path: resolvePreviewCurrentPath(ctx),
     count: items.length,
     ...(rawItems.length > MAX_PREVIEW_ITEMS ? { truncated: true, total_count: rawItems.length } : {}),
     mode: annotator?.getMode?.() || "interact",
