@@ -19,7 +19,7 @@ export function buildOpfsPrepSh() {
         echo "Refusing symlinked OPFS data directory" >&2
         exit 1
       fi
-      mkdir -p ${OPFS_DATA_DIR} ${PROJECTS_ROOT} ${SQLITE_DIR} /data/databases/postgres /data/hex /data/mix /data/apt/archives
+      mkdir -p /mnt/local ${OPFS_DATA_DIR} ${PROJECTS_ROOT} ${SQLITE_DIR} /data/databases/postgres /data/hex /data/mix /data/apt/archives
       if [ -b /dev/wdd ] && ! mountpoint -q ${OPFS_DATA_DIR}; then
         mount -t ext4 -o noatime,nodelalloc,commit=1 /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || mount -t ext4 -o noatime,commit=1 /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || mount /dev/wdd ${OPFS_DATA_DIR} 2>/dev/null || true
         if [ -L ${PROJECTS_ROOT} ] || [ -L /data/databases ] || [ -L ${SQLITE_DIR} ]; then
@@ -235,10 +235,17 @@ export function buildOpfsSeedOrRestoreSh({
         else
           # Return visit: non-destructively restore persisted user files
           resolve_root_realpath "$PROJ_DIR"
+          _list_file="$(umask 077 && mktemp /tmp/phx_restore_list.XXXXXX)"
+          _SNAP_MIX_TMP=""
+          trap 'rm -f -- "$_list_file"; if [ -n "$_SNAP_MIX_TMP" ]; then rm -f -- "$_SNAP_MIX_TMP"; fi' EXIT
+          if [ -f "$WORKSPACE_APP/mix.exs" ] && [ ! -L "$WORKSPACE_APP/mix.exs" ]; then
+            _SNAP_MIX_TMP="$(umask 077 && mktemp /tmp/phx_snap_mix.XXXXXX)"
+            cp -- "$WORKSPACE_APP/mix.exs" "$_SNAP_MIX_TMP"
+          fi
           _PRE_RESTORE_MIX_DIFF=0
           MIX_FILES_CHANGED=0
           if [ -f "$PROJ_DIR/mix.exs" ] && [ ! -L "$PROJ_DIR/mix.exs" ] && [ -f "$WORKSPACE_APP/mix.exs" ] && [ ! -L "$WORKSPACE_APP/mix.exs" ]; then
-            if ! cmp -s "$PROJ_DIR/mix.exs" "$WORKSPACE_APP/mix.exs"; then
+            if ! mix_exs_hot_equiv "$PROJ_DIR/mix.exs" "$WORKSPACE_APP/mix.exs"; then
               _PRE_RESTORE_MIX_DIFF=1
               MIX_FILES_CHANGED=1
             fi
@@ -256,8 +263,6 @@ export function buildOpfsSeedOrRestoreSh({
           CODE_CHANGED=0
           CONFIG_CHANGED=0
           SUPERVISION_CHANGED="$NON_DEFAULT_TPL"
-          _list_file="$(umask 077 && mktemp /tmp/phx_restore_list.XXXXXX)"
-          trap 'rm -f -- "$_list_file"' EXIT
 
           # 1. Ensure persisted directories exist (safe file-to-dir replacement, symlink-safe)
           list_project_dirs "$PROJ_DIR" > "$_list_file"
@@ -290,7 +295,12 @@ export function buildOpfsSeedOrRestoreSh({
               if copy_file_atomic_safe "$PROJ_DIR" "$WORKSPACE_APP" "$_rel"; then
                 CODE_CHANGED=1
                 case "$_rel" in
-                  mix.exs|mix.lock) MIX_FILES_CHANGED=1 ;;
+                  mix.exs)
+                    if [ -z "$_SNAP_MIX_TMP" ] || ! mix_exs_hot_equiv "$_SNAP_MIX_TMP" "$WORKSPACE_APP/mix.exs"; then
+                      MIX_FILES_CHANGED=1
+                    fi
+                    ;;
+                  mix.lock) MIX_FILES_CHANGED=1 ;;
                   config/*) CONFIG_CHANGED=1 ;;
                   lib/demo/application.ex) SUPERVISION_CHANGED=1 ;;
                 esac
@@ -314,6 +324,7 @@ export function buildOpfsSeedOrRestoreSh({
                 mix.exs|mix.lock) MIX_FILES_CHANGED=1 ;;
                 config/*) CONFIG_CHANGED=1 ;;
                 lib/demo/application.ex) SUPERVISION_CHANGED=1 ;;
+                lib/demo_web/fast_dev_checks.ex) ;;
                 lib/*.ex) SUPERVISION_CHANGED=1 ;;
               esac
             fi
@@ -340,7 +351,6 @@ export function buildOpfsSeedOrRestoreSh({
             (set -C; : > "$PROJ_DIR/.seed_complete")
           fi
           rm -f -- "$_list_file"
-          trap - EXIT
 
           # Snapshot-matched mix.exs and mix.lock always win over stale .opfs_deps/.mix_sha
           MIX_CHANGED=0
@@ -360,13 +370,21 @@ export function buildOpfsSeedOrRestoreSh({
             else
               MIX_CHANGED=1
             fi
+          elif [ -f "$WORKSPACE_APP/mix.exs" ] && [ ! -L "$WORKSPACE_APP/mix.exs" ] && [ "$ENGINE" = "$BOOTED_ENGINE" ] && [ -n "$_SNAP_MIX_TMP" ] && [ -f "$_SNAP_MIX_TMP" ]; then
+            if ! mix_exs_hot_equiv "$WORKSPACE_APP/mix.exs" "$_SNAP_MIX_TMP"; then
+              MIX_CHANGED=1
+            fi
           elif [ -f "$WORKSPACE_APP/mix.exs" ] && [ ! -L "$WORKSPACE_APP/mix.exs" ] && [ -f /opt/phx/app/mix.exs ]; then
-            if ! cmp -s "$WORKSPACE_APP/mix.exs" /opt/phx/app/mix.exs; then
+            if ! mix_exs_hot_equiv "$WORKSPACE_APP/mix.exs" /opt/phx/app/mix.exs; then
               MIX_CHANGED=1
             fi
           elif [ "$_PRE_RESTORE_MIX_DIFF" = "1" ]; then
             MIX_CHANGED=1
           fi
+          if [ -n "$_SNAP_MIX_TMP" ]; then
+            rm -f -- "$_SNAP_MIX_TMP"
+          fi
+          trap - EXIT
 
           # Keep prebooted BEAM alive with zero restart when snapshot engine/mix/config/supervision match.
           KEEP_LIVE_BEAM=0

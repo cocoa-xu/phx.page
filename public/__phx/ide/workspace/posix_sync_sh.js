@@ -200,6 +200,25 @@ copy_file_atomic_safe() {
   fi
 }
 
+mix_exs_hot_equiv() {
+  _me_a="$1"
+  _me_b="$2"
+  [ -f "$_me_a" ] && [ ! -L "$_me_a" ] && [ -f "$_me_b" ] && [ ! -L "$_me_b" ] || return 1
+  if cmp -s "$_me_a" "$_me_b"; then
+    return 0
+  fi
+  _me_ta="$(umask 077 && mktemp /tmp/phx_mix_eq_a.XXXXXX)" || return 1
+  _me_tb="$(umask 077 && mktemp /tmp/phx_mix_eq_b.XXXXXX)" || { rm -f -- "$_me_ta"; return 1; }
+  _me_rc=1
+  if sed '/^[[:space:]]*consolidate_protocols:[[:space:]]*Mix\\.env()[[:space:]]*!=[[:space:]]*:dev,\\{0,1\\}[[:space:]]*$/d' "$_me_a" > "$_me_ta" \\
+    && sed '/^[[:space:]]*consolidate_protocols:[[:space:]]*Mix\\.env()[[:space:]]*!=[[:space:]]*:dev,\\{0,1\\}[[:space:]]*$/d' "$_me_b" > "$_me_tb" \\
+    && [ -s "$_me_ta" ] && cmp -s "$_me_ta" "$_me_tb"; then
+    _me_rc=0
+  fi
+  rm -f -- "$_me_ta" "$_me_tb"
+  return "$_me_rc"
+}
+
 compute_mix_sha() {
   _cms_dir="$1"
   [ -f "$_cms_dir/mix.exs" ] && [ ! -L "$_cms_dir/mix.exs" ] || return 1

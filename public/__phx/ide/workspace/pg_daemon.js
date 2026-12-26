@@ -67,7 +67,7 @@ fi`;
 }
 
 export function createPgDaemon(ctx) {
-  async function _startPostgresInternal({ dbName = null, ensureDb } = {}) {
+  async function _startPostgresInternal({ dbName = null, ensureDb, skipInspect = false } = {}) {
     ctx.assertNotDisposed("startPostgres");
     const rawDbName =
       dbName !== null && dbName !== undefined ? dbName : ctx.getDbName(ctx.state.activeProject);
@@ -127,6 +127,9 @@ export function createPgDaemon(ctx) {
       throw new Error(mountRes.stderr || mountRes.stdout || "Failed to start PostgreSQL 17");
     }
 
+    if (skipInspect) {
+      return { ok: true, db: null };
+    }
     const db = await ctx.inspectDatabaseInternal();
     return { ok: true, db };
   }

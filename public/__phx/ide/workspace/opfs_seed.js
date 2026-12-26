@@ -537,6 +537,7 @@ export function createOpfsSeeder(ctx) {
         await ctx.startPostgresInternal({
           dbName: ctx.getDbName(ctx.state.activeProject),
           ensureDb: !ctx.state.activeProject.dbDeleted,
+          skipInspect: true,
         });
         ctx.state.localPgDaemonStarted = true;
         if (!callerManagesRollback && !targetProjectOverride && pgFsm && !hasExplicitPending) {

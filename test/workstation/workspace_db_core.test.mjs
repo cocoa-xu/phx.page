@@ -3326,8 +3326,8 @@ test("Wave 7c restartPhoenix({ fetchDeps: true }) guards mix deps.get behind loc
     ranShells[0].includes("if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then") &&
       ranShells[0].includes('echo "PHX_RAN_DEPS_GET=1"') &&
       ranShells[0].includes("mix do deps.get, compile") &&
-      ranShells[0].includes("mix compile"),
-    "fetchDeps shell must skip network mix deps.get when local baked deps already satisfy mix.exs + mix.lock and batch deps.get + compile in one BEAM"
+      ranShells[0].includes('echo "PHX_DEPS_OK_SKIP_PRECOMPILE=1"'),
+    "fetchDeps shell must skip network mix deps.get when local baked deps already satisfy mix.exs + mix.lock, defer compile to Phoenix supervisor, and batch deps.get + compile in one BEAM when fetching"
   );
   ctrl.dispose();
 });

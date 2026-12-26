@@ -191,6 +191,10 @@ export function createModuleRegistry(ctx) {
         assertActive();
         return init !== undefined ? expectedVm.fetch(url, init) : expectedVm.fetch(url);
       },
+      syncVm: async () => {
+        if (isStale() || typeof expectedVm.sync !== "function") return false;
+        return expectedVm.sync({ timeout: 2000 }).catch(() => false);
+      },
       logVm: (line) => ctx.actions.logVm?.(line),
       onDbChange: (info) => {
         if (!isStale() && expectedGen === ctx.state.bootGen) {

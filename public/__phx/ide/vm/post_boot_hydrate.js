@@ -276,15 +276,35 @@ export function createVmBootController(
     }
   }
 
+  async function hydrateWorkbenchUi(myGen, nextVm) {
+    await refreshFileTree({ defaultOpen: null }).catch((err) => ctx.actions.logVm?.(`File tree warning (${err.message})`));
+    if (!isActiveBoot(myGen, nextVm)) return false;
+
+    const wb = await ctx.modules.getWorkbench().catch(() => null);
+    if (wb && isActiveBoot(myGen, nextVm)) {
+      const restorePanels = ctx.actions.restoreAllPendingDockPanels;
+      await (restorePanels ? restorePanels(wb, { skipWaitWorkspaceInit: true }) : Promise.resolve()).catch(() => {});
+      if (!isActiveBoot(myGen, nextVm)) return false;
+      const filesToReopen = Array.isArray(ctx.state.pendingReopenFilePaths) ? ctx.state.pendingReopenFilePaths : [];
+      if (filesToReopen.length > 0 && ctx.state.dock?.getDynamicPanelIds("file:").length === 0) {
+        await Promise.all(filesToReopen.map((rel) => (isActiveBoot(myGen, nextVm) ? wb.openFile(rel, { focus: false }).catch(() => {}) : null)));
+        if (!isActiveBoot(myGen, nextVm)) return false;
+      }
+      if (isActiveBoot(myGen, nextVm)) ctx.state.pendingReopenFilePaths = null;
+      if (isActiveBoot(myGen, nextVm) && ctx.state.dock?.getDynamicPanelIds("file:").length === 0) {
+        const available = wb.getAllFiles();
+        const target = available.includes(DEFAULT_ENTRY_FILE) ? DEFAULT_ENTRY_FILE : available[0] || DEFAULT_ENTRY_FILE;
+        await wb.openFile(target, { focus: false }).catch(() => {});
+      }
+    }
+    return isActiveBoot(myGen, nextVm);
+  }
+
   async function hydratePostBootWorkspace({ myGen, nextVm, usePgPreboot, sessionEntropy, resolveOpfsInitOnly }) {
     let initRes = null;
     let lateSecretRotated = false;
     let deferralHandle = null;
     try {
-      await ctx.actions.execInVm(
-        "set -e; mkdir -p /data /mnt/local; if [ -b /dev/wdd ] && ! mountpoint -q /data; then mount -t ext4 -o noatime,commit=1 /dev/wdd /data 2>/dev/null || mount /dev/wdd /data 2>/dev/null || true; fi"
-      );
-      if (!isActiveBoot(myGen, nextVm)) return;
       const wdb = await ctx.modules.getWorkspaceDb(myGen, nextVm);
       lateSecretRotated = await ensurePostBootEntropy(ctx, { myGen, nextVm, wdb, sessionEntropy });
       if (!isActiveBoot(myGen, nextVm)) return;
@@ -348,28 +368,46 @@ export function createVmBootController(
     }
 
     try {
-      await refreshFileTree({ defaultOpen: null }).catch((err) => ctx.actions.logVm?.(`File tree warning (${err.message})`));
-      if (!isActiveBoot(myGen, nextVm)) return;
+      const shouldEarlyRestart =
+        !initRes?.isNonPhoenixRepo &&
+        !(initRes?.deferredClusterPg || pgPhase.getState().previewParked) &&
+        Boolean(initRes?.needsRecompile || initRes?.needsRestart);
+      const shouldWarmCodeReload =
+        !shouldEarlyRestart &&
+        !initRes?.isNonPhoenixRepo &&
+        !(initRes?.deferredClusterPg || pgPhase.getState().previewParked) &&
+        Boolean((initRes?.restoredExisting || initRes?.dbRebound) && initRes?.codeChanged);
+      let restartPromise = null;
+      if (shouldEarlyRestart) {
+        const fetchDeps = Boolean(initRes.mixExsChanged && initRes.needsRecompile);
+        const needCompile = initRes.appBuildCached
+          ? Boolean(initRes.needsRecompile)
+          : Boolean(initRes.needsRecompile || initRes.configChanged || initRes.codeChanged);
+        restartPromise = Promise.resolve(
+          ctx.actions.restartPhoenixServer?.({
+            fetchDeps, needCompile, skipStop: Boolean(initRes.stoppedPhoenixBeforeRestore),
+            openLogs: fetchDeps, skipWaitWorkspaceInit: true,
+          })
+        );
+        restartPromise.catch(() => {});
+      }
+      const warmCodeReloadPromise = shouldWarmCodeReload
+        ? fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => {})
+        : null;
 
-      const wb = await ctx.modules.getWorkbench().catch(() => null);
-      if (wb && isActiveBoot(myGen, nextVm)) {
-        const restorePanels = ctx.actions.restoreAllPendingDockPanels;
-        await (restorePanels ? restorePanels(wb, { skipWaitWorkspaceInit: true }) : Promise.resolve()).catch(() => {});
-        if (!isActiveBoot(myGen, nextVm)) return;
-        const filesToReopen = Array.isArray(ctx.state.pendingReopenFilePaths) ? ctx.state.pendingReopenFilePaths : [];
-        if (filesToReopen.length > 0 && ctx.state.dock?.getDynamicPanelIds("file:").length === 0) {
-          await Promise.all(filesToReopen.map((rel) => (isActiveBoot(myGen, nextVm) ? wb.openFile(rel, { focus: false }).catch(() => {}) : null)));
-          if (!isActiveBoot(myGen, nextVm)) return;
-        }
-        if (isActiveBoot(myGen, nextVm)) ctx.state.pendingReopenFilePaths = null;
-        if (isActiveBoot(myGen, nextVm) && ctx.state.dock?.getDynamicPanelIds("file:").length === 0) {
-          const available = wb.getAllFiles();
-          const target = available.includes(DEFAULT_ENTRY_FILE) ? DEFAULT_ENTRY_FILE : available[0] || DEFAULT_ENTRY_FILE;
-          await wb.openFile(target, { focus: false }).catch(() => {});
-        }
+      let uiError = null;
+      let uiActive = false;
+      try {
+        uiActive = await hydrateWorkbenchUi(myGen, nextVm);
+      } catch (err) {
+        uiError = err;
       }
 
-      if (!isActiveBoot(myGen, nextVm)) return;
+      if (restartPromise && isActiveBoot(myGen, nextVm)) {
+        await restartPromise;
+      }
+      if (uiError) throw uiError;
+      if (!uiActive || !isActiveBoot(myGen, nextVm)) return;
 
       if (initRes?.isNonPhoenixRepo) {
         ctx.actions.hideMixDepsBanner?.();
@@ -386,18 +424,9 @@ export function createVmBootController(
         if (!hasRemoteClusterPg() && pgPhase.getState().phase === "deferred_waiting") showWaitingForClusterPgOverlay();
         maybeTriggerDbViewerMount(myGen, nextVm);
       } else if (initRes?.needsRecompile || initRes?.needsRestart) {
-        const fetchDeps = Boolean(initRes.mixExsChanged && initRes.needsRecompile);
-        const needCompile = initRes.appBuildCached
-          ? Boolean(initRes.needsRecompile)
-          : Boolean(initRes.needsRecompile || initRes.configChanged || initRes.codeChanged);
-        await ctx.actions.restartPhoenixServer?.({
-          fetchDeps, needCompile, skipStop: Boolean(initRes.stoppedPhoenixBeforeRestore),
-          openLogs: fetchDeps, skipWaitWorkspaceInit: true,
-        });
-        if (!isActiveBoot(myGen, nextVm)) return;
         if (ctx.state.dock?.isPanelVisible("database")) void ctx.actions.ensureDatabaseViewerMounted?.(true).catch(() => {});
       } else if (initRes?.restoredExisting || initRes?.dbRebound) {
-        if (initRes.codeChanged) await fetchWithEnv("/__vm/4000/", { cache: "no-store", redirect: "manual" }).catch(() => {});
+        if (warmCodeReloadPromise) await warmCodeReloadPromise;
         if (!isActiveBoot(myGen, nextVm)) return;
         if (usePgPreboot) {
           const frameUnloaded = ctx.actions.isPreviewParkedForRestart?.() || ctx.actions.isPreviewFrameParkedOrUnloaded?.();

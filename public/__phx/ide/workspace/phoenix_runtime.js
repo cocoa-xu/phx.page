@@ -42,11 +42,13 @@ export function createPhoenixRuntime(ctx) {
       pkill -TERM -f "[p]hx-server-loop" 2>/dev/null || true
       pkill -TERM -f "[w]hile true.*phx\\.server" 2>/dev/null || true
       pkill -TERM -f "[p]hx\\.server" 2>/dev/null || true
-      for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+      i=0
+      while [ "$i" -lt 60 ]; do
         if ! pgrep -f "[p]hx-server-loop" >/dev/null 2>&1 && ! pgrep -f "[w]hile true.*phx\\.server" >/dev/null 2>&1 && ! pgrep -f "[p]hx\\.server" >/dev/null 2>&1; then
           break
         fi
-        sleep 0.25
+        sleep 0.05
+        i=$((i + 1))
       done
       if pgrep -f "[p]hx-server-loop" >/dev/null 2>&1 || pgrep -f "[w]hile true.*phx\\.server" >/dev/null 2>&1 || pgrep -f "[p]hx\\.server" >/dev/null 2>&1; then
         pkill -KILL -f "[p]hx-server-loop" 2>/dev/null || true
@@ -348,7 +350,7 @@ export function createPhoenixRuntime(ctx) {
         } else if (fetchDeps) {
           const skipFetchCmd = cleanUnusedDeps
             ? `mix do ${cleanTasks}compile`
-            : "mix compile";
+            : 'echo "PHX_DEPS_OK_SKIP_PRECOMPILE=1"';
           mixDepBlock = `
             if ! mix deps.loadpaths --no-compile >/dev/null 2>&1; then
               echo "PHX_RAN_DEPS_GET=1"
@@ -395,9 +397,16 @@ export function createPhoenixRuntime(ctx) {
             output: combinedOutput,
           };
         }
-        compiledInRestart = true;
+        const depStdout = String(depRes.stdout || "");
+        const skippedPrecompile =
+          fetchDeps &&
+          !forceDepsGet &&
+          !cleanUnusedDeps &&
+          !depStdout.includes("PHX_RAN_DEPS_GET=1") &&
+          depStdout.includes("PHX_DEPS_OK_SKIP_PRECOMPILE=1");
+        compiledInRestart = !skippedPrecompile;
 
-        if (!callerManagesRollback) {
+        if (!callerManagesRollback && !skippedPrecompile) {
           await ctx.persistExtraDepsToOpfs({ appName: await resolveRestartAppName() });
         }
       }

@@ -451,6 +451,8 @@ export function createProjectTemplateApplier(ctx) {
         await ctx.persistExtraDepsToOpfs({
           copyDeps: dbEngine === "postgres" || fetchDeps,
           force: true,
+          includeAppBuild: true,
+          appName: "demo",
         });
       }
       ctx.state.workspaceInitOk = true;

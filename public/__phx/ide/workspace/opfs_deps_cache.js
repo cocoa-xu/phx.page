@@ -127,6 +127,7 @@ export function createOpfsDepsCache(ctx) {
       fi`
       : "";
 
+    let execOk = false;
     await ctx
       .runExec(
         `
@@ -156,13 +157,20 @@ export function createOpfsDepsCache(ctx) {
       ${copyDepsBlock}
       ${copyAppBuildBlock}
       ${updateMixShaBlock}
+      sync 2>/dev/null || true
     `,
         "persistExtraDepsToOpfs"
       )
+      .then((res) => {
+        execOk = !res || res.code === 0;
+      })
       .catch((err) => {
         if (err?.code === "WORKSPACE_DISPOSED") throw err;
         ctx.log(`Persist extra deps warning (${err.message})`);
       });
+    if (execOk && typeof ctx.syncVm === "function" && !ctx.isControllerDisposed()) {
+      await Promise.resolve(ctx.syncVm()).catch(() => false);
+    }
   }
 
   return { persistExtraDepsToOpfs };
