@@ -81,7 +81,7 @@ export const LOCAL_FILE_TOOLS = Object.freeze([
   {
     name: "mix_task",
     description:
-      "Run an allowlisted Mix task inside /workspace/app (test, format, compile, ecto.migrate, ecto.rollback, ecto.reset, phx.routes, deps.tree) with strictly validated safe flags and relative paths.",
+      "Run an allowlisted Mix task inside /workspace/app (test, format, compile, ecto.migrate, ecto.rollback, ecto.reset, phx.routes, deps.tree) with strictly validated safe flags and relative paths. Spawns a fresh Mix BEAM process (~2 to 4 s), so prefer project_eval for quick in-BEAM Elixir queries and use mix_task for ExUnit tests, formatter checks, Ecto migrations, routes, or dep trees.",
     inputSchema: {
       type: "object",
       properties: {
