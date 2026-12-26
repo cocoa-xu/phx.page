@@ -139,6 +139,7 @@ export function createBrowserMcpHost({
           shareReadingWithCluster = false;
           presenceBus.clearAll();
           executor.clearChangesetHistory?.();
+          Promise.resolve(executor.disposeAllCdpSessions?.()).catch(() => {});
           const snap = dispatcher.getSnapshot();
           if (snap.requestedScopes.readUnsavedBuffers) {
             dispatcher.setPolicy({ scopes: { ...snap.requestedScopes, readUnsavedBuffers: false } });
@@ -640,6 +641,7 @@ export function createBrowserMcpHost({
       presenceView.destroy();
       topbarIndicator.destroy();
       executor.clearChangesetHistory?.();
+      Promise.resolve(executor.disposeAllCdpSessions?.()).catch(() => {});
       relay.destroy();
     },
   };

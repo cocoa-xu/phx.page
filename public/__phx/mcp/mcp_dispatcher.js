@@ -216,6 +216,7 @@ export function createMcpDispatcher({
     }
     armCurrentApproval();
     presence?.removeSession?.(sid);
+    Promise.resolve(executor.disposeCdpSession?.(sid)).catch(() => {});
     onStateChange();
   }
 
@@ -239,6 +240,7 @@ export function createMcpDispatcher({
   function cancelAllCalls(reason = "Session revoked", { filterTier = null } = {}) {
     if (!filterTier) {
       for (const batch of batchCtrls.values()) batch.ctrl.abort();
+      Promise.resolve(executor.disposeAllCdpSessions?.()).catch(() => {});
     }
     for (const entry of activeCalls.values()) {
       if (filterTier && entry.tier !== filterTier) continue;

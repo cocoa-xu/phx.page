@@ -514,6 +514,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
           height: Math.max(240, Math.min(1600, Math.trunc(Number(a.height) || 800))),
           fullPage: Boolean(a.full_page),
           allowedPorts: MCP_CDP_ALLOWED_PORTS,
+          ...(mcpSessionId ? { mcpSessionId } : {}),
         });
         const rawB64 = String(shot?.dataUrl || "").replace(/^data:image\/png;base64,/i, "");
         if (!rawB64) throw new Error("CDP screenshot returned empty image");
@@ -521,10 +522,16 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       }
       if (name === "cdp_eval") {
         if (typeof a.expression !== "string" || !a.expression.trim()) throw new Error("expression is required");
-        const res = await cdp.evaluateJs(a.expression);
+        const res = mcpSessionId
+          ? await cdp.evaluateJs(a.expression, { mcpSessionId })
+          : await cdp.evaluateJs(a.expression);
         return { kind: "json", source: "cdp_eval", data: res };
       }
-      const metrics = await (cdp.getPerfMetrics ? cdp.getPerfMetrics() : cdp.getPerformanceMetrics());
+      const metrics = await (
+        cdp.getPerfMetrics
+          ? (mcpSessionId ? cdp.getPerfMetrics({ mcpSessionId }) : cdp.getPerfMetrics())
+          : cdp.getPerformanceMetrics()
+      );
       return { kind: "json", source: "cdp_perf_metrics", data: metrics };
     }
 
@@ -624,5 +631,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     undoChangeset: fileOps.undoChangeset,
     getChangesetHistory: fileOps.getHistorySnapshot,
     clearChangesetHistory: fileOps.clearHistory,
+    disposeCdpSession: (mcpSessionId) => ctx.state.cdpManagerInstance?.disposeSession?.(mcpSessionId),
+    disposeAllCdpSessions: () => ctx.state.cdpManagerInstance?.disposeAllSessions?.(),
   };
 }

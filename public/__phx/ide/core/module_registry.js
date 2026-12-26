@@ -437,6 +437,18 @@ export function createModuleRegistry(ctx) {
             getVm: () => ctx.state.vm || ctx.state.teardownVm,
             execInVm: (cmd) => ctx.actions.execInVmOrTeardown(cmd),
             getCdpDevice: () => ctx.actions.getCdpConfig?.()?.device || "/dev/wde",
+            getMemoryMiB: () => {
+              const presetKey =
+                ctx.state.activeBootedPresetKey ||
+                ctx.state.presetDropdown?.getValue?.() ||
+                ctx.state.currentPresetKey ||
+                "";
+              const presetCfg = presetKey && ctx.state.manifest?.presets?.[presetKey];
+              const mem = Number(
+                presetCfg?.memoryMiB || presetCfg?.ramMiB || ctx.state.lastVmRamTotalMiB || 1024
+              );
+              return Number.isFinite(mem) && mem > 0 ? mem : 1024;
+            },
             onLog: (line) => ctx.actions.logVm?.(line),
             onStateChange: ({ state, message }) => {
               const isOn = state === "starting" || state === "ready";
