@@ -15,6 +15,8 @@ import {
 } from "./jcs_and_ids.js";
 
 export const HA_PROTO_VERSION = 1;
+export const SUPPORTED_PG_MAJORS = Object.freeze([17, 18, 19]);
+export const DEFAULT_PG_MAJOR = 19;
 export const VALID_DB_MODES = Object.freeze(["local_primary", "replicated_ha", "external"]);
 export const VALID_DB_ENGINES = Object.freeze(["postgres", "sqlite"]);
 export const VALID_DB_SYNC_POLICIES = Object.freeze(["async", "sync"]);
@@ -53,6 +55,36 @@ export const DB_CHARTER_PAYLOAD_KEYS = Object.freeze([
   "updatedAt",
   "v",
 ]);
+
+export const DB_CHARTER_PAYLOAD_KEYS_WITH_PG_MAJOR = Object.freeze([
+  "autoFailover",
+  "charterEpoch",
+  "clusterId",
+  "dbName",
+  "eligibleNodeIds",
+  "eligibleRoles",
+  "engine",
+  "externalAllowedAuth",
+  "externalTargetHash",
+  "leaseTtlMs",
+  "mode",
+  "pgMajor",
+  "rootPubKeyB64",
+  "syncDegradePolicy",
+  "syncPolicy",
+  "updatedAt",
+  "v",
+]);
+
+export function isSupportedPgMajor(val) {
+  return Number.isInteger(val) && SUPPORTED_PG_MAJORS.includes(val);
+}
+
+export function getCharterPgMajor(charterPayload) {
+  if (!charterPayload || typeof charterPayload !== "object") return null;
+  if (isSupportedPgMajor(charterPayload.pgMajor)) return charterPayload.pgMajor;
+  return charterPayload.engine === "postgres" ? 17 : null;
+}
 
 export function isValidCharterDbName(name) {
   return typeof name === "string" && CHARTER_DB_NAME_RE.test(name) && !RESERVED_DB_NAMES.has(name);
@@ -159,10 +191,27 @@ export function normalizeDbCharterFields(fields = {}) {
     throw new Error("Invalid dbCharter updatedAt");
   }
 
+  let hasPgMajor = false;
+  let pgMajor;
+  if (fields.pgMajor !== undefined) {
+    hasPgMajor = true;
+    if (engine === "postgres") {
+      if (!isSupportedPgMajor(fields.pgMajor)) {
+        throw new Error("Invalid dbCharter pgMajor");
+      }
+      pgMajor = fields.pgMajor;
+    } else if (fields.pgMajor !== null) {
+      throw new Error("Non-PostgreSQL dbCharter must set pgMajor to null");
+    } else {
+      pgMajor = null;
+    }
+  }
+
   return {
     v: 1,
     charterEpoch,
     mode,
+    ...(hasPgMajor ? { pgMajor } : {}),
     engine,
     dbName: fields.dbName,
     eligibleRoles,
@@ -214,10 +263,20 @@ export function createDbCharterVerifier({ mlDsaVerifySafe, deriveClusterId }) {
       return { ok: false, error: "Malformed dbCharter envelope" };
     }
     const p = signedCharter.payload;
-    if (!hasExactKeys(p, DB_CHARTER_PAYLOAD_KEYS)) {
+    const hasPgMajorKey = hasExactKeys(p, DB_CHARTER_PAYLOAD_KEYS_WITH_PG_MAJOR);
+    if (!hasPgMajorKey && !hasExactKeys(p, DB_CHARTER_PAYLOAD_KEYS)) {
       return { ok: false, error: "Unexpected keys in dbCharter payload" };
     }
     if (p.v !== 1) return { ok: false, error: "Unsupported dbCharter version" };
+    if (hasPgMajorKey) {
+      if (p.engine === "postgres") {
+        if (!isSupportedPgMajor(p.pgMajor)) {
+          return { ok: false, error: "Invalid dbCharter pgMajor" };
+        }
+      } else if (p.pgMajor !== null) {
+        return { ok: false, error: "Non-PostgreSQL dbCharter must set pgMajor to null" };
+      }
+    }
     if (typeof p.clusterId !== "string" || !CLUSTER_ID_RE.test(p.clusterId)) {
       return { ok: false, error: "Invalid dbCharter clusterId" };
     }
@@ -255,7 +314,8 @@ export function createDbCharterVerifier({ mlDsaVerifySafe, deriveClusterId }) {
       jcsStringify(p.eligibleNodeIds) !== jcsStringify(normalized.eligibleNodeIds) ||
       jcsStringify(p.externalAllowedAuth) !== jcsStringify(normalized.externalAllowedAuth) ||
       p.externalTargetHash !== normalized.externalTargetHash ||
-      p.autoFailover !== normalized.autoFailover
+      p.autoFailover !== normalized.autoFailover ||
+      (hasPgMajorKey && p.pgMajor !== normalized.pgMajor)
     ) {
       return { ok: false, error: "Non-canonical dbCharter fields" };
     }

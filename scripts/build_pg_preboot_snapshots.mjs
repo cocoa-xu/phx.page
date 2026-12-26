@@ -72,9 +72,13 @@ const debPath = path.join(DISTRO_DIR, "debian.erofs");
 const rtPath = path.join(DISTRO_DIR, "livemd-runtime.erofs");
 const phxPath = path.join(DIST_DIR, "phx-poc.erofs");
 const cdpPath = path.join(DIST_DIR, "cdp-headless.erofs");
-const pgPath = path.join(DIST_DIR, "postgres.erofs");
+const pg17Path = fs.existsSync(path.join(DIST_DIR, "postgres-17.erofs"))
+  ? path.join(DIST_DIR, "postgres-17.erofs")
+  : path.join(DIST_DIR, "postgres.erofs");
+const pg18Path = path.join(DIST_DIR, "postgres-18.erofs");
+const pg19Path = path.join(DIST_DIR, "postgres-19.erofs");
 
-for (const p of [debPath, rtPath, phxPath, cdpPath, pgPath]) {
+for (const p of [debPath, rtPath, phxPath, cdpPath, pg17Path, pg18Path, pg19Path]) {
   if (!fs.existsSync(p)) throw new Error(`Missing required image: ${p}`);
 }
 
@@ -82,9 +86,13 @@ const debSha = manifest.images.debian.sha256 || sha256File(debPath);
 const rtSha = manifest.images.livemdRuntime.sha256 || sha256File(rtPath);
 const phxSha = manifest.images.phxPoc.sha256 || sha256File(phxPath);
 const cdpSha = manifest.images.cdpHeadless.sha256 || sha256File(cdpPath);
-const pgSha = manifest.images.postgres.sha256 || sha256File(pgPath);
+const pgSha = manifest.images.postgres?.sha256 || sha256File(pg17Path);
+const pg18Sha = manifest.images.postgres18?.sha256 || sha256File(pg18Path);
+const pg19Sha = manifest.images.postgres19?.sha256 || sha256File(pg19Path);
 const cdpBytes = fs.statSync(cdpPath).size;
-const pgBytes = fs.statSync(pgPath).size;
+const pgBytes = fs.statSync(pg17Path).size;
+const pg18Bytes = fs.statSync(pg18Path).size;
+const pg19Bytes = fs.statSync(pg19Path).size;
 
 const debianIdentity =
   manifest.images.debian.identity ||
@@ -126,7 +134,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "phx-pg-snap-"));
 try {
   for (const preset of PRESETS) {
     console.log(`\n============================================================`);
-    console.log(`[pg-preset ${preset.key}] Building PostgreSQL 17 preboot snapshot (${preset.label})`);
+    console.log(`[pg-preset ${preset.key}] Building multi-version PostgreSQL (17/18/19) preboot snapshot (${preset.label})`);
     console.log(`============================================================`);
 
     const slotWdd = path.join(tmpDir, `slot_pg_${preset.key}.img`);
@@ -140,7 +148,9 @@ try {
         { kind: "file", path: phxPath, readOnly: true, sha256: phxSha },
         { kind: "file", path: slotWdd },
         { kind: "file", path: cdpPath, readOnly: true, sha256: cdpSha },
-        { kind: "file", path: pgPath, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg17Path, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg18Path, readOnly: true, sha256: pg18Sha },
+        { kind: "file", path: pg19Path, readOnly: true, sha256: pg19Sha },
       ],
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
@@ -149,9 +159,17 @@ try {
       ...(preset.cpus > 1 ? { cmdline: SMP_CMDLINE } : {}),
     });
 
-    await verifyPrebootDiskMap(vm, { cdpBytes, pgBytes });
+    await verifyPrebootDiskMap(vm, { cdpBytes, pgBytes, pg18Bytes, pg19Bytes });
 
-    const mountScript = basePrebootShellCommands({ mountPostgres: true }).join("\n");
+    // Mount PG 19 temporarily at /opt/postgres-19 + symlink /opt/postgres solely to warm
+    // Demo.Repo & Postgrex, then UNMOUNT before snapshot so all 3 PG disks stay lazy!
+    const mountScript = [
+      ...basePrebootShellCommands({ mountPostgres: false }),
+      "rmdir /opt/postgres 2>/dev/null || true",
+      "mkdir -p /opt/postgres-17 /opt/postgres-18 /opt/postgres-19",
+      "mount -t erofs -o ro /dev/wdh /opt/postgres-19",
+      "ln -sfn /opt/postgres-19 /opt/postgres",
+    ].join("\n");
 
     const mountRes = await vm.exec("sh", ["-c", mountScript], { user: "root", timeout: 60000 });
     if ((mountRes.exitCode ?? mountRes.code) !== 0) {
@@ -277,15 +295,18 @@ try {
       throw new Error(`[pg-${preset.key}] Failed to pause Demo.Repo before snapshot: HTTP ${pauseRes.status} ${pauseText}`);
     }
 
-    // Stop temporary PG cluster cleanly, delete /tmp/pg_preboot_tmp, verify all invariants
+    // Stop temporary PG cluster cleanly, delete /tmp/pg_preboot_tmp, UNMOUNT /opt/postgres-19
+    // so all 3 PG EROFS disks stay lazy/unmounted at snapshot time, and verify all invariants
     const cleanupAndCheck = await vm.exec(
       "sh",
       [
         "-c",
         `
         set -e
-        /opt/postgres/bin/pg-stop /tmp/pg_preboot_tmp
-        rm -rf /tmp/pg_preboot_tmp /tmp/postgres.log /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock
+        /opt/postgres-19/bin/pg-stop /tmp/pg_preboot_tmp
+        rm -rf /tmp/pg_preboot_tmp /tmp/postgres*.log /tmp/.s.PGSQL.5432 /tmp/.s.PGSQL.5432.lock
+        rm -f /opt/postgres /usr/lib/postgresql/19 /usr/share/postgresql/19
+        umount /opt/postgres-19
         if [ -e /tmp/pg_preboot_tmp ]; then
           echo "ERROR: /tmp/pg_preboot_tmp still exists at snapshot time!" >&2
           exit 1
@@ -300,7 +321,10 @@ try {
         fi
         if mountpoint -q /data; then echo "ERROR: /data must be UNMOUNTED!" >&2; exit 1; fi
         if mountpoint -q /opt/cdp; then echo "ERROR: /opt/cdp must be UNMOUNTED!" >&2; exit 1; fi
-        if ! mountpoint -q /opt/postgres; then echo "ERROR: /opt/postgres must be MOUNTED!" >&2; exit 1; fi
+        if mountpoint -q /opt/postgres-17 || mountpoint -q /opt/postgres-18 || mountpoint -q /opt/postgres-19 || mountpoint -q /opt/postgres; then
+          echo "ERROR: All /opt/postgres* mounts must be UNMOUNTED at snapshot time!" >&2
+          exit 1
+        fi
         if mountpoint -q /workspace/app/.expert; then echo "ERROR: .expert must be UNMOUNTED!" >&2; exit 1; fi
         if mountpoint -q /opt/expert_cache; then echo "ERROR: /opt/expert_cache must be UNMOUNTED!" >&2; exit 1; fi
         [ -L /root/.mix ] && [ -L /root/.hex ]
@@ -337,13 +361,14 @@ try {
       baseName: `phx-preboot-pg-${preset.key}`,
       encodeSnapshot,
       parseSnapshotHeader,
+      expectedDiskCount: 8,
     });
     console.log(
       `[pg-${preset.key}] Saved in ${saveMs}ms raw=${rawMB} MB -> zstd-19=${zstMB} MB, brotli-6=${brMB} MB`
     );
 
     // ---- LIVE END-TO-END RESTORE VERIFICATION (ZERO BEAM RESTART!) ----
-    console.log(`[pg-${preset.key}] Verifying restore + /data PG start + hot Demo.Repo resume (ZERO BEAM restart)...`);
+    console.log(`[pg-${preset.key}] Verifying restore + /data PG 19 mount/start + hot Demo.Repo resume (ZERO BEAM restart)...`);
     const restoredRaw = execFileSync("zstd", ["-dc", zstPath], { maxBuffer: 2 * GiB });
     const restoredView = new Uint8Array(restoredRaw.buffer, restoredRaw.byteOffset, restoredRaw.byteLength);
 
@@ -365,7 +390,9 @@ try {
         { kind: "file", path: phxPath, readOnly: true, sha256: phxSha },
         { kind: "file", path: slotVerify },
         { kind: "file", path: cdpPath, readOnly: true, sha256: cdpSha },
-        { kind: "file", path: pgPath, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg17Path, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg18Path, readOnly: true, sha256: pg18Sha },
+        { kind: "file", path: pg19Path, readOnly: true, sha256: pg19Sha },
       ],
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
@@ -383,7 +410,9 @@ try {
         `
         set -e
         export PATH="/usr/sbin:/sbin:/usr/bin:/bin"
-        mkdir -p /data
+        mkdir -p /data /opt/postgres-19
+        mount -t erofs -o ro /dev/wdh /opt/postgres-19
+        ln -sfn /opt/postgres-19 /opt/postgres
         if command -v mke2fs >/dev/null 2>&1 && [ -b /dev/wdd ]; then
           mke2fs -t ext4 -q -F -m 0 -E nodiscard /dev/wdd 256M
           mount -t ext4 -o noatime,commit=1 /dev/wdd /data
@@ -391,8 +420,8 @@ try {
           mount -t tmpfs -o size=256m tmpfs /data
         fi
         mkdir -p /data/databases/postgres
-        /opt/postgres/bin/pg-start /data/databases/postgres/17/main
-        /opt/postgres/bin/pg-ensure-db '${DEFAULT_PG_DB}'
+        /opt/postgres-19/bin/pg-start /data/databases/postgres/19/main
+        /opt/postgres-19/bin/pg-ensure-db '${DEFAULT_PG_DB}'
         echo "PG_DATA_READY"
         `,
       ],

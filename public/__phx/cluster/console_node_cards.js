@@ -1,13 +1,13 @@
 // Cluster Console Nodes list badge resolver and node card DOM builder.
 
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
-import { capitalizeWord, formatExpiryDate, roleDisplayLabel, createCodeSyncPill } from "./ui_helpers.js";
+import { capitalizeWord, formatExpiryDate, roleDisplayLabel, createCodeSyncPill, resolveDisplayPgMajor } from "./ui_helpers.js";
 import {
   createDom, isWebRole, plural, makeAct, createTrafficPill, createRetrySyncBtn,
 } from "./console_onboarding.js";
 
 export function resolveNodeBadges({
-  node, active, mesh, slotEnvConfig, providersList, routingPolicy, appliedEnvEpoch,
+  node, active, mesh, dbHa = null, slotEnvConfig, providersList, routingPolicy, appliedEnvEpoch,
 }) {
   const isSelf = node.nodeId === active.nodeId;
   const roleVal = node.role || "web";
@@ -33,12 +33,22 @@ export function resolveNodeBadges({
       roleVal !== "db" &&
       (node.stale || peerMesh?.stale || (slotStagedEpoch > 0 && nodeAppliedEpoch < slotStagedEpoch))
   );
+  const hostPgMajor = resolveDisplayPgMajor(
+    (isSelf ? mesh?.pg?.localPgMajor : (peerMesh?.pgMajor ?? provider?.pgMajor)) ?? provider?.pgMajor ?? dbHa?.pgMajor,
+    null
+  );
+  const remotePgMajor = resolveDisplayPgMajor(
+    (isSelf ? mesh?.pg?.remote?.pgMajor : peerMesh?.pgRemotePgMajor) ?? mesh?.pg?.remote?.pgMajor ?? dbHa?.pgMajor,
+    null
+  );
   return {
     isPgHost,
     isPgRemote,
     isNodeStale,
     hostDbName: (isSelf ? mesh?.pg?.localDbName : peerMesh?.pgDbName) || provider?.dbName || "",
     remoteDbName: (isSelf ? mesh?.pg?.remote?.dbName : peerMesh?.pgRemoteDbName) || "",
+    hostPgMajor,
+    remotePgMajor,
   };
 }
 
@@ -74,6 +84,11 @@ export function createNodeCard({
     if (codePill) onSyncPill?.({ el: codePill, slot: effectiveSlot });
   }
 
+  const hostPgShort = nodeBadges.hostPgMajor ? `PG ${nodeBadges.hostPgMajor} host` : "PG host";
+  const hostPgFull = nodeBadges.hostPgMajor ? `PostgreSQL ${nodeBadges.hostPgMajor}` : "PostgreSQL";
+  const remotePgShort = nodeBadges.remotePgMajor ? `PG ${nodeBadges.remotePgMajor}` : "PG";
+  const remotePgFull = nodeBadges.remotePgMajor ? `PostgreSQL ${nodeBadges.remotePgMajor}` : "PostgreSQL";
+
   const titleRow = d.h(
     "div",
     "cc-node-head",
@@ -81,9 +96,9 @@ export function createNodeCard({
     isSelf && pill("cc-self-tag", "This tab"),
     meshBadge,
     nodeBadges.isPgHost &&
-      pill("cc-pg-pill is-host", "PG 17 host", nodeBadges.hostDbName ? `Sharing PostgreSQL 17 (${nodeBadges.hostDbName})` : ""),
+      pill("cc-pg-pill is-host", hostPgShort, nodeBadges.hostDbName ? `Sharing ${hostPgFull} (${nodeBadges.hostDbName})` : ""),
     nodeBadges.isPgRemote &&
-      pill("cc-pg-pill is-remote", "PG 17", nodeBadges.remoteDbName ? `Connected to cluster PostgreSQL 17 (${nodeBadges.remoteDbName})` : ""),
+      pill("cc-pg-pill is-remote", remotePgShort, nodeBadges.remoteDbName ? `Connected to cluster ${remotePgFull} (${nodeBadges.remoteDbName})` : ""),
     nodeBadges.isNodeStale && pill("cc-stale-pill", "Env stale", "Staged slot environment updates pending apply"),
     codePill,
     node.offlineLocal && pill("cc-muted", "Offline")

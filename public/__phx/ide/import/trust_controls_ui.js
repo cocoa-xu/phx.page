@@ -10,7 +10,7 @@ export const TRUST_PROJECT_DEFAULT_DESC =
 export const TRUST_PERMS_FOOTNOTE =
   "Trusted imports run directly on this origin. Only trust repositories you wrote or audited.";
 export const TRUST_STORAGE_DEFAULT_HELP =
-  "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).";
+  "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL databases).";
 export const TRUST_STORAGE_LOCKED_HELP = "Reload this tab to leave isolated sandbox mode.";
 export const TRUST_STORAGE_SANDBOX_ORIGIN_HELP = "Disabled in the isolated sandbox origin.";
 export const TRUST_APIKEYS_DEFAULT_HELP = "Keep your in-memory AI provider keys active in this tab.";

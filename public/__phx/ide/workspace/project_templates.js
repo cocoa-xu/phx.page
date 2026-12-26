@@ -1,4 +1,4 @@
-// Inline blank Phoenix LiveView template generators (SQLite & PostgreSQL 17)
+// Inline blank Phoenix LiveView template generators (SQLite & PostgreSQL)
 // and legacy HomeLive patcher for phx.page.
 
 import {
@@ -186,7 +186,7 @@ export function buildBlankHomeLiveEx({ dbEngine, projectName } = {}) {
   def mount(_params, _session, socket) do
     {db_label, db_probe_query} =
       case Demo.Repo.__adapter__() do
-        Ecto.Adapters.Postgres -> {"PostgreSQL 17", "SELECT version()"}
+        Ecto.Adapters.Postgres -> {"PostgreSQL", "SELECT version()"}
         _ -> {"SQLite3", "SELECT sqlite_version()"}
       end
 
@@ -267,7 +267,7 @@ export function patchLegacyBlankHomeLive(content) {
     return { changed: false, content: content || "" };
   }
   const legacyMountRe =
-    /def mount\(_params, _session, socket\) do\r?\n([ \t]+)db_status =\r?\n\1  case Ecto\.Adapters\.SQL\.query\(Demo\.Repo, "(?:SELECT sqlite_version\(\)|SELECT version\(\))", \[\]\) do\r?\n\1    \{:ok, %\{rows: \[\[ver \| _\] \| _\]\}\} -> String\.slice\(to_string\(ver\), 0, 48\)\r?\n\1    \{:error, reason\} -> "Error \(" <> inspect\(reason\) <> "\)"\r?\n\1  end\r?\n\r?\n\1\{:ok,\r?\n\1 socket\r?\n\1 \|> assign\(:count, 0\)\r?\n\1 \|> assign\(:db_label, "(?:SQLite3|PostgreSQL 17)"\)\r?\n\1 \|> assign\(:db_status, db_status\)\}\r?\n([ \t]+)end/;
+    /def mount\(_params, _session, socket\) do\r?\n([ \t]+)db_status =\r?\n\1  case Ecto\.Adapters\.SQL\.query\(Demo\.Repo, "(?:SELECT sqlite_version\(\)|SELECT version\(\))", \[\]\) do\r?\n\1    \{:ok, %\{rows: \[\[ver \| _\] \| _\]\}\} -> String\.slice\(to_string\(ver\), 0, 48\)\r?\n\1    \{:error, reason\} -> "Error \(" <> inspect\(reason\) <> "\)"\r?\n\1  end\r?\n\r?\n\1\{:ok,\r?\n\1 socket\r?\n\1 \|> assign\(:count, 0\)\r?\n\1 \|> assign\(:db_label, "(?:SQLite3|PostgreSQL 17|PostgreSQL)"\)\r?\n\1 \|> assign\(:db_status, db_status\)\}\r?\n([ \t]+)end/;
 
   const match = legacyMountRe.exec(content);
   if (!match) {
@@ -280,7 +280,7 @@ export function patchLegacyBlankHomeLive(content) {
     `def mount(_params, _session, socket) do`,
     `${bodyIndent}{db_label, db_probe_query} =`,
     `${bodyIndent}  case Demo.Repo.__adapter__() do`,
-    `${bodyIndent}    Ecto.Adapters.Postgres -> {"PostgreSQL 17", "SELECT version()"}`,
+    `${bodyIndent}    Ecto.Adapters.Postgres -> {"PostgreSQL", "SELECT version()"}`,
     `${bodyIndent}    _ -> {"SQLite3", "SELECT sqlite_version()"}`,
     `${bodyIndent}  end`,
     ``,

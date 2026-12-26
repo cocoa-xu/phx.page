@@ -3234,17 +3234,17 @@ test("22.11 Phase 3 Cold Red Team Remediation (HIGH-3..6 and MEDIUM-7) in worksp
     });
     assert.equal(h.getOpfsMetaWrites(), metaWritesAfterInit, "Attach must not write OPFS meta");
 
-    await assert.rejects(() => h.ctrl.downloadDatabase(), /shared cluster PostgreSQL 17/i);
-    await assert.rejects(() => h.ctrl.resetDatabase(), /shared cluster PostgreSQL 17/i);
-    await assert.rejects(() => h.ctrl.deleteDatabase(), /shared cluster PostgreSQL 17/i);
+    await assert.rejects(() => h.ctrl.downloadDatabase(), /shared cluster PostgreSQL/i);
+    await assert.rejects(() => h.ctrl.resetDatabase(), /shared cluster PostgreSQL/i);
+    await assert.rejects(() => h.ctrl.deleteDatabase(), /shared cluster PostgreSQL/i);
 
     await assert.rejects(
       () => h.ctrl.switchProject("other_app"),
-      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17/i
+      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL/i
     );
     await assert.rejects(
       () => h.ctrl.applyTemplate("blank-sqlite"),
-      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17/i
+      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL/i
     );
     await assert.rejects(
       () =>
@@ -3252,7 +3252,7 @@ test("22.11 Phase 3 Cold Red Team Remediation (HIGH-3..6 and MEDIUM-7) in worksp
           slug: "imported_app",
           files: [{ relPath: "README.md", bytes: new TextEncoder().encode("hi") }],
         }),
-      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17/i
+      /Cannot switch or replace workspace project while connected to shared cluster PostgreSQL/i
     );
 
     for (const k of [

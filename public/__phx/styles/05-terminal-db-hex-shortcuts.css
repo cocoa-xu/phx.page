@@ -1280,6 +1280,53 @@
 .db-modal-actions {
   margin-top: 4px;
 }
+.db-pg-migrate-option {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+}
+.db-pg-migrate-option.is-selected {
+  background: rgba(82, 168, 255, 0.08);
+  border-color: rgba(82, 168, 255, 0.36);
+}
+.db-pg-migrate-radio {
+  margin: 2px 0 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.db-pg-migrate-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.db-pg-migrate-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.db-pg-rec-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(82, 168, 255, 0.35);
+  background: rgba(82, 168, 255, 0.14);
+  color: var(--accent-hi);
+  font-size: 9.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+.db-pg-size-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
 
 /* ---- Hand-Crafted Obsidian Keyboard Shortcuts Overlay (#shortcuts-modal) ---- */
 .shortcuts-modal-card {

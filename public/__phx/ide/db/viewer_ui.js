@@ -22,9 +22,21 @@ import {
 } from "./viewer_dom.js";
 import { createSqlScrollController, createAutoWatchController } from "./viewer_polling.js";
 
+function parsePgMajor(val) {
+  if (typeof val === "number" && Number.isInteger(val) && val > 0) return val;
+  if (typeof val === "string") {
+    const m = /\b(\d{1,3})\b/.exec(val);
+    if (m) {
+      const n = Number(m[1]);
+      if (Number.isInteger(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
 /**
  * Mounts the live Database Viewer & SQL Console inside `containerEl`.
- * Returns `{ refresh, setVisible, resetSession, destroy, runQuery, getState }`.
+ * Returns `{ refresh, setVisible, setPgMajor, resetSession, destroy, runQuery, getState }`.
  */
 export function createDatabaseViewer(
   containerEl,
@@ -33,6 +45,7 @@ export function createDatabaseViewer(
     onResetDb = null,
     onDeleteDb = null,
     onLog = null,
+    getPgMajor = null,
     mcpEndpoint = DEFAULT_MCP_ENDPOINT,
     fetchImpl = null,
   } = {}
@@ -48,6 +61,7 @@ export function createDatabaseViewer(
 
   const state = {
     engine: "sqlite",
+    pgMajor: parsePgMajor(typeof getPgMajor === "function" ? getPgMajor() : null),
     dbLabel: "",
     status: "loading", // "loading" | "ready" | "not_initialized" | "offline"
     statusError: "",
@@ -248,6 +262,11 @@ export function createDatabaseViewer(
 
       state.busyOverview = false;
       state.engine = ov.engine;
+      const resolvedMajor =
+        parsePgMajor(ov.pgMajor) ||
+        parsePgMajor(ov.pgVersion) ||
+        parsePgMajor(typeof getPgMajor === "function" ? getPgMajor() : null);
+      if (resolvedMajor) state.pgMajor = resolvedMajor;
       state.dbLabel = ov.dbLabel;
 
       if (!ov.ok) {
@@ -263,11 +282,12 @@ export function createDatabaseViewer(
         return ov;
       }
 
-      const prevStateKey = `${ov.engine}:${ov.dbLabel}`;
+      const pgLabel = state.pgMajor ? `PostgreSQL ${state.pgMajor}` : "PostgreSQL";
+      const prevStateKey = `${ov.engine}:${state.pgMajor || ""}:${ov.dbLabel}`;
       if (lastLoggedState !== prevStateKey) {
         lastLoggedState = prevStateKey;
         onLog?.(
-          `[db] Connected to ${ov.engine === "postgres" ? "PostgreSQL 17" : "SQLite"} (${ov.dbLabel || "repo"}, ${ov.tables.length} table${ov.tables.length === 1 ? "" : "s"})`
+          `[db] Connected to ${ov.engine === "postgres" ? pgLabel : "SQLite"} (${ov.dbLabel || "repo"}, ${ov.tables.length} table${ov.tables.length === 1 ? "" : "s"})`
         );
       }
 
@@ -579,6 +599,14 @@ export function createDatabaseViewer(
       }
     },
 
+    setPgMajor(major) {
+      if (destroyed) return;
+      const next = parsePgMajor(major);
+      if (next === state.pgMajor) return;
+      state.pgMajor = next;
+      if (state.engine === "postgres") renderTopbar();
+    },
+
     resetSession() {
       client.resetSession();
     },
@@ -588,6 +616,7 @@ export function createDatabaseViewer(
     getState() {
       return {
         engine: state.engine,
+        pgMajor: state.pgMajor,
         dbLabel: state.dbLabel,
         status: state.status,
         tables: state.tables.map((t) => ({ ...t })),

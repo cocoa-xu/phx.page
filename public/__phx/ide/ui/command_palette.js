@@ -74,6 +74,42 @@ export function createCommandPaletteController(ctx) {
       const btn = ctx.$("btn-mcp-host");
       return Boolean(btn && !btn.classList.contains("hidden"));
     };
+    const getDbSnap = () => ctx.stores?.dbStore?.getSnapshot?.() || {};
+    const getLastDbInfo = () => ctx.stores?.dbStore?.getLastDbInfo?.() || getDbSnap().lastDbInfo || {};
+    const isRemotePgActive = () => {
+      const info = getLastDbInfo();
+      return Boolean(info.remoteClusterPg && info.remoteClusterPg.active !== false);
+    };
+    const isPgActive = () => {
+      const info = getLastDbInfo();
+      return (
+        isRemotePgActive() ||
+        info.engine === "postgres" ||
+        Boolean(info.manualPostgresMode) ||
+        Boolean(info.postgresRunning)
+      );
+    };
+    const getActivePgMajor = () => {
+      const info = getLastDbInfo();
+      const n = Number(info.remoteClusterPg?.pgMajor || info.pgMajor || ctx.stores?.dbStore?.getLastPgMajor?.() || 19);
+      return [19, 18, 17].includes(n) ? n : 19;
+    };
+    const isPgMajorAvailable = (major) => {
+      const btn = ctx.$(`btn-pg-v${major}`);
+      if (btn && btn.disabled) return false;
+      const info = getLastDbInfo();
+      if (Array.isArray(info.availablePgMajors) && info.availablePgMajors.length > 0) {
+        return info.availablePgMajors.map(Number).includes(major);
+      }
+      return true;
+    };
+    const triggerPgVersionSwitch = (major) => {
+      if (typeof ctx.actions.requestSwitchPostgresVersion === "function") {
+        ctx.actions.requestSwitchPostgresVersion(major);
+      } else {
+        ctx.$(`btn-pg-v${major}`)?.click();
+      }
+    };
 
     return [
       {
@@ -154,11 +190,38 @@ export function createCommandPaletteController(ctx) {
       {
         id: "db-postgres",
         group: "Compute & Database",
-        title: "Switch Database to PostgreSQL 17",
-        subtitle: "Run full native PostgreSQL 17 inside this browser VM",
-        keywords: "postgres pg17 postgresql database ecto sql",
-        available: () => hasVm() && ctx.stores?.dbStore?.getSnapshot?.()?.activeDbEngine !== "postgres",
+        title: "Switch Database to PostgreSQL",
+        subtitle: `Run full native PostgreSQL ${getActivePgMajor()} inside this browser VM`,
+        keywords: "postgres pg17 pg18 pg19 postgresql database ecto sql",
+        available: () => hasVm() && getDbSnap().activeDbEngine !== "postgres" && !isRemotePgActive(),
         run: () => ctx.$("btn-db-postgres")?.click(),
+      },
+      {
+        id: "db-pg-v19",
+        group: "Compute & Database",
+        title: "Switch PostgreSQL to 19 (Latest)",
+        subtitle: "Switch or migrate local PostgreSQL cluster to version 19",
+        keywords: "postgres pg19 postgresql 19 upgrade migrate version",
+        available: () => hasVm() && isPgActive() && !isRemotePgActive() && getActivePgMajor() !== 19 && isPgMajorAvailable(19),
+        run: () => triggerPgVersionSwitch(19),
+      },
+      {
+        id: "db-pg-v18",
+        group: "Compute & Database",
+        title: "Switch PostgreSQL to 18",
+        subtitle: "Switch or migrate local PostgreSQL cluster to version 18",
+        keywords: "postgres pg18 postgresql 18 upgrade downgrade migrate version",
+        available: () => hasVm() && isPgActive() && !isRemotePgActive() && getActivePgMajor() !== 18 && isPgMajorAvailable(18),
+        run: () => triggerPgVersionSwitch(18),
+      },
+      {
+        id: "db-pg-v17",
+        group: "Compute & Database",
+        title: "Switch PostgreSQL to 17",
+        subtitle: "Switch or migrate local PostgreSQL cluster to version 17",
+        keywords: "postgres pg17 postgresql 17 downgrade migrate version",
+        available: () => hasVm() && isPgActive() && !isRemotePgActive() && getActivePgMajor() !== 17 && isPgMajorAvailable(17),
+        run: () => triggerPgVersionSwitch(17),
       },
       {
         id: "db-sqlite",
@@ -166,7 +229,7 @@ export function createCommandPaletteController(ctx) {
         title: "Switch Database to SQLite",
         subtitle: "Switch active project database back to SQLite3",
         keywords: "sqlite sqlite3 database ecto",
-        available: () => hasVm() && ctx.stores?.dbStore?.getSnapshot?.()?.activeDbEngine === "postgres",
+        available: () => hasVm() && getDbSnap().activeDbEngine === "postgres" && !isRemotePgActive(),
         run: () => ctx.$("btn-db-sqlite")?.click(),
       },
       {

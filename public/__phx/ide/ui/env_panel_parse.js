@@ -211,11 +211,18 @@ export function normalizeSlotConfig(rawSlot) {
   };
 }
 
+function parsePositiveInt(val) {
+  const n = Number(val);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
 export function normalizeState(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const dbRaw = src.dbInfo && typeof src.dbInfo === "object" ? src.dbInfo : {};
+  const pgMajor = parsePositiveInt(dbRaw.remoteClusterPg?.pgMajor) || parsePositiveInt(dbRaw.pgMajor);
   const dbInfo = {
     engine: typeof dbRaw.engine === "string" ? dbRaw.engine : "sqlite",
+    pgMajor,
     dbName: typeof dbRaw.dbName === "string" ? dbRaw.dbName : "",
     pathOrHost: typeof dbRaw.pathOrHost === "string" ? dbRaw.pathOrHost : "",
     postgresRunning: Boolean(dbRaw.postgresRunning),
@@ -469,7 +476,7 @@ export function computeDbPreviewModel({
     previewDisplay =
       previewCanToggle && !revealPreviewUrl ? maskDatabaseUrl(rawPreviewUrl) : rawPreviewUrl;
   } else {
-    previewDisplay = "SQLite (no PostgreSQL 17 provider online)";
+    previewDisplay = "SQLite (no PostgreSQL provider online)";
   }
 
   let dbStatusText = "Effective";
@@ -514,10 +521,12 @@ export function computeDbPreviewModel({
   return { rawPreviewUrl, previewDisplay, previewCanToggle, dbStatusText, dbStatusCls };
 }
 
-export function buildProviderOptions(cl, draftPgProviderNodeId) {
+export function buildProviderOptions(cl, draftPgProviderNodeId, defaultPgMajor = null) {
   const opts = [{ value: "", label: "Auto (follow primary)", shortLabel: "Auto (follow primary)" }];
   for (const p of cl.pgProviders) {
-    const roleTag = p.role === "db" ? "Dedicated PG 17" : "Co-located PG 17";
+    const pMajor = parsePositiveInt(p.pgMajor) || parsePositiveInt(defaultPgMajor);
+    const pgTag = pMajor ? `PG ${pMajor}` : "PG";
+    const roleTag = p.role === "db" ? `Dedicated ${pgTag}` : `Co-located ${pgTag}`;
     const provLabel = p.label || p.nodeId;
     const isSelfProv = Boolean(p.isSelf || (cl.nodeId && p.nodeId === cl.nodeId));
     opts.push({
@@ -544,23 +553,26 @@ export function computeTeachingFooterState({ cl, db, isRemotePg, isLocalPg, hasS
   const isSqliteCluster = !isRemotePg && !isLocalPg && cl.pgProviders.length === 0;
   const greenTargetId = cl.slotEnvConfig.slots.green?.pgProviderNodeId || "";
   const greenUsesDbNode = dbProviders.some((p) => p.nodeId === greenTargetId);
+  const pgMajor = parsePositiveInt(db.remoteClusterPg?.pgMajor) || parsePositiveInt(db.pgMajor);
+  const pgFull = pgMajor ? `PostgreSQL ${pgMajor}` : "PostgreSQL";
+  const switchCta = pgMajor ? `Switch to PG ${pgMajor}` : "Switch to PostgreSQL";
 
   if (isSqliteCluster) {
     return {
       hidden: false,
-      text: "SQLite mode (demo tasks sync via primary). Switch to PostgreSQL 17 for full multi-node database sharing.",
+      text: `SQLite mode (demo tasks sync via primary). Switch to ${pgFull} for full multi-node database sharing.`,
       showSwitch: Boolean(cl.isController && db.canUsePostgres && hasSwitchPg),
       switchDisabled: Boolean(db.busy),
-      switchLabel: db.busy ? "Switching..." : "Switch to PG 17",
+      switchLabel: db.busy ? "Switching..." : switchCta,
     };
   }
   if (hasCtrlPg && !hasDbPg) {
     return {
       hidden: false,
-      text: "PostgreSQL 17 is co-hosted on control. Add a Database node in Cluster to separate Web and DB, then stage it for Green.",
+      text: `${pgFull} is co-hosted on control. Add a Database node in Cluster to separate Web and DB, then stage it for Green.`,
       showSwitch: false,
       switchDisabled: false,
-      switchLabel: "Switch to PG 17",
+      switchLabel: switchCta,
     };
   }
   if (hasDbPg && !greenUsesDbNode) {
@@ -569,8 +581,8 @@ export function computeTeachingFooterState({ cl, db, isRemotePg, isLocalPg, hasS
       text: "Dedicated Database node ready. Stage it for Green, add Green nodes, then switch traffic with zero downtime.",
       showSwitch: false,
       switchDisabled: false,
-      switchLabel: "Switch to PG 17",
+      switchLabel: switchCta,
     };
   }
-  return { hidden: true, text: "", showSwitch: false, switchDisabled: false, switchLabel: "Switch to PG 17" };
+  return { hidden: true, text: "", showSwitch: false, switchDisabled: false, switchLabel: switchCta };
 }

@@ -4,21 +4,21 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>phx.page | Browser Sandbox for Phoenix</title>
-  <meta name="description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17, SQLite, LiveDebugger, and P2P live sharing." />
+  <meta name="description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17/18/19, SQLite, LiveDebugger, and P2P live sharing." />
   <meta property="og:type" content="website" />
   <meta property="og:site_name" content="phx.page" />
   <link rel="canonical" href="https://phx.page/" />
   <meta property="og:url" content="https://phx.page/" />
   <meta property="og:title" content="phx.page | Browser Sandbox for Phoenix" />
-  <meta property="og:description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17, SQLite, LiveDebugger, and P2P live sharing." />
+  <meta property="og:description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17/18/19, SQLite, LiveDebugger, and P2P live sharing." />
   <meta property="og:image" content="https://phx.page/og-image.png" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="phx.page browser-native Phoenix LiveView workstation with distributed Elixir clusters, shared PostgreSQL 17, LiveDebugger, and P2P live sharing" />
+  <meta property="og:image:alt" content="phx.page browser-native Phoenix LiveView workstation with distributed Elixir clusters, shared PostgreSQL 17/18/19, LiveDebugger, and P2P live sharing" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="phx.page | Browser Sandbox for Phoenix" />
-  <meta name="twitter:description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17, SQLite, LiveDebugger, and P2P live sharing." />
+  <meta name="twitter:description" content="Browser-native Phoenix LiveView IDE with multi-tab distributed Elixir clusters, shared PostgreSQL 17/18/19, SQLite, LiveDebugger, and P2P live sharing." />
   <meta name="twitter:image" content="https://phx.page/og-image.png" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="preload" href="/dist/manifest.json" as="fetch" crossorigin />
@@ -188,17 +188,25 @@
                 <span id="db-status-text" class="mp-inline-status hidden" aria-live="polite"></span>
               </div>
               <div class="mp-tile-head-actions">
-                <button id="btn-stop-manual-pg" class="mp-link-btn danger hidden" type="button" title="Stop manual PostgreSQL 17 daemon">Stop PG</button>
+                <button id="btn-stop-manual-pg" class="mp-link-btn danger hidden" type="button" title="Stop manual PostgreSQL daemon">Stop PG</button>
                 <button id="btn-copy-db-config" class="mp-link-btn hidden" type="button" title="Copy PostgreSQL dev.exs configuration">Copy dev.exs</button>
               </div>
             </div>
             <div id="db-engine-segmented" class="mp-seg mp-seg-2" role="radiogroup" aria-label="Database Engine">
               <button id="btn-db-sqlite" class="mp-seg-btn active" type="button" data-db-engine="sqlite" role="radio" aria-checked="true">SQLite</button>
-              <button id="btn-db-postgres" class="mp-seg-btn" type="button" data-db-engine="postgres" role="radio" aria-checked="false">PostgreSQL 17</button>
+              <button id="btn-db-postgres" class="mp-seg-btn" type="button" data-db-engine="postgres" role="radio" aria-checked="false">PostgreSQL</button>
+            </div>
+            <div id="pg-version-row" class="mp-pg-version-row hidden">
+              <span class="mp-pg-version-label">Version</span>
+              <div id="pg-version-segmented" class="mp-seg mp-pg-version-seg" role="radiogroup" aria-label="PostgreSQL Version">
+                <button id="btn-pg-v19" class="mp-seg-btn active" type="button" data-pg-major="19" role="radio" aria-checked="true" title="PostgreSQL 19 (Latest)">19</button>
+                <button id="btn-pg-v18" class="mp-seg-btn" type="button" data-pg-major="18" role="radio" aria-checked="false" title="PostgreSQL 18">18</button>
+                <button id="btn-pg-v17" class="mp-seg-btn" type="button" data-pg-major="17" role="radio" aria-checked="false" title="PostgreSQL 17">17</button>
+              </div>
             </div>
             <div id="mp-db-progress" class="mp-db-progress hidden" role="status" aria-live="polite">
               <span class="mp-spinner" aria-hidden="true"></span>
-              <span id="mp-db-progress-text" class="mp-db-progress-text">Starting PostgreSQL 17</span>
+              <span id="mp-db-progress-text" class="mp-db-progress-text">Starting PostgreSQL</span>
             </div>
             <div class="mp-db-meta-row">
               <span id="mp-db-name" class="mp-db-name">example_task_board_dev</span>
@@ -1683,6 +1691,58 @@
       <div class="modal-actions db-modal-actions">
         <button id="btn-db-confirm-cancel" class="btn" type="button">Cancel</button>
         <button id="btn-db-confirm-ok" class="btn primary" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Obsidian PostgreSQL Version Switch & Non-Destructive Migration Modal -->
+  <div id="db-pg-migrate-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="db-pg-migrate-title">
+    <div class="modal-card ai-modal-card db-modal-card">
+      <div class="ai-modal-header db-modal-header">
+        <div>
+          <h3 id="db-pg-migrate-title">Switch PostgreSQL version</h3>
+          <p id="db-pg-migrate-note" class="ai-modal-sub">Each major version keeps its own OPFS data directory so your previous cluster stays untouched as a backup.</p>
+        </div>
+        <button id="btn-db-pg-migrate-close" class="icon-btn sm ai-modal-close" type="button" title="Close (Esc)" aria-label="Close Switch PostgreSQL Version">×</button>
+      </div>
+
+      <div id="db-pg-migrate-options" class="db-reset-options db-pg-migrate-options" role="radiogroup" aria-label="PostgreSQL migration mode">
+        <label id="db-pg-opt-migrate" class="db-reset-option db-pg-migrate-option is-selected">
+          <input id="radio-pg-mode-migrate" class="db-pg-migrate-radio" type="radio" name="db-pg-migrate-mode" value="migrate" checked />
+          <span class="db-pg-migrate-copy">
+            <span class="db-pg-migrate-head">
+              <span id="db-pg-opt-migrate-title" class="db-reset-opt-title">Migrate data</span>
+              <span id="db-pg-opt-migrate-badge" class="db-pg-rec-badge">Recommended</span>
+            </span>
+            <span id="db-pg-opt-migrate-desc" class="db-reset-opt-desc">Exports via pg_dump and imports into the target version, keeping the current cluster intact.</span>
+          </span>
+        </label>
+
+        <label id="db-pg-opt-existing" class="db-reset-option db-pg-migrate-option hidden">
+          <input id="radio-pg-mode-existing" class="db-pg-migrate-radio" type="radio" name="db-pg-migrate-mode" value="existing" />
+          <span class="db-pg-migrate-copy">
+            <span class="db-pg-migrate-head">
+              <span id="db-pg-opt-existing-title" class="db-reset-opt-title">Use existing data</span>
+              <span id="db-pg-opt-existing-meta" class="db-pg-size-tag hidden"></span>
+            </span>
+            <span id="db-pg-opt-existing-desc" class="db-reset-opt-desc">Switches directly to your existing cluster for this version.</span>
+          </span>
+        </label>
+
+        <label id="db-pg-opt-fresh" class="db-reset-option db-pg-migrate-option">
+          <input id="radio-pg-mode-fresh" class="db-pg-migrate-radio" type="radio" name="db-pg-migrate-mode" value="fresh" />
+          <span class="db-pg-migrate-copy">
+            <span class="db-pg-migrate-head">
+              <span id="db-pg-opt-fresh-title" class="db-reset-opt-title">Start fresh</span>
+            </span>
+            <span id="db-pg-opt-fresh-desc" class="db-reset-opt-desc">Starts a clean database on the target version while keeping the current cluster untouched.</span>
+          </span>
+        </label>
+      </div>
+
+      <div class="modal-actions db-modal-actions">
+        <button id="btn-db-pg-migrate-cancel" class="btn" type="button">Cancel</button>
+        <button id="btn-db-pg-migrate-confirm" class="btn primary" type="button">Switch version</button>
       </div>
     </div>
   </div>

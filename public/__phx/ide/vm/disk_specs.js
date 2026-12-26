@@ -3,6 +3,17 @@
 
 import { makeSnapCacheFileName } from "./snap_cache_io.js";
 import { resolveNativeSnapUrl, withVersionQuery } from "./snapshot_loader.js";
+import {
+  DEFAULT_PG_MAJOR,
+  normalizePgMajor,
+  parsePgMajor,
+} from "../workspace/validators.js";
+
+const PG_MANIFEST_ENTRIES = Object.freeze([
+  { major: 17, imageKey: "postgres", altImageKey: "postgres17", topKey: "postgres", defaultDevice: "/dev/wdf" },
+  { major: 18, imageKey: "postgres18", altImageKey: null, topKey: "postgres18", defaultDevice: "/dev/wdg" },
+  { major: 19, imageKey: "postgres19", altImageKey: null, topKey: "postgres19", defaultDevice: "/dev/wdh" },
+]);
 
 export const DEFAULT_DATA_DISK_NAME = "phx_poc_data";
 export const EPHEMERAL_DATA_DISK_NAME = "phx_poc_sandbox_ephemeral";
@@ -86,16 +97,54 @@ export function getCdpConfigFromManifest(manifest) {
   };
 }
 
-export function getPostgresConfigFromManifest(manifest) {
+export function getPostgresVersionsFromManifest(manifest) {
+  const versions = [];
+  const byMajor = Object.create(null);
+  for (const spec of PG_MANIFEST_ENTRIES) {
+    const top = manifest?.[spec.topKey] || null;
+    const img =
+      manifest?.images?.[spec.imageKey] ||
+      (spec.altImageKey ? manifest?.images?.[spec.altImageKey] : null) ||
+      null;
+    const url = img?.url || top?.url || null;
+    if (!url) continue;
+    const entry = {
+      major: spec.major,
+      url,
+      sha256: img?.sha256 || top?.sha256 || undefined,
+      bytes: img?.bytes || top?.bytes || null,
+      device: top?.device || img?.device || spec.defaultDevice,
+    };
+    versions.push(entry);
+    byMajor[spec.major] = entry;
+  }
+  const defaultPgMajor = normalizePgMajor(manifest?.defaultPgMajor, DEFAULT_PG_MAJOR);
+  return {
+    versions,
+    byMajor,
+    majors: versions.map((v) => v.major),
+    defaultPgMajor,
+  };
+}
+
+export function getPostgresConfigFromManifest(manifest, major = null) {
+  const requestedMajor = parsePgMajor(major);
+  if (requestedMajor !== null) {
+    return getPostgresVersionsFromManifest(manifest).byMajor[requestedMajor] || null;
+  }
   const top = manifest?.postgres || null;
   const img = manifest?.images?.postgres || null;
-  if (!top && !img) return null;
-  return {
-    url: img?.url || top?.url || null,
-    sha256: img?.sha256 || top?.sha256 || undefined,
-    bytes: img?.bytes || top?.bytes || null,
-    device: top?.device || img?.device || "/dev/wdf",
-  };
+  if (top || img) {
+    return {
+      major: 17,
+      url: img?.url || top?.url || null,
+      sha256: img?.sha256 || top?.sha256 || undefined,
+      bytes: img?.bytes || top?.bytes || null,
+      device: top?.device || img?.device || "/dev/wdf",
+    };
+  }
+  const info = getPostgresVersionsFromManifest(manifest);
+  return info.byMajor[info.defaultPgMajor] || info.versions[info.versions.length - 1] || null;
 }
 
 export function resolveBootPresetConfig({
@@ -106,6 +155,8 @@ export function resolveBootPresetConfig({
   effectiveForceTemporary = false,
   sandboxStorageLocked = false,
   lastDbPref = null,
+  lastPgMajorPref = null,
+  requestedPgMajor = null,
   clusterJoinPrefersPg = false,
   manifestBaseUrl = null,
   currentOrigin = null,
@@ -118,7 +169,21 @@ export function resolveBootPresetConfig({
   const bootShm = isNoSab ? false : preset.shm ?? true;
   const wantSmp = bootCpus > 1;
   const cdpCfg = getCdpConfigFromManifest(manifest);
+  const pgVersionsInfo = getPostgresVersionsFromManifest(manifest);
   const pgCfg = getPostgresConfigFromManifest(manifest);
+  const hasAnyPg = Boolean(pgVersionsInfo.versions.length > 0 || pgCfg?.url);
+
+  const preferredPgMajor = normalizePgMajor(
+    requestedPgMajor ?? lastPgMajorPref ?? pgVersionsInfo.defaultPgMajor,
+    pgVersionsInfo.defaultPgMajor
+  );
+  const availablePgMajors = pgVersionsInfo.majors;
+  const bootedPgMajor =
+    availablePgMajors.length === 0 || availablePgMajors.includes(preferredPgMajor)
+      ? preferredPgMajor
+      : availablePgMajors.includes(pgVersionsInfo.defaultPgMajor)
+        ? pgVersionsInfo.defaultPgMajor
+        : availablePgMajors[availablePgMajors.length - 1];
 
   // Keep stable OPFS disk name "phx_poc_data" so unkernel grows 4 GiB to 8 GiB in-place safely
   const dataDiskBytes =
@@ -126,7 +191,7 @@ export function resolveBootPresetConfig({
       ? manifest.dataDiskBytes
       : typeof manifest?.images?.dataDisk?.bytes === "number" && manifest.images.dataDisk.bytes > 0
         ? manifest.images.dataDisk.bytes
-        : pgCfg?.url
+        : hasAnyPg
           ? 8 * 1024 * 1024 * 1024
           : 4 * 1024 * 1024 * 1024;
   const dataDiskName =
@@ -141,7 +206,7 @@ export function resolveBootPresetConfig({
     !effectiveForceTemporary &&
       !sandboxStorageLocked &&
       (clusterJoinPrefersPg || lastDbPref === "postgres") &&
-      pgCfg?.url &&
+      hasAnyPg &&
       preset.postgres &&
       typeof preset.postgres.url === "string" &&
       preset.postgres.url.length > 0 &&
@@ -189,6 +254,10 @@ export function resolveBootPresetConfig({
     wantSmp,
     cdpCfg,
     pgCfg,
+    pgVersions: pgVersionsInfo.versions,
+    pgVersionsByMajor: pgVersionsInfo.byMajor,
+    defaultPgMajor: pgVersionsInfo.defaultPgMajor,
+    bootedPgMajor,
     dataDiskBytes,
     dataDiskName,
     usePgPreboot,
@@ -211,6 +280,7 @@ export function buildBootDiskSpecs({
   dataDiskBytes = 4 * 1024 * 1024 * 1024,
   cdpCfg = null,
   pgCfg = null,
+  pgVersions = null,
 } = {}) {
   const dataDiskSpec = usePersistentOpfsDisk
     ? {
@@ -245,6 +315,31 @@ export function buildBootDiskSpecs({
       ? { size: debianImg.bytes, identity: debianImg.identity, lazyOpen: true }
       : {}),
   };
+
+  // Deterministic fixed order: postgres (17 -> /dev/wdf), postgres18 (18 -> /dev/wdg), postgres19 (19 -> /dev/wdh)
+  const manifestPgVersions = Array.isArray(pgVersions)
+    ? pgVersions
+    : getPostgresVersionsFromManifest(manifest).versions;
+  const pgDiskEntries =
+    manifestPgVersions.length > 0
+      ? manifestPgVersions
+      : pgCfg?.url
+        ? [{ major: 17, ...pgCfg }]
+        : [];
+
+  const pgDiskSpecs = pgDiskEntries
+    .filter((entry) => Boolean(entry?.url))
+    .sort((a, b) => (Number(a.major) || 0) - (Number(b.major) || 0))
+    .map((entry) => ({
+      kind: "http",
+      url: entry.url,
+      readOnly: true,
+      sha256: entry.sha256,
+      ...(typeof entry.bytes === "number" && entry.bytes > 0 && entry.sha256
+        ? { size: entry.bytes, lazyOpen: true }
+        : {}),
+    }));
+
   const diskSpecs = [
     {
       kind: "http",
@@ -278,19 +373,7 @@ export function buildBootDiskSpecs({
           },
         ]
       : []),
-    ...(pgCfg?.url
-      ? [
-          {
-            kind: "http",
-            url: pgCfg.url,
-            readOnly: true,
-            sha256: pgCfg.sha256,
-            ...(typeof pgCfg.bytes === "number" && pgCfg.bytes > 0 && pgCfg.sha256
-              ? { size: pgCfg.bytes, lazyOpen: true }
-              : {}),
-          },
-        ]
-      : []),
+    ...pgDiskSpecs,
   ];
 
   return { dataDiskSpec, distroSpec, diskSpecs };

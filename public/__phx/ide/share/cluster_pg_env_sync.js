@@ -1,9 +1,14 @@
-// Cluster shared PostgreSQL 17 loopback attach/detach queue, slot environment
+// Cluster shared PostgreSQL loopback attach/detach queue, slot environment
 // drain queue, dedicated DB node auto-start, and state synchronization.
 
+import { SUPPORTED_PG_MAJORS } from "../../cluster/core/db_charter.js";
 import { ensureClusterPgPhaseController } from "../workspace/cluster_pg_phase.js";
 
 const VALID_CLUSTER_SLOTS = ["blue", "green", "canary"];
+
+function resolveOptionalPgMajor(val) {
+  return Number.isInteger(val) && SUPPORTED_PG_MAJORS.includes(val) ? val : null;
+}
 
 export function resolveClusterNodeSlotFallback(node, policy) {
   const slotsMap = policy?.payload?.nodeSlots || policy?.nodeSlots || null;
@@ -103,8 +108,10 @@ export function createClusterPgEnvSync(ctx) {
               stBeforeQueue.localPgRunning ||
               Boolean(lastDb?.postgresRunning && !lastDb?.remoteClusterPg);
             pgPhase.dispatch({ type: "pg_attach_start", bootGen: myGen });
+            const desiredPgMajor = resolveOptionalPgMajor(desired.pgMajor);
+            const pgLabel = desiredPgMajor ? `PostgreSQL ${desiredPgMajor}` : "PostgreSQL";
             ctx.actions.logVm?.(
-              `[cluster-pg] Attaching shared PostgreSQL 17 (${desired.dbName}) via ${desired.providerNodeId} on 127.0.0.1:${desired.port}`
+              `[cluster-pg] Attaching shared ${pgLabel} (${desired.dbName}) via ${desired.providerNodeId} on 127.0.0.1:${desired.port}`
             );
             const res = await ctx.stores.fileBus.runWorkspaceExclusive("cluster_pg_attach", () => {
               pgPhase.dispatch({ type: "pg_attach_start", bootGen: myGen });
@@ -128,6 +135,7 @@ export function createClusterPgEnvSync(ctx) {
               host: desired.host,
               port: desired.port,
               dbName: desired.dbName,
+              ...(desiredPgMajor ? { pgMajor: desiredPgMajor } : {}),
               providerNodeId: String(desired.providerNodeId || ""),
               providerRole: String(desired.providerRole || "control"),
             };
@@ -137,7 +145,7 @@ export function createClusterPgEnvSync(ctx) {
             reconcilePgMutation(
               res,
               Boolean(res?.switched),
-              `Connected to cluster PostgreSQL 17 (${desired.dbName})`
+              `Connected to cluster ${pgLabel} (${desired.dbName})`
             );
             if (typeof ctx.actions.completeDeferredClusterPgAttach === "function") {
               ctx.actions.completeDeferredClusterPgAttach(ctx.state.remoteClusterPg);
@@ -148,7 +156,7 @@ export function createClusterPgEnvSync(ctx) {
             const disconnectedFromCluster =
               ctx.state.clusterManagerInstance?.getState?.()?.connectionState !== "connected";
             ctx.actions.logVm?.(
-              "[cluster-pg] Shared PostgreSQL 17 disconnected; reverting to local database"
+              "[cluster-pg] Shared PostgreSQL disconnected; reverting to local database"
             );
             const res = await ctx.stores.fileBus.runWorkspaceExclusive("cluster_pg_detach", () =>
               wdb.detachRemoteClusterPostgres({
@@ -327,24 +335,35 @@ export function createClusterPgEnvSync(ctx) {
       if (myGen !== ctx.state.bootGen || !ctx.state.vm) return;
       const wdb = await ctx.modules.getWorkspaceDb(myGen, ctx.state.vm);
       if (myGen !== ctx.state.bootGen || !ctx.state.vm) return;
+      const desiredMajor =
+        resolveOptionalPgMajor(ctx.state.joinPrefersPgMajor) ??
+        resolveOptionalPgMajor(st?.dbHa?.pgMajor) ??
+        resolveOptionalPgMajor(ctx.stores.dbStore?.getLastDbInfo?.()?.pgMajor);
+      const pgLabel = desiredMajor ? `PostgreSQL ${desiredMajor}` : "PostgreSQL";
       ctx.actions.logVm?.(
-        "[cluster-pg] Auto-starting local PostgreSQL 17 for dedicated DB node (demo_dev)"
+        `[cluster-pg] Auto-starting local ${pgLabel} for dedicated DB node (demo_dev)`
       );
-      const pgRes = await wdb.startPostgres({ dbName: "demo_dev", ensureDb: true });
+      const pgRes = await wdb.startPostgres({
+        dbName: "demo_dev",
+        ensureDb: true,
+        ...(desiredMajor ? { pgMajor: desiredMajor } : {}),
+      });
       if (myGen !== ctx.state.bootGen) return;
       pgPhase.dispatch({ type: "opfs_local_pg_started", bootGen: myGen });
       if (pgRes?.db) ctx.actions.renderMachineDbStatus?.(pgRes.db);
+      const startedMajor = resolveOptionalPgMajor(pgRes?.db?.pgMajor) ?? desiredMajor;
       const curState = ctx.state.clusterManagerInstance?.getState?.();
       if (curState?.connectionState === "connected" && curState?.activeCluster?.role === "db") {
         ctx.state.clusterManagerInstance.setLocalPgProvider({
           active: true,
           dbName: "demo_dev",
+          ...(startedMajor ? { pgMajor: startedMajor } : {}),
         });
       }
     } catch (err) {
       if (err?.code !== "WORKSPACE_DISPOSED" && myGen === ctx.state.bootGen) {
         ctx.actions.logVm?.(
-          `[cluster-pg] Dedicated DB node PostgreSQL 17 start failed (${err?.message || err})`
+          `[cluster-pg] Dedicated DB node PostgreSQL start failed (${err?.message || err})`
         );
       }
     } finally {
@@ -466,14 +485,19 @@ export function createClusterPgEnvSync(ctx) {
       !isJoiningSecondaryPgTab
     ) {
       const dbName = lastDbInfo.dbName || "demo_dev";
-      const key = `${ctx.state.bootGen}:${st.activeCluster.clusterId || ""}:${st.activeCluster.nodeId || ""}:${dbName}`;
+      const localPgMajor = resolveOptionalPgMajor(lastDbInfo.pgMajor);
+      const key = `${ctx.state.bootGen}:${st.activeCluster.clusterId || ""}:${st.activeCluster.nodeId || ""}:${dbName}:${localPgMajor || ""}`;
       if (clusterCtrlPgAutoShareKey !== key) {
         clusterCtrlPgAutoShareKey = key;
         try {
-          ctx.state.clusterManagerInstance?.setLocalPgProvider?.({ active: true, dbName });
+          ctx.state.clusterManagerInstance?.setLocalPgProvider?.({
+            active: true,
+            dbName,
+            ...(localPgMajor ? { pgMajor: localPgMajor } : {}),
+          });
         } catch (err) {
           ctx.actions.logVm?.(
-            `[cluster-pg] Failed advertising local PostgreSQL 17 (${err?.message || err})`
+            `[cluster-pg] Failed advertising local ${localPgMajor ? `PostgreSQL ${localPgMajor}` : "PostgreSQL"} (${err?.message || err})`
           );
         }
       }

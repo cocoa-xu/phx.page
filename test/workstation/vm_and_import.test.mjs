@@ -2700,7 +2700,7 @@ test("26.4 Workspace Trust, Dedicated Sandbox Origin, and Audit Remediation Veri
       "Runs directly on this origin (phx.page) where your workspace and browser storage live. Only trust code you wrote or audited.",
       "Permissions",
       "Workspace storage and databases",
-      "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL 17 databases).",
+      "Mounts your persistent /data disk (saved projects, SQLite files, and PostgreSQL databases).",
       "Keep AI API keys",
       "Keep your in-memory AI provider keys active in this tab.",
       "Allow saved permanent links (Vault)",

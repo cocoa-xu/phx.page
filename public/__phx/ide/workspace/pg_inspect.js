@@ -1,6 +1,6 @@
-// PostgreSQL 17 & SQLite database status inspection, NUL-safe Ecto.Repo
-// workspace config probing, snippet generation, and per-project DB name
-// collision scanning.
+// Multi-version PostgreSQL (17, 18, 19) & SQLite database status inspection,
+// NUL-safe Ecto.Repo workspace config probing, snippet generation, and
+// per-project DB name collision scanning.
 
 import {
   buildPostgresDevExsSnippet,
@@ -9,16 +9,19 @@ import {
 } from "../elixir/config_patcher.js";
 import { WORKSPACE_SYNC_HELPERS_SH } from "./posix_sync_sh.js";
 import {
+  DEFAULT_PG_MAJOR,
   MAX_INSPECT_FILE_BYTES,
   MAX_REPO_CANDIDATES,
   OPFS_DATA_DIR,
-  POSTGRES_DEVICE,
   POSTGRES_MOUNT_DIR,
   PROJECTS_ROOT,
   SLUG_RE,
+  SUPPORTED_PG_MAJORS,
   WORKSPACE_APP_DIR,
   decodeBase64ToBytes,
   isAllowedPostgresDbName,
+  normalizePgMajor,
+  parsePgMajor,
   sanitizeSlug,
   shQuote,
   slugToDbName,
@@ -120,12 +123,46 @@ export function createPgInspector(ctx) {
         OPFS_MOUNTED=1
       fi
       PG_AVAIL=0
-      if [ -x ${POSTGRES_MOUNT_DIR}/bin/pg-start ] || [ -x ${POSTGRES_MOUNT_DIR}/usr/lib/postgresql/17/bin/postgres ] || [ -b ${POSTGRES_DEVICE} ]; then
+      PG_AVAIL_MAJORS=""
+      if [ -b /dev/wdf ] || [ -x /opt/postgres-17/bin/pg-start ] || [ -x /opt/postgres-17/usr/lib/postgresql/17/bin/postgres ] || [ -x ${POSTGRES_MOUNT_DIR}/usr/lib/postgresql/17/bin/postgres ] || { [ -x ${POSTGRES_MOUNT_DIR}/bin/pg-start ] && { [ ! -f ${POSTGRES_MOUNT_DIR}/PG_MAJOR ] || [ "$(tr -d '[:space:]' < ${POSTGRES_MOUNT_DIR}/PG_MAJOR 2>/dev/null)" = "17" ]; }; }; then
         PG_AVAIL=1
+        PG_AVAIL_MAJORS="$PG_AVAIL_MAJORS 17"
+      fi
+      if [ -b /dev/wdg ] || [ -x /opt/postgres-18/bin/pg-start ] || [ -x /opt/postgres-18/usr/lib/postgresql/18/bin/postgres ] || [ -x ${POSTGRES_MOUNT_DIR}/usr/lib/postgresql/18/bin/postgres ]; then
+        PG_AVAIL=1
+        PG_AVAIL_MAJORS="$PG_AVAIL_MAJORS 18"
+      fi
+      if [ -b /dev/wdh ] || [ -x /opt/postgres-19/bin/pg-start ] || [ -x /opt/postgres-19/usr/lib/postgresql/19/bin/postgres ] || [ -x ${POSTGRES_MOUNT_DIR}/usr/lib/postgresql/19/bin/postgres ]; then
+        PG_AVAIL=1
+        PG_AVAIL_MAJORS="$PG_AVAIL_MAJORS 19"
       fi
       PG_RUN=0
-      if [ -x ${POSTGRES_MOUNT_DIR}/bin/pg_isready ] && ${POSTGRES_MOUNT_DIR}/bin/pg_isready -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
-        PG_RUN=1
+      PG_BIN_DIR=""
+      for _pdir in ${POSTGRES_MOUNT_DIR}/bin /opt/postgres-19/bin /opt/postgres-18/bin /opt/postgres-17/bin; do
+        if [ -x "$_pdir/pg_isready" ] && "$_pdir/pg_isready" -h 127.0.0.1 -p 5432 >/dev/null 2>&1; then
+          PG_RUN=1
+          PG_BIN_DIR="$_pdir"
+          break
+        fi
+      done
+      PG_ACTIVE_MAJOR=""
+      PG_VERSION=""
+      if [ "$PG_RUN" = "1" ] && [ -x "$PG_BIN_DIR/psql" ]; then
+        _raw_ver="$("$PG_BIN_DIR/psql" -h 127.0.0.1 -U postgres -d postgres -tAc "SHOW server_version;" 2>/dev/null | head -n 1)"
+        PG_VERSION="$(printf '%s' "$_raw_ver" | awk '{print $1}' | tr -d '[:space:]')"
+        PG_ACTIVE_MAJOR="$(printf '%s' "$PG_VERSION" | sed 's/\\..*$//' | tr -cd '0-9')"
+      fi
+      if [ -z "$PG_ACTIVE_MAJOR" ]; then
+        if [ -f ${POSTGRES_MOUNT_DIR}/PG_MAJOR ]; then
+          PG_ACTIVE_MAJOR="$(tr -cd '0-9' < ${POSTGRES_MOUNT_DIR}/PG_MAJOR 2>/dev/null)"
+        elif [ -L ${POSTGRES_MOUNT_DIR} ]; then
+          _pg_link="$(readlink ${POSTGRES_MOUNT_DIR} 2>/dev/null || true)"
+          case "$_pg_link" in
+            */postgres-17|postgres-17) PG_ACTIVE_MAJOR=17 ;;
+            */postgres-18|postgres-18) PG_ACTIVE_MAJOR=18 ;;
+            */postgres-19|postgres-19) PG_ACTIVE_MAJOR=19 ;;
+          esac
+        fi
       fi
       EXISTS=0
       SIZE=0
@@ -140,18 +177,39 @@ export function createPgInspector(ctx) {
         fi
       else
         TARGET_DB=${shQuote(dbName)}
-        if [ "$PG_RUN" = "1" ] && [ -x ${POSTGRES_MOUNT_DIR}/bin/psql ]; then
-          HAS="$(printf "SELECT 1 FROM pg_database WHERE datname = :'dbname';\\n" | ${POSTGRES_MOUNT_DIR}/bin/psql -h 127.0.0.1 -U postgres -v "dbname=$TARGET_DB" -tA 2>/dev/null | tr -d '[:space:]')"
+        if [ "$PG_RUN" = "1" ] && [ -x "$PG_BIN_DIR/psql" ]; then
+          HAS="$(printf "SELECT 1 FROM pg_database WHERE datname = :'dbname';\\n" | "$PG_BIN_DIR/psql" -h 127.0.0.1 -U postgres -v "dbname=$TARGET_DB" -tA 2>/dev/null | tr -d '[:space:]')"
           if [ "$HAS" = "1" ]; then
             EXISTS=1
-            SIZE="$(${POSTGRES_MOUNT_DIR}/bin/psql -h 127.0.0.1 -U postgres -d "$TARGET_DB" -tAc "SELECT pg_database_size(current_database())" 2>/dev/null | tr -d '[:space:]')"
+            SIZE="$("$PG_BIN_DIR/psql" -h 127.0.0.1 -U postgres -d "$TARGET_DB" -tAc "SELECT pg_database_size(current_database())" 2>/dev/null | tr -d '[:space:]')"
             [ -z "$SIZE" ] && SIZE=0
           fi
         fi
       fi
+      for _cm in ${SUPPORTED_PG_MAJORS.join(" ")}; do
+        _cdir="/data/databases/postgres/$_cm/main"
+        _cex=0
+        _csz=0
+        if [ -f "$_cdir/PG_VERSION" ]; then
+          _cex=1
+          _csz="$(du -sb "$_cdir" 2>/dev/null | awk '{print $1}')"
+          case "$_csz" in
+            ''|*[!0-9]*)
+              _csz="$(du -sk "$_cdir" 2>/dev/null | awk '{print $1 * 1024}')"
+              ;;
+          esac
+          case "$_csz" in
+            ''|*[!0-9]*) _csz=0 ;;
+          esac
+        fi
+        echo "PG_CLUSTER_\${_cm}=\${_cex}:\${_csz}"
+      done
       echo "OPFS_MOUNTED=$OPFS_MOUNTED"
       echo "PG_AVAIL=$PG_AVAIL"
+      echo "PG_AVAIL_MAJORS=$PG_AVAIL_MAJORS"
       echo "PG_RUN=$PG_RUN"
+      echo "PG_ACTIVE_MAJOR=$PG_ACTIVE_MAJOR"
+      echo "PG_VERSION=$PG_VERSION"
       echo "EXISTS=$EXISTS"
       echo "SIZE=$SIZE"
     `,
@@ -171,20 +229,61 @@ export function createPgInspector(ctx) {
       ctx.state.opfsMounted = false;
     }
     const postgresRunning = pick("PG_RUN") === "1";
+    const postgresAvailable = pick("PG_AVAIL") === "1";
     if (ctx.state.manualPostgresMode && !postgresRunning) {
       ctx.state.manualPostgresMode = false;
     }
+
+    const pgClusters = {};
+    for (const major of SUPPORTED_PG_MAJORS) {
+      const rawCluster = pick(`PG_CLUSTER_${major}`);
+      const [exStr, szStr] = rawCluster ? rawCluster.split(":") : ["0", "0"];
+      pgClusters[String(major)] = {
+        exists: exStr === "1",
+        sizeBytes: Number(szStr) || 0,
+      };
+    }
+
+    const parsedAvailMajors = Array.from(
+      new Set(
+        pick("PG_AVAIL_MAJORS")
+          .split(/\s+/)
+          .map((tok) => parsePgMajor(tok))
+          .filter((m) => m !== null)
+      )
+    ).sort((a, b) => a - b);
+
+    const detectedActiveMajor = parsePgMajor(pick("PG_ACTIVE_MAJOR"));
+    const resolvedPgMajor =
+      detectedActiveMajor ??
+      parsePgMajor(activeProject.pgMajor) ??
+      parsePgMajor(activeProject.savedPgMajor) ??
+      (pgClusters["17"]?.exists && !pgClusters[String(DEFAULT_PG_MAJOR)]?.exists ? 17 : null) ??
+      normalizePgMajor(ctx.bootedPgMajor, DEFAULT_PG_MAJOR);
+
+    const availablePgMajors =
+      parsedAvailMajors.length > 0
+        ? parsedAvailMajors
+        : postgresAvailable
+          ? [resolvedPgMajor]
+          : [];
+    const rawPgVersion = pick("PG_VERSION");
+    const pgVersion = rawPgVersion ? rawPgVersion : null;
 
     if (ctx.state.remoteClusterPg) {
       const remote = ctx.state.remoteClusterPg;
       const info = {
         engine: "postgres",
+        pgMajor: parsePgMajor(remote.pgMajor) ?? resolvedPgMajor,
+        pgVersion: remote.pgVersion || pgVersion,
+        availablePgMajors,
+        pgClusters,
         dbName: remote.dbName,
         pathOrHost: `postgres://postgres@${remote.host}:${remote.port}/${remote.dbName}`,
         sizeBytes: 0,
         exists: true,
         postgresRunning: true,
-        postgresAvailable: pick("PG_AVAIL") === "1",
+        postgresAvailable,
         opfsMounted: ctx.state.opfsMounted,
         manualPostgresMode: false,
         remoteClusterPg: { ...remote },
@@ -195,6 +294,10 @@ export function createPgInspector(ctx) {
 
     const info = {
       engine,
+      pgMajor: resolvedPgMajor,
+      pgVersion,
+      availablePgMajors,
+      pgClusters,
       dbName,
       pathOrHost:
         engine === "postgres"
@@ -203,7 +306,7 @@ export function createPgInspector(ctx) {
       sizeBytes: Number(pick("SIZE")) || 0,
       exists: pick("EXISTS") === "1",
       postgresRunning,
-      postgresAvailable: pick("PG_AVAIL") === "1",
+      postgresAvailable,
       opfsMounted: ctx.state.opfsMounted,
       manualPostgresMode: ctx.state.manualPostgresMode,
       remoteClusterPg: null,

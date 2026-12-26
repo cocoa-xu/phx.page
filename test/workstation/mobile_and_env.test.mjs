@@ -436,10 +436,10 @@ test("21.2 Multi-step preview busy checklist markup, safe DOM rendering in previ
   assert.equal(initRes.needsRecompile, false, "Plan A cache hit must skip mix compile on PG reload");
   assert.equal(initRes.needsRestart, true, "SQLite preboot booting PG project still requires BEAM switch");
   const step0 = events.find(
-    (e) => e.meta?.title === "Restoring PostgreSQL 17 workspace" && e.meta?.activeIndex === 0
+    (e) => /^Restoring PostgreSQL (?:17|18|19) workspace$/.test(e.meta?.title || "") && e.meta?.activeIndex === 0
   );
   const step1 = events.find(
-    (e) => e.meta?.title === "Restoring PostgreSQL 17 workspace" && e.meta?.activeIndex === 1
+    (e) => /^Restoring PostgreSQL (?:17|18|19) workspace$/.test(e.meta?.title || "") && e.meta?.activeIndex === 1
   );
   assert.ok(step0 && step0.meta.steps.length === 3, "Must emit 3-step PG restore checklist at step 0");
   assert.ok(step1, "Must advance PG restore checklist to step 1 before PG start");

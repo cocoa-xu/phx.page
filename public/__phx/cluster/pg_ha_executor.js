@@ -1,10 +1,16 @@
 // ============================================================================
-// PostgreSQL 17 HA Guest Executor & Sync Standby Reconciler (pg_ha_executor.js)
+// PostgreSQL HA Guest Executor & Sync Standby Reconciler (pg_ha_executor.js)
 // ============================================================================
-// Runs isolated PG17 HA guest operations via pg_ha_commands.js, manages guest
-// loopback relays (:15432 app, :15434 repl), polls replication telemetry, and
-// enforces the 1-member synchronous standby guard (PG->DO enter, DO->PG leave).
+// Runs isolated version-locked PG 17/18/19 HA guest operations via
+// pg_ha_commands.js, manages guest loopback relays (:15432 app, :15434 repl),
+// polls replication telemetry, and enforces the 1-member synchronous standby
+// guard (PG->DO enter, DO->PG leave).
 
+import {
+  DEFAULT_PG_MAJOR,
+  SUPPORTED_PG_MAJORS,
+  getCharterPgMajor,
+} from "./core/db_charter.js";
 import {
   PG_HA_REPL_LOCAL_PORT,
   PG_TUNNEL_LOCAL_PORT,
@@ -14,6 +20,7 @@ import { listenGuestVsock } from "./mesh_relay_bridge.js";
 import {
   buildBasebackupReplicaCmd,
   buildCheckSwitchoverReadyCmd,
+  buildDetectLocalPgMajorCmd,
   buildInitHaPrimaryCmd,
   buildProbeBinariesCmd,
   buildPromoteReplicaCmd,
@@ -27,6 +34,7 @@ import {
   buildStartHaPgCmd,
   buildStopHaPgCmd,
   buildWriteLineageCmd,
+  normalizeHaPgMajor,
 } from "./pg_ha_commands.js";
 import { generateRandomSecretHex, generateScramVerifier } from "./pg_wire_scram.js";
 
@@ -41,6 +49,10 @@ export function parseLastJsonLine(stdout) {
   return null;
 }
 
+function pgMajorUnavailableError(major) {
+  return new Error(`Cluster DB HA is locked to PostgreSQL ${major}, which is unavailable on this node.`);
+}
+
 export function createPgHaExecutor({
   getVm,
   getMesh,
@@ -51,8 +63,10 @@ export function createPgHaExecutor({
   getReplSecret,
   setAppPassword,
   dispatch,
+  onError = null,
   log = () => {},
 } = {}) {
+  let activePgMajor = 17;
   let haBase = "/data/databases/postgres/17";
   let shmWritable = true;
   let useTmpfs = false;
@@ -65,6 +79,18 @@ export function createPgHaExecutor({
     running: false, inRecovery: false, systemId: "", timeline: 0,
     lsn: "0/0", receiveLsn: "0/0", replayLsn: "0/0", walReceiverStatus: "", replicas: [],
   };
+
+  function resolveHaBase(major) {
+    return useTmpfs ? `/tmp/phx_pg_ha/${major}` : `/data/databases/postgres/${major}`;
+  }
+
+  function resolvePgMajor(charterOrMajor) {
+    if (typeof charterOrMajor === "number" || typeof charterOrMajor === "string") {
+      return normalizeHaPgMajor(charterOrMajor);
+    }
+    const fromCharter = getCharterPgMajor(charterOrMajor);
+    return normalizeHaPgMajor(fromCharter ?? activePgMajor);
+  }
 
   async function execGuest(cmd, timeout = VM_EXEC_TIMEOUT_MS) {
     const vm = getVm?.();
@@ -128,41 +154,87 @@ export function createPgHaExecutor({
     }
   }
 
-  async function probeGuest() {
-    const out = await execGuest(buildProbeBinariesCmd(), 15_000);
+  async function detectLocalPgMajor() {
+    try {
+      const out = await execGuest(buildDetectLocalPgMajorCmd(), 5_000);
+      const m = /PHX_LOCAL_PG_MAJOR=(\d+)/.exec(String(out || ""));
+      if (!m) return null;
+      const major = Number(m[1]);
+      return Number.isInteger(major) && SUPPORTED_PG_MAJORS.includes(major) ? major : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function probeGuest(pgMajor = activePgMajor) {
+    const major = normalizeHaPgMajor(pgMajor);
+    let out;
+    try {
+      out = await execGuest(buildProbeBinariesCmd({ pgMajor: major }), 15_000);
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (msg === "VM not ready") throw err;
+      throw pgMajorUnavailableError(major);
+    }
+    if (!String(out || "").includes("PHX_HA_PROBE_OK")) {
+      throw pgMajorUnavailableError(major);
+    }
+    const verMatch = /\bpgMajor=(\d+)\b/.exec(String(out || ""));
+    if (verMatch && Number(verMatch[1]) !== major) {
+      throw pgMajorUnavailableError(major);
+    }
+    activePgMajor = major;
     shmWritable = out.includes("shm=1");
     const mnt = await execGuest(`mountpoint -q /data 2>/dev/null && echo OPFS || echo TMPFS`, 5_000).catch(() => "TMPFS");
     useTmpfs = !mnt.includes("OPFS");
-    haBase = useTmpfs ? "/tmp/phx_pg_ha" : "/data/databases/postgres/17";
+    haBase = resolveHaBase(major);
+    return { pgMajor: major, shmWritable, useTmpfs, haBase };
   }
 
-  async function writeLineage(info) {
+  async function writeLineage(info, pgMajor = activePgMajor) {
     const cid = getClusterId();
     const nid = getLocalNodeId();
     if (!cid || !nid || !info?.systemId) return;
-    await execGuest(buildWriteLineageCmd({ clusterId: cid, nodeId: nid, haBase, lineage: info }), 10_000).catch(() => {});
+    const major = normalizeHaPgMajor(pgMajor);
+    const base = resolveHaBase(major);
+    await execGuest(
+      buildWriteLineageCmd({
+        clusterId: cid,
+        nodeId: nid,
+        haBase: base,
+        lineage: { ...info, pgMajor: major },
+        pgMajor: major,
+      }),
+      10_000
+    ).catch(() => {});
   }
 
-  async function readLineage() {
+  async function readLineage(pgMajor = activePgMajor) {
     const cid = getClusterId();
     const nid = getLocalNodeId();
     if (!cid || !nid) return null;
     try {
-      await probeGuest();
-      const out = await execGuest(buildReadLineageCmd({ clusterId: cid, nodeId: nid, haBase }), 8_000);
+      const major = normalizeHaPgMajor(pgMajor);
+      await probeGuest(major);
+      const out = await execGuest(
+        buildReadLineageCmd({ clusterId: cid, nodeId: nid, haBase: resolveHaBase(major), pgMajor: major }),
+        8_000
+      );
       return parseLastJsonLine(out);
     } catch {
       return null;
     }
   }
 
-  async function initPrimaryFromMain({ dbName, replSecret, nowWall }) {
+  async function initPrimaryFromMain({ dbName, replSecret, nowWall, pgMajor = DEFAULT_PG_MAJOR }) {
     const cid = getClusterId();
-    await probeGuest();
+    const major = normalizeHaPgMajor(pgMajor);
+    await probeGuest(major);
+    const base = resolveHaBase(major);
     const archiveName = `${dbName}_pre_ha_${String(nowWall()).slice(-6)}`;
     let sourceMainDbName = "";
     try {
-      await execGuest(buildRenameMainDbForCutoverCmd({ dbName, archiveName }), 20_000);
+      await execGuest(buildRenameMainDbForCutoverCmd({ dbName, archiveName, pgMajor: major }), 20_000);
       sourceMainDbName = archiveName;
     } catch {}
     const appPassword = generateRandomSecretHex(20);
@@ -171,45 +243,53 @@ export function createPgHaExecutor({
     const replVerifier = await generateScramVerifier(replSecret);
     const out = await execGuest(
       buildInitHaPrimaryCmd({
-        clusterId: cid, dbName, haBase, appScramVerifier: appVerifier,
+        clusterId: cid, dbName, haBase: base, appScramVerifier: appVerifier,
         replScramVerifier: replVerifier, shmWritable, useTmpfs, sourceMainDbName,
+        pgMajor: major,
       }),
       60_000
     );
     const info = parseLastJsonLine(out);
-    if (!info?.systemId) throw new Error("Failed initializing isolated HA PostgreSQL 17 instance");
-    await writeLineage({ systemId: info.systemId, timeline: info.timeline, dbName, dbEpoch: 1 });
+    if (!info?.systemId) throw new Error(`Failed initializing isolated HA PostgreSQL ${major} instance`);
+    await writeLineage({ systemId: info.systemId, timeline: info.timeline, dbName, dbEpoch: 1 }, major);
     return info;
   }
 
-  async function restorePrimaryToMain(dbName) {
+  async function restorePrimaryToMain(dbName, pgMajor = activePgMajor) {
     const cid = getClusterId();
-    await execGuest(buildRestoreHaToMainCmd({ clusterId: cid, haBase, dbName }), 60_000);
-    await execGuest(buildStopHaPgCmd({ clusterId: cid, haBase, mode: "fast" }), 20_000).catch(() => {});
+    const major = normalizeHaPgMajor(pgMajor);
+    const base = resolveHaBase(major);
+    await execGuest(buildRestoreHaToMainCmd({ clusterId: cid, haBase: base, dbName, pgMajor: major }), 60_000);
+    await execGuest(buildStopHaPgCmd({ clusterId: cid, haBase: base, mode: "fast", pgMajor: major }), 20_000).catch(() => {});
   }
 
   async function executePgEffect(effect, st, getCurrentPrimaryId) {
     const cid = getClusterId();
     const nid = getLocalNodeId();
     const dbName = st.charter?.dbName || "";
+    const major = resolvePgMajor(st.charter);
     const opGen = effect.opGen;
 
     switch (effect.type) {
       case "boot_ha_primary_pg": {
         try {
-          await probeGuest();
+          await probeGuest(major);
+          const base = resolveHaBase(major);
           const appPassword = generateRandomSecretHex(20);
           setAppPassword(appPassword);
           const verifier = await generateScramVerifier(appPassword);
-          await execGuest(buildStartHaPgCmd({ clusterId: cid, haBase }));
-          await execGuest(buildRotateAppVerifierCmd({ clusterId: cid, haBase, appScramVerifier: verifier }));
-          const stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase })));
-          if (!stat?.running || stat.inRecovery) throw new Error("HA PG17 did not boot as writable primary");
+          await execGuest(buildStartHaPgCmd({ clusterId: cid, haBase: base, pgMajor: major }));
+          await execGuest(buildRotateAppVerifierCmd({ clusterId: cid, haBase: base, appScramVerifier: verifier, pgMajor: major }));
+          const stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase: base, pgMajor: major })));
+          if (!stat?.running || stat.inRecovery) throw new Error(`HA PostgreSQL ${major} did not boot as writable primary`);
           localStatus = stat;
-          await writeLineage({ systemId: stat.systemId, timeline: stat.timeline, dbName, dbEpoch: st.lease?.dbEpoch || 1 });
+          onError?.("");
+          await writeLineage({ systemId: stat.systemId, timeline: stat.timeline, dbName, dbEpoch: st.lease?.dbEpoch || 1 }, major);
           dispatch({ type: "primary_boot_ok", opGen, timeline: stat.timeline, flushLsn: stat.lsn });
         } catch (err) {
-          dispatch({ type: "primary_boot_failed", opGen, error: err?.message || String(err) });
+          const msg = err?.message || String(err);
+          onError?.(msg);
+          dispatch({ type: "primary_boot_failed", opGen, error: msg });
         }
         return true;
       }
@@ -217,7 +297,8 @@ export function createPgHaExecutor({
       case "stop_ha_pg":
       case "stop_ha_pg_for_switchover": {
         try {
-          const stopInfo = parseLastJsonLine(await execGuest(buildStopHaPgCmd({ clusterId: cid, haBase, mode: "fast" })));
+          const base = resolveHaBase(major);
+          const stopInfo = parseLastJsonLine(await execGuest(buildStopHaPgCmd({ clusterId: cid, haBase: base, mode: "fast", pgMajor: major })));
           if (effect.type === "stop_ha_pg_for_switchover") {
             dispatch({
               type: "switchover_pg_stopped",
@@ -241,7 +322,8 @@ export function createPgHaExecutor({
 
       case "promote_ha_pg": {
         try {
-          await probeGuest();
+          await probeGuest(major);
+          const base = resolveHaBase(major);
           stopReplTunnel();
           const appPassword = generateRandomSecretHex(20);
           setAppPassword(appPassword);
@@ -250,29 +332,33 @@ export function createPgHaExecutor({
           const promoted = parseLastJsonLine(
             await execGuest(
               buildPromoteReplicaCmd({
-                clusterId: cid, haBase, dbName, shmWritable, useTmpfs,
-                appScramVerifier: verifier, peerNodeIds: peers,
+                clusterId: cid, haBase: base, dbName, shmWritable, useTmpfs,
+                appScramVerifier: verifier, peerNodeIds: peers, pgMajor: major,
               }),
               30_000
             )
           );
           if (!promoted?.systemId) throw new Error("Promote returned no systemId");
-          await writeLineage({ systemId: promoted.systemId, timeline: promoted.timeline, dbName, dbEpoch: st.lease?.dbEpoch || 1 });
+          onError?.("");
+          await writeLineage({ systemId: promoted.systemId, timeline: promoted.timeline, dbName, dbEpoch: st.lease?.dbEpoch || 1 }, major);
           dispatch({ type: "promote_pg_ok", opGen, timeline: promoted.timeline, flushLsn: promoted.flushLsn });
         } catch (err) {
-          dispatch({ type: "promote_pg_failed", opGen, error: err?.message || String(err) });
+          const msg = err?.message || String(err);
+          onError?.(msg);
+          dispatch({ type: "promote_pg_failed", opGen, error: msg });
         }
         return true;
       }
 
       case "verify_handoff_lsn": {
         try {
+          const base = resolveHaBase(major);
           const deadline = Date.now() + 10_000;
           let matched = false;
           let lastReplay = st.localFlushLsn;
           while (Date.now() < deadline) {
             const chk = parseLastJsonLine(
-              await execGuest(buildCheckSwitchoverReadyCmd({ clusterId: cid, haBase, shutdownCheckpointLsn: effect.shutdownCheckpointLsn }))
+              await execGuest(buildCheckSwitchoverReadyCmd({ clusterId: cid, haBase: base, shutdownCheckpointLsn: effect.shutdownCheckpointLsn, pgMajor: major }))
             );
             if (chk?.replayLsn) lastReplay = chk.replayLsn;
             if (chk?.matched) { matched = true; break; }
@@ -287,26 +373,30 @@ export function createPgHaExecutor({
 
       case "run_replica_seed": {
         try {
+          await probeGuest(major);
+          const base = resolveHaBase(major);
           const replPass = getReplSecret();
           if (!replPass) throw new Error("Waiting for replication secret from primary");
-          await probeGuest();
           await ensureReplTunnel(effect.primaryNodeId, getCurrentPrimaryId);
           const out = await execGuest(
             buildBasebackupReplicaCmd({
-              clusterId: cid, nodeId: nid, haBase, replPort: PG_HA_REPL_LOCAL_PORT,
+              clusterId: cid, nodeId: nid, haBase: base, replPort: PG_HA_REPL_LOCAL_PORT,
               replPassword: replPass, expectedSystemId: st.lease?.systemId || "",
-              dbName, shmWritable, useTmpfs,
+              dbName, shmWritable, useTmpfs, pgMajor: major,
             }),
             90_000
           );
           const seeded = parseLastJsonLine(out);
           if (!seeded?.seeded) throw new Error("pg_basebackup verify failed");
-          const stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase })));
+          const stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase: base, pgMajor: major })));
           localStatus = stat || localStatus;
-          await writeLineage({ systemId: seeded.systemId, timeline: stat?.timeline || 1, dbName, dbEpoch: st.lease?.dbEpoch || 1 });
+          onError?.("");
+          await writeLineage({ systemId: seeded.systemId, timeline: stat?.timeline || 1, dbName, dbEpoch: st.lease?.dbEpoch || 1 }, major);
           dispatch({ type: "replica_seed_ok", opGen, systemId: seeded.systemId, timeline: stat?.timeline || 1, flushLsn: stat?.replayLsn || "0/0" });
         } catch (err) {
-          dispatch({ type: "replica_seed_failed", opGen, reason: err?.message || String(err) });
+          const msg = err?.message || String(err);
+          onError?.(msg);
+          dispatch({ type: "replica_seed_failed", opGen, reason: msg });
         }
         return true;
       }
@@ -315,44 +405,49 @@ export function createPgHaExecutor({
       case "retarget_standby":
       case "run_pg_rewind": {
         try {
+          await probeGuest(major);
+          const base = resolveHaBase(major);
           const replPass = getReplSecret();
           if (!replPass) throw new Error("Waiting for replication secret from primary");
-          await probeGuest();
           await ensureReplTunnel(effect.primaryNodeId, getCurrentPrimaryId);
           if (effect.type === "run_pg_rewind") {
             await execGuest(
               buildRewindReplicaCmd({
-                clusterId: cid, nodeId: nid, haBase, replPort: PG_HA_REPL_LOCAL_PORT,
-                replPassword: replPass, dbName, shmWritable, useTmpfs,
+                clusterId: cid, nodeId: nid, haBase: base, replPort: PG_HA_REPL_LOCAL_PORT,
+                replPassword: replPass, dbName, shmWritable, useTmpfs, pgMajor: major,
               }),
               60_000
             );
           } else {
-            const conninfo = `host=127.0.0.1 port=${PG_HA_REPL_LOCAL_PORT} user=phx_repl application_name=rep_${nid} passfile=${haBase}/ha/${cid}/repl.pgpass`;
+            const conninfo = `host=127.0.0.1 port=${PG_HA_REPL_LOCAL_PORT} user=phx_repl application_name=rep_${nid} passfile=${base}/ha/${cid}/repl.pgpass`;
             await execGuest(
               buildRenderHaConfigCmd({
-                clusterId: cid, haBase, dbName, shmWritable, useTmpfs,
+                clusterId: cid, haBase: base, dbName, shmWritable, useTmpfs,
                 primaryConninfo: conninfo, isStandby: true, replPassword: replPass, reload: true,
+                pgMajor: major,
               })
             );
-            await execGuest(buildStartHaPgCmd({ clusterId: cid, haBase }));
+            await execGuest(buildStartHaPgCmd({ clusterId: cid, haBase: base, pgMajor: major }));
           }
-          let stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase })));
+          let stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase: base, pgMajor: major })));
           const wantTl = Number(st.lease?.timeline) || 1;
           for (let attempt = 0; attempt < 20 && stat?.inRecovery && (stat?.walReceiverStatus !== "streaming" || (Number(stat?.timeline) || 0) < wantTl); attempt += 1) {
             await new Promise((r) => setTimeout(r, 250));
-            stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase }))) || stat;
+            stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase: base, pgMajor: major }))) || stat;
           }
           localStatus = stat || localStatus;
+          onError?.("");
           dispatch({ type: "replica_streaming_ok", opGen, timeline: stat?.timeline || 1, flushLsn: stat?.replayLsn || stat?.receiveLsn || "0/0" });
-        } catch {
+        } catch (err) {
+          const msg = err?.message || String(err);
+          onError?.(msg);
           const failType =
             effect.type === "run_pg_rewind"
               ? "replica_rewind_failed"
               : effect.type === "retarget_standby"
                 ? "replica_retarget_diverged"
                 : "replica_rejoin_failed";
-          dispatch({ type: failType, opGen });
+          dispatch({ type: failType, opGen, reason: msg });
         }
         return true;
       }
@@ -365,6 +460,8 @@ export function createPgHaExecutor({
   async function reconcileOneMemberSyncStandby(stat, st) {
     if (!st.charter || st.charter.engine !== "postgres" || st.state !== "PRIMARY_ACTIVE") return;
     const cid = getClusterId();
+    const major = resolvePgMajor(st.charter);
+    const base = resolveHaBase(major);
     const wantSync = st.charter.syncPolicy === "sync";
     const streaming = (Array.isArray(stat.replicas) ? stat.replicas : []).filter(
       (r) => r.state === "streaming" && typeof r.app === "string" && r.app.startsWith("rep_")
@@ -375,7 +472,7 @@ export function createPgHaExecutor({
         activeSyncStandbyId = "";
         pendingSyncStandbyId = "";
         sendSignal?.({ type: "cluster-db-sync-set", dbEpoch: st.lease?.dbEpoch || 0, syncStandbySet: [], syncEffective: "async" });
-        await execGuest(buildRenderHaConfigCmd({ clusterId: cid, haBase, dbName: st.charter.dbName, shmWritable, useTmpfs, syncStandbyName: "", isStandby: false, reload: true })).catch(() => {});
+        await execGuest(buildRenderHaConfigCmd({ clusterId: cid, haBase: base, dbName: st.charter.dbName, shmWritable, useTmpfs, syncStandbyName: "", isStandby: false, reload: true, pgMajor: major })).catch(() => {});
       }
       return;
     }
@@ -387,7 +484,7 @@ export function createPgHaExecutor({
         activeSyncStandbyId = "";
         pendingSyncStandbyId = "";
         sendSignal?.({ type: "cluster-db-sync-set", dbEpoch: st.lease?.dbEpoch || 0, syncStandbySet: [], syncEffective: "async" });
-        await execGuest(buildRenderHaConfigCmd({ clusterId: cid, haBase, dbName: st.charter.dbName, shmWritable, useTmpfs, syncStandbyName: "", isStandby: false, reload: true })).catch(() => {});
+        await execGuest(buildRenderHaConfigCmd({ clusterId: cid, haBase: base, dbName: st.charter.dbName, shmWritable, useTmpfs, syncStandbyName: "", isStandby: false, reload: true, pgMajor: major })).catch(() => {});
         log("[db-ha] Sync standby lagged >10s; auto-degraded durability to async");
       }
       return;
@@ -409,8 +506,8 @@ export function createPgHaExecutor({
       pendingSyncStandbyId = cand;
       await execGuest(
         buildRenderHaConfigCmd({
-          clusterId: cid, haBase, dbName: st.charter.dbName, shmWritable, useTmpfs,
-          syncStandbyName: `rep_${cand}`, isStandby: false, reload: true,
+          clusterId: cid, haBase: base, dbName: st.charter.dbName, shmWritable, useTmpfs,
+          syncStandbyName: `rep_${cand}`, isStandby: false, reload: true, pgMajor: major,
         })
       ).catch(() => { pendingSyncStandbyId = ""; });
     }
@@ -419,7 +516,9 @@ export function createPgHaExecutor({
   async function pollStatus(st) {
     const cid = getClusterId();
     if (!cid) return null;
-    const stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase }), 8_000));
+    const major = resolvePgMajor(st?.charter);
+    const base = resolveHaBase(major);
+    const stat = parseLastJsonLine(await execGuest(buildQueryHaStatusCmd({ clusterId: cid, haBase: base, pgMajor: major }), 8_000));
     if (!stat) return null;
     localStatus = stat;
     if (stat.running && !stat.inRecovery) {
@@ -436,6 +535,8 @@ export function createPgHaExecutor({
 
   function resetAll() {
     resetOnVmChange();
+    activePgMajor = 17;
+    haBase = "/data/databases/postgres/17";
     activeSyncStandbyId = "";
     pendingSyncStandbyId = "";
     localStatus = { running: false, inRecovery: false, systemId: "", timeline: 0, lsn: "0/0", receiveLsn: "0/0", replayLsn: "0/0", walReceiverStatus: "", replicas: [] };
@@ -444,6 +545,7 @@ export function createPgHaExecutor({
   return {
     ensureAppRelay,
     stopReplTunnel,
+    detectLocalPgMajor,
     probeGuest,
     readLineage,
     writeLineage,
@@ -453,6 +555,7 @@ export function createPgHaExecutor({
     pollStatus,
     resetOnVmChange,
     resetAll,
+    getActivePgMajor: () => activePgMajor,
     getLocalStatus: () => ({ ...localStatus }),
     getDiskMode: () => (useTmpfs ? "ram" : "opfs"),
     getActiveSyncStandbyId: () => activeSyncStandbyId,

@@ -416,7 +416,7 @@ test("17.2 Pure Elixir patchers and snippet builders: patchRepoExAdapter, patchD
 
   const blankHomeLive = buildBlankHomeLiveEx({ dbEngine: "sqlite", projectName: "My Starter" });
   assert.ok(blankHomeLive.includes("case Demo.Repo.__adapter__() do"));
-  assert.ok(blankHomeLive.includes('Ecto.Adapters.Postgres -> {"PostgreSQL 17", "SELECT version()"}'));
+  assert.ok(blankHomeLive.includes('Ecto.Adapters.Postgres -> {"PostgreSQL", "SELECT version()"}'));
   assert.ok(blankHomeLive.includes('_ -> {"SQLite3", "SELECT sqlite_version()"}'));
 
   // patchRepoExAdapter round-trip

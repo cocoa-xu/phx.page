@@ -27,7 +27,12 @@ export function writeJsonAtomic(filePath, obj, { pretty = false } = {}) {
 
 export function assertManifestByteBudget(manifest, manifestBytes) {
   const hasPgPresets = Object.values(manifest?.presets || {}).some((p) => Boolean(p?.postgres));
-  const limit = hasPgPresets ? MAX_MANIFEST_BYTES_WITH_PG : MAX_MANIFEST_BYTES_SQLITE;
+  const hasMultiPgImages = Boolean(manifest?.images?.postgres18 || manifest?.images?.postgres19);
+  const limit = hasPgPresets
+    ? MAX_MANIFEST_BYTES_WITH_PG
+    : hasMultiPgImages
+      ? 2560
+      : MAX_MANIFEST_BYTES_SQLITE;
   if (manifestBytes >= limit) {
     throw new Error(`dist/manifest.json is ${manifestBytes} bytes (expected < ${limit} bytes)`);
   }
@@ -52,7 +57,10 @@ export async function resolveDebianIdentity(debPath, debSha, { DistroDisk, FileD
   return debianIdentity;
 }
 
-export async function verifyPrebootDiskMap(vm, { dataBytes = DATA_GIB * GiB, cdpBytes, pgBytes }) {
+export async function verifyPrebootDiskMap(
+  vm,
+  { dataBytes = DATA_GIB * GiB, cdpBytes, pgBytes, pg18Bytes = null, pg19Bytes = null }
+) {
   const diskProbe = await vm.exec(
     "sh",
     ["-c", 'for d in /dev/wd*; do echo "$d $(blockdev --getsize64 "$d" 2>/dev/null || echo 0)"; done'],
@@ -66,15 +74,25 @@ export async function verifyPrebootDiskMap(vm, { dataBytes = DATA_GIB * GiB, cdp
   if (diskMap.get("/dev/wdd") !== dataBytes) {
     throw new Error(`Expected /dev/wdd to be ${dataBytes} bytes, got ${diskMap.get("/dev/wdd")} (${diskProbe.stdout})`);
   }
-  const cdpEntry = [...diskMap.entries()].find(([, sz]) => sz === cdpBytes);
-  if (!cdpEntry || cdpEntry[0] !== "/dev/wde") {
+  if (diskMap.get("/dev/wde") !== cdpBytes) {
     throw new Error(`Expected cdp-headless.erofs (${cdpBytes} bytes) at /dev/wde (${diskProbe.stdout})`);
   }
-  const pgEntry = [...diskMap.entries()].find(([, sz]) => sz === pgBytes);
-  if (!pgEntry || pgEntry[0] !== "/dev/wdf") {
-    throw new Error(`Expected postgres.erofs (${pgBytes} bytes) at /dev/wdf (${diskProbe.stdout})`);
+  if (diskMap.get("/dev/wdf") !== pgBytes) {
+    throw new Error(`Expected postgres-17.erofs (${pgBytes} bytes) at /dev/wdf (${diskProbe.stdout})`);
   }
-  return { diskMap, cdpDevice: "/dev/wde", pgDevice: "/dev/wdf" };
+  if (pg18Bytes !== null && diskMap.get("/dev/wdg") !== pg18Bytes) {
+    throw new Error(`Expected postgres-18.erofs (${pg18Bytes} bytes) at /dev/wdg (${diskProbe.stdout})`);
+  }
+  if (pg19Bytes !== null && diskMap.get("/dev/wdh") !== pg19Bytes) {
+    throw new Error(`Expected postgres-19.erofs (${pg19Bytes} bytes) at /dev/wdh (${diskProbe.stdout})`);
+  }
+  return {
+    diskMap,
+    cdpDevice: "/dev/wde",
+    pgDevice: "/dev/wdf",
+    ...(pg18Bytes !== null ? { pg18Device: "/dev/wdg" } : {}),
+    ...(pg19Bytes !== null ? { pg19Device: "/dev/wdh" } : {}),
+  };
 }
 
 export function basePrebootShellCommands({ mountPostgres = false } = {}) {
@@ -208,12 +226,12 @@ export async function runFullBeamGc(vm, sessionId, label) {
 
 export async function saveAndCompressKwsnap3(
   vm,
-  { tmpDir, distDir, baseName, encodeSnapshot, parseSnapshotHeader }
+  { tmpDir, distDir, baseName, encodeSnapshot, parseSnapshotHeader, expectedDiskCount = 6 }
 ) {
   const tSnap = performance.now();
   const snap = await vm.snapshot({ dropCaches: true });
-  if (!snap.disks || snap.disks.length !== 6) {
-    throw new Error(`[${baseName}] Expected 6 disks in snapshot header, got ${snap.disks?.length}`);
+  if (!snap.disks || snap.disks.length !== expectedDiskCount) {
+    throw new Error(`[${baseName}] Expected ${expectedDiskCount} disks in snapshot header, got ${snap.disks?.length}`);
   }
   snap.disks[3].adopt = true;
   const rawSnap = encodeSnapshot(snap, { format: "kwsnap3", compression: "none" });

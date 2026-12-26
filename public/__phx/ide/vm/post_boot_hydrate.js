@@ -2,10 +2,11 @@
 // loading, and file tree refresh.
 
 import { DEFAULT_IDE_TITLE } from "../core/ide_context.js";
-import { LAST_DB_ENGINE_PREF_KEY } from "../core/db_store.js";
+import { LAST_DB_ENGINE_PREF_KEY, LAST_PG_MAJOR_PREF_KEY } from "../core/db_store.js";
 import { resolveBootPresetConfig, buildBootDiskSpecs } from "./disk_specs.js";
 import { restoreOrColdBootKernel } from "./snapshot_restore.js";
 import { ensureClusterPgPhaseController, bindBootPgDeferral, unbindBootPgDeferral } from "../workspace/cluster_pg_phase.js";
+import { DEFAULT_PG_MAJOR, normalizePgMajor, parseDbQueryParam, parsePgMajor } from "../workspace/validators.js";
 import {
   acquireBootOpfsOwnership, reseedPrePaintEntropy, ensurePostBootEntropy,
   resetUiStateBeforeBoot, resetWorkspaceStateAfterTeardown, createPreviewPaintPromise,
@@ -19,7 +20,6 @@ export const PG_EFFECT_HANDLER_TYPES = Object.freeze([
   "clear_hard_timer", "clear_grace_timer", "arm_hard_timer", "arm_grace_timer",
   "park_preview", "clear_join_pg_preboot", "reveal_preview", "drain_slot_env", "start_local_pg_fallback",
 ]);
-const WAITING_FOR_CLUSTER_PG_LABEL = "Waiting for cluster PostgreSQL 17...";
 
 export function createVmBootController(
   ctx,
@@ -34,10 +34,19 @@ export function createVmBootController(
 
   const isActiveBoot = (myGen, targetVm) => myGen === ctx.state.bootGen && ctx.state.vm === targetVm;
   const hasRemoteClusterPg = () => Boolean(ctx.state.remoteClusterPg || ctx.state.workspaceDbInstance?.getRemoteClusterPg?.());
+  const getActivePgMajor = (overrideMajor = null) =>
+    normalizePgMajor(
+      overrideMajor ??
+        ctx.state.workspaceDbInstance?.getActiveProject?.()?.pgMajor ??
+        dbStore.getLastDbInfo?.()?.pgMajor ??
+        dbStore.getPrebootPgMajor?.(),
+      DEFAULT_PG_MAJOR
+    );
+  const pgLabel = (overrideMajor = null) => `PostgreSQL ${getActivePgMajor(overrideMajor)}`;
 
   function showWaitingForClusterPgOverlay() {
     ctx.actions.showPreviewBusyOverlay?.(
-      { title: WAITING_FOR_CLUSTER_PG_LABEL, steps: ["Connecting to shared cluster database"], activeIndex: 0 },
+      { title: `Waiting for cluster ${pgLabel()}...`, steps: ["Connecting to shared cluster database"], activeIndex: 0 },
       { parkFrame: true }
     );
   }
@@ -75,7 +84,7 @@ export function createVmBootController(
     const frameUnloaded = typeof ctx.actions.isPreviewFrameParkedOrUnloaded === "function" ? ctx.actions.isPreviewFrameParkedOrUnloaded() : true;
     const frameParked = typeof ctx.actions.isPreviewParkedForRestart === "function" ? ctx.actions.isPreviewParkedForRestart() : true;
     if (frameUnloaded) navigateToGuestRoot();
-    if (frameParked || frameUnloaded) ctx.actions.handlePhoenixServerState?.("ready", "PostgreSQL 17 ready");
+    if (frameParked || frameUnloaded) ctx.actions.handlePhoenixServerState?.("ready", `${pgLabel()} ready`);
   }
 
   function runPgPhaseEffects(effects) {
@@ -124,22 +133,23 @@ export function createVmBootController(
           clearDeferredClusterPgTimers();
           return { ok: false, skipped: true };
         }
-        ctx.actions.logVm?.(`[cluster-pg] Falling back to local PostgreSQL 17 (${reason})`);
-        const steps = ["Start PostgreSQL 17", "Connect PostgreSQL 17"];
-        ctx.actions.showPreviewBusyOverlay?.({ title: "Starting local PostgreSQL 17", steps, activeIndex: 0 }, { parkFrame: true });
+        const label = pgLabel();
+        ctx.actions.logVm?.(`[cluster-pg] Falling back to local ${label} (${reason})`);
+        const steps = [`Start ${label}`, `Connect ${label}`];
+        ctx.actions.showPreviewBusyOverlay?.({ title: `Starting local ${label}`, steps, activeIndex: 0 }, { parkFrame: true });
         try {
           const wdb = await ctx.modules.getWorkspaceDb(myGen, ctx.state.vm);
           if (myGen !== ctx.state.bootGen || !ctx.state.vm) return { ok: false, aborted: true };
           const project = wdb.getActiveProject?.() || { slug: "demo", dbEngine: "postgres", dbDeleted: false };
           const startFn = wdb.startPostgres || wdb.startPostgresInternal;
-          const startRes = typeof startFn === "function" ? await startFn.call(wdb, { ensureDb: !project.dbDeleted }) : { ok: true };
+          const startRes = typeof startFn === "function" ? await startFn.call(wdb, { ensureDb: !project.dbDeleted, pgMajor: project.pgMajor }) : { ok: true };
           if (myGen !== ctx.state.bootGen || !ctx.state.vm) return { ok: false, aborted: true };
           if (startRes?.db) ctx.actions.renderMachineDbStatus?.(startRes.db);
           const slugDb = `${String(project.slug || "demo").replace(/[^a-z0-9]+/gi, "_").replace(/^_+|_+$/g, "").toLowerCase() || "demo"}_dev`;
           const dbName = startRes?.db?.dbName || project.customDbName || slugDb;
           let rebound = Boolean(project.dbDeleted);
           if (!rebound) {
-            ctx.actions.showPreviewBusyOverlay?.({ title: "Starting local PostgreSQL 17", steps, activeIndex: 1 }, { parkFrame: true });
+            ctx.actions.showPreviewBusyOverlay?.({ title: `Starting local ${label}`, steps, activeIndex: 1 }, { parkFrame: true });
             if (typeof wdb.resumeDemoRepoPg === "function") {
               const pgResume = await wdb.resumeDemoRepoPg(dbName).catch(() => ({ ok: false }));
               rebound = Boolean(pgResume?.ok);
@@ -153,7 +163,7 @@ export function createVmBootController(
         } catch (err) {
           if (myGen !== ctx.state.bootGen || err?.code === "WORKSPACE_DISPOSED") return { ok: false, aborted: true };
           const msg = err?.message || String(err);
-          ctx.actions.logVm?.(`[cluster-pg] Local PostgreSQL 17 fallback failed (${msg})`);
+          ctx.actions.logVm?.(`[cluster-pg] Local ${label} fallback failed (${msg})`);
           return { ok: false, reason, error: msg };
         }
       });
@@ -253,10 +263,10 @@ export function createVmBootController(
     if (initRes?.db) ctx.actions.renderMachineDbStatus?.(initRes.db);
     ctx.actions.syncClusterPgWithCurrentState?.();
     if (initRes?.project?.dbEngine === "postgres" || initRes?.project?.dbEngine === "sqlite") {
-      dbStore.persistLastDbEngine(initRes.project.dbEngine, {
-        sandboxStorageLocked: trustStore.isSandboxLocked(),
-        opfsMountedInVm: storageStore.getState().opfsMountedInVm,
-      });
+      const prefGuard = { sandboxStorageLocked: trustStore.isSandboxLocked(), opfsMountedInVm: storageStore.getState().opfsMountedInVm };
+      dbStore.persistLastDbEngine(initRes.project.dbEngine, prefGuard);
+      const majorToPersist = initRes.project.pgMajor ?? initRes.project.savedPgMajor ?? initRes.db?.pgMajor;
+      if (initRes.project.dbEngine === "postgres" && majorToPersist) dbStore.persistLastPgMajor?.(majorToPersist, prefGuard);
     }
   }
 
@@ -300,7 +310,7 @@ export function createVmBootController(
     return isActiveBoot(myGen, nextVm);
   }
 
-  async function hydratePostBootWorkspace({ myGen, nextVm, usePgPreboot, sessionEntropy, resolveOpfsInitOnly }) {
+  async function hydratePostBootWorkspace({ myGen, nextVm, usePgPreboot, bootedPgMajor, requestedPgMajor, sessionEntropy, resolveOpfsInitOnly }) {
     let initRes = null;
     let lateSecretRotated = false;
     let deferralHandle = null;
@@ -310,6 +320,9 @@ export function createVmBootController(
       if (!isActiveBoot(myGen, nextVm)) return;
 
       deferralHandle = bindBootPgDeferral(myGen, { fsm: pgPhase, usePgPreboot: Boolean(usePgPreboot) });
+      if (bootedPgMajor || requestedPgMajor) {
+        wdb.setBootPgContext?.({ prebootPgMajor: bootedPgMajor, requestedPgMajor });
+      }
       initRes = await wdb.initOpfsWorkspace();
       unbindBootPgDeferral(deferralHandle);
       deferralHandle = null;
@@ -364,7 +377,7 @@ export function createVmBootController(
       (ctx.actions.isPreviewParkedForRestart?.() || ctx.actions.isPreviewFrameParkedOrUnloaded?.())
     ) {
       navigateToGuestRoot();
-      ctx.actions.handlePhoenixServerState?.("ready", "PostgreSQL 17 ready");
+      ctx.actions.handlePhoenixServerState?.("ready", `${pgLabel(initRes?.project?.pgMajor ?? initRes?.db?.pgMajor)} ready`);
     }
 
     try {
@@ -432,7 +445,7 @@ export function createVmBootController(
           const frameUnloaded = ctx.actions.isPreviewParkedForRestart?.() || ctx.actions.isPreviewFrameParkedOrUnloaded?.();
           if (frameUnloaded || initRes.codeChanged) navigateToGuestRoot();
           if (ctx.actions.isPreviewParkedForRestart?.() || frameUnloaded) {
-            ctx.actions.handlePhoenixServerState?.("ready", "PostgreSQL 17 ready");
+            ctx.actions.handlePhoenixServerState?.("ready", `${pgLabel(initRes?.project?.pgMajor ?? initRes?.db?.pgMajor)} ready`);
           }
         } else navigateToGuestRoot();
         ctx.state.dbViewerInstance?.resetSession();
@@ -477,8 +490,10 @@ export function createVmBootController(
     const prevGen = ctx.state.bootGen;
     const myGen = ++ctx.state.bootGen;
     const startupJoinPrefersPg = prevGen === 0 && Boolean(ctx.state.joinPrefersPgPreboot);
+    const startupJoinPgMajor = prevGen === 0 ? parsePgMajor(ctx.state.joinPrefersPgMajor) : null;
     pgPhase.dispatch({ type: "boot_reset", bootGen: myGen, preserveStartupEnrollment: prevGen === 0 });
     ctx.state.joinPrefersPgPreboot = false;
+    ctx.state.joinPrefersPgMajor = null;
     ctx.state.activeBootJoinPrefersPg = startupJoinPrefersPg;
     ctx.state.remoteClusterPg = null;
 
@@ -504,16 +519,24 @@ export function createVmBootController(
     if (opfsOwn.aborted) return;
     const usePersistentOpfsDisk = opfsOwn.usePersistentOpfsDisk;
 
-    let joinUrlWantsPg = false;
-    try { joinUrlWantsPg = new URLSearchParams(ctx.win?.location?.search || "").get("db") === "pg"; } catch {}
+    let dbParam = { wantsPg: false, pgMajor: null };
+    try {
+      const sp = new URLSearchParams(ctx.win?.location?.search || "");
+      dbParam = parseDbQueryParam(sp.get("db") || "");
+      if (dbParam.wantsPg && !dbParam.pgMajor) dbParam.pgMajor = parsePgMajor(sp.get("pgMajor"));
+    } catch {}
+    const requestedPgMajor = dbParam.pgMajor ?? startupJoinPgMajor;
     const bootPlan = resolveBootPresetConfig({
       presetKey, manifest: ctx.state.manifest, crossOriginIsolated: isCrossOriginIsolated,
       usePersistentOpfsDisk, effectiveForceTemporary, sandboxStorageLocked: trustStore.isSandboxLocked(),
       lastDbPref: readPref(LAST_DB_ENGINE_PREF_KEY),
-      clusterJoinPrefersPg: Boolean(startupJoinPrefersPg || joinUrlWantsPg),
+      lastPgMajorPref: readPref(LAST_PG_MAJOR_PREF_KEY),
+      requestedPgMajor,
+      clusterJoinPrefersPg: Boolean(startupJoinPrefersPg || dbParam.wantsPg),
       manifestBaseUrl: runtimeEnv.MANIFEST_BASE_URL, currentOrigin: ctx.win?.location?.origin,
     });
     dbStore.setPrebootDbEngine(bootPlan.bootedDbEngine);
+    dbStore.setPrebootPgMajor?.(bootPlan.bootedPgMajor);
     const sessionEntropy = ctx.actions.generateBrowserEntropyPayload();
     ctx.state.currentSessionSecretKeyBase = sessionEntropy.secretKeyBase;
     ctx.state.currentActiveSnapFileName = bootPlan.activeSnapFileName;
@@ -521,7 +544,7 @@ export function createVmBootController(
     const { distroSpec, diskSpecs } = buildBootDiskSpecs({
       manifest: ctx.state.manifest, usePersistentOpfsDisk,
       dataDiskName: bootPlan.dataDiskName, dataDiskBytes: bootPlan.dataDiskBytes,
-      cdpCfg: bootPlan.cdpCfg, pgCfg: bootPlan.pgCfg,
+      cdpCfg: bootPlan.cdpCfg, pgCfg: bootPlan.pgCfg, pgVersions: bootPlan.pgVersions,
     });
 
     const tTotal = performance.now();
@@ -555,8 +578,9 @@ export function createVmBootController(
       if (bootPlan.usePgPreboot) {
         if (ctx.state.clusterPgEnrollmentPending) showWaitingForClusterPgOverlay();
         else {
+          const bootPgLabel = pgLabel(bootPlan.bootedPgMajor);
           ctx.actions.showPreviewBusyOverlay?.(
-            { title: "Restoring PostgreSQL 17 workspace", steps: ["Start PostgreSQL 17", "Connect PostgreSQL 17"], activeIndex: 0 },
+            { title: `Restoring ${bootPgLabel} workspace`, steps: [`Start ${bootPgLabel}`, `Connect ${bootPgLabel}`], activeIndex: 0 },
             { parkFrame: true }
           );
         }
@@ -577,7 +601,9 @@ export function createVmBootController(
 
       opfsInitTaskStarted = true;
       const opfsWorkspaceTask = hydratePostBootWorkspace({
-        myGen, nextVm, usePgPreboot: bootPlan.usePgPreboot, sessionEntropy, resolveOpfsInitOnly,
+        myGen, nextVm, usePgPreboot: bootPlan.usePgPreboot,
+        bootedPgMajor: bootPlan.bootedPgMajor, requestedPgMajor,
+        sessionEntropy, resolveOpfsInitOnly,
       });
       ctx.state.currentOpfsWorkspaceTask = opfsWorkspaceTask;
       ctx.state.currentOpfsWorkspaceGen = myGen;

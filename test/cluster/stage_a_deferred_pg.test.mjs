@@ -382,7 +382,9 @@ test("5. Both preview reveal sites stay guarded during deferred boot while notif
     assert.equal(h.navCalls.length, 0);
     assert.equal(h.revealCalls.length, 0);
     assert.equal(h.serverStates.length, 0);
-    assert.ok(h.overlayCalls.some((c) => c.plan?.title === "Waiting for cluster PostgreSQL 17..."));
+    assert.ok(
+      h.overlayCalls.some((c) => /^Waiting for cluster PostgreSQL (?:17|18|19)\.\.\.$/.test(c.plan?.title || ""))
+    );
     assert.ok(h.getCodeSyncReadyCalls() >= 1, "notifyCodeSyncVmReady must still be called");
 
     // Verify finally safety reveal stays guarded even when a post-init step throws

@@ -205,12 +205,17 @@ export function createVmTeardownController(ctx) {
                 let pgFallbackTimer = null;
                 try {
                   const pgFallbackCmd =
+                    'for _pg_m in 19 18 17; do ' +
+                    '_pg_d="/data/databases/postgres/$_pg_m/main"; ' +
+                    '_pg_r="/opt/postgres-$_pg_m"; ' +
+                    '[ -x "$_pg_r/bin/pg-stop" ] && [ -f "$_pg_d/postmaster.pid" ] && "$_pg_r/bin/pg-stop" "$_pg_d" >/dev/null 2>&1 || true; ' +
+                    'done; ' +
                     "PGDATA='/data/databases/postgres/17/main'; " +
                     'if [ -x /opt/postgres/bin/pg-stop ]; then /opt/postgres/bin/pg-stop "$PGDATA" >/dev/null 2>&1 || true; ' +
                     'elif [ -x /opt/postgres/bin/pg_ctl ] && [ -d "$PGDATA" ]; then ' +
                     'su -s /bin/sh postgres -c "[ -f /opt/postgres/bin/pg-env.sh ] && . /opt/postgres/bin/pg-env.sh; /opt/postgres/bin/pg_ctl -D /data/databases/postgres/17/main -m fast -t 3 stop" >/dev/null 2>&1 || true; ' +
-                    "else pkill -TERM postgres 2>/dev/null || true; " +
-                    "fi";
+                    "fi; " +
+                    "if pgrep -x postgres >/dev/null 2>&1; then pkill -TERM postgres 2>/dev/null || true; fi";
                   await Promise.race([
                     prevVm.exec("sh", ["-c", pgFallbackCmd], { user: "root" }).catch(() => null),
                     new Promise((r) => {

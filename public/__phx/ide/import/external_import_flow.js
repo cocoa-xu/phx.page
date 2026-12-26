@@ -168,7 +168,7 @@ export function createExternalImportController(ctx, { createDropdown = null } = 
           ctx.actions.logVm?.(`[repo] PostgreSQL setup note (${importRes.pgWarning})`);
           ctx.actions.addAgentLog?.(
             "status",
-            `Detected PostgreSQL in ${spec.displayLabel}. Start PostgreSQL 17 from the Workspace menu if needed.`
+            `Detected PostgreSQL in ${spec.displayLabel}. Start PostgreSQL from the Workspace menu if needed.`
           );
         }
         ctx.actions.addAgentLog?.(

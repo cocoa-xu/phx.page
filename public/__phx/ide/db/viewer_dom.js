@@ -285,6 +285,11 @@ export function buildViewerDomShell({
   };
 }
 
+function formatPostgresLabel(pgMajor) {
+  const n = Number(pgMajor);
+  return Number.isInteger(n) && n > 0 ? `PostgreSQL ${n}` : "PostgreSQL";
+}
+
 export function renderTopbar({ state, dom, hasDownload, hasReset, hasDelete }) {
   const { root, enginePill, engineLabel, dbLabelEl, btnRefresh, btnAuto, btnDownload, btnReset, btnDelete } = dom;
   enginePill.classList.remove("dbv-engine-sqlite", "dbv-engine-postgres", "dbv-engine-offline");
@@ -292,7 +297,7 @@ export function renderTopbar({ state, dom, hasDownload, hasReset, hasDelete }) {
     root.dataset.engine = state.engine;
     if (state.engine === "postgres") {
       enginePill.classList.add("dbv-engine-postgres");
-      engineLabel.textContent = "PostgreSQL 17";
+      engineLabel.textContent = formatPostgresLabel(state.pgMajor);
     } else {
       enginePill.classList.add("dbv-engine-sqlite");
       engineLabel.textContent = "SQLite";
@@ -302,7 +307,7 @@ export function renderTopbar({ state, dom, hasDownload, hasReset, hasDelete }) {
   } else if (state.status === "not_initialized") {
     root.dataset.engine = state.engine || "offline";
     enginePill.classList.add("dbv-engine-offline");
-    engineLabel.textContent = state.engine === "postgres" ? "PostgreSQL 17" : "SQLite";
+    engineLabel.textContent = state.engine === "postgres" ? formatPostgresLabel(state.pgMajor) : "SQLite";
     dbLabelEl.textContent = state.dbLabel || "Not initialized";
     dbLabelEl.title = state.statusError || "Database not initialized";
   } else if (state.status === "loading") {

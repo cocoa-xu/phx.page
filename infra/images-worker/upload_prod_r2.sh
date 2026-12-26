@@ -128,7 +128,10 @@ DEBIAN_EROFS="$(resolve_erofs "debian.erofs")"
 LIVEMD_EROFS="$(resolve_erofs "livemd-runtime.erofs")"
 PHX_POC_EROFS="${DIST_DIR}/phx-poc.erofs"
 CDP_EROFS="${DIST_DIR}/cdp-headless.erofs"
-POSTGRES_EROFS="${DIST_DIR}/postgres.erofs"
+POSTGRES_EROFS="${DIST_DIR}/postgres-17.erofs"
+[[ -f "${POSTGRES_EROFS}" ]] || POSTGRES_EROFS="${DIST_DIR}/postgres.erofs"
+POSTGRES_18_EROFS="${DIST_DIR}/postgres-18.erofs"
+POSTGRES_19_EROFS="${DIST_DIR}/postgres-19.erofs"
 
 EROFS_SOURCE_FILES=(
   "${DEBIAN_EROFS}"
@@ -136,6 +139,8 @@ EROFS_SOURCE_FILES=(
   "${PHX_POC_EROFS}"
   "${CDP_EROFS}"
   "${POSTGRES_EROFS}"
+  "${POSTGRES_18_EROFS}"
+  "${POSTGRES_19_EROFS}"
 )
 
 ASSET_SPECS=(
@@ -182,7 +187,7 @@ trap 'rm -f "${MANIFEST_TMP}" "${EROFS_SPECS_TMP}"' EXIT
 # and both .wasm binaries BEFORE uploading anything, and derive content-hashed
 # v1/<base>-<sha8>.erofs keys (zero ?v= query strings for unkernel ?kwb= sharding).
 node - "${SOURCE_MANIFEST}" "${MANIFEST_TMP}" "${EROFS_SPECS_TMP}" "${BASE_URL}" "${PREFIX}" \
-  "${DEBIAN_EROFS}" "${LIVEMD_EROFS}" "${PHX_POC_EROFS}" "${CDP_EROFS}" "${POSTGRES_EROFS}" "${DIST_DIR}" <<'NODE'
+  "${DEBIAN_EROFS}" "${LIVEMD_EROFS}" "${PHX_POC_EROFS}" "${CDP_EROFS}" "${POSTGRES_EROFS}" "${POSTGRES_18_EROFS}" "${POSTGRES_19_EROFS}" "${DIST_DIR}" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -200,6 +205,8 @@ const [
   phxPocPath,
   cdpPath,
   postgresPath,
+  postgres18Path,
+  postgres19Path,
   distDir,
 ] = process.argv.slice(2);
 
@@ -379,6 +386,8 @@ async function verifyDiskArtifact(label, filePath, expectedBytes, expectedSha256
     phxPoc: phxPocPath,
     cdpHeadless: cdpPath,
     postgres: postgresPath,
+    postgres18: postgres18Path,
+    postgres19: postgres19Path,
   };
 
   for (const requiredKey of Object.keys(imageDiskPaths)) {

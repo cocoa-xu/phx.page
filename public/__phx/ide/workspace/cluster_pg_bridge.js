@@ -1,6 +1,7 @@
-// Shared cluster PostgreSQL 17 loopback tunnel bridge, per-slot deployment
+// Shared cluster PostgreSQL loopback tunnel bridge, per-slot deployment
 // env wiring, and transactional attach/detach with local workspace restore.
 
+import { SUPPORTED_PG_MAJORS } from "../../cluster/core/db_charter.js";
 import {
   POSTGREX_DEP_REQ,
   patchDevExsRepoConfig,
@@ -18,6 +19,10 @@ import {
   shQuote,
   validatePostgresDbName,
 } from "./validators.js";
+
+function resolveBridgePgMajor(val) {
+  return Number.isInteger(val) && SUPPORTED_PG_MAJORS.includes(val) ? val : null;
+}
 
 export function createClusterPgBridge(ctx) {
   async function _setClusterSlotInternal(
@@ -128,10 +133,16 @@ export function createClusterPgBridge(ctx) {
       }
     };
 
+    const targetPgMajor =
+      resolveBridgePgMajor(pgInfo.pgMajor) ?? resolveBridgePgMajor(ctx.state.activeProject?.pgMajor);
+    const pgLabel = targetPgMajor ? `PostgreSQL ${targetPgMajor}` : "PostgreSQL";
+    const pgShort = targetPgMajor ? `PG ${targetPgMajor}` : "PG";
+
     const nextRemote = {
       host,
       port,
       dbName: targetPgDbName,
+      ...(targetPgMajor ? { pgMajor: targetPgMajor } : {}),
       providerNodeId: String(pgInfo.providerNodeId || ""),
       providerRole: String(pgInfo.providerRole || "control"),
     };
@@ -141,6 +152,7 @@ export function createClusterPgBridge(ctx) {
       ctx.state.remoteClusterPg.host === nextRemote.host &&
       ctx.state.remoteClusterPg.port === nextRemote.port &&
       ctx.state.remoteClusterPg.dbName === nextRemote.dbName &&
+      (ctx.state.remoteClusterPg.pgMajor || null) === (nextRemote.pgMajor || null) &&
       ctx.state.remoteClusterPg.providerNodeId === nextRemote.providerNodeId &&
       JSON.stringify(ctx.state.clusterCustomEnv) === JSON.stringify(nextCustomEnv) &&
       ctx.state.clusterEffectiveSlot === nextSlot &&
@@ -152,7 +164,7 @@ export function createClusterPgBridge(ctx) {
       return { ok: true, switched: false, alreadyActive: true, changedFiles: [], db };
     }
 
-    emitStep("Inspecting project for cluster PostgreSQL 17");
+    emitStep(`Inspecting project for cluster ${pgLabel}`);
     pgFsm?.dispatch?.({ type: "pg_attach_start", bootGen: pgFsmGen });
     const repoInfo = await ctx.inspectProjectRepoInternal();
 
@@ -171,12 +183,12 @@ export function createClusterPgBridge(ctx) {
         preferredClusterId: sanitizePreferredClusterId(ctx.state.activeProject.preferredClusterId),
       };
       try {
-        emitStep("Updating DATABASE_URL to cluster PostgreSQL 17");
+        emitStep(`Updating DATABASE_URL to cluster ${pgLabel}`);
         await ctx.writePhxEnvFile(ctx.state.activeProject, { includePostgres: false });
         const customEnvChanged = JSON.stringify(prevEnv) !== JSON.stringify(nextCustomEnv);
         let hotRebound = false;
         if (!customEnvChanged && typeof ctx.resumeDemoRepoPg === "function") {
-          emitStep("Hot-rebinding Ecto Repo to cluster PostgreSQL 17");
+          emitStep(`Hot-rebinding Ecto Repo to cluster ${pgLabel}`);
           const hotRes = await ctx
             .resumeDemoRepoPg(targetPgDbName, {
               host: nextRemote.host,
@@ -189,7 +201,7 @@ export function createClusterPgBridge(ctx) {
         }
         let restartRes = null;
         if (!hotRebound) {
-          emitStep("Restarting Phoenix on shared PostgreSQL 17");
+          emitStep(`Restarting Phoenix on shared ${pgLabel}`);
           restartRes = await ctx.restartPhoenixInternal({
             fetchDeps: false,
             needCompile: false,
@@ -198,7 +210,7 @@ export function createClusterPgBridge(ctx) {
           });
           if (!restartRes?.ok) {
             throw new Error(
-              restartRes?.error || "Failed restarting Phoenix for cluster PostgreSQL 17"
+              restartRes?.error || `Failed restarting Phoenix for cluster ${pgLabel}`
             );
           }
         }
@@ -252,7 +264,7 @@ export function createClusterPgBridge(ctx) {
     }
 
     if (!repoInfo.canAutoSwitch) {
-      throw new Error(repoInfo.reason || "Project cannot auto-switch to cluster PostgreSQL 17");
+      throw new Error(repoInfo.reason || `Project cannot auto-switch to cluster ${pgLabel}`);
     }
 
     const repoPatch = patchRepoExAdapter(repoInfo.repoExContent, "postgres");
@@ -325,16 +337,16 @@ export function createClusterPgBridge(ctx) {
 
     const pgSteps = [
       "Stop Phoenix server",
-      "Configure Ecto for cluster PG 17",
-      "Compile for PostgreSQL 17",
-      "Start Phoenix on shared PG 17",
+      `Configure Ecto for cluster ${pgShort}`,
+      `Compile for ${pgLabel}`,
+      `Start Phoenix on shared ${pgShort}`,
     ];
     let stoppedPhoenix = false;
     let restarted = false;
 
     try {
-      ctx.emitServerState("restarting", "Connecting to cluster PostgreSQL 17", {
-        title: "Connecting to Cluster PostgreSQL 17",
+      ctx.emitServerState("restarting", `Connecting to cluster ${pgLabel}`, {
+        title: `Connecting to Cluster ${pgLabel}`,
         steps: pgSteps,
         activeIndex: 0,
       });
@@ -347,8 +359,8 @@ export function createClusterPgBridge(ctx) {
           if (err?.code === "WORKSPACE_DISPOSED") throw err;
         });
 
-      ctx.emitServerState("restarting", "Configuring Ecto for cluster PostgreSQL 17", {
-        title: "Connecting to Cluster PostgreSQL 17",
+      ctx.emitServerState("restarting", `Configuring Ecto for cluster ${pgLabel}`, {
+        title: `Connecting to Cluster ${pgLabel}`,
         steps: pgSteps,
         activeIndex: 1,
       });
@@ -369,12 +381,12 @@ export function createClusterPgBridge(ctx) {
       };
       await ctx.writePhxEnvFile(ctx.state.activeProject, { includePostgres: false });
 
-      ctx.emitServerState("compiling", "Compiling for shared PostgreSQL 17", {
-        title: "Connecting to Cluster PostgreSQL 17",
+      ctx.emitServerState("compiling", `Compiling for shared ${pgLabel}`, {
+        title: `Connecting to Cluster ${pgLabel}`,
         steps: pgSteps,
         activeIndex: 2,
       });
-      emitStep("Compiling for shared PostgreSQL 17");
+      emitStep(`Compiling for shared ${pgLabel}`);
       const depsGetLines = [
         "if [ ! -d deps/postgrex ]; then",
         "  mix deps.get",
@@ -391,16 +403,16 @@ export function createClusterPgBridge(ctx) {
         throw new Error(
           migRes.stderr?.trim() ||
             migRes.stdout?.trim() ||
-            "Failed compiling or migrating against shared cluster PostgreSQL 17"
+            `Failed compiling or migrating against shared cluster ${pgLabel}`
         );
       }
 
-      ctx.emitServerState("starting", "Starting Phoenix on shared PostgreSQL 17", {
-        title: "Connecting to Cluster PostgreSQL 17",
+      ctx.emitServerState("starting", `Starting Phoenix on shared ${pgLabel}`, {
+        title: `Connecting to Cluster ${pgLabel}`,
         steps: pgSteps,
         activeIndex: 3,
       });
-      emitStep("Starting Phoenix on shared PostgreSQL 17");
+      emitStep(`Starting Phoenix on shared ${pgLabel}`);
       const restartRes = await ctx.restartPhoenixInternal({
         fetchDeps: false,
         needCompile: false,
@@ -409,7 +421,7 @@ export function createClusterPgBridge(ctx) {
         onOutput,
       });
       if (!restartRes?.ok) {
-        throw new Error(restartRes?.error || "Failed restarting Phoenix on shared PostgreSQL 17");
+        throw new Error(restartRes?.error || `Failed restarting Phoenix on shared ${pgLabel}`);
       }
 
       restarted = true;
@@ -560,8 +572,9 @@ export function createClusterPgBridge(ctx) {
         typeof ctx.resumeDemoRepoPg === "function"
       ) {
         if (typeof onStep === "function") {
+          const localMajor = resolveBridgePgMajor(ctx.state.activeProject?.pgMajor);
           try {
-            onStep("Hot-rebinding Ecto Repo to local PostgreSQL 17");
+            onStep(`Hot-rebinding Ecto Repo to local ${localMajor ? `PostgreSQL ${localMajor}` : "PostgreSQL"}`);
           } catch {}
         }
         const hotRes = await ctx

@@ -5,7 +5,22 @@ import { createClusterCodeSyncAdapter } from "./cluster_code_sync_adapter.js";
 import { createClusterAgentPresenceBridge } from "./cluster_agent_presence.js";
 import { createClusterPgEnvSync } from "./cluster_pg_env_sync.js";
 import { ensureClusterPgPhaseController } from "../workspace/cluster_pg_phase.js";
+import { SUPPORTED_PG_MAJORS } from "../../cluster/core/db_charter.js";
 import { getEffectiveNodeVariant } from "../../cluster/core/route_selector.js";
+
+function parseStartupJoinDbHint(searchParams) {
+  const rawDb = (searchParams.get("db") || "").trim().toLowerCase();
+  const rawMajor = (searchParams.get("pgMajor") || "").trim();
+  const parsedMajor = /^\d+$/.test(rawMajor) ? Number(rawMajor) : null;
+  const validMajor = Number.isInteger(parsedMajor) && SUPPORTED_PG_MAJORS.includes(parsedMajor) ? parsedMajor : null;
+  if (rawDb === "pg") return { wantsPg: true, pgMajor: validMajor };
+  const m = /^pg(\d+)$/.exec(rawDb);
+  if (m) {
+    const n = Number(m[1]);
+    if (SUPPORTED_PG_MAJORS.includes(n)) return { wantsPg: true, pgMajor: n };
+  }
+  return { wantsPg: false, pgMajor: null };
+}
 
 export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}) {
   let clusterSuitePromise = null;
@@ -181,9 +196,12 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
               isSessionTainted: () =>
                 Boolean(ctx.stores.trustStore.getState().sessionTaintedByUntrustedImport),
               onVaultPersisted: () => void ctx.actions.onRealUserPersistAction?.(),
-              onSwitchToPostgres: async () => {
+              onSwitchToPostgres: async (pgMajor = undefined) => {
                 closeClusterConsoleModal();
-                await ctx.actions.handleSwitchDatabaseEngine?.("postgres");
+                await ctx.actions.handleSwitchDatabaseEngine?.(
+                  "postgres",
+                  Number.isInteger(pgMajor) && SUPPORTED_PG_MAJORS.includes(pgMajor) ? { pgMajor } : undefined
+                );
               },
               doc: ctx.doc,
             });
@@ -260,17 +278,22 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
 
     const enrollmentHref = ctx.win?.location?.href || "";
     let wantsPg = false;
+    let joinPgMajor = null;
     let isDbRole = false;
     try {
       const sp = new URLSearchParams(ctx.win?.location?.search || "");
-      wantsPg = sp.get("db") === "pg";
+      const dbHint = parseStartupJoinDbHint(sp);
+      wantsPg = dbHint.wantsPg;
+      joinPgMajor = dbHint.pgMajor;
       isDbRole = (sp.get("role") || "").trim() === "db";
       if (wantsPg) ctx.state.joinPrefersPgPreboot = true;
+      if (joinPgMajor) ctx.state.joinPrefersPgMajor = joinPgMajor;
     } catch {}
     pgPhase.dispatch({
       type: "enrollment_started",
       bootGen: ctx.state.bootGen,
       wantsPg,
+      ...(joinPgMajor ? { pgMajor: joinPgMajor } : {}),
       isDbRole,
     });
     // Strip #ek= and join query params immediately so secrets never remain in URL or history
@@ -281,6 +304,7 @@ export function createClusterConsoleBridge(ctx, { loadClusterSuite = null } = {}
       clean.searchParams.delete("variant");
       clean.searchParams.delete("label");
       clean.searchParams.delete("db");
+      clean.searchParams.delete("pgMajor");
       clean.hash = "";
       ctx.win?.history?.replaceState?.(null, "", clean.pathname + clean.search);
     } catch {}

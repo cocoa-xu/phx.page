@@ -1,11 +1,12 @@
 // ============================================================================
 // Cluster Console Database Tab (Local / Replicated HA / External BYODB)
 // ============================================================================
-// Renders database mode controls, PostgreSQL 17 streaming HA primary/replica
-// roster, zero-loss Move Primary and Promote controls, typed-confirm danger
-// guards, collapsed Advanced settings, and External DB connection setup.
+// Renders database mode controls, version-locked PostgreSQL streaming HA
+// primary/replica roster, zero-loss Move Primary and Promote controls,
+// typed-confirm danger guards, collapsed Advanced settings, and External DB setup.
 
-import { clearChildren, makeSelectWidget } from "./ui_helpers.js";
+import { DEFAULT_PG_MAJOR, getCharterPgMajor } from "./core/db_charter.js";
+import { clearChildren, makeSelectWidget, resolveDisplayPgMajor } from "./ui_helpers.js";
 import { createDom, makeAct, show, createChevronSvg } from "./console_onboarding.js";
 
 const FSM_BADGE_MAP = Object.freeze({
@@ -82,6 +83,16 @@ export function createDatabaseTab({
   }
 
   const dbHaApi = () => manager.dbHa || null;
+  const resolveLocalPgMajor = (liveDb) =>
+    resolveDisplayPgMajor(liveDb?.pgMajor ?? liveDb?.remoteClusterPg?.pgMajor, DEFAULT_PG_MAJOR);
+  const resolveHaPgMajor = (ha, liveDb) => {
+    const fromCharter = getCharterPgMajor(ha?.charter);
+    if (fromCharter) return fromCharter;
+    if (ha?.mode === "replicated_ha" && ha?.engine === "postgres") {
+      return resolveDisplayPgMajor(ha?.pgMajor, 17);
+    }
+    return resolveLocalPgMajor(liveDb);
+  };
 
   // 1. Mode Selector Panel (matches Traffic tab's exact cc-panel + cc-mode-seg chrome)
   const modeSeg = d.segGroup("mp-seg cc-mode-seg", {
@@ -106,11 +117,14 @@ export function createDatabaseTab({
   });
 
   // 2. Local Primary Panel
-  const localEnginePill = d.h("span", "cc-mono-pill", "PostgreSQL 17");
+  const localEnginePill = d.h("span", "cc-mono-pill", `PostgreSQL ${DEFAULT_PG_MAJOR}`);
   const localDbPill = d.h("span", "cc-mono-pill", "demo_dev");
   const localSummaryText = d.h("p", "cc-note", "");
-  const btnLocalSwitchPg = d.btn("btn", "Switch to PostgreSQL 17", () => {
-    if (typeof onSwitchToPostgres === "function") void onSwitchToPostgres();
+  const btnLocalSwitchPg = d.btn("btn", `Switch to PostgreSQL ${DEFAULT_PG_MAJOR}`, () => {
+    if (typeof onSwitchToPostgres === "function") {
+      const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
+      void onSwitchToPostgres(resolveLocalPgMajor(liveDb));
+    }
   });
   const btnQuickEnableHa = d.btn("btn primary", "Set up Replicated HA", () => {
     selectedMode = "replicated_ha";
@@ -126,7 +140,7 @@ export function createDatabaseTab({
   const enableEngineSeg = d.segGroup("mp-seg cc-pool-seg", {
     ariaLabel: "Replicated HA engine",
     items: [
-      { key: "postgres", label: "PostgreSQL 17 streaming", data: { engine: "postgres" }, onClick: () => { selectedEnableEngine = "postgres"; requestRender(); } },
+      { key: "postgres", label: `PostgreSQL ${DEFAULT_PG_MAJOR} streaming`, data: { engine: "postgres" }, onClick: () => { selectedEnableEngine = "postgres"; requestRender(); } },
       { key: "sqlite", label: "SQLite snapshots", data: { engine: "sqlite" }, onClick: () => { selectedEnableEngine = "sqlite"; requestRender(); } },
     ],
   });
@@ -134,12 +148,17 @@ export function createDatabaseTab({
   const btnEnableHa = d.btn("btn primary", "Enable Replicated HA", () => {
     const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
     const dbName = liveDb?.dbName || "example_task_board_dev";
+    const pgMajor = selectedEnableEngine === "postgres" ? resolveLocalPgMajor(liveDb) : undefined;
     void act(
       "db-ha-enable",
       async () => {
         const api = dbHaApi();
         if (!api) throw new Error("Database HA controller is not initialized");
-        await api.enableReplicatedHa({ dbName, engine: selectedEnableEngine });
+        await api.enableReplicatedHa({
+          dbName,
+          engine: selectedEnableEngine,
+          ...(pgMajor !== undefined ? { pgMajor } : {}),
+        });
         selectedMode = null;
       },
       "Replicated HA enabled",
@@ -152,10 +171,11 @@ export function createDatabaseTab({
   });
 
   // 4. Active Replicated HA Dashboard
-  const haEnginePill = d.h("span", "cc-mono-pill", "PostgreSQL 17");
+  const haEnginePill = d.h("span", "cc-mono-pill", `PostgreSQL ${DEFAULT_PG_MAJOR}`);
   const haDbNamePill = d.h("span", "cc-mono-pill", "");
   const haEpochPill = d.h("span", "cc-mono-pill", "Epoch 1");
   const haLeasePill = d.h("span", "cc-db-badge", "Healthy");
+  const haVersionNote = d.h("p", "cc-note hidden", "");
   const haErrorBanner = d.h("div", "cc-db-alert hidden", "");
   const haRosterList = d.h("div", "cc-db-roster");
 
@@ -304,7 +324,7 @@ export function createDatabaseTab({
   const haActivePanel = d.panel("Replicated Database", {
     cls: "cc-panel hidden",
     right: d.h("div", "cc-db-pills", haEnginePill, haDbNamePill, haEpochPill, haLeasePill),
-    children: [haErrorBanner, haRosterList, replicaToggleLabel, forcePromoteBox],
+    children: [haVersionNote, haErrorBanner, haRosterList, replicaToggleLabel, forcePromoteBox],
   });
   advDetails.classList.add("hidden");
 
@@ -452,11 +472,13 @@ export function createDatabaseTab({
       ha.fsmState !== "STATELESS_CLIENT";
     const leaseRemainingSec = waitingLeaseExpiry ? getLeaseRemainingSec(ha) : 0;
     syncLeaseTick(leaseRemainingSec > 0);
+    const localMajor = resolveLocalPgMajor(liveDb);
+    const haMajor = resolveHaPgMajor(ha, liveDb);
     const fp = JSON.stringify([
       viewMode, selectedEnableEngine, ha.mode, ha.engine, ha.fsmState, ha.dbEpoch, ha.timeline,
       ha.leaseValid, ha.primaryNodeId, ha.syncPolicy, ha.syncEffective, ha.syncDegradePolicy,
       ha.autoFailover, ha.replicaEnabled, ha.busyOp, ha.lastError, showAdvanced, forcePromoteOpen,
-      disableConfirmOpen, st.connectionState, liveDb?.engine, liveDb?.dbName,
+      disableConfirmOpen, st.connectionState, liveDb?.engine, liveDb?.dbName, localMajor, haMajor,
       liveNodes.map((n) => [n.nodeId, n.label]), ha.peers, isController, leaseRemainingSec,
     ]);
     if (fp === lastRenderFp) return;
@@ -483,27 +505,34 @@ export function createDatabaseTab({
     show(externalPanel, viewMode === "external");
 
     // Local panel details
-    const engLabel = liveDb?.engine === "postgres" ? "PostgreSQL 17" : "SQLite";
+    const engLabel = liveDb?.engine === "postgres" ? `PostgreSQL ${localMajor}` : "SQLite";
     localEnginePill.textContent = engLabel;
     localDbPill.textContent = liveDb?.dbName || "demo_dev";
+    btnLocalSwitchPg.textContent = `Switch to PostgreSQL ${localMajor}`;
     localSummaryText.textContent = liveDb?.engine === "postgres"
-      ? "PostgreSQL 17 is active locally. Switch to Replicated HA to keep live standbys on other tabs and eliminate the single-tab bottleneck."
-      : "SQLite is active locally. Switch to PostgreSQL 17 for real-time streaming HA, or use SQLite snapshots for lightweight phones.";
+      ? `PostgreSQL ${localMajor} is active locally. Switch to Replicated HA to keep live standbys on other tabs and eliminate the single-tab bottleneck.`
+      : `SQLite is active locally. Switch to PostgreSQL ${localMajor} for real-time streaming HA, or use SQLite snapshots for lightweight phones.`;
     show(btnLocalSwitchPg, liveDb?.engine !== "postgres" && typeof onSwitchToPostgres === "function");
 
     // HA setup details
+    enableEngineSeg.buttons.get("postgres").textContent = `PostgreSQL ${localMajor} streaming`;
     enableEngineSeg.setActive(selectedEnableEngine);
     enableEngineNote.textContent = selectedEnableEngine === "postgres"
-      ? "Runs an isolated per-cluster PostgreSQL 17 streaming instance with zero-loss Move Primary and automatic WAL rewind. Your other local projects stay untouched."
+      ? `Runs an isolated per-cluster PostgreSQL ${localMajor} streaming instance with zero-loss Move Primary and automatic WAL rewind. All HA replicas share the charter's locked PostgreSQL ${localMajor} major version while your other local projects stay untouched.`
       : "Streams verified SQLite snapshots across tabs with atomic failover. Ideal for phones and low-memory tabs.";
     btnEnableHa.disabled = !isController || st.connectionState !== "connected" || Boolean(ha.busyOp);
     btnEnableHa.textContent = ha.busyOp === "enabling_ha" ? "Setting up HA..." : "Enable Replicated HA";
 
     // Active HA dashboard
     if (ha.mode === "replicated_ha") {
-      haEnginePill.textContent = ha.engine === "sqlite" ? "SQLite HA" : "PostgreSQL 17";
+      const isPgHa = ha.engine !== "sqlite";
+      haEnginePill.textContent = isPgHa ? `PostgreSQL ${haMajor}` : "SQLite HA";
       haDbNamePill.textContent = ha.dbName || "cluster_db";
       haEpochPill.textContent = `Epoch ${ha.dbEpoch || 1} TL ${ha.timeline || 1}`;
+      haVersionNote.textContent = isPgHa
+        ? `All HA replicas share the charter's locked PostgreSQL ${haMajor} major version.`
+        : "";
+      show(haVersionNote, isPgHa);
       const leaseHealthy = ha.isPrimary ? ha.leaseValid : Boolean(ha.primaryNodeId);
       haLeasePill.textContent = ha.busyOp ? "Working" : (leaseHealthy ? (ha.syncEffective === "sync" ? "Sync HA" : "Async HA") : "Fenced");
       haLeasePill.className = `cc-db-badge ${leaseHealthy ? "is-live" : "is-warn"}`;

@@ -1,5 +1,6 @@
 // Dual-mode cluster share and node enrollment URL builders and parsers.
 import { sha512 } from "../../../vendor/pqc_core.min.mjs";
+import { SUPPORTED_PG_MAJORS } from "./db_charter.js";
 import {
   CLUSTER_ID_RE,
   ENROLL_ID_RE,
@@ -14,6 +15,40 @@ import {
 } from "./jcs_and_ids.js";
 
 const { deriveEnrollmentIds } = createCoreDerivers({ sha512 });
+
+const VALID_PG_DB_PARAMS = new Set(["pg", ...SUPPORTED_PG_MAJORS.map((m) => `pg${m}`)]);
+
+function parseSupportedMajorVal(raw) {
+  if (Number.isInteger(raw) && SUPPORTED_PG_MAJORS.includes(raw)) return raw;
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    if (SUPPORTED_PG_MAJORS.includes(n)) return n;
+  }
+  return null;
+}
+
+export function normalizeEnrollmentDbParam(db = null, pgMajor = null) {
+  const major = parseSupportedMajorVal(pgMajor);
+  if (typeof db === "string") {
+    const clean = db.trim().toLowerCase();
+    if (clean === "pg") return major ? `pg${major}` : "pg";
+    if (VALID_PG_DB_PARAMS.has(clean)) return clean;
+  }
+  if (major) return `pg${major}`;
+  return null;
+}
+
+export function parseEnrollmentDbParam(rawDb, rawPgMajor = null) {
+  const clean = typeof rawDb === "string" ? rawDb.trim().toLowerCase() : "";
+  if (!clean || !VALID_PG_DB_PARAMS.has(clean)) {
+    return { wantsPg: false, db: null, pgMajor: null };
+  }
+  if (clean === "pg") {
+    return { wantsPg: true, db: "pg", pgMajor: parseSupportedMajorVal(rawPgMajor) };
+  }
+  const major = Number(clean.slice(2));
+  return { wantsPg: true, db: clean, pgMajor: major };
+}
 
 function normalizeLocationParts(locationLike) {
   if (typeof locationLike === "string") {
@@ -249,7 +284,7 @@ export function parseClusterShareLocation(
 
 export function buildEnrollmentUrl(
   ideOrigin,
-  { enrollId, enrollSecret, clusterId, rootPubHash, role, variant = "primary", label = "", db = null } = {}
+  { enrollId, enrollSecret, clusterId, rootPubHash, role, variant = "primary", label = "", db = null, pgMajor = null } = {}
 ) {
   if (typeof enrollSecret !== "string" || enrollSecret.length < 16 || /[\s\u0000-\u001F\u007F]/.test(enrollSecret)) {
     throw new Error("Invalid enrollSecret");
@@ -289,8 +324,9 @@ export function buildEnrollmentUrl(
   if (resolvedLabel) {
     u.searchParams.set("label", resolvedLabel);
   }
-  if (db === "pg") {
-    u.searchParams.set("db", "pg");
+  const dbParam = normalizeEnrollmentDbParam(db, pgMajor);
+  if (dbParam) {
+    u.searchParams.set("db", dbParam);
   }
 
   const hashParams = new URLSearchParams();
@@ -314,7 +350,9 @@ export function parseEnrollmentLocation(locationLike) {
   const rawVariant = (searchParams.get("variant") || "").trim();
   const variant = rawVariant || "primary";
   const label = (searchParams.get("label") || "").trim();
-  const db = searchParams.get("db") === "pg" ? "pg" : null;
+  const parsedDb = parseEnrollmentDbParam(searchParams.get("db"), searchParams.get("pgMajor"));
+  const db = parsedDb.db;
+  const pgMajor = parsedDb.pgMajor;
 
   const hashParams = new URLSearchParams(hash.replace(/^#/, ""));
   const enrollSecret = (hashParams.get("ek") || "").trim();
@@ -358,5 +396,6 @@ export function parseEnrollmentLocation(locationLike) {
     variant,
     label,
     ...(db ? { db } : {}),
+    ...(pgMajor ? { pgMajor } : {}),
   };
 }

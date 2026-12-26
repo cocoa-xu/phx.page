@@ -12,7 +12,7 @@ import {
   VALID_VARIANTS,
   base64UrlToBytes,
 } from "./core/jcs_and_ids.js";
-import { buildEnrollmentUrl } from "./core/urls.js";
+import { buildEnrollmentUrl, normalizeEnrollmentDbParam } from "./core/urls.js";
 import { deriveNodeId, generateEnrollmentSecret, computeEnrollKnockHash } from "./crypto_identity.js";
 import { signNodeCertificate, signEnrollOpenProof } from "./crypto_sign.js";
 import { PqcHandshakeResponder } from "./pqc_handshake.js";
@@ -309,6 +309,7 @@ export function createEnrollmentController(ctx) {
     variant = undefined,
     label = undefined,
     db = null,
+    pgMajor = null,
     ttlMs = DEFAULT_ENROLL_TTL_MS,
     validDays = DEFAULT_MEMBER_CERT_DAYS,
   } = {}) {
@@ -348,7 +349,7 @@ export function createEnrollmentController(ctx) {
       role,
       variant: resolvedVariant,
       label: cleanLabel,
-      db: db === "pg" ? "pg" : null,
+      db: normalizeEnrollmentDbParam(db, pgMajor),
     });
     const qrSvg = renderQrSvg(joinUrl, {
       size: 184,

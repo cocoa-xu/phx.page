@@ -4,9 +4,14 @@
 import { renderQrSvg } from "../../qr_svg.js";
 import { createDropdown, closeAllDropdowns } from "../../ui_dropdown.js";
 import { copyTextWithFallback, triggerBlobDownload } from "../shared/clipboard_download.js";
+import { DEFAULT_PG_MAJOR, SUPPORTED_PG_MAJORS } from "./core/db_charter.js";
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
 
 export { closeAllDropdowns };
+
+export function resolveDisplayPgMajor(val, fallback = DEFAULT_PG_MAJOR) {
+  return Number.isInteger(val) && SUPPORTED_PG_MAJORS.includes(val) ? val : fallback;
+}
 
 export const MIN_NEW_VAULT_PASSPHRASE_LENGTH = 10;
 export const MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH = 4;
@@ -14,7 +19,7 @@ export const MIN_LEGACY_UNLOCK_PASSPHRASE_LENGTH = 4;
 export const INVITE_ROLE_OPTIONS = Object.freeze([
   { value: "control", label: "Web Node", sub: "Full equal peer serving live app traffic" },
   { value: "worker", label: "Worker Node", sub: "Background compute member" },
-  { value: "db", label: "Database Node", sub: "Dedicated PostgreSQL 17 host" },
+  { value: "db", label: "Database Node", sub: "Dedicated PostgreSQL host" },
 ]);
 
 export const SIGN_CSR_ROLE_OPTIONS = Object.freeze([

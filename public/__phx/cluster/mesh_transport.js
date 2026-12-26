@@ -149,6 +149,7 @@ export function createClusterMesh({
         relayPort: p.relayPort || null,
         pgRole: p.pgAnnounced?.role || "",
         pgDbName: p.pgAnnounced?.dbName || "",
+        pgMajor: p.pgAnnounced?.pgMajor || null,
         slot: p.envState?.slot || "",
         appliedEnvEpoch: p.envState?.appliedEpoch ?? 0,
         stale: Boolean(p.envState?.stale),

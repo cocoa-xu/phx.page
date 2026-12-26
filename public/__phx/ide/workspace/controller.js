@@ -4,6 +4,7 @@
 import { createClusterPgBridge } from "./cluster_pg_bridge.js";
 import { createDbMaintenance } from "./db_maintenance.js";
 import { switchWorkspaceToSqlite } from "./db_switch_pg_to_sqlite.js";
+import { switchWorkspacePostgresVersion } from "./db_switch_pg_version.js";
 import { switchWorkspaceToPostgres } from "./db_switch_sqlite_to_pg.js";
 import { createWorkspaceEnvAndIo } from "./env_and_io.js";
 import { createOpfsDepsCache } from "./opfs_deps_cache.js";
@@ -18,10 +19,14 @@ import { createProjectSwitch } from "./project_switch.js";
 import { SAFE_SESSION_SECRET_RE } from "./tidewave_mcp.js";
 import {
   DEFAULT_MCP_ENDPOINT,
+  DEFAULT_PG_MAJOR,
   DEFAULT_PROJECT,
   PROJECTS_ROOT,
   SQLITE_DIR,
+  WORKSPACE_APP_DIR,
   isAllowedPostgresDbName,
+  normalizePgMajor,
+  parsePgMajor,
   sanitizePreferredClusterId,
   sanitizeSlug,
   slugToDbName,
@@ -44,6 +49,7 @@ export function createWorkspaceDbController({
   mcpEndpoint = DEFAULT_MCP_ENDPOINT,
   sessionSecretKeyBase = "",
   prebootDbEngine = "sqlite",
+  prebootPgMajor = DEFAULT_PG_MAJOR,
   logVm = null,
   onDbChange = null,
   onServerState = null,
@@ -53,6 +59,7 @@ export function createWorkspaceDbController({
   }
 
   const bootedEngine = prebootDbEngine === "postgres" ? "postgres" : "sqlite";
+  const bootedPgMajor = normalizePgMajor(prebootPgMajor, DEFAULT_PG_MAJOR);
 
   function checkDataDiskPersistent() {
     if (typeof isDataDiskPersistent === "function") {
@@ -68,10 +75,16 @@ export function createWorkspaceDbController({
   const state = {
     activeProject: {
       ...DEFAULT_PROJECT,
+      pgMajor: bootedEngine === "postgres" ? bootedPgMajor : null,
+      savedPgMajor: null,
       dbDeleted: false,
       customDbName: null,
       savedPgDbName: null,
       preferredClusterId: null,
+    },
+    bootPgContext: {
+      prebootPgMajor: bootedPgMajor,
+      requestedPgMajor: null,
     },
     workspaceInitOk: false,
     opfsMounted: checkDataDiskPersistent(),
@@ -203,6 +216,7 @@ export function createWorkspaceDbController({
   const ctx = {
     state,
     bootedEngine,
+    bootedPgMajor,
     mcpEndpoint,
     execInVm,
     spawnInVm,
@@ -259,6 +273,7 @@ export function createWorkspaceDbController({
     restartPhoenixInternal: phoenixRuntime._restartPhoenixInternal,
     startPostgresInternal: pgDaemon._startPostgresInternal,
     stopPostgresInternal: pgDaemon._stopPostgresInternal,
+    migratePostgresVersionInternal: pgDaemon._migratePostgresVersionInternal,
     getOtherProjectClaimedDbNames: pgInspector.getOtherProjectClaimedDbNames,
     inspectDatabaseInternal: pgInspector._inspectDatabaseInternal,
     inspectProjectRepoInternal: pgInspector._inspectProjectRepoInternal,
@@ -274,7 +289,7 @@ export function createWorkspaceDbController({
 
   async function _switchDatabaseEngineInternal(
     targetEngine,
-    { onOutput = null, onStep = null, rollbackTimeoutMs = 25000 } = {}
+    { pgMajor = null, onOutput = null, onStep = null, rollbackTimeoutMs = 25000 } = {}
   ) {
     assertNotDisposed("switchDatabaseEngine");
     if (targetEngine !== "postgres" && targetEngine !== "sqlite") {
@@ -290,13 +305,47 @@ export function createWorkspaceDbController({
     emitStep("Inspecting project configuration");
     const repoInfo = await pgInspector._inspectProjectRepoInternal();
     if (targetEngine === "postgres") {
-      return switchWorkspaceToPostgres(ctx, repoInfo, { onOutput, emitStep, rollbackTimeoutMs });
+      return switchWorkspaceToPostgres(ctx, repoInfo, {
+        pgMajor,
+        onOutput,
+        emitStep,
+        rollbackTimeoutMs,
+      });
     }
     return switchWorkspaceToSqlite(ctx, repoInfo, { onOutput, emitStep, rollbackTimeoutMs });
   }
 
-  function initOpfsWorkspace() {
-    return runExclusive("initOpfsWorkspace", () => opfsSeeder._initOpfsWorkspaceInternal());
+  async function _switchPostgresVersionInternal(toMajor, opts = {}) {
+    return switchWorkspacePostgresVersion(
+      {
+        state,
+        pgDaemon,
+        pgInspector,
+        phoenixRuntime,
+        projectSwitch,
+        envAndIo,
+        assertNotDisposed,
+        isControllerDisposed,
+        getDbName,
+        log,
+        bootedPgMajor,
+      },
+      toMajor,
+      opts
+    );
+  }
+
+  function setBootPgContext({ prebootPgMajor: nextPreboot = null, requestedPgMajor: nextRequested = null } = {}) {
+    const parsedPreboot = parsePgMajor(nextPreboot);
+    const parsedRequested = parsePgMajor(nextRequested);
+    if (parsedPreboot !== null) {
+      state.bootPgContext.prebootPgMajor = parsedPreboot;
+    }
+    state.bootPgContext.requestedPgMajor = parsedRequested;
+  }
+
+  function initOpfsWorkspace(opts = {}) {
+    return runExclusive("initOpfsWorkspace", () => opfsSeeder._initOpfsWorkspaceInternal(opts));
   }
 
   function syncWorkspaceToOpfs(relPaths = null, opts = {}) {
@@ -316,8 +365,14 @@ export function createWorkspaceDbController({
     return runExclusive("startPostgres", () => pgDaemon._startPostgresInternal(opts));
   }
 
-  function stopPostgres() {
-    return runExclusive("stopPostgres", () => pgDaemon._stopPostgresInternal());
+  function stopPostgres(opts = {}) {
+    return runExclusive("stopPostgres", () => pgDaemon._stopPostgresInternal(opts));
+  }
+
+  function switchPostgresVersion(toMajor, opts = {}) {
+    return runExclusive("switchPostgresVersion", () =>
+      _switchPostgresVersionInternal(toMajor, opts)
+    );
   }
 
   function inspectDatabase() {
@@ -463,6 +518,7 @@ export function createWorkspaceDbController({
     },
     buildDbEnvExports: envAndIo.buildDbEnvExports,
     buildPhxEnvScript: envAndIo.buildPhxEnvScript,
+    setBootPgContext,
     initOpfsWorkspace,
     syncWorkspaceToOpfs,
     scheduleSyncToOpfs: opfsSync.scheduleSyncToOpfs,
@@ -482,6 +538,7 @@ export function createWorkspaceDbController({
     inspectProjectRepo,
     getDatabaseConfigSnippet,
     switchDatabaseEngine,
+    switchPostgresVersion,
     attachRemoteClusterPostgres,
     detachRemoteClusterPostgres,
     setClusterSlot,

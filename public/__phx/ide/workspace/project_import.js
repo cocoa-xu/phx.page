@@ -8,6 +8,7 @@ import {
   buildSafeClearConsolidatedSh,
 } from "./posix_sync_sh.js";
 import {
+  DEFAULT_PG_MAJOR,
   MAX_INSPECT_FILE_BYTES,
   OTP_APP_RE,
   PHX_RESTART_FLAG,
@@ -17,6 +18,7 @@ import {
   encodeBytesBase64,
   isAllowedPostgresDbName,
   isSyncExcludedRelPath,
+  normalizePgMajor,
   sanitizeSlug,
   shQuote,
   validateRelativeUploadPath,
@@ -154,7 +156,7 @@ export function createProjectImporter(ctx) {
     ctx.assertNotDisposed("importExternalProject");
     if (ctx.state.remoteClusterPg) {
       throw new Error(
-        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17. Disconnect from the cluster first."
+        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL. Disconnect from the cluster first."
       );
     }
     if (!Array.isArray(files) || files.length === 0) {
@@ -325,6 +327,8 @@ export function createProjectImporter(ctx) {
         name: targetName,
         template: String(template || (isPhoenix ? "git-phoenix" : "git-repo")).slice(0, 60),
         dbEngine: "sqlite",
+        pgMajor: null,
+        savedPgMajor: null,
         dbDeleted: false,
         customDbName: null,
         savedPgDbName: null,
@@ -336,6 +340,11 @@ export function createProjectImporter(ctx) {
         detectedRepo = await ctx.inspectProjectRepoInternal().catch(() => null);
         if (detectedRepo?.adapter === "postgres") {
           nextProject.dbEngine = "postgres";
+          nextProject.pgMajor = normalizePgMajor(
+            prevProject.pgMajor ?? prevProject.savedPgMajor ?? ctx.bootedPgMajor,
+            DEFAULT_PG_MAJOR
+          );
+          nextProject.savedPgMajor = null;
           if (isAllowedPostgresDbName(detectedRepo.devConfigDbName)) {
             const otherClaimed = ctx.state.opfsMounted
               ? await ctx.getOtherProjectClaimedDbNames(targetSlug).catch(() => null)
@@ -435,10 +444,18 @@ export function createProjectImporter(ctx) {
       let pgWarning = null;
       if (nextProject.dbEngine === "postgres") {
         try {
-          await ctx.startPostgresInternal({
+          const pgStartRes = await ctx.startPostgresInternal({
             dbName: ctx.getDbName(nextProject),
             ensureDb: true,
+            pgMajor: nextProject.pgMajor,
           });
+          if (pgStartRes?.pgMajor && nextProject.pgMajor !== pgStartRes.pgMajor) {
+            nextProject.pgMajor = normalizePgMajor(pgStartRes.pgMajor, nextProject.pgMajor);
+            ctx.state.activeProject = { ...ctx.state.activeProject, pgMajor: nextProject.pgMajor };
+            if (ctx.state.opfsMounted) {
+              await ctx.persistActiveProjectMeta(ctx.state.activeProject).catch(() => {});
+            }
+          }
         } catch (pgErr) {
           if (pgErr?.code === "WORKSPACE_DISPOSED") throw pgErr;
           pgWarning = pgErr?.message || String(pgErr);

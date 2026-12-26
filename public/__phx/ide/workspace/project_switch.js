@@ -5,6 +5,7 @@ import { buildResetDriftedBaseDepsSh, buildSafeClearAppBuildSh } from "./posix_s
 import {
   ACTIVE_PROJECT_JSON,
   CLUSTER_ID_RE,
+  DEFAULT_PG_MAJOR,
   DEFAULT_PROJECT,
   OTP_APP_RE,
   PHX_RESTART_FLAG,
@@ -12,6 +13,8 @@ import {
   SLUG_RE,
   WORKSPACE_APP_DIR,
   isAllowedPostgresDbName,
+  normalizePgMajor,
+  parsePgMajor,
   sanitizePreferredClusterId,
   sanitizeSlug,
   shQuote,
@@ -22,6 +25,12 @@ export function createProjectSwitch(ctx) {
     ctx.assertNotDisposed("persistActiveProjectMeta");
     const nextSlug = sanitizeSlug(project.slug);
     const dbEngine = project.dbEngine === "postgres" ? "postgres" : "sqlite";
+    const pgMajor =
+      dbEngine === "postgres"
+        ? normalizePgMajor(project.pgMajor ?? project.savedPgMajor ?? ctx.bootedPgMajor, DEFAULT_PG_MAJOR)
+        : null;
+    const savedPgMajor =
+      dbEngine === "sqlite" ? parsePgMajor(project.savedPgMajor ?? project.pgMajor) : null;
     const customDbName =
       dbEngine === "postgres" && isAllowedPostgresDbName(project.customDbName)
         ? project.customDbName
@@ -45,6 +54,8 @@ export function createProjectSwitch(ctx) {
       name: String(project.name || project.slug || "Project").slice(0, 80),
       template: String(project.template || "example-sqlite"),
       dbEngine,
+      ...(pgMajor ? { pgMajor } : {}),
+      ...(savedPgMajor ? { savedPgMajor } : {}),
       dbDeleted: Boolean(project.dbDeleted),
       ...(customDbName ? { customDbName } : {}),
       ...(savedPgDbName ? { savedPgDbName } : {}),
@@ -58,18 +69,32 @@ export function createProjectSwitch(ctx) {
       ctx.state.preRemotePgBackup.prevProject.dbEngine !== "postgres"
     ) {
       ctx.log(
-        "Skipping OPFS active_project.json write for ephemeral remote cluster PostgreSQL 17 state"
+        "Skipping OPFS active_project.json write for ephemeral remote cluster PostgreSQL state"
       );
       return ctx.state.activeProject;
     }
     if (!ctx.state.opfsMounted) {
-      ctx.state.activeProject = { ...clean, customDbName, savedPgDbName, preferredClusterId };
+      ctx.state.activeProject = {
+        ...clean,
+        pgMajor,
+        savedPgMajor,
+        customDbName,
+        savedPgDbName,
+        preferredClusterId,
+      };
       return ctx.state.activeProject;
     }
     const serialized = JSON.stringify(clean, null, 2) + "\n";
     await ctx.writeGuestTextFile(ACTIVE_PROJECT_JSON, serialized);
     ctx.assertNotDisposed("persistActiveProjectMeta");
-    ctx.state.activeProject = { ...clean, customDbName, savedPgDbName, preferredClusterId };
+    ctx.state.activeProject = {
+      ...clean,
+      pgMajor,
+      savedPgMajor,
+      customDbName,
+      savedPgDbName,
+      preferredClusterId,
+    };
     await ctx
       .writeGuestTextFile(`${ctx.getProjectDir(clean)}/.phx_project.json`, serialized)
       .catch(() => {});
@@ -178,7 +203,7 @@ export function createProjectSwitch(ctx) {
     ctx.assertNotDisposed("switchProject");
     if (ctx.state.remoteClusterPg) {
       throw new Error(
-        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17. Disconnect from the cluster first."
+        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL. Disconnect from the cluster first."
       );
     }
     const prevProject = { ...ctx.state.activeProject };
@@ -197,6 +222,8 @@ export function createProjectSwitch(ctx) {
       name: targetSlug === DEFAULT_PROJECT.slug ? DEFAULT_PROJECT.name : targetSlug,
       template: "example-sqlite",
       dbEngine: "sqlite",
+      pgMajor: null,
+      savedPgMajor: null,
       dbDeleted: false,
       customDbName: null,
       savedPgDbName: null,
@@ -211,6 +238,12 @@ export function createProjectSwitch(ctx) {
       try {
         const parsed = JSON.parse(metaRead.stdout.trim());
         const parsedEngine = parsed.dbEngine === "postgres" ? "postgres" : "sqlite";
+        const parsedPgMajor =
+          parsedEngine === "postgres" ? parsePgMajor(parsed.pgMajor) : null;
+        const parsedSavedPgMajor =
+          parsedEngine === "sqlite"
+            ? parsePgMajor(parsed.savedPgMajor ?? parsed.pgMajor)
+            : null;
         const parsedCustomDb =
           parsedEngine === "postgres" && isAllowedPostgresDbName(parsed.customDbName)
             ? parsed.customDbName
@@ -224,6 +257,8 @@ export function createProjectSwitch(ctx) {
           name: String(parsed.name || targetMeta.name).slice(0, 80),
           template: String(parsed.template || targetMeta.template),
           dbEngine: parsedEngine,
+          pgMajor: parsedPgMajor,
+          savedPgMajor: parsedSavedPgMajor,
           dbDeleted: Boolean(parsed.dbDeleted),
           customDbName: parsedCustomDb,
           savedPgDbName: parsedSavedPgDb,
@@ -341,6 +376,7 @@ export function createProjectSwitch(ctx) {
             .startPostgresInternal({
               dbName: ctx.getDbName(prevProject),
               ensureDb: !prevProject.dbDeleted,
+              pgMajor: prevProject.pgMajor,
             })
             .catch(() => {});
         }

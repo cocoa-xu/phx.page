@@ -630,7 +630,7 @@ test("Postgres dbDeleted skips pg-ensure-db on reload and applyTemplate rolls ba
   });
 
   const before = ctrlRollback.getActiveProject();
-  await assert.rejects(() => ctrlRollback.applyTemplate("blank-postgres"), /PostgreSQL 17 disk/i);
+  await assert.rejects(() => ctrlRollback.applyTemplate("blank-postgres"), /PostgreSQL (?:17|18|19) disk/i);
   assert.equal(stopPhxCalled, false, "Phoenix must NOT be stopped when startPostgres fails!");
   assert.equal(buildWiped, false, "_build/dev/lib/demo must NOT be wiped when startPostgres fails!");
   assert.equal(restartFlagRemoved, true, "/tmp/phx_restarting must be cleaned up in finally!");
@@ -2294,7 +2294,7 @@ test("R5 Cold M-3 + Context L-2, L-3 + Cold L-1: rollback wipes _build/dev/lib/d
   await ctrlResetPg.initOpfsWorkspace();
   resetPreflightStates.length = 0;
   resetStoppedPhx = false;
-  await assert.rejects(() => ctrlResetPg.resetDatabase(), /PostgreSQL 17 disk/i);
+  await assert.rejects(() => ctrlResetPg.resetDatabase(), /PostgreSQL (?:17|18|19) disk/i);
   assert.equal(resetStoppedPhx, false, "resetDatabase preflight failure must not stop Phoenix");
   assert.equal(resetPreflightStates.includes("restarting"), false, "Must not emit restarting before preflight succeeds");
   assert.equal(resetPreflightStates.at(-1), "ready", "Server state must stay ready when Phoenix was never stopped");

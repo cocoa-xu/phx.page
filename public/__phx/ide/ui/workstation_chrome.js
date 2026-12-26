@@ -309,19 +309,28 @@ export function createWorkstationChromeController(ctx, opts = {}) {
       ?.catch?.((err) => ctx.actions.logVm?.(`File tree refresh failed (${err.message})`));
   });
 
-  async function applyProjectTemplate(templateId) {
-    if (!ctx.state.vm || ctx.state.templateSwitchInFlightGen === ctx.state.bootGen) return;
+  function getDefaultPgMajor() {
+    const info = dbStore?.getLastDbInfo?.() || {};
+    const candidate = Number(info.remoteClusterPg?.pgMajor || info.pgMajor || dbStore?.getLastPgMajor?.() || 19);
+    return [19, 18, 17].includes(candidate) ? candidate : 19;
+  }
+
+  function getTemplateConfirmLabel(templateId) {
+    const pgMajor = getDefaultPgMajor();
     const labelMap = {
       "example-sqlite": "Reset Example Project (Task Board, SQLite)",
       "blank-sqlite": "New Blank Skeleton (SQLite)",
-      "blank-postgres": "New Blank Skeleton (PostgreSQL 17)",
+      "blank-postgres": `New Blank Skeleton (PostgreSQL ${pgMajor})`,
     };
-    const label = labelMap[templateId] || templateId;
+    return labelMap[templateId] || templateId;
+  }
+
+  async function applyProjectTemplate(templateId) {
+    if (!ctx.state.vm || ctx.state.templateSwitchInFlightGen === ctx.state.bootGen) return;
+    const label = getTemplateConfirmLabel(templateId);
     const ok =
       typeof win?.confirm === "function"
-        ? win.confirm(
-            `${label} will replace the current workspace source files and database. Continue?`
-          )
+        ? win.confirm(`${label} will replace the current workspace source files and database. Continue?`)
         : true;
     if (!ok) return;
 
@@ -387,6 +396,7 @@ export function createWorkstationChromeController(ctx, opts = {}) {
   function buildProjectMenuOptions() {
     const isSandboxed = ctx.isSandboxLocked();
     const preferPostgres = runtimeEnv?.readPref?.("phx_pg_pref") === "1";
+    const pgMajor = getDefaultPgMajor();
     const blankSqliteOpt = {
       value: "tpl-blank-sqlite",
       label: "New Blank Skeleton (SQLite)",
@@ -394,10 +404,10 @@ export function createWorkstationChromeController(ctx, opts = {}) {
     };
     const blankPgOpt = {
       value: "tpl-blank-pg",
-      label: "New Blank Skeleton (PostgreSQL 17)",
+      label: `New Blank Skeleton (PostgreSQL ${pgMajor})`,
       sub: preferPostgres
-        ? "Minimal LiveView app with PostgreSQL 17 (last used)"
-        : "Minimal LiveView app with PostgreSQL 17",
+        ? `Minimal LiveView app with PostgreSQL ${pgMajor} (last used)`
+        : `Minimal LiveView app with PostgreSQL ${pgMajor}`,
     };
     const blankOptions = preferPostgres ? [blankPgOpt, blankSqliteOpt] : [blankSqliteOpt, blankPgOpt];
     const options = [

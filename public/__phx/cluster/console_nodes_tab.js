@@ -1,13 +1,14 @@
-// Cluster Console Nodes Tab: SQLite -> PG 17 recommendation strip, Share Link card,
+// Cluster Console Nodes Tab: SQLite -> PostgreSQL recommendation strip, Share Link card,
 // fallback traffic banner, fingerprint-diffed Nodes list, local Join as Node 2 strip,
 // and Add Node / SAS / Offline CSR controls.
 
+import { DEFAULT_PG_MAJOR } from "./core/db_charter.js";
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
 import { pickAutoEnrollmentVariant, pickAutoEnrollmentLabel } from "./policy_controller.js";
 import {
   clearChildren, capitalizeWord, formatCodeSyncTooltip,
   stableTagCodeStateForFp, stableTagReleaseStatusForFp,
-  getNodeTrafficStatus, getDisplayNodes, resolveNodeGroupMeta,
+  getNodeTrafficStatus, getDisplayNodes, resolveNodeGroupMeta, resolveDisplayPgMajor,
 } from "./ui_helpers.js";
 import {
   createDom, isWebRole, getSlotPair, makeAct, show, renderQrInto,
@@ -86,13 +87,15 @@ export function createNodesTab({
     };
   }
 
-  // Restrained SQLite -> PostgreSQL 17 recommendation strip (mounted in scrollBody)
-  const dbHintText = d.h("span", "cc-db-hint-text", "Using local SQLite (demo tasks sync via primary). Switch to PostgreSQL 17 for full multi-node database sharing.");
-  const btnSwitchPg17 = d.btn("btn sm", "Switch to PG 17", () => {
-    if (btnSwitchPg17.disabled || typeof onSwitchToPostgres !== "function") return;
-    void Promise.resolve(onSwitchToPostgres()).catch((err) => setNotice(err?.message || "Failed to switch to PostgreSQL 17", true));
+  // Restrained SQLite -> PostgreSQL recommendation strip (mounted in scrollBody)
+  const dbHintText = d.h("span", "cc-db-hint-text", `Using local SQLite (demo tasks sync via primary). Switch to PostgreSQL ${DEFAULT_PG_MAJOR} for full multi-node database sharing.`);
+  const btnSwitchPg = d.btn("btn sm", "Switch to PG 17", () => {
+    if (btnSwitchPg.disabled || typeof onSwitchToPostgres !== "function") return;
+    const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
+    const targetMajor = resolveDisplayPgMajor(liveDb?.pgMajor, DEFAULT_PG_MAJOR);
+    void Promise.resolve(onSwitchToPostgres(targetMajor)).catch((err) => setNotice(err?.message || `Failed to switch to PostgreSQL ${targetMajor}`, true));
   });
-  const dbHintBar = d.h("div", "cc-db-hint hidden", dbHintText, btnSwitchPg17);
+  const dbHintBar = d.h("div", "cc-db-hint hidden", dbHintText, btnSwitchPg);
 
   // Local Same-Browser Join Strip (mounted inside Add Node card)
   const localJoinTitle = d.h("span", "cc-local-join-title", "Join this tab as Node 2");
@@ -201,7 +204,7 @@ export function createNodesTab({
   });
   const nodesFallbackBanner = d.h("div", "cc-fallback-banner hidden", nodesFallbackText, btnNodesSwitchFallback);
   const nodesListEl = d.h("div", "cc-nodes-list");
-  const pgCohostNote = d.h("p", "cc-note cc-pg-cohost-note hidden", "PostgreSQL 17 is shared from this tab. Add a Database node anytime to separate Web and DB, then stage it in the Env panel.");
+  const pgCohostNote = d.h("p", "cc-note cc-pg-cohost-note hidden", `PostgreSQL ${DEFAULT_PG_MAJOR} is shared from this tab. Add a Database node anytime to separate Web and DB, then stage it in the Env panel.`);
   const nodesSection = d.panel("Nodes", { right: nodesCountPill, children: [nodesFallbackBanner, nodesListEl, pgCohostNote] });
 
   const nodesTabPane = d.h(
@@ -221,6 +224,10 @@ export function createNodesTab({
 
   function renderDbHint({ state, liveDb, hasCluster, isController, activeTab, showEmpty }) {
     const liveMesh = state.mesh || null;
+    const pgMajor = resolveDisplayPgMajor(
+      liveDb?.pgMajor ?? liveMesh?.pg?.localPgMajor ?? liveMesh?.pg?.remote?.pgMajor ?? state?.dbHa?.pgMajor,
+      DEFAULT_PG_MAJOR
+    );
     const usingRemotePg = Boolean(liveDb?.remoteClusterPg || (liveMesh?.pg?.remote && liveMesh.pg.remote.active !== false));
     const hasPgProvider = Boolean(liveMesh?.pg?.providing || liveMesh?.pg?.providers?.length > 0);
     const isSqliteLocal = Boolean(liveDb && liveDb.engine !== "postgres" && !usingRemotePg);
@@ -231,13 +238,13 @@ export function createNodesTab({
     );
     show(dbHintBar, showMemberHint || showCtrlHint);
     if (showMemberHint) {
-      dbHintText.textContent = "Cluster is using SQLite. Switch to PostgreSQL 17 on a tab with the cluster key to upgrade all nodes.";
-      show(btnSwitchPg17, false);
+      dbHintText.textContent = `Cluster is using SQLite. Switch to PostgreSQL ${pgMajor} on a tab with the cluster key to upgrade all nodes.`;
+      show(btnSwitchPg, false);
     } else if (showCtrlHint) {
-      dbHintText.textContent = "Using local SQLite (demo tasks sync via primary). Switch to PostgreSQL 17 for full multi-node database sharing.";
-      show(btnSwitchPg17, true);
-      btnSwitchPg17.disabled = Boolean(liveDb.busy);
-      btnSwitchPg17.textContent = liveDb.busy ? "Switching..." : "Switch to PG 17";
+      dbHintText.textContent = `Using local SQLite (demo tasks sync via primary). Switch to PostgreSQL ${pgMajor} for full multi-node database sharing.`;
+      show(btnSwitchPg, true);
+      btnSwitchPg.disabled = Boolean(liveDb.busy);
+      btnSwitchPg.textContent = liveDb.busy ? "Switching..." : `Switch to PG ${pgMajor}`;
     }
   }
 
@@ -254,10 +261,12 @@ export function createNodesTab({
     const slotEnvConfig = mesh?.slotEnvConfig || state.slotEnvConfig || null;
     const providersList = Array.isArray(mesh?.pg?.providers) ? mesh.pg.providers : [];
     const hasDedicatedDb = displayNodes.some((n) => !n.offlineLocal && n.role === "db") || providersList.some((p) => p?.role === "db");
+    const hostPgMajor = resolveDisplayPgMajor(mesh?.pg?.localPgMajor ?? state?.dbHa?.pgMajor, DEFAULT_PG_MAJOR);
+    pgCohostNote.textContent = `PostgreSQL ${hostPgMajor} is shared from this tab. Add a Database node anytime to separate Web and DB, then stage it in the Env panel.`;
     show(pgCohostNote, Boolean(active.isController && mesh?.pg?.providing && !hasDedicatedDb));
 
     const badgesFor = (node) => resolveNodeBadges({
-      node, active, mesh, slotEnvConfig, providersList,
+      node, active, mesh, dbHa: state.dbHa, slotEnvConfig, providersList,
       routingPolicy: state.routingPolicy, appliedEnvEpoch: state.appliedEnvEpoch,
     });
     const tagCodeState = state.tagCodeState || {};
@@ -292,7 +301,9 @@ export function createNodesTab({
       selfId: active.nodeId, isCtrl: active.isController, conn: state.connectionState, draining: state.draining,
       activeVar: pol.activeVariant || "blue", mode: pol.mode || "blue-green", weights: pol.weights || null,
       pinnedNodeId: pol.pinnedNodeId || "", meshBeamReady: Boolean(mesh?.beamReady), meshErlNode: mesh?.erlNode || "",
-      meshPgProviding: Boolean(mesh?.pg?.providing), meshPgRemote: Boolean(mesh?.pg?.remote && mesh.pg.remote.active !== false),
+      meshPgProviding: Boolean(mesh?.pg?.providing), meshPgMajor: mesh?.pg?.localPgMajor || 0,
+      meshPgRemote: Boolean(mesh?.pg?.remote && mesh.pg.remote.active !== false), meshPgRemoteMajor: mesh?.pg?.remote?.pgMajor || 0,
+      dbHaPgMajor: state.dbHa?.pgMajor || 0,
       slotEnvEpoch: slotEnvConfig?.epoch || 0,
       tagCodeState: stableTagCodeStateForFp(tagCodeState),
       tagReleaseStatus: stableTagReleaseStatusForFp(tagReleaseStatus),
@@ -304,6 +315,7 @@ export function createNodesTab({
           n.nodeId, n.label, n.role, effSlot, n.viewerCount || 0, n.expiresAt || n.certExpiresAt || 0,
           Boolean(n.draining), Boolean(n.offlineLocal), n.serveWeb !== false, mp?.pqcState || "",
           Boolean(mp?.beamLinked), b.isPgHost, b.isPgRemote, b.isNodeStale, b.hostDbName, b.remoteDbName,
+          b.hostPgMajor || 0, b.remotePgMajor || 0,
           inFlightActions.has(`revoke:${n.nodeId}`), inFlightActions.has(`code-sync-retry:${effSlot}`),
         ];
       }),

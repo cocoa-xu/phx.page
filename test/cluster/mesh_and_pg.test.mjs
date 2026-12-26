@@ -2554,7 +2554,10 @@ test("19.7 Phase 3 Cold Red Team Remediation (HIGH-1..4 & MEDIUM-1..7)", async (
     /else if\s*\(\s*!clusterPgSyncPending &&\s*clusterSlotEnvPending &&\s*ctx\.state\.vm &&\s*ctx\.state\.bootGen > 0/.test(syncAndTeardownSrc)
   );
   assert.ok(syncAndTeardownSrc.includes("clusterManagerInstance?.setLocalPgProvider?.({ active: false });"));
-  assert.ok(syncAndTeardownSrc.includes("Connected to cluster PostgreSQL 17 (managed by control node)"));
+  assert.ok(
+    syncAndTeardownSrc.includes("Connected to cluster PostgreSQL ${") ||
+      syncAndTeardownSrc.includes("Connected to cluster PostgreSQL 17 (managed by control node)")
+  );
   assert.ok(syncAndTeardownSrc.includes('clusterId: activeCluster?.clusterId || ""'));
 });
 

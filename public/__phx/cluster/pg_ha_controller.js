@@ -7,9 +7,12 @@
 
 import { base64UrlToBytes } from "./core/jcs_and_ids.js";
 import {
+  DEFAULT_PG_MAJOR,
   DB_LEASE_DEFAULT_TTL_MS,
+  getCharterPgMajor,
   isNodeEligibleForDbCharter,
 } from "./core/db_charter.js";
+import { normalizeHaPgMajor } from "./pg_ha_commands.js";
 import { verifyDbCharter } from "./crypto_identity.js";
 import { signDbCharter } from "./crypto_sign.js";
 import {
@@ -83,7 +86,7 @@ export function createPgHaController({
     getVm, getMesh, getLiveNodes, sendSignal,
     getClusterId: () => clusterId, getLocalNodeId: () => localNodeId,
     getReplSecret: () => replSecret, setAppPassword: (pw) => { phxAppPassword = pw; },
-    dispatch, log,
+    dispatch, onError: (msg) => { lastError = msg || ""; }, log,
   });
   sqliteHandler = createSqliteHaController({
     getVm, getMesh, getClusterId: () => clusterId, onFreezeBeforeCutover, dispatch, log,
@@ -104,7 +107,9 @@ export function createPgHaController({
   }
 
   function emitAppRouteIfChanged(routeInfo) {
-    const key = routeInfo ? `${routeInfo.mode}:${routeInfo.dbName}:${routeInfo.providerNodeId || ""}` : "local_primary";
+    const key = routeInfo
+      ? `${routeInfo.mode}:${routeInfo.dbName}:${routeInfo.providerNodeId || ""}:${routeInfo.pgMajor || ""}`
+      : "local_primary";
     if (key === lastEmittedRouteKey) return;
     lastEmittedRouteKey = key;
     try { onRouteChange?.(routeInfo); } catch {}
@@ -172,15 +177,17 @@ export function createPgHaController({
         else if (t === "fenced") router.setRoute({ target: "fenced", paused: false });
         else if (t === "paused") router.setRoute({ target: "local", paused: true, allowReplIngress: true });
         else if (t === "local") {
+          const pgMajor = getCharterPgMajor(st.charter);
           await executor.ensureAppRelay(); router.startLocalListener();
           router.setRoute({ target: "local", dbName, appPassword: phxAppPassword, allowReplIngress: true, paused: false });
-          if (dbName) emitAppRouteIfChanged({ active: true, mode: "replicated_ha", host: "127.0.0.1", port: PG_TUNNEL_LOCAL_PORT, dbName, providerNodeId: localNodeId, providerRole: localRole, keepLocalHaPg: true });
+          if (dbName) emitAppRouteIfChanged({ active: true, mode: "replicated_ha", host: "127.0.0.1", port: PG_TUNNEL_LOCAL_PORT, dbName, ...(pgMajor ? { pgMajor } : {}), providerNodeId: localNodeId, providerRole: localRole, keepLocalHaPg: true });
           broadcastReplSecretToEligiblePeers();
           void pollTelemetry();
         } else if (t === "remote") {
+          const pgMajor = getCharterPgMajor(st.charter);
           await executor.ensureAppRelay(); router.startLocalListener();
           router.setRoute({ target: "remote", remotePrimary: effect.primaryNodeId || "", dbName, allowReplIngress: false, paused: false });
-          if (effect.primaryNodeId && dbName) emitAppRouteIfChanged({ active: true, mode: "replicated_ha", host: "127.0.0.1", port: PG_TUNNEL_LOCAL_PORT, dbName, providerNodeId: effect.primaryNodeId, providerRole: "control", keepLocalHaPg: true });
+          if (effect.primaryNodeId && dbName) emitAppRouteIfChanged({ active: true, mode: "replicated_ha", host: "127.0.0.1", port: PG_TUNNEL_LOCAL_PORT, dbName, ...(pgMajor ? { pgMajor } : {}), providerNodeId: effect.primaryNodeId, providerRole: "control", keepLocalHaPg: true });
         } else if (t === "external") {
           await executor.ensureAppRelay(); router.startLocalListener();
           router.setRoute({ target: "external", dbName, allowReplIngress: false, paused: false });
@@ -266,9 +273,11 @@ export function createPgHaController({
   async function pollTelemetry() {
     const st = getFsmState();
     if (!st?.charter || st.charter.mode !== "replicated_ha" || st.charter.engine !== "postgres") return;
+    const pgMajor = getCharterPgMajor(st.charter);
     const broadcast = (stat) => {
       getMesh?.()?.broadcastDbJson?.(MESH_MSG_DB_STATUS, {
         dbEpoch: st.lease?.dbEpoch || 0, fsmState: st.state, engine: "postgres",
+        ...(pgMajor ? { pgMajor } : {}),
         systemId: stat?.systemId || st.localSystemId || "", timeline: stat?.timeline || st.localTimeline || 0,
         receiveLsn: stat?.receiveLsn || "0/0", replayLsn: stat?.replayLsn || stat?.lsn || st.localFlushLsn || "0/0",
         walReceiverStatus: stat?.walReceiverStatus || "", diskMode: executor.getDiskMode(),
@@ -325,8 +334,20 @@ export function createPgHaController({
       log(`[db-ha] Rejected invalid dbCharter (${v.error})`);
       return false;
     }
+    const prevMajor = getCharterPgMajor(getFsmState()?.charter);
+    const nextMajor = getCharterPgMajor(v.payload);
     syncMeshHooksForMode(v.payload.mode);
     dispatch({ type: "charter_updated", charter: v.payload });
+    if (v.payload.mode === "replicated_ha" && v.payload.engine === "postgres" && nextMajor && nextMajor !== prevMajor) {
+      const cur = getFsmState();
+      if (cur?.state === "IDLE" && !cur.localSystemId) {
+        void executor.readLineage(nextMajor).then((lin) => {
+          if (lin?.systemId && getFsmState()?.state === "IDLE") {
+            dispatch({ type: "local_seed_ready", systemId: lin.systemId, timeline: lin.timeline || 1, flushLsn: lin.flushLsn || "0/0", pgRunning: false });
+          }
+        });
+      }
+    }
     return true;
   }
 
@@ -365,7 +386,8 @@ export function createPgHaController({
     if (initialCharter) applyVerifiedCharter(initialCharter);
     if (initialLease) dispatch({ type: "do_lease_update", lease: initialLease });
     updatePrimaryPresence();
-    void executor.readLineage().then((lin) => {
+    const initialPgMajor = getCharterPgMajor(getFsmState()?.charter) || 17;
+    void executor.readLineage(initialPgMajor).then((lin) => {
       if (lin?.systemId && getFsmState()?.state === "IDLE") {
         dispatch({ type: "local_seed_ready", systemId: lin.systemId, timeline: lin.timeline || 1, flushLsn: lin.flushLsn || "0/0", pgRunning: false });
       }
@@ -440,14 +462,8 @@ export function createPgHaController({
     sqliteHandler?.stop?.();
     externalHandler?.clear?.();
     mailbox = null;
-    clusterId = "";
-    localNodeId = "";
-    phxAppPassword = "";
-    replSecret = "";
-    serverClockOffsetMs = 0;
-    releasedEpoch = 0;
-    peerStatuses.clear();
-    emitState();
+    clusterId = ""; localNodeId = ""; phxAppPassword = ""; replSecret = "";
+    serverClockOffsetMs = 0; releasedEpoch = 0; peerStatuses.clear(); emitState();
   }
 
   async function signAndPublishCharter(fields) {
@@ -466,35 +482,29 @@ export function createPgHaController({
     return signed;
   }
 
-  async function enableReplicatedHa({ dbName, engine = "postgres", syncPolicy = "async", syncDegradePolicy = "manual_warn", autoFailover = false } = {}) {
+  async function enableReplicatedHa({ dbName, engine = "postgres", pgMajor = undefined, syncPolicy = "async", syncDegradePolicy = "manual_warn", autoFailover = false } = {}) {
     if (!mailbox || !clusterId) throw new Error("Connect to a cluster before enabling Database HA");
-    if (engine === "sqlite" && sqliteHandler?.enableSqliteHa) {
-      return await sqliteHandler.enableSqliteHa({ dbName, autoFailover, signAndPublishCharter });
-    }
+    if (engine === "sqlite" && sqliteHandler?.enableSqliteHa) return await sqliteHandler.enableSqliteHa({ dbName, autoFailover, signAndPublishCharter });
     if (!isValidClusterPgDbName(dbName)) throw new Error("A valid PostgreSQL database name is required for HA");
-    busyOp = "enabling_ha";
-    lastError = "";
-    emitState();
+    busyOp = "enabling_ha"; lastError = ""; emitState();
     try {
+      const resolvedPgMajor = pgMajor !== undefined && pgMajor !== null && pgMajor !== ""
+        ? normalizeHaPgMajor(pgMajor)
+        : (await executor.detectLocalPgMajor().catch(() => null)) || DEFAULT_PG_MAJOR;
       await onFreezeBeforeCutover?.();
       replSecret = generateRandomSecretHex(20);
-      const info = await executor.initPrimaryFromMain({ dbName, replSecret, nowWall });
+      const info = await executor.initPrimaryFromMain({ dbName, replSecret, nowWall, pgMajor: resolvedPgMajor });
       await signAndPublishCharter({
-        mode: "replicated_ha", engine: "postgres", dbName,
+        mode: "replicated_ha", engine: "postgres", pgMajor: resolvedPgMajor, dbName,
         eligibleRoles: ["control", "db", "web"], eligibleNodeIds: [],
         syncPolicy, syncDegradePolicy, autoFailover: Boolean(autoFailover),
       });
       dispatch({ type: "local_seed_ready", systemId: info.systemId, timeline: info.timeline, flushLsn: info.flushLsn, pgRunning: true });
       await mailbox?.whenIdle?.();
-      log(`[db-ha] Enabled Replicated HA (PostgreSQL 17) for ${dbName}`);
-      return { ok: true, ...info };
-    } catch (err) {
-      lastError = err?.message || String(err);
-      throw err;
-    } finally {
-      busyOp = "";
-      emitState();
-    }
+      log(`[db-ha] Enabled Replicated HA (PostgreSQL ${resolvedPgMajor}) for ${dbName}`);
+      return { ok: true, pgMajor: resolvedPgMajor, ...info };
+    } catch (err) { lastError = err?.message || String(err); throw err; }
+    finally { busyOp = ""; emitState(); }
   }
 
   async function disableHaToLocal() {
@@ -502,14 +512,16 @@ export function createPgHaController({
     if (!st?.charter || st.charter.mode === "local_primary") return { ok: true };
     busyOp = "disabling_ha"; lastError = ""; lastErrorCode = ""; emitState();
     try {
+      const charterPgMajor = getCharterPgMajor(st.charter);
       if (st.charter.mode === "replicated_ha" && st.charter.engine === "postgres") {
         if (st.state !== "PRIMARY_ACTIVE") throw new Error("Switch back to Local from the current Primary node");
         await onFreezeBeforeCutover?.();
         router.setRoute({ target: "fenced", allowReplIngress: false });
-        await executor.restorePrimaryToMain(st.charter.dbName);
+        await executor.restorePrimaryToMain(st.charter.dbName, charterPgMajor || 17);
       }
       await signAndPublishCharter({
         mode: "local_primary", engine: st.charter.engine || "postgres", dbName: st.charter.dbName,
+        ...(st.charter.pgMajor !== undefined ? { pgMajor: st.charter.pgMajor } : {}),
         eligibleRoles: ["control", "db", "web"], eligibleNodeIds: [],
         syncPolicy: "async", syncDegradePolicy: "manual_warn", autoFailover: false,
       });
@@ -523,7 +535,9 @@ export function createPgHaController({
     const cur = getFsmState()?.charter;
     if (!cur) throw new Error("No active DB charter");
     return await signAndPublishCharter({
-      mode: cur.mode, engine: cur.engine, dbName: cur.dbName, eligibleRoles: cur.eligibleRoles, eligibleNodeIds: cur.eligibleNodeIds,
+      mode: cur.mode, engine: cur.engine, dbName: cur.dbName,
+      ...(cur.pgMajor !== undefined ? { pgMajor: cur.pgMajor } : {}),
+      eligibleRoles: cur.eligibleRoles, eligibleNodeIds: cur.eligibleNodeIds,
       syncPolicy: syncPolicy ?? cur.syncPolicy, syncDegradePolicy: syncDegradePolicy ?? cur.syncDegradePolicy,
       autoFailover: autoFailover !== undefined ? Boolean(autoFailover) : cur.autoFailover,
       externalTargetHash: cur.externalTargetHash || null, externalAllowedAuth: cur.externalAllowedAuth || ["scram-sha-256"],
@@ -537,7 +551,7 @@ export function createPgHaController({
     for (const [pid, info] of peerStatuses.entries()) peersObj[pid] = { ...info };
     return {
       active: Boolean(clusterId && st), mode: st?.charter?.mode || "local_primary", engine: st?.charter?.engine || "postgres",
-      dbName: st?.charter?.dbName || "", fsmState: st?.state || "IDLE",
+      pgMajor: getCharterPgMajor(st?.charter), dbName: st?.charter?.dbName || "", fsmState: st?.state || "IDLE",
       dbEpoch: st?.lease?.dbEpoch || 0, charterEpoch: st?.charter?.charterEpoch || 0,
       primaryNodeId: st?.lease?.primaryNodeId || "", localNodeId,
       isPrimary: Boolean(st && st.state === "PRIMARY_ACTIVE" && st.lease?.primaryNodeId === localNodeId),
@@ -560,9 +574,7 @@ export function createPgHaController({
   function handleMeshPeerConnected(peerInfo) {
     const st = getFsmState();
     if (st?.state === "PRIMARY_ACTIVE" && replSecret && st.charter && isNodeEligibleForDbCharter(st.charter, peerInfo?.nodeId, peerInfo?.role)) {
-      getMesh?.()?.sendDbJson?.(peerInfo.nodeId, MESH_MSG_DB_REPL_SECRET, {
-        clusterId, systemId: st.localSystemId || st.lease?.systemId || "", replSecret,
-      });
+      getMesh?.()?.sendDbJson?.(peerInfo.nodeId, MESH_MSG_DB_REPL_SECRET, { clusterId, systemId: st.localSystemId || st.lease?.systemId || "", replSecret });
     }
     updatePrimaryPresence();
   }
@@ -579,10 +591,7 @@ export function createPgHaController({
           dispatch({ type: "ws_connected" });
           handleSignalMessage({ dbCharter: ev.dbCharter, dbLease: ev.dbLease, serverNow: ev.serverNow });
         } else {
-          attachCluster({
-            clusterId: ev.clusterId, nodeId: nid, role, rootPubHash: rph,
-            replicaEnabled: role !== "worker", initialCharter: ev.dbCharter || null, initialLease: ev.dbLease || null,
-          });
+          attachCluster({ clusterId: ev.clusterId, nodeId: nid, role, rootPubHash: rph, replicaEnabled: role !== "worker", initialCharter: ev.dbCharter || null, initialLease: ev.dbLease || null });
           syncServerClock(ev.serverNow);
         }
       }
@@ -610,25 +619,19 @@ export function createPgHaController({
     handleMeshDbFrame, handleMeshPeerConnected,
     handleVmChanged: (vm) => {
       executor.resetOnVmChange();
-      const hasVm = Boolean(vm ?? getVm?.());
-      if (!hasVm) { dispatch({ type: "vm_reboot", vmReady: false }); return; }
+      if (!Boolean(vm ?? getVm?.())) { dispatch({ type: "vm_reboot", vmReady: false }); return; }
       updatePrimaryPresence();
       if (getFsmState()?.state !== "IDLE") dispatch({ type: "vm_reboot", vmReady: false });
       dispatch({ type: "vm_ready", ready: true });
     },
-    getHaPortPolicy,
-    handleInboundMeshStream: (peer, sid, port) => router.handleInboundMeshStream(peer, sid, port),
+    getHaPortPolicy, handleInboundMeshStream: (peer, sid, port) => router.handleInboundMeshStream(peer, sid, port),
     enableReplicatedHa, disableHaToLocal,
     movePrimary: (targetNodeId) => dispatch({ type: "operator_move_primary", targetNodeId }),
     promoteSelf: ({ forceDataLoss = false } = {}) => dispatch({ type: "operator_promote", forceDataLoss: Boolean(forceDataLoss) }),
     setLocalReplicaEnabled: (enabled) => dispatch({ type: "toggle_replica_enabled", enabled: Boolean(enabled) }),
     retryReplicaSeed: () => dispatch({ type: "operator_retry_seed" }),
     confirmExternalHost: () => { externalHandler?.confirmHost?.(); dispatch({ type: "external_host_confirmed" }); },
-    configureExternalDb: async (opts) => {
-      const res = await externalHandler.configureExternalDb({ ...opts, signAndPublishCharter });
-      dispatch({ type: "external_host_confirmed" });
-      return res;
-    },
+    configureExternalDb: async (opts) => { const res = await externalHandler.configureExternalDb({ ...opts, signAndPublishCharter }); dispatch({ type: "external_host_confirmed" }); return res; },
     updateSettings, signAndPublishCharter,
     setExternalHandler: (h) => { externalHandler = h || null; },
     setSqliteHandler: (h) => { sqliteHandler = h || null; },

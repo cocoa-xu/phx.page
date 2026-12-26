@@ -16,7 +16,7 @@ export const QUICK_TOUR_STEPS = Object.freeze([
     id: "compute",
     selectors: ["#btn-machine-control"],
     title: "Compute, Database & Tools",
-    body: "Bump to 8C / 2G for faster large compiles like Ash, switch SQLite or PostgreSQL 17, or open Terminal and Expert LSP.",
+    body: "Bump to 8C / 2G for faster large compiles like Ash, switch SQLite or PostgreSQL (17, 18, 19), or open Terminal and Expert LSP.",
   },
   {
     id: "network",

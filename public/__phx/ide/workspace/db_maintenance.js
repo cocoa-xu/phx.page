@@ -7,12 +7,14 @@ import {
   buildPgRestoreBackupSh,
 } from "./pg_daemon.js";
 import {
+  DEFAULT_PG_MAJOR,
   PHX_RESTART_FLAG,
   POSTGRES_MOUNT_DIR,
   SQLITE_DIR,
   WORKSPACE_APP_DIR,
   drainReadableBytes,
   drainReadableText,
+  normalizePgMajor,
   shQuote,
   validatePostgresDbName,
 } from "./validators.js";
@@ -24,7 +26,7 @@ export function createDbMaintenance(ctx) {
     const isHaOrExt = Boolean(remotePg && (remotePg.mode === "replicated_ha" || remotePg.mode === "external"));
     if (remotePg && !isHaOrExt) {
       throw new Error(
-        "Cannot modify local database while connected to shared cluster PostgreSQL 17"
+        "Cannot modify local database while connected to shared cluster PostgreSQL"
       );
     }
     const activeProject = ctx.state.activeProject;
@@ -40,7 +42,10 @@ export function createDbMaintenance(ctx) {
       if (!isHaOrExt) {
         const info = await ctx.inspectDatabaseInternal();
         if (!info.postgresRunning) {
-          await ctx.startPostgresInternal({ ensureDb: false });
+          await ctx.startPostgresInternal({
+            ensureDb: false,
+            pgMajor: activeProject.pgMajor,
+          });
         }
       }
       if (typeof ctx.spawnInVm === "function") {
@@ -66,7 +71,7 @@ export function createDbMaintenance(ctx) {
       const dumpPath = `/tmp/phx_export_${Date.now()}.sql`;
       try {
         const res = await ctx.runExec(
-          `${POSTGRES_MOUNT_DIR}/bin/pg_dump -h 127.0.0.1 -U postgres ${shQuote(dbName)} > ${shQuote(dumpPath)}`,
+          `${POSTGRES_MOUNT_DIR}/bin/pg_dump -h 127.0.0.1 -p ${pgPort} -U postgres ${shQuote(dbName)} > ${shQuote(dumpPath)}`,
           "downloadDatabase"
         );
         if (res.code !== 0) {
@@ -132,7 +137,7 @@ export function createDbMaintenance(ctx) {
     ctx.assertNotDisposed("resetDatabase");
     if (ctx.state.remoteClusterPg) {
       throw new Error(
-        "Cannot modify local database while connected to shared cluster PostgreSQL 17"
+        "Cannot modify local database while connected to shared cluster PostgreSQL"
       );
     }
     if (mode !== "migrate" && mode !== "empty") {
@@ -159,7 +164,11 @@ export function createDbMaintenance(ctx) {
 
     ctx.log(`Resetting ${engine} database (${dbName}, mode ${mode})...`);
 
-    const engineTitle = engine === "postgres" ? "PostgreSQL 17" : "SQLite";
+    const pgMajor = normalizePgMajor(
+      prevProject.pgMajor ?? prevProject.savedPgMajor ?? ctx.bootedPgMajor,
+      DEFAULT_PG_MAJOR
+    );
+    const engineTitle = engine === "postgres" ? `PostgreSQL ${pgMajor}` : "SQLite";
     const resetSteps = [
       "Stop Phoenix server",
       mode === "empty" ? "Recreate empty database" : "Recreate and migrate database",
@@ -168,8 +177,8 @@ export function createDbMaintenance(ctx) {
 
     try {
       if (engine === "postgres") {
-        emitStep("Starting PostgreSQL 17");
-        await ctx.startPostgresInternal({ dbName, ensureDb: false });
+        emitStep(`Starting ${engineTitle}`);
+        await ctx.startPostgresInternal({ dbName, ensureDb: false, pgMajor });
       } else if (!prevProject.dbDeleted) {
         await ctx.checkpointSqliteViaRepo().catch(() => {});
       }
@@ -480,7 +489,7 @@ export function createDbMaintenance(ctx) {
     ctx.assertNotDisposed("deleteDatabase");
     if (ctx.state.remoteClusterPg) {
       throw new Error(
-        "Cannot modify local database while connected to shared cluster PostgreSQL 17"
+        "Cannot modify local database while connected to shared cluster PostgreSQL"
       );
     }
     const activeProject = ctx.state.activeProject;

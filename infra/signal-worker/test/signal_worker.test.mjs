@@ -40,11 +40,20 @@ import {
   getEffectiveNodeVariant,
   selectRouteTarget,
   verifyChallenge,
+  verifyDbCharter,
   verifyEnrollOpenProof,
   verifyNodeCertificate,
   verifyRoutingPolicy,
   verifyViewerKeyPolicy,
 } from "../src/cluster_verify.js";
+import {
+  DB_CHARTER_PAYLOAD_KEYS,
+  DB_CHARTER_PAYLOAD_KEYS_WITH_PG_MAJOR,
+  DEFAULT_PG_MAJOR,
+  DOM_DB_CHARTER,
+  SUPPORTED_PG_MAJORS,
+  getCharterPgMajor,
+} from "../../../public/__phx/cluster/core/db_charter.js";
 import { ml_dsa87 } from "../../../public/vendor/pqc_core.min.mjs";
 import {
   base64UrlToBytes,
@@ -4020,4 +4029,178 @@ test("Database HA dbCharter and DO atomic CAS lease grant table, handoff, sync-s
   }
   assert.ok(rateLimitedCount >= 5, "Dedicated lease bucket must reject excess frames");
   assert.equal(web3Conn.serverWs.closed, false, "Dedicated lease bucket must NEVER close node WebSocket");
+});
+
+test("Database HA dbCharter pgMajor (17, 18, 19) locking, backward-compatible v1 charters, and strict invalid pgMajor rejection", async () => {
+  assert.deepEqual(SUPPORTED_PG_MAJORS, [17, 18, 19]);
+  assert.equal(DEFAULT_PG_MAJOR, 19);
+  assert.equal(DB_CHARTER_PAYLOAD_KEYS.length, 16);
+  assert.equal(DB_CHARTER_PAYLOAD_KEYS_WITH_PG_MAJOR.length, 17);
+  assert.deepEqual(
+    [...DB_CHARTER_PAYLOAD_KEYS_WITH_PG_MAJOR].sort(),
+    [...DB_CHARTER_PAYLOAD_KEYS_WITH_PG_MAJOR],
+    "DB_CHARTER_PAYLOAD_KEYS_WITH_PG_MAJOR must be in exact sorted JCS order"
+  );
+
+  const T0 = 1_787_000_000_000;
+  const fx = makeTestClusterFixture(T0);
+  const clusterId = fx.root.clusterId;
+  const kp = computeClusterKnockPair(clusterId, fx.root.viewerKey);
+  const utf8 = new TextEncoder();
+
+  function signRawCharterPayload(payload) {
+    const signingInput = concatBytes(DOM_DB_CHARTER, utf8.encode(jcsStringify(payload)));
+    const sigBytes = ml_dsa87.sign(signingInput, fx.rootSec);
+    return { payload, sigB64: bytesToBase64Url(sigBytes) };
+  }
+
+  // 1. Legacy 16-key v1 charter (no pgMajor) stays 100% valid and defaults to PG 17
+  const legacyPg = signDbCharter(fx.rootSec, fx.rootPub, {
+    clusterId,
+    charterEpoch: 1,
+    mode: "replicated_ha",
+    engine: "postgres",
+    dbName: "demo_dev",
+    updatedAt: T0,
+  });
+  assert.equal(Object.keys(legacyPg.payload).length, 16);
+  assert.equal("pgMajor" in legacyPg.payload, false);
+  const vLegacy = verifyDbCharter(legacyPg, { expectedClusterId: clusterId });
+  assert.equal(vLegacy.ok, true);
+  assert.equal(getCharterPgMajor(vLegacy.payload), 17);
+  assert.equal(getCharterPgMajor({ engine: "sqlite" }), null);
+
+  // 2. Valid 17-key charters for PG 17, 18, 19 and SQLite (pgMajor: null)
+  for (const [idx, major] of SUPPORTED_PG_MAJORS.entries()) {
+    const signed = signDbCharter(fx.rootSec, fx.rootPub, {
+      clusterId,
+      charterEpoch: idx + 2,
+      mode: "replicated_ha",
+      engine: "postgres",
+      pgMajor: major,
+      dbName: "demo_dev",
+      updatedAt: T0 + idx,
+    });
+    assert.equal(Object.keys(signed.payload).length, 17);
+    assert.equal(signed.payload.pgMajor, major);
+    const verified = verifyDbCharter(signed, { expectedClusterId: clusterId });
+    assert.equal(verified.ok, true, `pgMajor=${major} must verify cleanly`);
+    assert.equal(getCharterPgMajor(verified.payload), major);
+  }
+
+  const sqliteSigned = signDbCharter(fx.rootSec, fx.rootPub, {
+    clusterId,
+    charterEpoch: 10,
+    mode: "replicated_ha",
+    engine: "sqlite",
+    pgMajor: null,
+    dbName: "demo_dev",
+    updatedAt: T0 + 10,
+  });
+  assert.equal(Object.keys(sqliteSigned.payload).length, 17);
+  assert.equal(sqliteSigned.payload.pgMajor, null);
+  const vSqlite = verifyDbCharter(sqliteSigned, { expectedClusterId: clusterId });
+  assert.equal(vSqlite.ok, true, "SQLite charter with pgMajor=null must verify");
+  assert.equal(getCharterPgMajor(vSqlite.payload), null);
+
+  // 3. Invalid pgMajor values MUST throw in signDbCharter AND fail verifyDbCharter even when validly signed
+  const basePayload = {
+    v: 1,
+    clusterId,
+    rootPubKeyB64: fx.root.rootPubKeyB64,
+    charterEpoch: 20,
+    mode: "replicated_ha",
+    engine: "postgres",
+    dbName: "demo_dev",
+    eligibleRoles: ["control", "db", "web"],
+    eligibleNodeIds: [],
+    syncPolicy: "async",
+    syncDegradePolicy: "manual_warn",
+    autoFailover: false,
+    leaseTtlMs: 20_000,
+    externalTargetHash: null,
+    externalAllowedAuth: ["scram-sha-256"],
+    updatedAt: T0 + 20,
+  };
+
+  for (const badCase of [
+    { label: "pg 16", engine: "postgres", pgMajor: 16 },
+    { label: "pg 20", engine: "postgres", pgMajor: 20 },
+    { label: "pg string '19'", engine: "postgres", pgMajor: "19" },
+    { label: "pg null", engine: "postgres", pgMajor: null },
+    { label: "pg float 18.5", engine: "postgres", pgMajor: 18.5 },
+    { label: "sqlite with pgMajor 19", engine: "sqlite", pgMajor: 19 },
+  ]) {
+    assert.throws(
+      () =>
+        signDbCharter(fx.rootSec, fx.rootPub, {
+          clusterId,
+          charterEpoch: 20,
+          mode: "replicated_ha",
+          engine: badCase.engine,
+          pgMajor: badCase.pgMajor,
+          dbName: "demo_dev",
+          updatedAt: T0 + 20,
+        }),
+      /pgMajor/i,
+      `signDbCharter must reject ${badCase.label}`
+    );
+
+    const forged = signRawCharterPayload({
+      ...basePayload,
+      engine: badCase.engine,
+      pgMajor: badCase.pgMajor,
+    });
+    const res = verifyDbCharter(forged, { expectedClusterId: clusterId });
+    assert.equal(res.ok, false, `verifyDbCharter must reject forged ${badCase.label}`);
+  }
+
+  // Tampering pgMajor on a valid signed charter fails signature verification
+  const validPg19 = signDbCharter(fx.rootSec, fx.rootPub, {
+    clusterId,
+    charterEpoch: 25,
+    mode: "replicated_ha",
+    engine: "postgres",
+    pgMajor: 19,
+    dbName: "demo_dev",
+    updatedAt: T0 + 25,
+  });
+  const tampered = { ...validPg19, payload: { ...validPg19.payload, pgMajor: 17 } };
+  assert.equal(verifyDbCharter(tampered, { expectedClusterId: clusterId }).ok, false);
+
+  // 4. Signal Worker DO accepts pgMajor=19 charter, persists it to joining nodes, and rejects forged pgMajor=20 with 1008
+  const h = createHarness({}, null, { startTime: T0 });
+  const ctrl = fx.createNode({ label: "ctrl-1", role: "control", variant: "blue", ttlMs: 600_000 });
+  const web2 = fx.createNode({ label: "web-2", role: "web", variant: "blue", ttlMs: 600_000 });
+  const ctrlConn = await authClusterNode(h, clusterId, ctrl, {
+    serveWeb: true,
+    viewerKnockHash: kp.viewerKnockHash,
+    haProtoVersion: 1,
+  });
+
+  await h.send(ctrlConn.serverWs, {
+    type: "cluster-db-charter-update",
+    reqId: "pg19_ok",
+    dbCharter: validPg19,
+    initialLease: { systemId: "7451829301928374651", timeline: 1, flushLsn: "0/2000100" },
+  });
+  const okMsg = ctrlConn.serverWs.sent.find((m) => m.type === "cluster-db-charter-ok" && m.reqId === "pg19_ok");
+  assert.ok(okMsg, "Signal Worker DO must accept valid pgMajor=19 dbCharter");
+  assert.equal(okMsg.charterEpoch, 25);
+
+  // Joining node receives persisted dbCharter with pgMajor=19 intact
+  const web2Conn = await authClusterNode(h, clusterId, web2, { serveWeb: true, haProtoVersion: 1 });
+  const readyMsg = web2Conn.serverWs.sent.find((m) => m.type === "cluster-node-ready");
+  assert.equal(readyMsg?.dbCharter?.payload?.pgMajor, 19);
+
+  // Forged pgMajor=20 charter submitted to DO is rejected with db_charter_rejected and close 1008
+  const forgedPg20 = signRawCharterPayload({ ...basePayload, charterEpoch: 26, pgMajor: 20 });
+  await h.send(ctrlConn.serverWs, {
+    type: "cluster-db-charter-update",
+    reqId: "pg20_bad",
+    dbCharter: forgedPg20,
+  });
+  const badMsg = ctrlConn.serverWs.sent.find((m) => m.type === "error" && m.reqId === "pg20_bad");
+  assert.equal(badMsg?.code, "db_charter_rejected");
+  assert.equal(ctrlConn.serverWs.closeCode, 1008);
 });

@@ -3,21 +3,11 @@
 // reconciliation, and hot Demo.Repo rebind without BEAM restarts.
 
 import { canDeferClusterPg, getActiveBootPgDeferral } from "./cluster_pg_phase.js";
-import {
-  buildOpfsPrepSh,
-  buildOpfsSeedOrRestoreSh,
-  buildTempSqliteInitSh,
-} from "./opfs_seed_sh.js";
+import { buildOpfsPrepSh, buildOpfsSeedOrRestoreSh, buildTempSqliteInitSh } from "./opfs_seed_sh.js";
 import { buildSafeClearAppBuildSh, buildSafeSqliteLinkScript } from "./posix_sync_sh.js";
 import {
-  DEFAULT_PROJECT,
-  OTP_APP_RE,
-  PHX_RESTART_FLAG,
-  WORKSPACE_APP_DIR,
-  isAllowedPostgresDbName,
-  sanitizePreferredClusterId,
-  sanitizeSlug,
-  shQuote,
+  DEFAULT_PG_MAJOR, DEFAULT_PROJECT, OTP_APP_RE, PHX_RESTART_FLAG, WORKSPACE_APP_DIR,
+  isAllowedPostgresDbName, normalizePgMajor, parsePgMajor, sanitizePreferredClusterId, sanitizeSlug, shQuote,
 } from "./validators.js";
 
 export function setNextOpfsPgDeferralHint() {}
@@ -25,7 +15,12 @@ export function setNextOpfsPgDeferralHint() {}
 export function createOpfsSeeder(ctx) {
   async function _initOpfsWorkspaceInternal(options = {}) {
     ctx.assertNotDisposed("initOpfsWorkspace");
-    const { callerManagesRollback = false, targetProjectOverride = null } = options || {};
+    const {
+      callerManagesRollback = false,
+      targetProjectOverride = null,
+      prebootPgMajor = null,
+      requestedPgMajor = null,
+    } = options || {};
     if (!callerManagesRollback) {
       ctx.state.workspaceInitOk = false;
     }
@@ -73,6 +68,38 @@ export function createOpfsSeeder(ctx) {
       ? sourceMeta.savedPgDbName
       : null;
     const initialPreferredClusterId = sanitizePreferredClusterId(sourceMeta?.preferredClusterId);
+    const bootPgCtx = ctx.state.bootPgContext || null;
+    const fallbackPgMajor =
+      parsePgMajor(prebootPgMajor) ??
+      parsePgMajor(bootPgCtx?.prebootPgMajor) ??
+      parsePgMajor(ctx.bootedPgMajor) ??
+      DEFAULT_PG_MAJOR;
+    const reqPgMajor = parsePgMajor(requestedPgMajor) ?? parsePgMajor(bootPgCtx?.requestedPgMajor);
+    const metaPgMajor = parsePgMajor(sourceMeta?.pgMajor);
+    const metaSavedPgMajor = parsePgMajor(sourceMeta?.savedPgMajor);
+
+    let legacyPg17Detected = null;
+    const detectLegacyPg17 = async () => {
+      if (legacyPg17Detected !== null) return legacyPg17Detected;
+      if (!ctx.state.opfsMounted) return (legacyPg17Detected = false);
+      const probe = await ctx
+        .runExec('[ -f /data/databases/postgres/17/main/PG_VERSION ] && echo PG17_LEGACY=1 || true', "detectLegacyPg17")
+        .catch(() => ({ stdout: "" }));
+      return (legacyPg17Detected = String(probe?.stdout || "").includes("PG17_LEGACY=1"));
+    };
+
+    let initialPgMajor = null;
+    let initialSavedPgMajor = null;
+    if (initialEngine === "postgres") {
+      initialPgMajor =
+        metaPgMajor !== null
+          ? metaPgMajor
+          : ctx.state.opfsMounted && sourceMeta?.dbEngine === "postgres"
+            ? (await detectLegacyPg17()) ? 17 : fallbackPgMajor
+            : reqPgMajor ?? metaSavedPgMajor ?? fallbackPgMajor;
+    } else {
+      initialSavedPgMajor = metaSavedPgMajor ?? metaPgMajor ?? null;
+    }
 
     let cachedOtherClaimedDbs;
     let hasCachedOtherClaimedDbs = false;
@@ -88,9 +115,7 @@ export function createOpfsSeeder(ctx) {
       const otherClaimed = await loadOtherClaimedDbs(initialSlug);
       if (otherClaimed === null) {
         claimedLookupFailed = true;
-        ctx.log(
-          "Project DB claim lookup failed during init, keeping custom DB names cleared in memory without overwriting metadata"
-        );
+        ctx.log("Project DB claim lookup failed during init, keeping custom DB names cleared in memory");
       }
       if (initialCustomDbName && !ctx.isCustomPgDbNamePermitted(initialCustomDbName, otherClaimed)) {
         initialCustomDbName = null;
@@ -106,11 +131,15 @@ export function createOpfsSeeder(ctx) {
       name: String(sourceMeta?.name || DEFAULT_PROJECT.name).slice(0, 80),
       template: String(sourceMeta?.template || DEFAULT_PROJECT.template),
       dbEngine: initialEngine,
+      pgMajor: initialPgMajor,
+      savedPgMajor: initialSavedPgMajor,
       dbDeleted: Boolean(sourceMeta?.dbDeleted),
       customDbName: initialCustomDbName,
       savedPgDbName: initialSavedPgDbName,
       preferredClusterId: initialPreferredClusterId,
     };
+    const activePgLabel = () =>
+      `PostgreSQL ${normalizePgMajor(ctx.state.activeProject.pgMajor ?? fallbackPgMajor, DEFAULT_PG_MAJOR)}`;
 
     if (!ctx.state.opfsMounted) {
       ctx.log("Running in temporary memory mode without mounted OPFS on /data");
@@ -127,21 +156,11 @@ export function createOpfsSeeder(ctx) {
 
     await ctx.writePhxEnvFile(ctx.state.activeProject);
 
-    let repoPaused = false;
-    let stoppedPhoenixForSqlite = false;
-    let stoppedPhoenixBeforeRestore = false;
-    let wipedDemoBuild = false;
-    let dbRebound = false;
-    let syncRes;
-    let restoredExisting = false;
-    let mixExsChanged = false;
-    let mixFilesChanged = false;
-    let configChanged = false;
-    let codeChanged = false;
-    let supervisionChanged = false;
-    let appBuildCached = false;
-    let detectedPostgresRepo = false;
-    let reconciledToSqlite = false;
+    let repoPaused = false, stoppedPhoenixForSqlite = false, stoppedPhoenixBeforeRestore = false;
+    let wipedDemoBuild = false, dbRebound = false, syncRes;
+    let restoredExisting = false, mixExsChanged = false, mixFilesChanged = false;
+    let configChanged = false, codeChanged = false, supervisionChanged = false;
+    let appBuildCached = false, detectedPostgresRepo = false, reconciledToSqlite = false;
 
     try {
       if (callerManagesRollback) {
@@ -157,9 +176,10 @@ export function createOpfsSeeder(ctx) {
             activeIndex: 0,
           });
         } else if (ctx.state.activeProject.dbEngine === "postgres") {
+          const pgLbl = activePgLabel();
           ctx.emitServerState("restarting", "Stopping snapshot server", {
-            title: "Restoring PostgreSQL 17 workspace",
-            steps: ["Stop snapshot server", "Start PostgreSQL 17", "Start Phoenix server"],
+            title: `Restoring ${pgLbl} workspace`,
+            steps: ["Stop snapshot server", `Start ${pgLbl}`, "Start Phoenix server"],
             activeIndex: 0,
           });
         } else {
@@ -310,19 +330,21 @@ export function createOpfsSeeder(ctx) {
         if (engineChanged) {
           appBuildCached = false;
         }
-        if (engineChanged || customDbChanged) {
+        if (engineChanged || customDbChanged || !ctx.state.activeProject.pgMajor) {
+          const resolvedReconciledMajor =
+            parsePgMajor(ctx.state.activeProject.pgMajor) ??
+            parsePgMajor(ctx.state.activeProject.savedPgMajor) ??
+            ((await detectLegacyPg17()) ? 17 : reqPgMajor ?? fallbackPgMajor);
           ctx.state.activeProject = {
             ...ctx.state.activeProject,
             dbEngine: "postgres",
+            pgMajor: resolvedReconciledMajor,
+            savedPgMajor: null,
             customDbName: nextCustomDbName,
-            preferredClusterId: sanitizePreferredClusterId(
-              ctx.state.activeProject.preferredClusterId
-            ),
+            preferredClusterId: sanitizePreferredClusterId(ctx.state.activeProject.preferredClusterId),
           };
           if (engineChanged) {
-            ctx.log(
-              `Detected PostgreSQL Ecto Repo in workspace (${detectedRepo.repoModule || "Repo"})`
-            );
+            ctx.log(`Detected PostgreSQL Ecto Repo in workspace (${detectedRepo.repoModule || "Repo"})`);
           }
           await ctx.writePhxEnvFile(ctx.state.activeProject, { includePostgres: false }).catch(() => {});
         }
@@ -336,6 +358,8 @@ export function createOpfsSeeder(ctx) {
         ctx.state.activeProject = {
           ...ctx.state.activeProject,
           dbEngine: "sqlite",
+          pgMajor: null,
+          savedPgMajor: parsePgMajor(ctx.state.activeProject.pgMajor) ?? parsePgMajor(ctx.state.activeProject.savedPgMajor),
           customDbName: null,
           preferredClusterId: sanitizePreferredClusterId(ctx.state.activeProject.preferredClusterId),
         };
@@ -485,28 +509,15 @@ export function createOpfsSeeder(ctx) {
       const dbInfo = await ctx.inspectDatabaseInternal().catch(() => null);
       ctx.state.workspaceInitOk = true;
       ctx.log(
-        `Deferring local PostgreSQL 17 startup for pending cluster enrollment (project=${ctx.state.activeProject.slug}, opfs=${ctx.state.opfsMounted})`
+        `Deferring local ${activePgLabel()} startup for pending cluster enrollment (project=${ctx.state.activeProject.slug}, opfs=${ctx.state.opfsMounted})`
       );
       return {
-        deferredClusterPg: true,
-        localPgDaemonStarted: false,
-        restoredExisting,
-        opfsMounted: ctx.state.opfsMounted,
-        detectedPostgresRepo,
-        isNonPhoenixRepo,
-        needsRecompile: false,
-        needsRestart: false,
-        appBuildCached,
-        bootedEngine,
-        mixExsChanged,
-        mixFilesChanged,
-        configChanged,
-        codeChanged,
-        supervisionChanged,
-        stoppedPhoenixBeforeRestore,
-        dbRebound: false,
-        project: { ...ctx.state.activeProject },
-        db: dbInfo,
+        deferredClusterPg: true, localPgDaemonStarted: false, restoredExisting,
+        opfsMounted: ctx.state.opfsMounted, detectedPostgresRepo, isNonPhoenixRepo,
+        needsRecompile: false, needsRestart: false, appBuildCached, bootedEngine,
+        mixExsChanged, mixFilesChanged, configChanged, codeChanged, supervisionChanged,
+        stoppedPhoenixBeforeRestore, dbRebound: false,
+        project: { ...ctx.state.activeProject }, db: dbInfo,
       };
     }
 
@@ -518,42 +529,37 @@ export function createOpfsSeeder(ctx) {
       (restoredExisting || detectedPostgresRepo || !ctx.state.opfsMounted) &&
       ctx.state.activeProject.dbEngine === "postgres"
     ) {
+      const pgLbl = activePgLabel();
       if (!callerManagesRollback) {
-        if (canHotRebindPg) {
-          ctx.emitServerState("starting", "Starting PostgreSQL 17", {
-            title: "Restoring PostgreSQL 17 workspace",
-            steps: ["Start PostgreSQL 17", "Connect PostgreSQL 17"],
-            activeIndex: 0,
-          });
-        } else {
-          ctx.emitServerState("starting", "Starting PostgreSQL 17", {
-            title: "Restoring PostgreSQL 17 workspace",
-            steps: ["Stop snapshot server", "Start PostgreSQL 17", "Start Phoenix server"],
-            activeIndex: 1,
-          });
-        }
+        ctx.emitServerState("starting", `Starting ${pgLbl}`, canHotRebindPg
+          ? { title: `Restoring ${pgLbl} workspace`, steps: [`Start ${pgLbl}`, `Connect ${pgLbl}`], activeIndex: 0 }
+          : { title: `Restoring ${pgLbl} workspace`, steps: ["Stop snapshot server", `Start ${pgLbl}`, "Start Phoenix server"], activeIndex: 1 }
+        );
       }
       try {
-        await ctx.startPostgresInternal({
+        const startRes = await ctx.startPostgresInternal({
           dbName: ctx.getDbName(ctx.state.activeProject),
           ensureDb: !ctx.state.activeProject.dbDeleted,
           skipInspect: true,
+          pgMajor: ctx.state.activeProject.pgMajor,
         });
+        if (parsePgMajor(startRes?.pgMajor) !== null && ctx.state.activeProject.pgMajor !== startRes.pgMajor) {
+          ctx.state.activeProject = { ...ctx.state.activeProject, pgMajor: startRes.pgMajor };
+        }
         ctx.state.localPgDaemonStarted = true;
         if (!callerManagesRollback && !targetProjectOverride && pgFsm && !hasExplicitPending) {
           pgFsm.dispatch({ type: "opfs_local_pg_started", bootGen: fsmBootGen });
         }
+        const livePgLbl = activePgLabel();
         if (canHotRebindPg) {
           if (ctx.state.activeProject.dbDeleted) {
             dbRebound = true;
-            if (!callerManagesRollback) {
-              ctx.emitServerState("ready", "PostgreSQL 17 ready");
-            }
+            if (!callerManagesRollback) ctx.emitServerState("ready", `${livePgLbl} ready`);
           } else {
             if (!callerManagesRollback) {
-              ctx.emitServerState("starting", "Connecting PostgreSQL 17", {
-                title: "Restoring PostgreSQL 17 workspace",
-                steps: ["Start PostgreSQL 17", "Connect PostgreSQL 17"],
+              ctx.emitServerState("starting", `Connecting ${livePgLbl}`, {
+                title: `Restoring ${livePgLbl} workspace`,
+                steps: [`Start ${livePgLbl}`, `Connect ${livePgLbl}`],
                 activeIndex: 1,
               });
             }
@@ -562,9 +568,7 @@ export function createOpfsSeeder(ctx) {
               .catch(() => ({ ok: false }));
             ctx.assertNotDisposed("initOpfsWorkspace");
             dbRebound = Boolean(pgResume?.ok);
-            if (dbRebound && !callerManagesRollback) {
-              ctx.emitServerState("ready", "PostgreSQL 17 ready");
-            }
+            if (dbRebound && !callerManagesRollback) ctx.emitServerState("ready", `${livePgLbl} ready`);
           }
         }
       } catch (err) {
@@ -611,25 +615,12 @@ export function createOpfsSeeder(ctx) {
     );
 
     return {
-      deferredClusterPg: false,
-      localPgDaemonStarted: Boolean(ctx.state.localPgDaemonStarted),
-      restoredExisting,
-      opfsMounted: ctx.state.opfsMounted,
-      detectedPostgresRepo,
-      isNonPhoenixRepo,
-      needsRecompile,
-      needsRestart,
-      appBuildCached,
-      bootedEngine,
-      mixExsChanged,
-      mixFilesChanged,
-      configChanged,
-      codeChanged,
-      supervisionChanged,
-      stoppedPhoenixBeforeRestore,
-      dbRebound,
-      project: { ...ctx.state.activeProject },
-      db: dbInfo,
+      deferredClusterPg: false, localPgDaemonStarted: Boolean(ctx.state.localPgDaemonStarted),
+      restoredExisting, opfsMounted: ctx.state.opfsMounted, detectedPostgresRepo, isNonPhoenixRepo,
+      needsRecompile, needsRestart, appBuildCached, bootedEngine,
+      mixExsChanged, mixFilesChanged, configChanged, codeChanged, supervisionChanged,
+      stoppedPhoenixBeforeRestore, dbRebound,
+      project: { ...ctx.state.activeProject }, db: dbInfo,
     };
   }
 

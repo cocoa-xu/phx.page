@@ -1,10 +1,11 @@
 // ============================================================================
-// Cluster Shared PostgreSQL 17 Discovery, Announce, and Local :15432 Tunnel
+// Cluster Shared PostgreSQL Discovery, Announce, and Local :15432 Tunnel
 // ============================================================================
-// Announces local PostgreSQL 17 availability from db/control nodes over PQC
-// AEAD channels, selects the best provider per slot assignment, and maintains
-// the guest loopback :15432 vsock tunnel.
+// Announces local PostgreSQL availability (major 17/18/19) from db/control
+// nodes over PQC AEAD channels, selects the best provider per slot assignment,
+// and maintains the guest loopback :15432 vsock tunnel.
 
+import { SUPPORTED_PG_MAJORS } from "./core/db_charter.js";
 import {
   MESH_MSG_PG_ANNOUNCE,
   PG_TUNNEL_LOCAL_PORT,
@@ -14,6 +15,10 @@ import {
   utf8Enc,
 } from "./mesh_codec.js";
 import { listenGuestVsock } from "./mesh_relay_bridge.js";
+
+function normalizeTunnelPgMajor(val, fallback = 17) {
+  return Number.isInteger(val) && SUPPORTED_PG_MAJORS.includes(val) ? val : fallback;
+}
 
 export function createPgTunnelController({
   getVm = null,
@@ -32,8 +37,8 @@ export function createPgTunnelController({
   log,
   slotEnvWaitMs = 1500,
 }) {
-  let localPgProvider = null; // null | { dbName }
-  let activeRemotePg = null; // null | { active: true, host: "127.0.0.1", port: 15432, dbName, providerNodeId, providerRole, ... }
+  let localPgProvider = null; // null | { dbName, pgMajor }
+  let activeRemotePg = null; // null | { active: true, host: "127.0.0.1", port: 15432, dbName, pgMajor, providerNodeId, providerRole, ... }
   let pgVsockListener = null;
   let pgTunnelPeer = null;
   let pgTunnelVm = null;
@@ -75,7 +80,7 @@ export function createPgTunnelController({
     if (!peer || peer.closed || !peer.channel) return;
     if (myRole !== "db" && myRole !== "control") return;
     const msg = localPgProvider
-      ? { active: true, dbName: localPgProvider.dbName }
+      ? { active: true, dbName: localPgProvider.dbName, pgMajor: localPgProvider.pgMajor }
       : { active: false };
     const payloadBytes = utf8Enc.encode(JSON.stringify(msg));
     sendMeshControlFrame(peer, MESH_MSG_PG_ANNOUNCE, 0, POSTGRES_MESH_PORT, payloadBytes);
@@ -108,6 +113,7 @@ export function createPgTunnelController({
         providerNodeId: peer.nodeId,
         providerRole: pRole,
         dbName: peer.pgAnnounced.dbName,
+        pgMajor: normalizeTunnelPgMajor(peer.pgAnnounced.pgMajor, 17),
       });
     }
 
@@ -188,7 +194,7 @@ export function createPgTunnelController({
             await relayBridge.stopGuestVsockRelay(vm, PG_TUNNEL_LOCAL_PORT);
           }
           if (hadActive) {
-            log("[cluster-mesh] Shared PostgreSQL 17 tunnel closed on 15432");
+            log("[cluster-mesh] Shared PostgreSQL tunnel closed on 15432");
             emitClusterPgChange(null);
             sendNodeEnvStateToPeers();
             emitMeshState();
@@ -201,6 +207,7 @@ export function createPgTunnelController({
           activeRemotePg &&
           activeRemotePg.providerNodeId === best.providerNodeId &&
           activeRemotePg.dbName === best.dbName &&
+          activeRemotePg.pgMajor === best.pgMajor &&
           pgTunnelPeer === best.peer &&
           pgTunnelVm === vm
         ) {
@@ -229,7 +236,7 @@ export function createPgTunnelController({
             await relayBridge.startGuestVsockRelay(vm, PG_TUNNEL_LOCAL_PORT);
           } catch (err) {
             closeRemotePgTunnelSync();
-            log(`[cluster-mesh] Failed starting PG 17 tunnel relay 15432 (${err?.message || err})`);
+            log(`[cluster-mesh] Failed starting PG ${best.pgMajor} tunnel relay 15432 (${err?.message || err})`);
             return;
           }
         }
@@ -253,6 +260,7 @@ export function createPgTunnelController({
           host: "127.0.0.1",
           port: PG_TUNNEL_LOCAL_PORT,
           dbName: best.dbName,
+          pgMajor: best.pgMajor,
           providerNodeId: best.providerNodeId,
           providerRole: best.providerRole,
           slot: localSlot,
@@ -260,7 +268,7 @@ export function createPgTunnelController({
           envFp,
         };
         log(
-          `[cluster-mesh] Shared PostgreSQL 17 tunnel ready on 127.0.0.1:${PG_TUNNEL_LOCAL_PORT} -> ${best.providerNodeId} (${best.dbName})`
+          `[cluster-mesh] Shared PostgreSQL ${best.pgMajor} tunnel ready on 127.0.0.1:${PG_TUNNEL_LOCAL_PORT} -> ${best.providerNodeId} (${best.dbName})`
         );
         emitClusterPgChange(activeRemotePg);
         sendNodeEnvStateToPeers();
@@ -287,7 +295,7 @@ export function createPgTunnelController({
         }
       }
       if (wasProviding) {
-        log("[cluster-mesh] Stopped sharing local PostgreSQL 17 with cluster");
+        log("[cluster-mesh] Stopped sharing local PostgreSQL with cluster");
         emitMeshState();
       }
       void reconcileRemotePgProvider();
@@ -301,15 +309,17 @@ export function createPgTunnelController({
     if (!isValidClusterPgDbName(dbName)) {
       throw new Error("Invalid or reserved PostgreSQL database name for cluster provider");
     }
-    const changed = !localPgProvider || localPgProvider.dbName !== dbName;
-    localPgProvider = { dbName };
+    const pgMajor = normalizeTunnelPgMajor(info.pgMajor, 17);
+    const changed =
+      !localPgProvider || localPgProvider.dbName !== dbName || localPgProvider.pgMajor !== pgMajor;
+    localPgProvider = { dbName, pgMajor };
     for (const peer of getPeers().values()) {
       if (!peer.closed && (peer.pqcState === "pqc_ready" || peer.pqcState === "beam_linked")) {
         sendPgAnnounceToPeer(peer);
       }
     }
     if (changed) {
-      log(`[cluster-mesh] Sharing local PostgreSQL 17 (${dbName}) with authenticated cluster peers`);
+      log(`[cluster-mesh] Sharing local PostgreSQL ${pgMajor} (${dbName}) with authenticated cluster peers`);
       emitMeshState();
     }
     return true;
@@ -340,7 +350,15 @@ export function createPgTunnelController({
         log(`[cluster-mesh] Ignored invalid or reserved dbName in PG announce from ${peer.nodeId}`);
         return;
       }
-      peer.pgAnnounced = { dbName: msg.dbName, role: peerRole };
+      let pgMajor = 17;
+      if (msg.pgMajor !== undefined) {
+        if (!Number.isInteger(msg.pgMajor) || !SUPPORTED_PG_MAJORS.includes(msg.pgMajor)) {
+          log(`[cluster-mesh] Ignored invalid pgMajor in PG announce from ${peer.nodeId}`);
+          return;
+        }
+        pgMajor = msg.pgMajor;
+      }
+      peer.pgAnnounced = { dbName: msg.dbName, role: peerRole, pgMajor };
     } else {
       peer.pgAnnounced = null;
     }
@@ -363,6 +381,7 @@ export function createPgTunnelController({
         nodeId: myNodeId,
         role: myRole,
         dbName: localPgProvider.dbName,
+        pgMajor: localPgProvider.pgMajor,
         isSelf: true,
       });
     }
@@ -377,6 +396,7 @@ export function createPgTunnelController({
           nodeId: pid,
           role: p.pgAnnounced.role,
           dbName: p.pgAnnounced.dbName,
+          pgMajor: normalizeTunnelPgMajor(p.pgAnnounced.pgMajor, 17),
           isSelf: false,
         });
       }
@@ -390,6 +410,7 @@ export function createPgTunnelController({
     return {
       providing: Boolean(localPgProvider && (myRole === "db" || myRole === "control")),
       localDbName: localPgProvider?.dbName || "",
+      localPgMajor: localPgProvider?.pgMajor || null,
       remote: activeRemotePg ? { ...activeRemotePg } : null,
       providers,
     };

@@ -302,7 +302,7 @@ export function buildEnvPanelDom({
   const clusterEmptyCard = el(doc, "div", "env-cluster-empty hidden");
   const btnOpenCluster = el(doc, "button", "btn sm", "Open Cluster");
   btnOpenCluster.type = "button";
-  const btnEmptySwitchPg = el(doc, "button", "btn sm hidden", "Switch to PG 17");
+  const btnEmptySwitchPg = el(doc, "button", "btn sm hidden", "Switch to PostgreSQL");
   btnEmptySwitchPg.type = "button";
   appendAll(clusterEmptyCard, [
     el(doc, "span", "env-cluster-empty-text", "Staged per-slot environment variables activate when connected to a cluster."),
@@ -410,7 +410,7 @@ export function buildEnvPanelDom({
     "Read-only member view. Stage and apply slot changes from the control tab."
   );
   const teachingText = el(doc, "span", "env-teaching-text", "");
-  const btnTeachingSwitchPg = el(doc, "button", "btn sm hidden", "Switch to PG 17");
+  const btnTeachingSwitchPg = el(doc, "button", "btn sm hidden", "Switch to PostgreSQL");
   btnTeachingSwitchPg.type = "button";
   const teachingFooter = appendAll(el(doc, "div", "env-teaching-footer hidden"), [
     teachingText, btnTeachingSwitchPg,

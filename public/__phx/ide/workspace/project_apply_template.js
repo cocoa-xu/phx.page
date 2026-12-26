@@ -21,10 +21,12 @@ import {
   buildBlankRootHeex,
 } from "./project_templates.js";
 import {
+  DEFAULT_PG_MAJOR,
   PHX_RESTART_FLAG,
   POSTGRES_MOUNT_DIR,
   SQLITE_DIR,
   WORKSPACE_APP_DIR,
+  normalizePgMajor,
   sanitizeSlug,
   shQuote,
   validatePostgresDbName,
@@ -33,12 +35,12 @@ import {
 export function createProjectTemplateApplier(ctx) {
   async function _applyTemplateInternal(
     templateId,
-    { projectName = null, slug = null, onOutput = null, rollbackTimeoutMs = 45000 } = {}
+    { projectName = null, slug = null, pgMajor = null, onOutput = null, rollbackTimeoutMs = 45000 } = {}
   ) {
     ctx.assertNotDisposed("applyTemplate");
     if (ctx.state.remoteClusterPg) {
       throw new Error(
-        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL 17. Disconnect from the cluster first."
+        "Cannot switch or replace workspace project while connected to shared cluster PostgreSQL. Disconnect from the cluster first."
       );
     }
     const validTemplates = new Set(["example-sqlite", "blank-sqlite", "blank-postgres"]);
@@ -59,11 +61,21 @@ export function createProjectTemplateApplier(ctx) {
           ? "Blank Postgres App"
           : "Blank LiveView App");
 
+    const targetPgMajor =
+      dbEngine === "postgres"
+        ? normalizePgMajor(
+            pgMajor ?? prevProject.pgMajor ?? prevProject.savedPgMajor ?? ctx.bootedPgMajor,
+            DEFAULT_PG_MAJOR
+          )
+        : null;
+
     const nextProject = {
       slug: nextSlug,
       name: String(nextName).slice(0, 80),
       template: templateId,
       dbEngine,
+      pgMajor: targetPgMajor,
+      savedPgMajor: null,
       dbDeleted: false,
       customDbName: null,
       savedPgDbName: null,
@@ -80,7 +92,8 @@ export function createProjectTemplateApplier(ctx) {
       prevProject.dbEngine === "postgres" &&
       !prevProject.dbDeleted &&
       dbEngine === "postgres" &&
-      dbName === prevDbName;
+      dbName === prevDbName &&
+      normalizePgMajor(prevProject.pgMajor, DEFAULT_PG_MAJOR) === targetPgMajor;
     let didDropPrevPgDb = false;
     let fetchDeps = false;
     let committed = false;
@@ -91,7 +104,14 @@ export function createProjectTemplateApplier(ctx) {
 
     try {
       if (dbEngine === "postgres") {
-        await ctx.startPostgresInternal({ dbName, ensureDb: false });
+        const startRes = await ctx.startPostgresInternal({
+          dbName,
+          ensureDb: false,
+          pgMajor: targetPgMajor,
+        });
+        if (startRes?.pgMajor) {
+          nextProject.pgMajor = normalizePgMajor(startRes.pgMajor, targetPgMajor);
+        }
       }
 
       if (ctx.state.opfsMounted && ctx.state.workspaceInitOk) {
@@ -522,6 +542,7 @@ export function createProjectTemplateApplier(ctx) {
                 .startPostgresInternal({
                   dbName: prevDbName,
                   ensureDb: !prevProject.dbDeleted,
+                  pgMajor: prevProject.pgMajor,
                 })
                 .catch(() => {});
               if (!prevProject.dbDeleted && didDropPrevPgDb) {

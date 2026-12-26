@@ -197,7 +197,9 @@ export function createEnvPanel({
   const handleSwitchPg = (btn) => {
     if (btn.disabled || typeof onSwitchToPostgres !== "function") return;
     void Promise.resolve(onSwitchToPostgres()).catch((err) => {
-      setNotice(err?.message || "Failed to switch to PostgreSQL 17", true);
+      const pgMajor = currentState.dbInfo?.pgMajor;
+      const pgLabel = pgMajor ? `PostgreSQL ${pgMajor}` : "PostgreSQL";
+      setNotice(err?.message || `Failed to switch to ${pgLabel}`, true);
     });
   };
   dom.btnEmptySwitchPg.addEventListener("click", () => handleSwitchPg(dom.btnEmptySwitchPg));
@@ -444,12 +446,14 @@ export function createEnvPanel({
 
     const isRemotePg = Boolean(db.remoteClusterPg && db.remoteClusterPg.active !== false);
     const isLocalPg = !isRemotePg && (db.engine === "postgres" || db.postgresRunning);
+    const activePgMajor = Number.isInteger(db.pgMajor) && db.pgMajor > 0 ? db.pgMajor : null;
+    const pgTag = activePgMajor ? `PG ${activePgMajor}` : "PG";
     if (isRemotePg) {
       dom.effectiveDbPill.className = "env-pill is-cluster-pg";
-      dom.effectiveDbPill.textContent = "Cluster PG 17";
+      dom.effectiveDbPill.textContent = `Cluster ${pgTag}`;
     } else if (isLocalPg) {
       dom.effectiveDbPill.className = "env-pill is-local-pg";
-      dom.effectiveDbPill.textContent = "Local PG 17";
+      dom.effectiveDbPill.textContent = `Local ${pgTag}`;
     } else {
       dom.effectiveDbPill.className = "env-pill is-sqlite";
       dom.effectiveDbPill.textContent = "SQLite";
@@ -478,7 +482,11 @@ export function createEnvPanel({
       );
       dom.btnEmptySwitchPg.classList.toggle("hidden", !showEmptySwitch);
       dom.btnEmptySwitchPg.disabled = Boolean(db.busy);
-      dom.btnEmptySwitchPg.textContent = db.busy ? "Switching..." : "Switch to PG 17";
+      dom.btnEmptySwitchPg.textContent = db.busy
+        ? "Switching..."
+        : activePgMajor
+          ? `Switch to PG ${activePgMajor}`
+          : "Switch to PostgreSQL";
       return;
     }
 
@@ -515,7 +523,7 @@ export function createEnvPanel({
     const staleNodes = getStaleNodesInSlot(slotNodes, savedSlot);
     const isBusy = inFlight.has(`stage:${slot}`) || inFlight.has(`apply:${slot}`);
 
-    const providerOptions = buildProviderOptions(cl, draft.pgProviderNodeId);
+    const providerOptions = buildProviderOptions(cl, draft.pgProviderNodeId, activePgMajor);
 
     const ddFp = JSON.stringify({
       slot,

@@ -24,6 +24,13 @@ export const WORKSPACE_APP_DIR = "/workspace/app";
 export const OPFS_DATA_DIR = "/data";
 export const PROJECTS_ROOT = "/data/projects";
 export const SQLITE_DIR = "/data/databases/sqlite";
+export const SUPPORTED_PG_MAJORS = Object.freeze([17, 18, 19]);
+export const DEFAULT_PG_MAJOR = 19;
+export const PG_DEVICE_BY_MAJOR = Object.freeze({
+  17: "/dev/wdf",
+  18: "/dev/wdg",
+  19: "/dev/wdh",
+});
 export const POSTGRES_DATA_DIR = "/data/databases/postgres/17/main";
 export const POSTGRES_MOUNT_DIR = "/opt/postgres";
 export const POSTGRES_DEVICE = "/dev/wdf";
@@ -78,6 +85,38 @@ export const SYNC_EXCLUDED_DIRS = new Set([
   ".opfs_deps",
   ".opfs_build",
 ]);
+
+export function parsePgMajor(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const raw = typeof value === "string" ? value.trim() : value;
+  const n = typeof raw === "number" ? raw : /^\d+$/.test(String(raw)) ? Number(raw) : NaN;
+  return Number.isInteger(n) && SUPPORTED_PG_MAJORS.includes(n) ? n : null;
+}
+
+export function normalizePgMajor(value, fallback = DEFAULT_PG_MAJOR) {
+  return parsePgMajor(value) ?? parsePgMajor(fallback) ?? DEFAULT_PG_MAJOR;
+}
+
+export function getPostgresDeviceForMajor(major) {
+  return PG_DEVICE_BY_MAJOR[normalizePgMajor(major)];
+}
+
+export function getPostgresMountDirForMajor(major) {
+  return `/opt/postgres-${normalizePgMajor(major)}`;
+}
+
+export function getPostgresDataDirForMajor(major) {
+  return `/data/databases/postgres/${normalizePgMajor(major)}/main`;
+}
+
+export function parseDbQueryParam(raw) {
+  if (typeof raw !== "string") return { wantsPg: false, pgMajor: null };
+  const clean = raw.trim().toLowerCase();
+  if (clean === "pg") return { wantsPg: true, pgMajor: null };
+  const m = /^pg(17|18|19)$/.exec(clean);
+  if (m) return { wantsPg: true, pgMajor: Number(m[1]) };
+  return { wantsPg: false, pgMajor: null };
+}
 
 export function sanitizePreferredClusterId(raw) {
   if (typeof raw !== "string") return null;

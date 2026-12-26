@@ -1,4 +1,4 @@
-// PostgreSQL 17 -> SQLite database engine switch flow with transactional rollback.
+// PostgreSQL -> SQLite database engine switch flow with transactional rollback.
 
 import {
   ECTO_SQLITE3_DEP_REQ,
@@ -19,6 +19,7 @@ import {
   WORKSPACE_APP_DIR,
   detectNifCompilerError,
   isAllowedPostgresDbName,
+  parsePgMajor,
   shQuote,
   slugToDbName,
   validatePostgresDbName,
@@ -146,9 +147,14 @@ export async function switchWorkspaceToSqlite(
     }
   }
 
+  const preservedPgMajor =
+    parsePgMajor(prevProject.pgMajor) ?? parsePgMajor(prevProject.savedPgMajor) ?? null;
+
   const nextProject = {
     ...ctx.state.activeProject,
     dbEngine: "sqlite",
+    pgMajor: null,
+    savedPgMajor: preservedPgMajor,
     dbDeleted: false,
     customDbName: null,
     savedPgDbName: preservedPgDbName,
@@ -252,7 +258,7 @@ export async function switchWorkspaceToSqlite(
     const ranDepsGet =
       mixPatch.changed || String(migRes.stdout || "").includes("PHX_RAN_DEPS_GET=1");
 
-    emitStep("Stopping PostgreSQL 17");
+    emitStep(preservedPgMajor ? `Stopping PostgreSQL ${preservedPgMajor}` : "Stopping PostgreSQL");
     await ctx.stopPostgresInternal();
 
     ctx.emitServerState("starting", "Restarting Phoenix server", {
@@ -360,6 +366,7 @@ export async function switchWorkspaceToSqlite(
           .startPostgresInternal({
             dbName: ctx.getDbName(prevProject),
             ensureDb: !prevProject.dbDeleted,
+            pgMajor: prevProject.pgMajor,
           })
           .catch(() => {});
       }

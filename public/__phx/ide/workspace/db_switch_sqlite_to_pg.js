@@ -1,4 +1,4 @@
-// SQLite -> PostgreSQL 17 database engine migration & transactional switch flow.
+// SQLite -> PostgreSQL (17/18/19) database engine migration & transactional switch flow.
 
 import {
   POSTGREX_DEP_REQ,
@@ -11,11 +11,13 @@ import { ensureMixDep } from "../elixir/mix_exs_parser.js";
 import { backupMixLock, buildSwitchPatchPlan, restoreMixLock } from "./db_switch_helpers.js";
 import { buildSafeClearAppBuildSh, writeWorkspaceTextFileAtomic } from "./posix_sync_sh.js";
 import {
+  DEFAULT_PG_MAJOR,
   PHX_RESTART_FLAG,
   POSTGRES_MOUNT_DIR,
   WORKSPACE_APP_DIR,
   detectNifCompilerError,
   isAllowedPostgresDbName,
+  normalizePgMajor,
   shQuote,
   slugToDbName,
   validatePostgresDbName,
@@ -24,12 +26,16 @@ import {
 export async function switchWorkspaceToPostgres(
   ctx,
   repoInfo,
-  { onOutput = null, emitStep = () => {}, rollbackTimeoutMs = 25000 } = {}
+  { pgMajor = null, onOutput = null, emitStep = () => {}, rollbackTimeoutMs = 25000 } = {}
 ) {
   const wasRemotePg = Boolean(ctx.state.remoteClusterPg);
   const prevRemote = ctx.state.remoteClusterPg;
   const prevBackup = ctx.state.preRemotePgBackup;
   const activeProject = ctx.state.activeProject;
+  const requestedMajor = normalizePgMajor(
+    pgMajor ?? activeProject.savedPgMajor ?? activeProject.pgMajor ?? ctx.bootedPgMajor,
+    DEFAULT_PG_MAJOR
+  );
   const snippetOtpApp = repoInfo.otpApp || "demo";
   const snippetRepoModule = repoInfo.repoModule || "Demo.Repo";
   const defaultProjectPgDbName = validatePostgresDbName(`${slugToDbName(activeProject.slug)}_dev`);
@@ -58,21 +64,42 @@ export async function switchWorkspaceToPostgres(
     dbName: targetPgDbName,
   });
 
+  const initialPgLabel = `PostgreSQL ${requestedMajor}`;
+
+  emitStep(`Mounting and starting ${initialPgLabel}`);
+  const startRes = await ctx.startPostgresInternal({
+    dbName: targetPgDbName,
+    ensureDb: false,
+    pgMajor: requestedMajor,
+  });
+  const targetPgMajor = normalizePgMajor(startRes?.pgMajor, requestedMajor);
+  const pgLabel = `PostgreSQL ${targetPgMajor}`;
   const pgSwitchSteps = [
-    "Start PostgreSQL 17",
+    `Start ${pgLabel}`,
     "Stop Phoenix server",
     "Compile and migrate database",
     "Start Phoenix server",
   ];
 
-  emitStep("Mounting and starting PostgreSQL 17");
-  await ctx.startPostgresInternal({ dbName: targetPgDbName, ensureDb: false });
-
   if (!wasRemotePg && activeProject.dbEngine === "postgres" && repoInfo.adapter === "postgres") {
     if (!activeProject.dbDeleted) {
-      await ctx.startPostgresInternal({ dbName: targetPgDbName, ensureDb: true });
+      await ctx.startPostgresInternal({
+        dbName: targetPgDbName,
+        ensureDb: true,
+        pgMajor: targetPgMajor,
+      });
     }
     ctx.state.manualPostgresMode = false;
+    if (ctx.state.activeProject.pgMajor !== targetPgMajor) {
+      ctx.state.activeProject = {
+        ...ctx.state.activeProject,
+        pgMajor: targetPgMajor,
+        savedPgMajor: null,
+      };
+      if (ctx.state.opfsMounted) {
+        await ctx.persistActiveProjectMeta(ctx.state.activeProject).catch(() => {});
+      }
+    }
     await ctx.writePhxEnvFile(ctx.state.activeProject, { includePostgres: false });
     const db = await ctx.inspectDatabaseInternal();
     return {
@@ -86,7 +113,11 @@ export async function switchWorkspaceToPostgres(
   }
 
   if (!repoInfo.canAutoSwitch) {
-    await ctx.startPostgresInternal({ dbName: targetPgDbName, ensureDb: true });
+    await ctx.startPostgresInternal({
+      dbName: targetPgDbName,
+      ensureDb: true,
+      pgMajor: targetPgMajor,
+    });
     ctx.state.remoteClusterPg = null;
     ctx.state.preRemotePgBackup = null;
     ctx.state.manualPostgresMode = true;
@@ -127,7 +158,11 @@ export async function switchWorkspaceToPostgres(
       (!testPatch.ok && testPatch.reason) ||
       (!mixPatch.ok && mixPatch.reason) ||
       "Automatic PostgreSQL configuration patching is unavailable";
-    await ctx.startPostgresInternal({ dbName: targetPgDbName, ensureDb: true });
+    await ctx.startPostgresInternal({
+      dbName: targetPgDbName,
+      ensureDb: true,
+      pgMajor: targetPgMajor,
+    });
     ctx.state.remoteClusterPg = null;
     ctx.state.preRemotePgBackup = null;
     ctx.state.manualPostgresMode = true;
@@ -160,11 +195,11 @@ export async function switchWorkspaceToPostgres(
   let restarted = false;
   let committed = false;
 
-  ctx.log(`Switching project "${activeProject.slug}" to PostgreSQL 17 (${targetPgDbName})...`);
+  ctx.log(`Switching project "${activeProject.slug}" to ${pgLabel} (${targetPgDbName})...`);
 
   try {
-    ctx.emitServerState("restarting", "Switching project to PostgreSQL 17", {
-      title: "Switching to PostgreSQL 17",
+    ctx.emitServerState("restarting", `Switching project to ${pgLabel}`, {
+      title: `Switching to ${pgLabel}`,
       steps: pgSwitchSteps,
       activeIndex: 1,
     });
@@ -190,6 +225,8 @@ export async function switchWorkspaceToPostgres(
     const nextProject = {
       ...ctx.state.activeProject,
       dbEngine: "postgres",
+      pgMajor: targetPgMajor,
+      savedPgMajor: null,
       dbDeleted: false,
       customDbName: nextPostgresCustomDbName,
       savedPgDbName: null,
@@ -205,7 +242,7 @@ export async function switchWorkspaceToPostgres(
     ];
 
     ctx.emitServerState("compiling", "Compiling and migrating database", {
-      title: "Switching to PostgreSQL 17",
+      title: `Switching to ${pgLabel}`,
       steps: pgSwitchSteps,
       activeIndex: 2,
     });
@@ -248,7 +285,7 @@ export async function switchWorkspaceToPostgres(
       mixPatch.changed || String(migRes.stdout || "").includes("PHX_RAN_DEPS_GET=1");
 
     ctx.emitServerState("starting", "Restarting Phoenix server", {
-      title: "Switching to PostgreSQL 17",
+      title: `Switching to ${pgLabel}`,
       steps: pgSwitchSteps,
       activeIndex: 3,
     });
@@ -264,7 +301,7 @@ export async function switchWorkspaceToPostgres(
       const restartErr = new Error(
         restartRes?.nifHint ||
           restartRes?.error ||
-          "Failed to restart Phoenix after switching to PostgreSQL 17"
+          `Failed to restart Phoenix after switching to ${pgLabel}`
       );
       restartErr.restart = restartRes;
       throw restartErr;
@@ -379,7 +416,7 @@ export async function switchWorkspaceToPostgres(
       rollbackReady?.ok ? "ready" : "error",
       rollbackReady?.ok
         ? "Phoenix recovered after engine switch failure"
-        : err?.message || "Failed to switch database engine to PostgreSQL 17"
+        : err?.message || `Failed to switch database engine to ${pgLabel}`
     );
     throw err;
   } finally {

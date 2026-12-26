@@ -173,6 +173,7 @@ export function createModuleRegistry(ctx) {
       isDataDiskPersistent: () => ctx.stores.storageStore.getState().vmDataDiskPersistent,
       sessionSecretKeyBase: ctx.state.currentSessionSecretKeyBase,
       prebootDbEngine: ctx.stores.dbStore.getPrebootDbEngine(),
+      prebootPgMajor: ctx.stores.dbStore.getPrebootPgMajor?.(),
       execInVm: async (cmd) => {
         assertActive();
         const r = await expectedVm.exec("sh", ["-c", cmd], { user: "root" });

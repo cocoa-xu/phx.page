@@ -1,6 +1,7 @@
 // Cluster Console Add Node panel, online invite link/QR, mandatory SAS approval
 // banner, and collapsed manual offline CSR/Cert pairing panel.
 
+import { SUPPORTED_PG_MAJORS } from "./core/db_charter.js";
 import { getEffectiveNodeVariant } from "./core/route_selector.js";
 import {
   clearChildren, formatCountdown, capitalizeWord, roleDisplayLabel, rolePlaceholderLabel,
@@ -136,15 +137,32 @@ export function createAddNodeControls({
     const role = invRoleDropdown.getValue() || "control";
     const p = resolveInvitePoolIntent(st);
     const liveDb = typeof getDbInfo === "function" ? getDbInfo() : null;
+    const haPgActive = Boolean(st?.dbHa?.mode === "replicated_ha" && st?.dbHa?.engine === "postgres");
     const usesPg = Boolean(
+      haPgActive ||
       st?.mesh?.pg?.providing || st?.mesh?.pg?.providers?.length > 0 ||
       (st?.mesh?.pg?.remote && st.mesh.pg.remote.active !== false) ||
       liveDb?.engine === "postgres" || liveDb?.remoteClusterPg
     );
+    const rawPgMajor =
+      (haPgActive ? st?.dbHa?.pgMajor : null) ??
+      st?.mesh?.pg?.localPgMajor ??
+      st?.mesh?.pg?.remote?.pgMajor ??
+      st?.mesh?.pg?.providers?.[0]?.pgMajor ??
+      liveDb?.pgMajor ??
+      liveDb?.remoteClusterPg?.pgMajor ??
+      null;
+    const activePgMajor =
+      Number.isInteger(rawPgMajor) && SUPPORTED_PG_MAJORS.includes(rawPgMajor)
+        ? rawPgMajor
+        : null;
+    const dbParam = role === "db" || usesPg ? (activePgMajor ? `pg${activePgMajor}` : "pg") : null;
     const hint = isWebWorkload(role) ? ` (targets ${capitalizeWord(p.targetSlot)} ${p.intent === "live" ? "live" : "standby"} pool)` : "";
     void act("gen-invite", () => manager.startEnrollmentInvite({
       role, variant: isWebWorkload(role) ? p.targetSlot : undefined,
-      label: invLabelInput.value.trim() || undefined, db: role === "db" || usesPg ? "pg" : null,
+      label: invLabelInput.value.trim() || undefined,
+      db: dbParam,
+      ...(activePgMajor ? { pgMajor: activePgMajor } : {}),
     }), `1-time join invite ready${hint}. Share link or QR with the joining tab.`, "Failed to generate enrollment invite");
   });
 

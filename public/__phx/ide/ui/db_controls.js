@@ -1,12 +1,10 @@
-// Machine Control database status, lazy Database Explorer mounting, engine
-// switching, backup download, reset, and deletion backed by ctx.stores.dbStore.
+// Machine Control database status, lazy Database Explorer mounting, engine &
+// PG version switching, backup download, reset, and deletion backed by dbStore.
 
-function formatByteSize(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KiB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MiB`;
-}
+import {
+  PG_SUPPORTED_MAJORS, DEFAULT_PG_MAJOR, formatDbByteSize, normalizePgMajor,
+  getPostgresConfigFromManifest, getAvailablePgMajorsFromSources, resolveActivePgMajorFromInfo,
+} from "./db_modals.js";
 
 function setToggleButton(el, { active, disabled, title }) {
   if (!el) return;
@@ -27,23 +25,13 @@ export function createDbControlsController(ctx) {
   const { state, actions, modules, $ } = ctx;
   const { dbStore, storageStore, runtimeEnv } = ctx.stores;
 
-  const panelDatabaseEl = $("panel-database");
-  const dbStatusTextEl = $("db-status-text");
-  const mpDbProgressEl = $("mp-db-progress");
-  const mpDbProgressTextEl = $("mp-db-progress-text");
-  const btnStopManualPg = $("btn-stop-manual-pg");
-  const btnCopyDbConfig = $("btn-copy-db-config");
-  const btnDbSqlite = $("btn-db-sqlite");
-  const btnDbPostgres = $("btn-db-postgres");
-  const mpDbNameEl = $("mp-db-name");
-  const mpDbPortEl = $("mp-db-port");
-  const mpDbSizeEl = $("mp-db-size");
-  const mpDbManualNoteEl = $("mp-db-manual-note");
-  const btnMpDbInspect = $("btn-mp-db-inspect");
-  const btnMpDbDownload = $("btn-mp-db-download");
-  const btnMpDbReset = $("btn-mp-db-reset");
-  const btnMpDbDelete = $("btn-mp-db-delete");
-  const mpPortsRowEl = $("mp-ports-row");
+  const [panelDatabaseEl, dbStatusTextEl, mpDbProgressEl, mpDbProgressTextEl, btnStopManualPg, btnCopyDbConfig, btnDbSqlite, btnDbPostgres, pgVersionRowEl, mpDbNameEl, mpDbPortEl, mpDbSizeEl, mpDbManualNoteEl, btnMpDbInspect, btnMpDbDownload, btnMpDbReset, btnMpDbDelete, mpPortsRowEl] = [
+    "panel-database", "db-status-text", "mp-db-progress", "mp-db-progress-text",
+    "btn-stop-manual-pg", "btn-copy-db-config", "btn-db-sqlite", "btn-db-postgres",
+    "pg-version-row", "mp-db-name", "mp-db-port", "mp-db-size", "mp-db-manual-note",
+    "btn-mp-db-inspect", "btn-mp-db-download", "btn-mp-db-reset", "btn-mp-db-delete", "mp-ports-row",
+  ].map((id) => $(id));
+  const pgVersionButtons = PG_SUPPORTED_MAJORS.map((major) => ({ major, el: $(`btn-pg-v${major}`) }));
 
   let dbViewerMountPromise = null;
   let dbStatusOverride = null;
@@ -60,25 +48,11 @@ export function createDbControlsController(ctx) {
   const isWaitingOnOpfsInit = () =>
     (!state.vm || !state.opfsWorkspaceInitSettled) && getPreviewBootPhase() !== "error";
 
-  function clearDbStatusOverride() {
-    dbStatusOverride = null;
-  }
-
-  function setDbStatusOverride(nextOverride) {
-    dbStatusOverride = nextOverride ?? null;
-  }
-
-  function getPostgresConfig() {
-    const top = state.manifest?.postgres || null;
-    const img = state.manifest?.images?.postgres || null;
-    if (!top && !img) return null;
-    return {
-      url: img?.url || top?.url || null,
-      sha256: img?.sha256 || top?.sha256 || undefined,
-      bytes: img?.bytes || top?.bytes || null,
-      device: top?.device || img?.device || "/dev/wdf",
-    };
-  }
+  const clearDbStatusOverride = () => { dbStatusOverride = null; };
+  const setDbStatusOverride = (nextOverride) => { dbStatusOverride = nextOverride ?? null; };
+  const getAvailablePgMajors = (lastDbInfo = dbStore.getLastDbInfo()) => getAvailablePgMajorsFromSources(lastDbInfo, state.manifest);
+  const resolveActivePgMajor = (lastDbInfo = dbStore.getLastDbInfo()) => resolveActivePgMajorFromInfo(lastDbInfo, dbStore);
+  const getPostgresConfig = (major = null) => getPostgresConfigFromManifest(state.manifest, major);
 
   function revealViewerAndMaybeRefresh(viewer, { refreshIfVisible = false } = {}) {
     const wasVisible = Boolean(viewer.getState?.().visible);
@@ -121,6 +95,7 @@ export function createDbControlsController(ctx) {
               onResetDb: () => handleResetDatabase(),
               onDeleteDb: () => handleDeleteDatabase(),
               onLog: (line) => actions.logVm?.(line),
+              getPgMajor: () => resolveActivePgMajor(),
             });
             state.dbViewerInstance.setVisible(false);
             return state.dbViewerInstance;
@@ -173,12 +148,15 @@ export function createDbControlsController(ctx) {
     const info = dbStore.getLastDbInfo();
     const pgRun = Boolean(info.postgresRunning);
     const remotePg = state.workspaceDbInstance?.getRemoteClusterPg?.() || info.remoteClusterPg || null;
+    const availablePgMajors = getAvailablePgMajors(info);
     return {
       engine: info.engine || "sqlite",
+      pgMajor: resolveActivePgMajor({ ...info, remoteClusterPg: remotePg }),
+      availablePgMajors,
       dbName: remotePg?.dbName || info.dbName || "demo_dev",
       pathOrHost: info.pathOrHost || "",
       postgresRunning: pgRun,
-      canUsePostgres: Boolean(info.postgresAvailable || pgRun || getPostgresConfig()?.url),
+      canUsePostgres: Boolean(info.postgresAvailable || pgRun || availablePgMajors.length > 0 || getPostgresConfig()?.url),
       busy: isAnyDbActionBusy(),
       remoteClusterPg: remotePg,
     };
@@ -192,8 +170,12 @@ export function createDbControlsController(ctx) {
         actions.syncStorageBadge?.();
       }
       const opfsMountedInVm = Boolean(storageStore?.getState?.().opfsMountedInVm);
-      if (!ctx.isSandboxLocked() && state.opfsWorkspaceInitDone && opfsMountedInVm && !info.remoteClusterPg && (info.engine === "postgres" || info.engine === "sqlite")) {
-        dbStore.persistLastDbEngine(info.engine, { sandboxStorageLocked: false, opfsMountedInVm });
+      if (!ctx.isSandboxLocked() && state.opfsWorkspaceInitDone && opfsMountedInVm && !info.remoteClusterPg) {
+        if (info.engine === "postgres" || info.engine === "sqlite") {
+          dbStore.persistLastDbEngine(info.engine, { sandboxStorageLocked: false, opfsMountedInVm });
+        }
+        const infoMajor = normalizePgMajor(info.pgMajor, null);
+        if (infoMajor) dbStore.persistLastPgMajor?.(infoMajor, { sandboxStorageLocked: false, opfsMountedInVm });
       }
     }
 
@@ -205,8 +187,11 @@ export function createDbControlsController(ctx) {
     const pgVisible = isRemotePg || isPgEngine || isManualPg || pgRun;
     const showStopManualPg = Boolean(!isRemotePg && !isPgEngine && (isManualPg || pgRun));
     const anyBusy = isAnyDbActionBusy();
-    const canUsePg = Boolean(lastDbInfo.postgresAvailable || pgRun || getPostgresConfig()?.url);
-    const remotePgTip = "Connected to cluster PostgreSQL 17 (managed by control node)";
+    const availablePgMajors = getAvailablePgMajors(lastDbInfo);
+    const pgMajor = resolveActivePgMajor(lastDbInfo);
+    const canUsePg = Boolean(lastDbInfo.postgresAvailable || pgRun || availablePgMajors.length > 0 || getPostgresConfig()?.url);
+    const remotePgTip = `Connected to cluster PostgreSQL ${pgMajor} (managed by control node)`;
+    const remoteVersionLockTip = `Managed by cluster PostgreSQL ${pgMajor} (locked by cluster DB charter)`;
     const pgPortLabel = lastDbInfo.remoteClusterPg?.port || 5432;
 
     // Keep SQLite active in segmented control during manual Postgres mode so DB actions stay honest
@@ -214,8 +199,19 @@ export function createDbControlsController(ctx) {
     setToggleButton(btnDbPostgres, {
       active: isPgEngine || isRemotePg,
       disabled: anyBusy || isRemotePg || !canUsePg,
-      title: isRemotePg ? remotePgTip : !canUsePg ? "PostgreSQL 17 image is not included in this build" : "Switch project database to PostgreSQL 17",
+      title: isRemotePg ? remotePgTip : !canUsePg ? "PostgreSQL image is not included in this build" : `Switch project database to PostgreSQL ${pgMajor}`,
     });
+    pgVersionRowEl?.classList.toggle("hidden", !pgVisible);
+    for (const { major, el } of pgVersionButtons) {
+      const isAvail = availablePgMajors.includes(major);
+      const isActive = pgMajor === major;
+      const baseTitle = major === 19 ? "PostgreSQL 19 (Latest)" : `PostgreSQL ${major}`;
+      setToggleButton(el, {
+        active: isActive,
+        disabled: anyBusy || isRemotePg || !isAvail,
+        title: isRemotePg ? remoteVersionLockTip : !isAvail ? `PostgreSQL ${major} image is not included in this build` : isActive ? `${baseTitle} (Active)` : `Switch to ${baseTitle}`,
+      });
+    }
 
     if (dbStatusTextEl) {
       const hasOverride = Boolean(dbStatusOverride?.text);
@@ -233,18 +229,11 @@ export function createDbControlsController(ctx) {
         mpDbProgressTextEl.title = dbStatusOverride.step;
       }
     }
-    setActionButton(btnStopManualPg, { hidden: anyBusy || !showStopManualPg, disabled: anyBusy });
+    setActionButton(btnStopManualPg, { hidden: anyBusy || !showStopManualPg, disabled: anyBusy, title: `Stop manual PostgreSQL ${pgMajor} daemon` });
     setActionButton(btnCopyDbConfig, { hidden: anyBusy || !pgVisible, disabled: anyBusy });
-    if (mpDbNameEl) {
-      mpDbNameEl.textContent = lastDbInfo.dbName || "demo_dev";
-      mpDbNameEl.title = lastDbInfo.pathOrHost || lastDbInfo.dbName || "";
-    }
-    if (mpDbPortEl) {
-      mpDbPortEl.textContent = String(pgPortLabel);
-      mpDbPortEl.title = `127.0.0.1:${pgPortLabel}`;
-      mpDbPortEl.classList.toggle("hidden", !pgVisible);
-    }
-    if (mpDbSizeEl) mpDbSizeEl.textContent = lastDbInfo.exists ? formatByteSize(lastDbInfo.sizeBytes) : "Empty";
+    if (mpDbNameEl) { mpDbNameEl.textContent = lastDbInfo.dbName || "demo_dev"; mpDbNameEl.title = lastDbInfo.pathOrHost || lastDbInfo.dbName || ""; }
+    if (mpDbPortEl) { mpDbPortEl.textContent = String(pgPortLabel); mpDbPortEl.title = `127.0.0.1:${pgPortLabel}`; mpDbPortEl.classList.toggle("hidden", !pgVisible); }
+    if (mpDbSizeEl) mpDbSizeEl.textContent = lastDbInfo.exists ? formatDbByteSize(lastDbInfo.sizeBytes) : "Empty";
     mpDbManualNoteEl?.classList.toggle("hidden", !isManualPg);
     setActionButton(btnMpDbDownload, { disabled: anyBusy || isRemotePg || !lastDbInfo.exists, title: isRemotePg ? remotePgTip : "Download active database file" });
     setActionButton(btnMpDbReset, { disabled: anyBusy || isRemotePg, title: isRemotePg ? remotePgTip : "Reset active database" });
@@ -252,6 +241,7 @@ export function createDbControlsController(ctx) {
     if (mpPortsRowEl) mpPortsRowEl.textContent = pgVisible ? `App 4000, Debugger 4007, Postgres ${pgPortLabel}` : "App 4000, Debugger 4007";
     if (pgVisible && state.vm && state.workspaceDbInstance && !anyBusy) void actions.prefetchDbConfigSnippet?.();
     else if (!pgVisible) actions.clearCachedDbConfigSnippet?.();
+    state.dbViewerInstance?.setPgMajor?.(pgMajor);
     state.clusterConsoleInstance?.updateDbInfo?.(buildClusterDbInfo());
     state.envPanelInstance?.updateState?.();
   }
@@ -261,10 +251,7 @@ export function createDbControlsController(ctx) {
     const workbench = state.workbenchInstance;
     if (!Array.isArray(changedFiles) || !workbench?.syncExternalFile) return skippedDirtyPaths;
     const dirtyNow = new Set(
-      (actions.getDirtyEditorFiles?.() || [])
-        .map((item) => (typeof item === "string" ? item : item?.path))
-        .filter(Boolean)
-        .map((p) => p.replace(/^\/+/, ""))
+      (actions.getDirtyEditorFiles?.() || []).map((i) => (typeof i === "string" ? i : i?.path)).filter(Boolean).map((p) => p.replace(/^\/+/, ""))
     );
     for (const entry of changedFiles) {
       if (entry && typeof entry.path === "string" && typeof entry.content === "string") {
@@ -278,34 +265,83 @@ export function createDbControlsController(ctx) {
 
   async function flushDirtyEditorFiles() {
     const workbench = state.workbenchInstance;
-    if (!workbench || typeof workbench.savePath !== "function") return { ok: true, failedPaths: [] };
-    const dirty = actions.getDirtyEditorFiles?.() || [];
+    const dirty = workbench && typeof workbench.savePath === "function" ? actions.getDirtyEditorFiles?.() || [] : [];
     if (!Array.isArray(dirty) || dirty.length === 0) return { ok: true, failedPaths: [] };
     const failedPaths = [];
     for (const item of dirty) {
       const p = typeof item === "string" ? item : item?.path;
       if (!p) continue;
-      try {
-        await workbench.savePath(p);
-      } catch {
-        failedPaths.push(p);
-      }
+      try { await workbench.savePath(p); } catch { failedPaths.push(p); }
     }
     return { ok: failedPaths.length === 0, failedPaths };
   }
 
-  function reportSwitchMetric(targetEngine, res, skippedDirtyPaths, isPureManualPgStop) {
+  function reportSwitchMetric(targetEngine, res, skippedDirtyPaths, isPureManualPgStop, pgMajor) {
     const kept = skippedDirtyPaths.join(", ");
+    const resolvedMajor = normalizePgMajor(res?.db?.pgMajor || res?.pgMajor || pgMajor, DEFAULT_PG_MAJOR);
     if (targetEngine === "postgres") {
-      if (res?.manualRequired) actions.setSaveMetric?.("PostgreSQL 17 running on 127.0.0.1:5432", "ok");
-      else if (res?.ok === false) actions.setSaveMetric?.(res?.restart?.error || res?.reason || "Switch to PostgreSQL 17 failed", "err");
-      else if (kept) actions.setSaveMetric?.(`Switched to PostgreSQL 17, kept unsaved edits in ${kept}`, "pending");
-      else actions.setSaveMetric?.("Switched to PostgreSQL 17", "ok");
+      if (res?.manualRequired) actions.setSaveMetric?.(`PostgreSQL ${resolvedMajor} running on 127.0.0.1:5432`, "ok");
+      else if (res?.ok === false) actions.setSaveMetric?.(res?.restart?.error || res?.reason || `Switch to PostgreSQL ${resolvedMajor} failed`, "err");
+      else if (kept) actions.setSaveMetric?.(`Switched to PostgreSQL ${resolvedMajor}, kept unsaved edits in ${kept}`, "pending");
+      else actions.setSaveMetric?.(`Switched to PostgreSQL ${resolvedMajor}`, "ok");
       return;
     }
     if (res?.ok === false) actions.setSaveMetric?.(res?.restart?.error || res?.reason || "Switch to SQLite failed", "err");
     else if (kept) actions.setSaveMetric?.(`Switched to SQLite, kept unsaved edits in ${kept}`, "pending");
-    else actions.setSaveMetric?.(isPureManualPgStop && !res?.switched ? "PostgreSQL 17 stopped" : "Switched to SQLite", "ok");
+    else actions.setSaveMetric?.(isPureManualPgStop && !res?.switched ? `PostgreSQL ${resolvedMajor} stopped` : "Switched to SQLite", "ok");
+  }
+
+  function finalizeSwitchPostWork(res, { targetEngine, onAfterDbStatus = null }) {
+    const skippedDirtyPaths = syncWorkspaceChangedFilesToEditor(res?.changedFiles);
+    dbStatusOverride = null;
+    actions.clearCachedDbConfigSnippet?.();
+    if (res?.db) renderMachineDbStatus(res.db);
+    else onAfterDbStatus?.();
+    if (res?.ok !== false && (targetEngine === "postgres" || targetEngine === "sqlite")) {
+      const changedPaths = Array.isArray(res?.changedFiles) ? res.changedFiles.map((f) => f?.path).filter(Boolean) : [];
+      if (changedPaths.length > 0) state.clusterManagerInstance?.notifyLocalCodeChange?.(changedPaths);
+      state.clusterCtrlPgAutoShareKey = "";
+      actions.resetClusterCtrlPgAutoShareKey?.();
+      if (targetEngine === "sqlite") state.clusterManagerInstance?.setLocalPgProvider?.({ active: false });
+      else {
+        const cSt = state.clusterManagerInstance?.getState?.();
+        if (cSt?.connectionState === "connected") actions.syncClusterPgWithCurrentState?.(cSt);
+      }
+    }
+    if (typeof res?.configSnippet === "string" && res.configSnippet && targetEngine === "postgres") {
+      actions.setCachedDbConfigSnippet?.(res.configSnippet);
+    }
+    if (res?.switched || res?.restart) {
+      actions.afterPhoenixServerReload?.(res.ok !== false, res.restart?.error, res.restart?.nifHint);
+    } else state.dbViewerInstance?.resetSession?.();
+    state.dbViewerInstance?.refresh().catch(() => {});
+    if (skippedDirtyPaths.length > 0) {
+      actions.logVm?.(`[database] Kept unsaved editor edits for ${skippedDirtyPaths.join(", ")}`);
+    }
+    return skippedDirtyPaths;
+  }
+
+  async function flushBeforeSwitch(myGen, setSwitchStep) {
+    if ((actions.getDirtyEditorFiles?.() || []).length > 0) setSwitchStep?.("Saving open files");
+    const flushRes = await flushDirtyEditorFiles();
+    if (myGen !== state.bootGen) return false;
+    if (!flushRes.ok) {
+      const msg = "Save failed before switch, fix or save open files first";
+      actions.logVm?.(`[database] ${msg} (${flushRes.failedPaths.join(", ")})`);
+      actions.setSaveMetric?.(msg, "err");
+      dbStatusOverride = { text: "Error", kind: "error", title: msg };
+      return false;
+    }
+    return true;
+  }
+
+  function makeBusyStepUpdater(myGen, slot, label) {
+    return (stepText) => {
+      if (myGen !== state.bootGen || state[slot] !== myGen) return;
+      dbStatusOverride = { text: label, step: stepText, kind: "busy" };
+      renderMachineDbStatus();
+      actions.setSaveMetric?.(stepText, "pending");
+    };
   }
 
   async function runDbOp({
@@ -346,11 +382,10 @@ export function createDbControlsController(ctx) {
 
   async function handleSwitchDatabaseEngine(targetEngine) {
     const lastDbInfo = dbStore.getLastDbInfo();
+    const targetPgMajor = resolveActivePgMajor(lastDbInfo);
     const activeProjEngine = state.workspaceDbInstance?.getActiveProject?.()?.dbEngine || lastDbInfo.engine;
     const isPureManualPgStop = Boolean(
-      targetEngine === "sqlite" &&
-        activeProjEngine !== "postgres" &&
-        (lastDbInfo.manualPostgresMode || lastDbInfo.postgresRunning)
+      targetEngine === "sqlite" && activeProjEngine !== "postgres" && (lastDbInfo.manualPostgresMode || lastDbInfo.postgresRunning)
     );
     let setSwitchStep = null;
     await runDbOp({
@@ -360,29 +395,13 @@ export function createDbControlsController(ctx) {
       flushLogs: true,
       waitOpfs: false,
       beforeRun: (myGen) => {
-        setSwitchStep = (stepText) => {
-          if (myGen !== state.bootGen || state.pgActionInFlightGen !== myGen) return;
-          dbStatusOverride = { text: isPureManualPgStop ? "Stopping" : "Switching", step: stepText, kind: "busy" };
-          renderMachineDbStatus();
-          actions.setSaveMetric?.(stepText, "pending");
-        };
+        setSwitchStep = makeBusyStepUpdater(myGen, "pgActionInFlightGen", isPureManualPgStop ? "Stopping" : "Switching");
         setSwitchStep(
-          targetEngine === "postgres" ? "Preparing PostgreSQL 17" : isPureManualPgStop ? "Stopping PostgreSQL 17" : "Preparing SQLite"
+          targetEngine === "postgres" ? `Preparing PostgreSQL ${targetPgMajor}` : isPureManualPgStop ? `Stopping PostgreSQL ${targetPgMajor}` : "Preparing SQLite"
         );
       },
       run: async (myGen) => {
-        if (!isPureManualPgStop) {
-          if ((actions.getDirtyEditorFiles?.() || []).length > 0) setSwitchStep?.("Saving open files");
-          const flushRes = await flushDirtyEditorFiles();
-          if (myGen !== state.bootGen) return;
-          if (!flushRes.ok) {
-            const msg = "Save failed before switch, fix or save open files first";
-            actions.logVm?.(`[database] ${msg} (${flushRes.failedPaths.join(", ")})`);
-            actions.setSaveMetric?.(msg, "err");
-            dbStatusOverride = { text: "Error", kind: "error", title: msg };
-            return;
-          }
-        }
+        if (!isPureManualPgStop && !(await flushBeforeSwitch(myGen, setSwitchStep))) return;
         await modules.waitForOpfsWorkspaceReady(myGen);
         if (myGen !== state.bootGen) return;
         actions.maybeCheckStoragePressureBeforeSync?.();
@@ -399,41 +418,77 @@ export function createDbControlsController(ctx) {
           runtimeEnv?.writePref?.("phx_pg_pref", targetEngine === "postgres" ? "1" : "0");
           actions.refreshProjectMenuOptions?.();
         }
-        const skippedDirtyPaths = syncWorkspaceChangedFilesToEditor(res?.changedFiles);
-        dbStatusOverride = null;
-        actions.clearCachedDbConfigSnippet?.();
-        if (res?.db) renderMachineDbStatus(res.db);
-        const updatedDbInfo = dbStore.getLastDbInfo();
-        if (res?.ok !== false && (targetEngine === "postgres" || targetEngine === "sqlite")) {
-          if (Array.isArray(res?.changedFiles) && res.changedFiles.length > 0) {
-            const changedPaths = res.changedFiles.map((f) => f?.path).filter(Boolean);
-            if (changedPaths.length > 0) {
-              state.clusterManagerInstance?.notifyLocalCodeChange?.(changedPaths);
-            }
-          }
-          state.clusterCtrlPgAutoShareKey = "";
-          actions.resetClusterCtrlPgAutoShareKey?.();
-          if (targetEngine === "sqlite") {
-            state.clusterManagerInstance?.setLocalPgProvider?.({ active: false });
-          } else {
-            const cSt = state.clusterManagerInstance?.getState?.();
-            if (cSt?.connectionState === "connected") {
-              actions.syncClusterPgWithCurrentState?.(cSt);
-            }
-          }
-        }
-        if (typeof res?.configSnippet === "string" && res.configSnippet && targetEngine === "postgres") {
-          actions.setCachedDbConfigSnippet?.(res.configSnippet);
-        }
-        if (res?.switched || res?.restart) {
-          actions.afterPhoenixServerReload?.(res.ok !== false, res.restart?.error, res.restart?.nifHint);
-        } else state.dbViewerInstance?.resetSession?.();
-        state.dbViewerInstance?.refresh().catch(() => {});
-        if (skippedDirtyPaths.length > 0) {
-          actions.logVm?.(`[database] Kept unsaved editor edits for ${skippedDirtyPaths.join(", ")}`);
-        }
-        reportSwitchMetric(targetEngine, res, skippedDirtyPaths, isPureManualPgStop);
+        const skippedDirtyPaths = finalizeSwitchPostWork(res, { targetEngine });
+        reportSwitchMetric(targetEngine, res, skippedDirtyPaths, isPureManualPgStop, targetPgMajor);
       },
+    });
+  }
+
+  async function executeSwitchPostgresVersion(targetMajor, mode = "migrate") {
+    const toMajor = normalizePgMajor(targetMajor, null);
+    if (!toMajor) return;
+    let setSwitchStep = null;
+    await runDbOp({
+      slot: "pgActionInFlightGen",
+      formatErrLog: (msg) => `[database] ${msg}`,
+      setErrorOverride: true,
+      flushLogs: true,
+      waitOpfs: false,
+      beforeRun: (myGen) => {
+        setSwitchStep = makeBusyStepUpdater(myGen, "pgActionInFlightGen", mode === "migrate" ? "Migrating" : "Switching");
+        setSwitchStep(mode === "migrate" ? `Migrating to PostgreSQL ${toMajor}` : `Preparing PostgreSQL ${toMajor}`);
+      },
+      run: async (myGen) => {
+        if (!(await flushBeforeSwitch(myGen, setSwitchStep))) return;
+        await modules.waitForOpfsWorkspaceReady(myGen);
+        if (myGen !== state.bootGen) return;
+        actions.maybeCheckStoragePressureBeforeSync?.();
+        const wdb = await modules.getWorkspaceDb(myGen, state.vm);
+        if (myGen !== state.bootGen) return;
+        if (typeof wdb.switchPostgresVersion !== "function") {
+          throw new Error("PostgreSQL version switching is unavailable in this workspace runtime");
+        }
+        const res = await wdb.switchPostgresVersion(toMajor, {
+          mode,
+          onOutput: (chunk) => actions.appendStreamingVmLog?.(chunk),
+          onStep: (stepText) => setSwitchStep?.(stepText),
+        });
+        actions.flushStreamingVmLog?.();
+        if (myGen !== state.bootGen) return;
+        if (res?.ok !== false) {
+          void actions.onRealUserPersistAction?.();
+          const opfsMountedInVm = Boolean(storageStore?.getState?.().opfsMountedInVm);
+          dbStore.persistLastPgMajor?.(toMajor, { sandboxStorageLocked: ctx.isSandboxLocked(), opfsMountedInVm });
+          actions.refreshProjectMenuOptions?.();
+        }
+        const skippedDirtyPaths = finalizeSwitchPostWork(res, {
+          targetEngine: "postgres",
+          onAfterDbStatus: () => { if (res?.ok !== false) renderMachineDbStatus({ pgMajor: toMajor }); },
+        });
+        if (res?.ok === false) {
+          actions.setSaveMetric?.(res?.restart?.error || res?.reason || `Switch to PostgreSQL ${toMajor} failed`, "err");
+        } else if (skippedDirtyPaths.length > 0) {
+          actions.setSaveMetric?.(`Switched to PostgreSQL ${toMajor}, kept unsaved edits in ${skippedDirtyPaths.join(", ")}`, "pending");
+        } else {
+          actions.setSaveMetric?.(mode === "migrate" ? `Migrated to PostgreSQL ${toMajor}` : `Switched to PostgreSQL ${toMajor}`, "ok");
+        }
+      },
+    });
+  }
+
+  function requestSwitchPostgresVersion(targetMajor) {
+    const toMajor = normalizePgMajor(targetMajor, null);
+    if (!toMajor || !state.vm || isAnyDbActionBusy()) return;
+    const info = dbStore.getLastDbInfo();
+    if (info.remoteClusterPg && info.remoteClusterPg.active !== false) return;
+    if (!getAvailablePgMajors(info).includes(toMajor)) return;
+    const fromMajor = resolveActivePgMajor(info);
+    if (fromMajor === toMajor) return;
+    actions.openDbPgMigrateModal?.({
+      fromMajor,
+      toMajor,
+      pgClusters: info.pgClusters || null,
+      onConfirm: (mode) => executeSwitchPostgresVersion(toMajor, mode),
     });
   }
 
@@ -446,15 +501,13 @@ export function createDbControlsController(ctx) {
         const { bytes, filename, mime } = await wdb.downloadDatabase();
         if (myGen !== state.bootGen) return;
         exp.triggerDownload(new Blob([bytes], { type: mime }), filename);
-        actions.setSaveMetric?.(`Downloaded ${filename} (${formatByteSize(bytes.byteLength)})`, "ok");
-        actions.logVm?.(`[db] Downloaded ${filename} (${formatByteSize(bytes.byteLength)})`);
+        actions.setSaveMetric?.(`Downloaded ${filename} (${formatDbByteSize(bytes.byteLength)})`, "ok");
+        actions.logVm?.(`[db] Downloaded ${filename} (${formatDbByteSize(bytes.byteLength)})`);
       },
     });
   }
 
-  function handleResetDatabase() {
-    actions.openDbResetModal?.();
-  }
+  const handleResetDatabase = () => { actions.openDbResetModal?.(); };
 
   async function executeResetDatabase(mode = "migrate") {
     let setResetStep = null;
@@ -463,12 +516,7 @@ export function createDbControlsController(ctx) {
       setErrorOverride: true,
       flushLogs: true,
       beforeRun: (myGen) => {
-        setResetStep = (stepText) => {
-          if (myGen !== state.bootGen || state.dbActionInFlightGen !== myGen) return;
-          dbStatusOverride = { text: "Resetting", step: stepText, kind: "busy" };
-          renderMachineDbStatus();
-          actions.setSaveMetric?.(stepText, "pending");
-        };
+        setResetStep = makeBusyStepUpdater(myGen, "dbActionInFlightGen", "Resetting");
         setResetStep(mode === "empty" ? "Preparing empty database" : "Preparing database reset");
       },
       run: async (myGen) => {
@@ -533,6 +581,13 @@ export function createDbControlsController(ctx) {
     void handleSwitchDatabaseEngine("postgres");
   });
 
+  for (const { major, el } of pgVersionButtons) {
+    el?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (!el.disabled && state.vm) requestSwitchPostgresVersion(major);
+    });
+  }
+
   btnDbSqlite?.addEventListener("click", (ev) => {
     ev.stopPropagation();
     if (btnDbSqlite.disabled || !state.vm) return;
@@ -572,24 +627,13 @@ export function createDbControlsController(ctx) {
   btnMpDbDelete?.addEventListener("click", () => handleDeleteDatabase());
 
   const api = {
-    getPostgresConfig,
-    scheduleDeferredDatabaseRefresh,
-    ensureDatabaseViewerMounted,
-    handleDatabasePanelVisibility,
-    renderMachineDbStatus,
-    buildClusterDbInfo,
-    syncWorkspaceChangedFilesToEditor,
-    flushDirtyEditorFiles,
-    handleSwitchDatabaseEngine,
-    handleDownloadDatabase,
-    handleResetDatabase,
-    executeResetDatabase,
-    handleDeleteDatabase,
-    executeDeleteDatabase,
-    clearDbStatusOverride,
-    setDbStatusOverride,
+    getPostgresConfig, scheduleDeferredDatabaseRefresh, ensureDatabaseViewerMounted,
+    handleDatabasePanelVisibility, renderMachineDbStatus, buildClusterDbInfo,
+    syncWorkspaceChangedFilesToEditor, flushDirtyEditorFiles, handleSwitchDatabaseEngine,
+    requestSwitchPostgresVersion, executeSwitchPostgresVersion, handleDownloadDatabase,
+    handleResetDatabase, executeResetDatabase, handleDeleteDatabase, executeDeleteDatabase,
+    clearDbStatusOverride, setDbStatusOverride,
   };
-
   ctx.register(api);
   return api;
 }

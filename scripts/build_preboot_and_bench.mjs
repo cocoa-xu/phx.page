@@ -65,9 +65,13 @@ const debPath = path.join(DISTRO_DIR, "debian.erofs");
 const rtPath = path.join(DISTRO_DIR, "livemd-runtime.erofs");
 const phxPath = path.join(DIST_DIR, "phx-poc.erofs");
 const cdpPath = path.join(DIST_DIR, "cdp-headless.erofs");
-const pgPath = path.join(DIST_DIR, "postgres.erofs");
+const pg17Path = fs.existsSync(path.join(DIST_DIR, "postgres-17.erofs"))
+  ? path.join(DIST_DIR, "postgres-17.erofs")
+  : path.join(DIST_DIR, "postgres.erofs");
+const pg18Path = path.join(DIST_DIR, "postgres-18.erofs");
+const pg19Path = path.join(DIST_DIR, "postgres-19.erofs");
 
-for (const p of [debPath, rtPath, phxPath, cdpPath, pgPath]) {
+for (const p of [debPath, rtPath, phxPath, cdpPath, pg17Path, pg18Path, pg19Path]) {
   if (!fs.existsSync(p)) throw new Error(`Missing required image: ${p}`);
 }
 
@@ -75,14 +79,18 @@ const debBytes = fs.statSync(debPath).size;
 const rtBytes = fs.statSync(rtPath).size;
 const phxBytes = fs.statSync(phxPath).size;
 const cdpBytes = fs.statSync(cdpPath).size;
-const pgBytes = fs.statSync(pgPath).size;
+const pgBytes = fs.statSync(pg17Path).size;
+const pg18Bytes = fs.statSync(pg18Path).size;
+const pg19Bytes = fs.statSync(pg19Path).size;
 
 console.log("[preboot] Computing SHA-256 of EROFS images...");
 const debSha = sha256File(debPath);
 const rtSha = sha256File(rtPath);
 const phxSha = sha256File(phxPath);
 const cdpSha = sha256File(cdpPath);
-const pgSha = sha256File(pgPath);
+const pgSha = sha256File(pg17Path);
+const pg18Sha = sha256File(pg18Path);
+const pg19Sha = sha256File(pg19Path);
 
 const debianIdentity = await resolveDebianIdentity(debPath, debSha, { DistroDisk, FileDisk });
 console.log(`[preboot] Canonical debian DistroDisk identity ${debianIdentity}`);
@@ -111,7 +119,9 @@ try {
         { kind: "file", path: phxPath, readOnly: true, sha256: phxSha },
         { kind: "file", path: slotWdd },
         { kind: "file", path: cdpPath, readOnly: true, sha256: cdpSha },
-        { kind: "file", path: pgPath, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg17Path, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg18Path, readOnly: true, sha256: pg18Sha },
+        { kind: "file", path: pg19Path, readOnly: true, sha256: pg19Sha },
       ],
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
@@ -120,7 +130,12 @@ try {
       ...(preset.cpus > 1 ? { cmdline: SMP_CMDLINE } : {}),
     });
 
-    const { diskMap, cdpDevice, pgDevice } = await verifyPrebootDiskMap(vm, { cdpBytes, pgBytes });
+    const { diskMap, cdpDevice, pgDevice } = await verifyPrebootDiskMap(vm, {
+      cdpBytes,
+      pgBytes,
+      pg18Bytes,
+      pg19Bytes,
+    });
     if (verifiedCdpDevice && verifiedCdpDevice !== cdpDevice) {
       throw new Error(`Inconsistent CDP device across presets ${verifiedCdpDevice} vs ${cdpDevice}`);
     }
@@ -222,6 +237,7 @@ try {
       baseName: `phx-preboot-${preset.key}`,
       encodeSnapshot,
       parseSnapshotHeader,
+      expectedDiskCount: 8,
     });
     console.log(
       `[${preset.key}] KWSNAP3 saved in ${saveMs} ms (pages=${snapHdr.units}) raw=${rawMB} MB -> zstd-19=${zstMB} MB, brotli-6=${brMB} MB`
@@ -252,7 +268,9 @@ try {
         { kind: "file", path: phxPath, readOnly: true, sha256: phxSha },
         { kind: "file", path: slotVerify },
         { kind: "file", path: cdpPath, readOnly: true, sha256: cdpSha },
-        { kind: "file", path: pgPath, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg17Path, readOnly: true, sha256: pgSha },
+        { kind: "file", path: pg18Path, readOnly: true, sha256: pg18Sha },
+        { kind: "file", path: pg19Path, readOnly: true, sha256: pg19Sha },
       ],
       cpus: preset.cpus,
       memoryMiB: preset.memoryMiB,
@@ -402,6 +420,7 @@ try {
   const manifest = {
     version: "poc-0.4.0",
     defaultPreset: "4c-1g",
+    defaultPgMajor: 19,
     net: true,
     ...(Object.keys(kernels).length > 0 ? { kernels } : {}),
     images: {
@@ -428,10 +447,22 @@ try {
         sha256: cdpSha,
       },
       postgres: {
-        url: "/dist/postgres.erofs",
+        url: "/dist/postgres-17.erofs",
         device: verifiedPgDevice,
         bytes: pgBytes,
         sha256: pgSha,
+      },
+      postgres18: {
+        url: "/dist/postgres-18.erofs",
+        device: "/dev/wdg",
+        bytes: pg18Bytes,
+        sha256: pg18Sha,
+      },
+      postgres19: {
+        url: "/dist/postgres-19.erofs",
+        device: "/dev/wdh",
+        bytes: pg19Bytes,
+        sha256: pg19Sha,
       },
     },
     presets: manifestPresets,
