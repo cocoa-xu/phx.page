@@ -70,6 +70,46 @@ const XTERM_CSS_HREF = "/vendor/xterm.min.css";
 const XTERM_JS_SRC = "/vendor/xterm.min.js";
 const XTERM_FIT_SRC = "/vendor/addon-fit.min.js";
 
+const OSC52_MAX_B64_LEN = 87384; // base64 of 64 KiB
+const OSC52_MAX_BYTES = 65536;
+const OSC52_SELECTION_RE = /^[cp]*$/;
+const OSC52_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+// Write-only OSC 52 clipboard handler: blocks "?" read queries unconditionally,
+// enforces 64 KiB cap before and after base64 decode, and requires active focus.
+export function handleOsc52Clipboard(
+  data,
+  {
+    doc = typeof document !== "undefined" ? document : null,
+    nav = typeof navigator !== "undefined" ? navigator : null,
+    isTerminalActive = null,
+    atobFn = typeof globalThis.atob === "function" ? globalThis.atob : null,
+  } = {}
+) {
+  if (typeof data !== "string") return true;
+  const sep = data.indexOf(";");
+  if (sep === -1) return true;
+  const selection = data.slice(0, sep);
+  const payload = data.slice(sep + 1);
+  if (!payload || payload === "?") return true;
+  if (!OSC52_SELECTION_RE.test(selection)) return true;
+  if (payload.length > OSC52_MAX_B64_LEN || !OSC52_BASE64_RE.test(payload)) return true;
+  if (!doc || doc.visibilityState === "hidden" || typeof doc.hasFocus !== "function" || !doc.hasFocus()) {
+    return true;
+  }
+  if (typeof isTerminalActive === "function" && !isTerminalActive()) return true;
+  if (typeof atobFn !== "function") return true;
+  try {
+    const bin = atobFn(payload);
+    if (bin.length > OSC52_MAX_BYTES) return true;
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    Promise.resolve(nav?.clipboard?.writeText?.(text)).catch(() => {});
+  } catch {}
+  return true;
+}
+
 let xtermLoadPromise = null;
 
 function ensureStylesheet(doc, href, attrName) {
@@ -556,6 +596,25 @@ export function createTerminalSession(
       fitAddon = new FitAddon();
       term.loadAddon(fitAddon);
       term.open(containerEl);
+
+      if (typeof term.parser?.registerOscHandler === "function") {
+        const isTerminalActiveAndFocused = () => {
+          if (destroyed || !term) return false;
+          if (containerEl.clientWidth <= 0 || containerEl.clientHeight <= 0) return false;
+          const activeEl = doc?.activeElement || null;
+          if (!activeEl) return false;
+          if (term.textarea && activeEl === term.textarea) return true;
+          return typeof containerEl.contains === "function" && containerEl.contains(activeEl);
+        };
+        term.parser.registerOscHandler(52, (data) =>
+          handleOsc52Clipboard(data, {
+            doc,
+            nav: win?.navigator || globalThis.navigator,
+            isTerminalActive: isTerminalActiveAndFocused,
+            atobFn: win?.atob || globalThis.atob,
+          })
+        );
+      }
 
       term.onData((data) => {
         if (destroyed) return;

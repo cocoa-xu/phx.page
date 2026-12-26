@@ -13,6 +13,7 @@ import {
   TIDEWAVE_INSPECT_ALLOWLIST,
   filterMcpListedFiles,
   normalizeAndValidateOpsArgs,
+  normalizeMcpCdpUrl,
   stripBidiAndControl,
 } from "./mcp_policy.js";
 import { createMcpWorkspaceFileOps } from "./mcp_patch_ops.js";
@@ -27,53 +28,13 @@ import {
   runHexRemovePackages,
   runHexSearchPackages,
 } from "../ide/shared/hex_package_tools.js";
+import {
+  runMixTask,
+  runVmSearchFiles,
+} from "../ide/shared/workspace_agent_tools.js";
 
 const LIVEVIEW_PID_RE = /^(?:\d{1,8}\.\d{1,8}\.\d{1,8}|<\d{1,8}\.\d{1,8}\.\d{1,8}>)$/;
 const MCP_CDP_ALLOWED_PORTS = Object.freeze(new Set(["4000"]));
-
-function decodeCdpUrlPathFully(rawUrl) {
-  let cur = String(rawUrl || "");
-  for (let i = 0; i < 4; i += 1) {
-    try {
-      const next = decodeURIComponent(cur);
-      if (next === cur) break;
-      cur = next;
-    } catch {
-      return null;
-    }
-  }
-  return cur;
-}
-
-function normalizeMcpCdpUrl(rawInput) {
-  let raw = typeof rawInput === "string" && rawInput.trim() ? rawInput.trim() : "http://127.0.0.1:4000/";
-  if (raw.startsWith("/") && !raw.startsWith("//")) raw = `http://127.0.0.1:4000${raw}`;
-  let parsed;
-  try {
-    parsed = new URL(raw);
-  } catch {
-    throw new Error("MCP cdp_screenshot requires a valid http://127.0.0.1:4000/ URL or relative path");
-  }
-  if (parsed.protocol !== "http:" || parsed.username || parsed.password) {
-    throw new Error("MCP cdp_screenshot is restricted to http://127.0.0.1:4000/ application pages");
-  }
-  if (parsed.hostname === "localhost" && parsed.port === "4000") {
-    parsed.hostname = "127.0.0.1";
-  }
-  if (parsed.hostname !== "127.0.0.1" || parsed.port !== "4000") {
-    throw new Error("MCP cdp_screenshot is restricted to http://127.0.0.1:4000/ application pages");
-  }
-  const decodedPath = decodeCdpUrlPathFully(parsed.pathname);
-  if (
-    !decodedPath ||
-    decodedPath.includes("..") ||
-    decodedPath.includes("\\") ||
-    decodedPath.toLowerCase().includes("tidewave")
-  ) {
-    throw new Error("MCP cdp_screenshot path is blocked");
-  }
-  return parsed.href;
-}
 
 function assertNotAborted(signal) {
   if (signal?.aborted) throw new Error("Cancelled by MCP client");
@@ -231,6 +192,7 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
       tabVisible,
       dbEngine: String(dbSnap.activeDbEngine || dbSnap.activeEngine || dbSnap.engine || "sqlite"),
       clusterOnline: Boolean(mgr?.getState?.()?.connectionState === "connected"),
+      cdpReady: Boolean(ctx.state.cdpManagerInstance?.isReady?.()),
     };
   }
 
@@ -259,6 +221,27 @@ export function createMcpToolExecutor({ ctx, getInflightCount, getEventLoopLagMs
     if (name === "vm_list_files") {
       const files = await ctx.state.vmFileOps.listFiles({ includeLocalMount: false });
       return { kind: "json", source: "workspace_files", data: { files: filterMcpListedFiles(files) } };
+    }
+    if (name === "vm_search_files") {
+      const data = await runVmSearchFiles({
+        vm: ctx.state.vm,
+        vmFileOps: ctx.state.vmFileOps,
+        args: a,
+        signal,
+      });
+      return { kind: "json", source: "workspace_search", data };
+    }
+    if (name === "mix_task") {
+      const data = await runMixTask({
+        vm: ctx.state.vm,
+        args: a,
+        runWorkspaceExclusive: ctx.stores?.fileBus?.runWorkspaceExclusive,
+        onAfterFormat: () => {
+          ctx.state.workspaceDbInstance?.scheduleSyncToOpfs?.(null);
+        },
+        signal,
+      });
+      return { kind: "json", source: `mix:${data.task}`, data };
     }
     const getMergedEditors = (p) => [
       ...(typeof getActiveEditorsForPath === "function" ? getActiveEditorsForPath(p) : []),

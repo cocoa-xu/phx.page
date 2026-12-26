@@ -7,7 +7,7 @@ const EXTRA_TOOL_SCHEMAS = Object.freeze([
   {
     name: "vm_get_health",
     description:
-      "Read lightweight runtime pressure telemetry (VM RAM, Phoenix status, inflight MCP calls, main-thread event loop lag, tab visibility) to self-pace heavy operations.",
+      "Read lightweight runtime pressure telemetry (VM RAM, Phoenix status, cdpReady, inflight MCP calls, main-thread event loop lag, tab visibility) to self-pace heavy operations.",
     inputSchema: { type: "object", properties: {}, required: [] },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
@@ -28,42 +28,9 @@ const EXTRA_TOOL_SCHEMAS = Object.freeze([
   {
     name: "preview_get_selection",
     description:
-      "Read elements currently picked by the user in Live Preview along with resolved Phoenix HEEx component name and source file/line.",
+      "Read the normalized Live Preview current_path and elements currently picked by the user along with resolved Phoenix HEEx component name and source file/line.",
     inputSchema: { type: "object", properties: {}, required: [] },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-  },
-  {
-    name: "vm_apply_patch",
-    description:
-      "Apply one or more exact-match incremental edits atomically to a single workspace file inside /workspace/app. Rejects missing or ambiguous matches, verifies optional expected_revision, triggers one Phoenix reload, and returns changed line ranges, new revision, and compile diagnostics.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        path: { type: "string", description: "Relative path inside /workspace/app" },
-        edits: {
-          type: "array",
-          description: "Non-overlapping exact-match replacements matched simultaneously against the original file content",
-          items: {
-            type: "object",
-            properties: {
-              old_text: { type: "string", description: "Exact unique text to replace" },
-              new_text: { type: "string", description: "Replacement text" },
-            },
-            required: ["old_text", "new_text"],
-          },
-        },
-        expected_revision: {
-          type: "string",
-          description: "Optional disk revision token from vm_read_file or editor_get_context for conflict protection",
-        },
-        overwrite_dirty: {
-          type: "boolean",
-          description: "Set true only to overwrite a file with unsaved editor edits in this tab",
-        },
-      },
-      required: ["path", "edits"],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   },
   {
     name: "vm_apply_changeset",
@@ -277,6 +244,40 @@ function annotateLocalTool(t) {
         required: ["path"],
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    };
+  }
+  if (t.name === "vm_search_files") {
+    return {
+      ...t,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    };
+  }
+  if (t.name === "vm_apply_patch") {
+    return {
+      ...t,
+      description:
+        "Apply one or more exact-match incremental edits atomically to a single workspace file inside /workspace/app. Rejects missing or ambiguous matches, verifies optional expected_revision, triggers one Phoenix reload, and returns changed line ranges, new revision, and compile diagnostics.",
+      inputSchema: {
+        ...t.inputSchema,
+        properties: {
+          ...t.inputSchema.properties,
+          expected_revision: {
+            type: "string",
+            description: "Optional disk revision token from vm_read_file or editor_get_context for conflict protection",
+          },
+          overwrite_dirty: {
+            type: "boolean",
+            description: "Set true only to overwrite a file with unsaved editor edits in this tab",
+          },
+        },
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    };
+  }
+  if (t.name === "mix_task") {
+    return {
+      ...t,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     };
   }
   if (t.name === "vm_write_file") {

@@ -21,6 +21,23 @@ export const LOCAL_FILE_TOOLS = Object.freeze([
     },
   },
   {
+    name: "vm_search_files",
+    description:
+      "Search text or regex matches across allowed workspace files inside /workspace/app (automatically excludes secrets, .env*, _build, deps, .git, and node_modules).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Literal text or ERE regex pattern to search for (max 200 chars)" },
+        is_regex: { type: "boolean", description: "Treat query as a POSIX extended regular expression (default false)" },
+        case_sensitive: { type: "boolean", description: "Match case-sensitively (default false)" },
+        path: { type: "string", description: "Optional jailed subdirectory or file inside /workspace/app" },
+        glob: { type: "string", description: "Optional filename or path glob filter such as *.ex or *.heex" },
+        max_results: { type: "integer", description: "Maximum matching lines to return (default 50, max 100)" },
+      },
+      required: ["query"],
+    },
+  },
+  {
     name: "vm_write_file",
     description:
       "Write full updated contents to a file inside /workspace/app. Phoenix code_reloader recompiles automatically.",
@@ -31,6 +48,64 @@ export const LOCAL_FILE_TOOLS = Object.freeze([
         content: { type: "string" },
       },
       required: ["path", "content"],
+    },
+  },
+  {
+    name: "vm_apply_patch",
+    description:
+      "Apply one or more exact-match incremental edits atomically to a single workspace file inside /workspace/app. Rejects missing or ambiguous matches, verifies optional expected_revision, and triggers Phoenix reload.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Relative path inside /workspace/app" },
+        edits: {
+          type: "array",
+          description: "Non-overlapping exact-match replacements matched simultaneously against the original file content",
+          items: {
+            type: "object",
+            properties: {
+              old_text: { type: "string", description: "Exact unique text to replace" },
+              new_text: { type: "string", description: "Replacement text" },
+            },
+            required: ["old_text", "new_text"],
+          },
+        },
+        expected_revision: {
+          type: "string",
+          description: "Optional disk revision token for optimistic conflict protection",
+        },
+      },
+      required: ["path", "edits"],
+    },
+  },
+  {
+    name: "mix_task",
+    description:
+      "Run an allowlisted Mix task inside /workspace/app (test, format, compile, ecto.migrate, ecto.rollback, ecto.reset, phx.routes, deps.tree) with strictly validated safe flags and relative paths.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: {
+          type: "string",
+          enum: [
+            "test",
+            "format",
+            "compile",
+            "ecto.migrate",
+            "ecto.rollback",
+            "ecto.reset",
+            "phx.routes",
+            "deps.tree",
+          ],
+          description: "Allowlisted Mix task name",
+        },
+        args: {
+          type: "array",
+          description: "Optional list of up to 10 validated safe flags or relative workspace paths",
+          items: { type: "string" },
+        },
+      },
+      required: ["task"],
     },
   },
   {

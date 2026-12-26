@@ -42,6 +42,20 @@ export function formatToolArgsHint(name, args) {
     return page ? compactHint(`${pkg}/${page}`, 64) : pkg;
   }
 
+  if (name === "vm_search_files" && args.query) {
+    const q = compactHint(args.query, 36);
+    const scope = args.path ? compactHint(args.path, 24) : args.glob ? compactHint(args.glob, 20) : "";
+    return scope ? compactHint(`${q} (${scope})`, 64) : q;
+  }
+
+  if (name === "mix_task" && args.task) {
+    const task = compactHint(args.task, 24);
+    const rest = Array.isArray(args.args)
+      ? args.args.slice(0, 2).map((x) => compactHint(x, 24)).filter(Boolean).join(" ")
+      : "";
+    return compactHint(`mix ${task}${rest ? ` ${rest}` : ""}`, 64);
+  }
+
   if ((name === "hex_add_packages" || name === "hex_remove_packages") && Array.isArray(args.packages)) {
     const names = args.packages
       .map((p) => (typeof p === "string" ? p : p && typeof p === "object" ? p.name : ""))
